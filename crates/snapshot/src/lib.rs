@@ -109,14 +109,8 @@ pub fn decompress_gzip_bounded(data: &[u8], max_out: usize) -> Result<Vec<u8>, S
 
 #[inline]
 fn is_zero_page(page: &[u8]) -> bool {
-    let mut chunks = page.chunks_exact(8);
-    for c in &mut chunks {
-        let word = u64::from_ne_bytes(c.try_into().unwrap());
-        if word != 0 {
-            return false;
-        }
-    }
-    chunks.remainder().iter().all(|&b| b == 0)
+    let (chunks, rem) = page.as_chunks::<8>();
+    chunks.iter().all(|&c| u64::from_ne_bytes(c) == 0) && rem.iter().all(|&b| b == 0)
 }
 
 struct CrcCountingWriter<W: Write> {
@@ -577,7 +571,8 @@ fn write_payload<W: Write>(
     let bitmap_len = total_pages.div_ceil(8);
     let mut bitmap = vec![0u8; bitmap_len];
     let mut present_pages = 0usize;
-    for (p, page) in ram.chunks_exact(PAGE_SIZE).enumerate() {
+    let (pages, _) = ram.as_chunks::<PAGE_SIZE>();
+    for (p, page) in pages.iter().enumerate() {
         if !is_zero_page(page) {
             bitmap[p / 8] |= 1u8 << (p % 8);
             present_pages += 1;
@@ -589,7 +584,7 @@ fn write_payload<W: Write>(
     w.write_u32(present_pages as u32)?;
     w.write_u32(bitmap_len as u32)?;
     w.write_bytes(&bitmap)?;
-    for (p, page) in ram.chunks_exact(PAGE_SIZE).enumerate() {
+    for (p, page) in pages.iter().enumerate() {
         if (bitmap[p / 8] & (1u8 << (p % 8))) != 0 {
             w.write_bytes(page)?;
         }

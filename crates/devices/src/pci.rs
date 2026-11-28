@@ -133,14 +133,8 @@ impl SharedMemoryRegion {
     /// Return `true` iff every byte in the SHM aperture is zero.
     pub fn is_all_zero(&self) -> bool {
         let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = guard.as_slice();
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            if u64::from_ne_bytes(c.try_into().unwrap()) != 0 {
-                return false;
-            }
-        }
-        chunks.remainder().iter().all(|&b| b == 0)
+        let (chunks, rem) = guard.as_slice().as_chunks::<8>();
+        chunks.iter().all(|&c| u64::from_ne_bytes(c) == 0) && rem.iter().all(|&b| b == 0)
     }
 
     pub fn read_bytes(&self, offset: u64, dst: &mut [u8]) -> Result<(), String> {

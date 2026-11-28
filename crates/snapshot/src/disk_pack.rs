@@ -370,13 +370,8 @@ pub mod native {
     }
 
     fn is_all_zero(buf: &[u8]) -> bool {
-        let mut chunks = buf.chunks_exact(8);
-        for c in &mut chunks {
-            if u64::from_ne_bytes(c.try_into().unwrap()) != 0 {
-                return false;
-            }
-        }
-        chunks.remainder().iter().all(|&b| b == 0)
+        let (chunks, rem) = buf.as_chunks::<8>();
+        chunks.iter().all(|&c| u64::from_ne_bytes(c) == 0) && rem.iter().all(|&b| b == 0)
     }
 
     /// Pack a sparse raw disk image (read-only) into `out_dir/disk.manifest.json` +

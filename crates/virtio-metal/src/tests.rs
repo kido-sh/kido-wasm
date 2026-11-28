@@ -176,11 +176,11 @@ fn virtio_metal_full_kmtl_proto_roundtrip_and_shm_blit() {
 
     // 1. Read 64-byte VirtIO device config space
     let mut cfg_bytes = [0u8; KMTL_DEV_CFG_LEN];
-    for (i, chunk) in cfg_bytes.chunks_exact_mut(4).enumerate() {
+    for (i, chunk) in cfg_bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let w = vm
             .bus
             .mmio_read(bar0 + VIRTIO_DEVICE_OFF as u64 + (i * 4) as u64, 4) as u32;
-        chunk.copy_from_slice(&w.to_le_bytes());
+        *chunk = w.to_le_bytes();
     }
     let cfg = KmtlDeviceConfig::decode(&cfg_bytes).unwrap();
     assert_eq!(cfg.magic, KMTL_MAGIC);

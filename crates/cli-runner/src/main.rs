@@ -267,11 +267,11 @@ fn host_epoch_secs() -> i64 {
 fn deterministic_rng_seed(epoch: i64) -> [u8; 32] {
     let mut seed = [0u8; 32];
     let mut state = (epoch as u64) ^ 0x9E37_79B9_7F4A_7C15;
-    for chunk in seed.chunks_exact_mut(8) {
+    for chunk in seed.as_chunks_mut::<8>().0 {
         state = state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        chunk.copy_from_slice(&state.to_le_bytes());
+        *chunk = state.to_le_bytes();
     }
     seed
 }
