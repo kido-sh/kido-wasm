@@ -1,4 +1,4 @@
-import { FitAddon, Terminal, init as initGhostty } from "ghostty-web";
+import { Terminal, init as initGhostty } from "ghostty-web";
 
 const KIDO_THEME = {
   background: "#050505",
@@ -46,7 +46,8 @@ const btnColdBoot = document.getElementById("btn-cold-boot");
 const cmdChips = Array.from(document.querySelectorAll(".chip"));
 
 let term = null;
-let fitAddon = null;
+let resizeObserver = null;
+let resizeTimer = null;
 let worker = null;
 let vmReady = false;
 let currentMode = "instant";
@@ -108,14 +109,40 @@ function formatMiB(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function fitTerminal() {
+  if (!term || !term.renderer || typeof term.renderer.getMetrics !== "function") {
+    return;
+  }
+  const metrics = term.renderer.getMetrics();
+  if (!metrics || metrics.width <= 0 || metrics.height <= 0) {
+    return;
+  }
+  const style = window.getComputedStyle(elTerminal);
+  const padLeft = Number.parseFloat(style.paddingLeft) || 0;
+  const padRight = Number.parseFloat(style.paddingRight) || 0;
+  const padTop = Number.parseFloat(style.paddingTop) || 0;
+  const padBottom = Number.parseFloat(style.paddingBottom) || 0;
+  const availW = elTerminal.clientWidth - padLeft - padRight;
+  const availH = elTerminal.clientHeight - padTop - padBottom;
+  if (availW <= 0 || availH <= 0) return;
+
+  // ghostty-web draws its scrollbar inside the canvas, so do not subtract a
+  // bogus 15px external DOM scrollbar width like FitAddon does.
+  const cols = Math.max(20, Math.floor(availW / metrics.width));
+  const rows = Math.max(8, Math.floor(availH / metrics.height));
+  if (cols !== term.cols || rows !== term.rows) {
+    term.resize(cols, rows);
+  }
+}
+
 function recreateTerminal() {
-  if (fitAddon) {
-    try {
-      fitAddon.dispose();
-    } catch {
-      // Ignore dispose errors during terminal teardown.
-    }
-    fitAddon = null;
+  if (resizeTimer) {
+    clearTimeout(resizeTimer);
+    resizeTimer = null;
+  }
+  if (resizeObserver) {
+    resizeObserver.disconnect();
+    resizeObserver = null;
   }
   if (term) {
     try {
@@ -137,11 +164,17 @@ function recreateTerminal() {
     theme: KIDO_THEME,
   });
 
-  fitAddon = new FitAddon();
-  term.loadAddon(fitAddon);
   term.open(elTerminal);
-  fitAddon.fit();
-  fitAddon.observeResize();
+  fitTerminal();
+
+  resizeObserver = new ResizeObserver(() => {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      resizeTimer = null;
+      fitTerminal();
+    }, 50);
+  });
+  resizeObserver.observe(elTerminal);
 
   term.onData((data) => {
     sendInputString(data);
