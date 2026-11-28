@@ -13,6 +13,9 @@ BOOT_ARGS="serial=3 rd=disk0s2 -s"
 ENABLE_GPU=0
 GPU_SHM_MIB=64
 SNAPSHOT_WAIT="# "
+INPUT_WAIT=""
+INPUT_SEND=""
+WISP_URL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -25,8 +28,11 @@ while [[ $# -gt 0 ]]; do
     --gpu) ENABLE_GPU=1; shift ;;
     --gpu-shm-mib) GPU_SHM_MIB="$2"; shift 2 ;;
     --snapshot-wait) SNAPSHOT_WAIT="$2"; shift 2 ;;
+    --input-wait) INPUT_WAIT="$2"; shift 2 ;;
+    --input-send) INPUT_SEND="$2"; shift 2 ;;
+    --wisp-url) WISP_URL="$2"; shift 2 ;;
     -h|--help)
-      echo "usage: $0 [--image-dir PATH] [--out-dir PATH] [--memory MIB] [--chunk-size BYTES] [--compression deflate|lz4] [--boot-args STR] [--gpu] [--gpu-shm-mib MIB]"
+      echo "usage: $0 [--image-dir PATH] [--out-dir PATH] [--memory MIB] [--chunk-size BYTES] [--compression deflate|lz4] [--boot-args STR] [--gpu] [--gpu-shm-mib MIB] [--input-wait STR] [--input-send STR] [--snapshot-wait STR] [--wisp-url URL]"
       exit 0
       ;;
     *)
@@ -61,6 +67,13 @@ GPU_ARGS=()
 if [[ "${ENABLE_GPU}" -eq 1 ]]; then
   GPU_ARGS=(--gpu --gpu-shm-mib "${GPU_SHM_MIB}")
 fi
+INPUT_ARGS=()
+if [[ -n "${INPUT_WAIT}" ]]; then
+  INPUT_ARGS+=(--input-wait "${INPUT_WAIT}")
+fi
+if [[ -n "${INPUT_SEND}" ]]; then
+  INPUT_ARGS+=(--input-send "${INPUT_SEND}")
+fi
 "${CLI}" \
   --kernel "${IMAGE_DIR}/kernel" \
   --initrd "${IMAGE_DIR}/initrd.cpio" \
@@ -68,6 +81,7 @@ fi
   --memory "${MEMORY_MIB}" \
   --boot-args "${BOOT_ARGS}" \
   "${GPU_ARGS[@]}" \
+  "${INPUT_ARGS[@]}" \
   --max-steps 5000000000 \
   --save-snapshot "${OUT_DIR}/snapshot.kwsn" \
   --snapshot-wait "${SNAPSHOT_WAIT}" \
@@ -83,9 +97,9 @@ KERN_BYTES=$(wc -c < "${OUT_DIR}/kernel" | tr -d ' ')
 INITRD_GZ_BYTES=$(wc -c < "${OUT_DIR}/initrd.cpio.gz" | tr -d ' ')
 INITRD_RAW_BYTES=$(wc -c < "${IMAGE_DIR}/initrd.cpio" | tr -d ' ')
 
-python3 - "${OUT_DIR}" "${MEMORY_MIB}" "${COMPRESSION}" "${BOOT_ARGS}" "${SNAP_BYTES}" "${KERN_BYTES}" "${INITRD_GZ_BYTES}" "${INITRD_RAW_BYTES}" <<'PY'
+python3 - "${OUT_DIR}" "${MEMORY_MIB}" "${COMPRESSION}" "${BOOT_ARGS}" "${SNAP_BYTES}" "${KERN_BYTES}" "${INITRD_GZ_BYTES}" "${INITRD_RAW_BYTES}" "${WISP_URL}" <<'PY'
 import json, os, sys
-out_dir, mem_mib, comp, boot_args, snap_b, kern_b, initrd_gz_b, initrd_raw_b = sys.argv[1:]
+out_dir, mem_mib, comp, boot_args, snap_b, kern_b, initrd_gz_b, initrd_raw_b, wisp_url = sys.argv[1:]
 with open(os.path.join(out_dir, "disk.manifest.json"), "r", encoding="utf-8") as f:
     disk = json.load(f)
 manifest = {
@@ -121,6 +135,8 @@ manifest = {
         "compression": disk["compression"],
     },
 }
+if wisp_url:
+    manifest["wispUrl"] = wisp_url
 with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")

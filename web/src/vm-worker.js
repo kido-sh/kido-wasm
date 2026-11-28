@@ -5,6 +5,28 @@ import {
   WebGpuMetalBridge,
   decodeKmtlCmdStream,
 } from "./webgpu-metal-bridge.js";
+import {
+  INITIAL_WISP_CREDITS,
+  LocalKlMirrorHandler,
+  MAX_WISP_FRAME_BYTES,
+  PROD_KL_MIRROR_ORIGIN,
+  WISP_CLOSE_NETWORK_ERROR,
+  WISP_CLOSE_REFUSED,
+  WISP_CLOSE_THROTTLED,
+  WISP_CLOSE_TIMEOUT,
+  WISP_CLOSE_UNREACHABLE,
+  WISP_PKT_CLOSE,
+  WISP_PKT_CONNECT,
+  WISP_PKT_CONTINUE,
+  WISP_PKT_DATA,
+  assertTrustedKlMirrorBaseUrl,
+  decodeWispFrame,
+  encodeWispClose,
+  encodeWispContinue,
+  isLocalKlMirrorConnect,
+  isLoopbackHost,
+  isPrimaryKlFastFailConnect,
+} from "./kl-mirror.js";
 
 const HOST_METAL_OP = Object.freeze({
   CREATE_BUFFER: 1,
@@ -30,9 +52,11 @@ const EXIT_WFI_IDLE = 1;
 const BATCH_INSNS_ACTIVE = 250_000;
 const STATS_INTERVAL_MS = 250;
 const MAX_TOTAL_CHUNKS = 16_777_216;
-const MAX_WISP_FRAME_BYTES = 65_536;
 const WISP_BACKOFF_INITIAL_MS = 500;
 const WISP_BACKOFF_MAX_MS = 15_000;
+const MAX_PENDING_REMOTE_FRAMES = 64;
+const MAX_PENDING_REMOTE_BYTES = 131_072;
+const REMOTE_CONNECT_WAIT_MS = 5_000;
 const CHUNK_TEMPLATE_RE = /^[a-zA-Z0-9._/-]*\{idx\}[a-zA-Z0-9._/-]*$/;
 
 const textDecoder = new TextDecoder();
@@ -59,6 +83,13 @@ let wispSocket = null;
 let wispReconnectTimer = null;
 let wispBackoffMs = WISP_BACKOFF_INITIAL_MS;
 let wispGen = 0;
+let remoteWispHandshakeDone = false;
+const remoteWispStreams = new Set();
+const pendingRemoteFrames = [];
+let pendingRemoteBytes = 0;
+let pendingRemoteTimer = null;
+
+let klMirrorHandler = null;
 
 let metalBridge = null;
 let metalPumping = false;
@@ -421,10 +452,6 @@ function configureDiskFromManifest(diskManifest, baseUrl) {
   }
 }
 
-function isLoopbackHost(hostname) {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
-}
-
 function validateWispUrl(rawUrl, allowUntrustedHost) {
   if (typeof rawUrl !== "string" || rawUrl.length === 0) return null;
   try {
@@ -450,21 +477,188 @@ function validateWispUrl(rawUrl, allowUntrustedHost) {
   return null;
 }
 
+function pushWispFrameToWasm(bytes) {
+  if (!wasmExports || !wasmMemory || !wasmExports.vm_net_push_wisp) return;
+  if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_WISP_FRAME_BYTES) return;
+  let ptr = 0;
+  try {
+    ptr = copyIntoWasm(bytes);
+    wasmExports.vm_net_push_wisp(ptr, bytes.byteLength);
+  } catch {
+    return;
+  } finally {
+    if (ptr) {
+      wasmExports.wasm_dealloc(ptr, bytes.byteLength);
+    }
+  }
+  if (wasmExports.vm_net_poll) {
+    wasmExports.vm_net_poll(performance.now());
+  }
+}
+
+function getStreamRxRoom(streamId) {
+  if (!wasmExports || !wasmExports.vm_net_stream_rx_room) {
+    return 65_536;
+  }
+  return wasmExports.vm_net_stream_rx_room(streamId >>> 0) | 0;
+}
+
+function clearPendingRemoteQueue() {
+  if (pendingRemoteTimer !== null) {
+    clearTimeout(pendingRemoteTimer);
+    pendingRemoteTimer = null;
+  }
+  pendingRemoteFrames.length = 0;
+  pendingRemoteBytes = 0;
+}
+
+function failAllRemoteStreams(reason) {
+  clearPendingRemoteQueue();
+  remoteWispHandshakeDone = false;
+  if (remoteWispStreams.size === 0) return;
+  const activeIds = Array.from(remoteWispStreams);
+  remoteWispStreams.clear();
+  for (const sid of activeIds) {
+    pushWispFrameToWasm(encodeWispClose(sid, reason));
+  }
+  wakeFromIdle();
+}
+
+function queuePendingRemoteFrame(streamId, frameBytes) {
+  if (
+    pendingRemoteFrames.length >= MAX_PENDING_REMOTE_FRAMES ||
+    pendingRemoteBytes + frameBytes.byteLength > MAX_PENDING_REMOTE_BYTES
+  ) {
+    remoteWispStreams.delete(streamId);
+    pushWispFrameToWasm(encodeWispClose(streamId, WISP_CLOSE_THROTTLED));
+    wakeFromIdle();
+    return;
+  }
+  pendingRemoteFrames.push({ streamId, bytes: frameBytes });
+  pendingRemoteBytes += frameBytes.byteLength;
+  if (pendingRemoteTimer === null) {
+    pendingRemoteTimer = setTimeout(() => {
+      pendingRemoteTimer = null;
+      if (!remoteWispHandshakeDone) {
+        failAllRemoteStreams(WISP_CLOSE_TIMEOUT);
+      }
+    }, REMOTE_CONNECT_WAIT_MS);
+  }
+}
+
+function flushPendingRemoteFrames() {
+  if (pendingRemoteTimer !== null) {
+    clearTimeout(pendingRemoteTimer);
+    pendingRemoteTimer = null;
+  }
+  while (
+    pendingRemoteFrames.length > 0 &&
+    wispSocket &&
+    wispSocket.readyState === WebSocket.OPEN &&
+    remoteWispHandshakeDone
+  ) {
+    const item = pendingRemoteFrames.shift();
+    pendingRemoteBytes = Math.max(0, pendingRemoteBytes - item.bytes.byteLength);
+    if (!remoteWispStreams.has(item.streamId)) {
+      continue;
+    }
+    try {
+      wispSocket.send(item.bytes);
+    } catch {
+      failAllRemoteStreams(WISP_CLOSE_NETWORK_ERROR);
+      break;
+    }
+  }
+}
+
 function drainWispTx() {
   if (!wasmExports || !wasmMemory || !wasmExports.vm_net_drain_wisp) return;
-  if (!wispSocket || wispSocket.readyState !== WebSocket.OPEN) return;
   for (let i = 0; i < 64; i++) {
-    if (!wispSocket || wispSocket.readyState !== WebSocket.OPEN) break;
     const len = wasmExports.vm_net_drain_wisp() >>> 0;
     if (len === 0) break;
     const ptr = wasmExports.vm_net_wisp_ptr() >>> 0;
     if (!ptr) break;
     const copy = new Uint8Array(len);
     copy.set(new Uint8Array(wasmMemory.buffer, ptr, len));
-    try {
-      wispSocket.send(copy);
-    } catch {
-      break;
+
+    const pkt = decodeWispFrame(copy);
+    if (!pkt) continue;
+
+    switch (pkt.type) {
+      case WISP_PKT_CONNECT: {
+        if (klMirrorHandler && isLocalKlMirrorConnect(pkt)) {
+          klMirrorHandler.openStream(pkt.streamId);
+          break;
+        }
+        if (klMirrorHandler && isPrimaryKlFastFailConnect(pkt)) {
+          pushWispFrameToWasm(encodeWispClose(pkt.streamId, WISP_CLOSE_REFUSED));
+          wakeFromIdle();
+          break;
+        }
+        if (wispSocket && wispSocket.readyState === WebSocket.OPEN && remoteWispHandshakeDone) {
+          remoteWispStreams.add(pkt.streamId);
+          try {
+            wispSocket.send(copy);
+          } catch {
+            failAllRemoteStreams(WISP_CLOSE_NETWORK_ERROR);
+          }
+        } else if (
+          wispSocket &&
+          (wispSocket.readyState === WebSocket.CONNECTING ||
+            (wispSocket.readyState === WebSocket.OPEN && !remoteWispHandshakeDone))
+        ) {
+          remoteWispStreams.add(pkt.streamId);
+          queuePendingRemoteFrame(pkt.streamId, copy);
+        } else {
+          pushWispFrameToWasm(encodeWispClose(pkt.streamId, WISP_CLOSE_UNREACHABLE));
+          wakeFromIdle();
+        }
+        break;
+      }
+      case WISP_PKT_DATA: {
+        if (klMirrorHandler && klMirrorHandler.hasStream(pkt.streamId)) {
+          klMirrorHandler.feedData(pkt.streamId, pkt.payload);
+          break;
+        }
+        if (!remoteWispStreams.has(pkt.streamId)) {
+          break;
+        }
+        if (wispSocket && wispSocket.readyState === WebSocket.OPEN && remoteWispHandshakeDone) {
+          try {
+            wispSocket.send(copy);
+          } catch {
+            failAllRemoteStreams(WISP_CLOSE_NETWORK_ERROR);
+          }
+        } else if (
+          wispSocket &&
+          (wispSocket.readyState === WebSocket.CONNECTING || wispSocket.readyState === WebSocket.OPEN)
+        ) {
+          queuePendingRemoteFrame(pkt.streamId, copy);
+        } else {
+          remoteWispStreams.delete(pkt.streamId);
+          pushWispFrameToWasm(encodeWispClose(pkt.streamId, WISP_CLOSE_NETWORK_ERROR));
+          wakeFromIdle();
+        }
+        break;
+      }
+      case WISP_PKT_CLOSE: {
+        if (klMirrorHandler && klMirrorHandler.hasStream(pkt.streamId)) {
+          klMirrorHandler.closeStream(pkt.streamId);
+          break;
+        }
+        if (remoteWispStreams.delete(pkt.streamId)) {
+          if (wispSocket && wispSocket.readyState === WebSocket.OPEN && remoteWispHandshakeDone) {
+            try {
+              wispSocket.send(copy);
+            } catch {
+              // Ignore send error on closing stream.
+            }
+          }
+        }
+        break;
+      }
+      default:
+        break;
     }
   }
 }
@@ -472,6 +666,9 @@ function drainWispTx() {
 function disconnectWisp() {
   wispGen++;
   wispUrl = null;
+  remoteWispHandshakeDone = false;
+  clearPendingRemoteQueue();
+  remoteWispStreams.clear();
   if (wispReconnectTimer !== null) {
     clearTimeout(wispReconnectTimer);
     wispReconnectTimer = null;
@@ -488,9 +685,6 @@ function disconnectWisp() {
     } catch {
       // Ignore close errors during teardown.
     }
-  }
-  if (wasmExports && wasmExports.vm_net_set_connected) {
-    wasmExports.vm_net_set_connected(0);
   }
 }
 
@@ -510,10 +704,12 @@ function scheduleWispReconnect(url, gen) {
 
 function openWispSocket(url, gen) {
   if (!running || gen !== wispGen || wispUrl !== url) return;
+  remoteWispHandshakeDone = false;
   let ws;
   try {
     ws = new WebSocket(url);
   } catch {
+    failAllRemoteStreams(WISP_CLOSE_UNREACHABLE);
     scheduleWispReconnect(url, gen);
     return;
   }
@@ -530,30 +726,32 @@ function openWispSocket(url, gen) {
       return;
     }
     wispBackoffMs = WISP_BACKOFF_INITIAL_MS;
-    if (wasmExports && wasmExports.vm_net_set_connected) {
-      wasmExports.vm_net_set_connected(1);
-      wasmExports.vm_net_poll(performance.now());
-      drainWispTx();
-    }
   };
 
   ws.onmessage = (event) => {
     if (gen !== wispGen || wispSocket !== ws || !wasmExports) return;
     if (!(event.data instanceof ArrayBuffer)) return;
     const bytes = new Uint8Array(event.data);
-    if (bytes.byteLength === 0 || bytes.byteLength > MAX_WISP_FRAME_BYTES) return;
-    let ptr = 0;
-    try {
-      ptr = copyIntoWasm(bytes);
-      wasmExports.vm_net_push_wisp(ptr, bytes.byteLength);
-    } catch {
+    const pkt = decodeWispFrame(bytes);
+    if (!pkt) return;
+
+    if (pkt.type === WISP_PKT_CONTINUE && pkt.streamId === 0) {
+      remoteWispHandshakeDone = true;
+      const effectiveCredits = Math.max(1, Math.min(INITIAL_WISP_CREDITS, pkt.bufferRemaining));
+      pushWispFrameToWasm(encodeWispContinue(0, effectiveCredits));
+      flushPendingRemoteFrames();
+      drainWispTx();
+      wakeFromIdle();
       return;
-    } finally {
-      if (ptr) {
-        wasmExports.wasm_dealloc(ptr, bytes.byteLength);
-      }
     }
-    wasmExports.vm_net_poll(performance.now());
+
+    if (pkt.streamId === 0 || !remoteWispStreams.has(pkt.streamId)) {
+      return;
+    }
+    if (pkt.type === WISP_PKT_CLOSE) {
+      remoteWispStreams.delete(pkt.streamId);
+    }
+    pushWispFrameToWasm(bytes);
     drainWispTx();
     wakeFromIdle();
   };
@@ -563,10 +761,8 @@ function openWispSocket(url, gen) {
     if (wispSocket === ws) {
       wispSocket = null;
     }
-    if (wasmExports && wasmExports.vm_net_set_connected) {
-      wasmExports.vm_net_set_connected(0);
-      wasmExports.vm_net_poll(performance.now());
-    }
+    // Tear down only remote Wisp streams so browser-local kl mirror stays online.
+    failAllRemoteStreams(WISP_CLOSE_NETWORK_ERROR);
     scheduleWispReconnect(url, gen);
   };
 
@@ -1002,7 +1198,14 @@ function stopLoop() {
   metalPumping = false;
   metalLastResetGen = 0n;
   metalBridge?.reset();
+  if (klMirrorHandler) {
+    klMirrorHandler.abortAll();
+    klMirrorHandler = null;
+  }
   disconnectWisp();
+  if (wasmExports && wasmExports.vm_net_set_connected) {
+    wasmExports.vm_net_set_connected(0);
+  }
   if (stepTimer !== null) {
     clearTimeout(stepTimer);
     stepTimer = null;
@@ -1033,6 +1236,9 @@ function pumpStep() {
   if (wasmExports.vm_net_poll) {
     wasmExports.vm_net_poll(t1);
     drainWispTx();
+    if (klMirrorHandler) {
+      klMirrorHandler.notifyRxProgress();
+    }
   }
   drainConsole();
   const st = readStats();
@@ -1071,12 +1277,37 @@ function pumpStep() {
   stepTimer = setTimeout(pumpStep, delay);
 }
 
-function startLoop(targetWispUrl) {
+function startLoop(targetWispUrl, mirrorBaseUrl) {
   running = true;
   activeInsnsDelta = 0;
   activeTimeMs = 0;
   lastMips = 0;
   lastIdle = false;
+
+  if (klMirrorHandler) {
+    klMirrorHandler.abortAll();
+    klMirrorHandler = null;
+  }
+  if (mirrorBaseUrl) {
+    klMirrorHandler = new LocalKlMirrorHandler({
+      mirrorBaseUrl,
+      fetchImpl: (url, opts) => fetch(url, opts),
+      pushWispFrame: (frame) => {
+        pushWispFrameToWasm(frame);
+        drainWispTx();
+      },
+      getRxRoom: getStreamRxRoom,
+      onWake: wakeFromIdle,
+    });
+  }
+
+  // Always activate the local Wisp multiplexer inside Wasm so the browser-local
+  // kl mirror works even when the remote Wisp relay is offline or disabled.
+  if (wasmExports && wasmExports.vm_net_set_connected) {
+    wasmExports.vm_net_set_connected(1);
+    pushWispFrameToWasm(encodeWispContinue(0, INITIAL_WISP_CREDITS));
+    drainWispTx();
+  }
 
   if (targetWispUrl) {
     connectWisp(targetWispUrl);
@@ -1102,12 +1333,16 @@ function startLoop(targetWispUrl) {
   stepTimer = setTimeout(pumpStep, 0);
 }
 
-async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
+async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl, rawKlMirrorBase) {
   stopLoop();
   const myBootGen = metalBootGen;
   bootMode = mode;
 
   const baseUrl = assertTrustedAssetsBaseUrl(rawAssetsBase);
+  const mirrorBaseUrl = assertTrustedKlMirrorBaseUrl(
+    rawKlMirrorBase || `${PROD_KL_MIRROR_ORIGIN}/`,
+    self.location,
+  );
   const tTotal0 = performance.now();
   self.postMessage({
     type: "status",
@@ -1141,9 +1376,14 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
   if (myBootGen !== metalBootGen) return;
   metalLastResetGen = 0n;
   const baseTag = sanitizeCacheTag(baseUrl.pathname);
-  const manifestWisp = validateWispUrl(manifest.wispUrl, true);
-  const queryWisp = validateWispUrl(explicitWispUrl, false);
-  const effectiveWispUrl = queryWisp || manifestWisp || null;
+  let effectiveWispUrl = null;
+  if (explicitWispUrl !== "off") {
+    const manifestWisp = isLoopbackHost(self.location.hostname)
+      ? null
+      : validateWispUrl(manifest.wispUrl, true);
+    const queryWisp = validateWispUrl(explicitWispUrl, false);
+    effectiveWispUrl = queryWisp || manifestWisp || null;
+  }
 
   if (mode === "instant") {
     const snap = manifest.snapshot;
@@ -1202,7 +1442,7 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
       diskPresentChunks: diskManifest.presentCount || 0,
       diskTotalChunks: diskManifest.totalChunks || 0,
     });
-    startLoop(effectiveWispUrl);
+    startLoop(effectiveWispUrl, mirrorBaseUrl);
     return;
   }
 
@@ -1290,7 +1530,7 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
     diskPresentChunks: diskManifest.presentCount || 0,
     diskTotalChunks: diskManifest.totalChunks || 0,
   });
-  startLoop(effectiveWispUrl);
+  startLoop(effectiveWispUrl, mirrorBaseUrl);
 }
 
 self.onmessage = async (event) => {
@@ -1317,7 +1557,7 @@ self.onmessage = async (event) => {
   if (msg.type === "boot-instant" || msg.type === "boot-cold") {
     const mode = msg.type === "boot-instant" ? "instant" : "cold";
     try {
-      await bootVm(mode, msg.assetsBase, msg.wasmUrl, msg.wispUrl);
+      await bootVm(mode, msg.assetsBase, msg.wasmUrl, msg.wispUrl, msg.klMirrorBase);
     } catch (err) {
       stopLoop();
       self.postMessage({

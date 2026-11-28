@@ -32,8 +32,10 @@ jobs:
       - name: Cargo tests (including air2naga and WebGPU E2E)
         run: cargo test --workspace --locked
 
-      - name: Worker Wisp tests
-        run: node worker/test.mjs
+      - name: Worker Wisp and kl mirror tests
+        run: |
+          node worker/test.mjs
+          node web/test/kl-mirror.test.mjs
 
       - name: Build release Wasm binary
         run: |

@@ -73,7 +73,9 @@ function sanitizeTerminalText(str) {
 }
 
 const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
-const PROD_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/r1/`;
+const PROD_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/r2/`;
+const PROD_WISP_URL = "wss://wisp.play.kido.sh/";
+const PROD_KL_MIRROR_BASE = "https://kl.kido.sh/";
 
 function isTrustedAssetsOrigin(origin) {
   return origin === window.location.origin || origin === PROD_ASSETS_ORIGIN;
@@ -130,29 +132,74 @@ function isLoopbackHost(hostname) {
 function resolveWispUrl() {
   const params = new URLSearchParams(window.location.search);
   const raw = params.get("wisp");
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    const pageLoopback = isLoopbackHost(window.location.hostname);
-    if (window.location.protocol === "https:") {
-      // Never allow insecure ws:// overrides (including localhost mixed-content probing) on HTTPS pages.
-      if (parsed.protocol !== "wss:") return null;
-    } else if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
-      return null;
+  if (raw) {
+    const trimmed = raw.trim().toLowerCase();
+    if (trimmed === "off" || trimmed === "none" || trimmed === "false") {
+      return "off";
     }
-    if (!pageLoopback) {
-      // On non-loopback origins, restrict ?wisp= overrides to same host or kido.sh subdomains.
-      const host = parsed.hostname.toLowerCase();
-      const pageHost = window.location.hostname.toLowerCase();
-      const sameOrTrusted =
-        host === pageHost || host === "kido.sh" || host.endsWith(".kido.sh");
-      if (!sameOrTrusted) return null;
+    try {
+      const parsed = new URL(raw);
+      const pageLoopback = isLoopbackHost(window.location.hostname);
+      if (window.location.protocol === "https:") {
+        // Never allow insecure ws:// overrides (including localhost mixed-content probing) on HTTPS pages.
+        if (parsed.protocol !== "wss:") return null;
+      } else if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+        return null;
+      }
+      if (!pageLoopback) {
+        // On non-loopback origins, restrict ?wisp= overrides to same host or kido.sh subdomains.
+        const host = parsed.hostname.toLowerCase();
+        const pageHost = window.location.hostname.toLowerCase();
+        const sameOrTrusted =
+          host === pageHost || host === "kido.sh" || host.endsWith(".kido.sh");
+        if (!sameOrTrusted) return null;
+      }
+      return parsed.href;
+    } catch {
+      // Ignore malformed wisp parameter.
     }
-    return parsed.href;
-  } catch {
-    // Ignore malformed wisp parameter.
+    return null;
+  }
+  const envWisp = import.meta.env.VITE_WISP_URL;
+  if (typeof envWisp === "string" && envWisp.length > 0) {
+    return envWisp;
+  }
+  const host = window.location.hostname.toLowerCase();
+  if (host === "play.kido.sh" || host.endsWith(".pages.dev")) {
+    return PROD_WISP_URL;
   }
   return null;
+}
+
+function resolveKlMirrorBase() {
+  const params = new URLSearchParams(window.location.search);
+  const raw = params.get("klMirror");
+  const pageLoopback = isLoopbackHost(window.location.hostname);
+  if (raw && pageLoopback) {
+    try {
+      const parsed = new URL(raw, window.location.href);
+      const okProto = parsed.protocol === "http:" || parsed.protocol === "https:";
+      const okHost =
+        parsed.origin === window.location.origin ||
+        isLoopbackHost(parsed.hostname) ||
+        parsed.origin === new URL(PROD_KL_MIRROR_BASE).origin;
+      if (okProto && okHost && !raw.includes("?") && !raw.includes("#")) {
+        parsed.search = "";
+        parsed.hash = "";
+        if (!parsed.pathname.endsWith("/")) {
+          parsed.pathname += "/";
+        }
+        return parsed.href;
+      }
+    } catch {
+      // Fall through to default.
+    }
+  }
+  const envMirror = import.meta.env.VITE_KL_MIRROR_BASE;
+  if (typeof envMirror === "string" && envMirror.length > 0) {
+    return envMirror.endsWith("/") ? envMirror : `${envMirror}/`;
+  }
+  return PROD_KL_MIRROR_BASE;
 }
 
 function formatMiB(bytes) {
@@ -424,6 +471,7 @@ function spawnBoot(mode) {
     assetsBase: resolveAssetsBase(),
     wasmUrl: resolveWasmUrl(),
     wispUrl: resolveWispUrl(),
+    klMirrorBase: resolveKlMirrorBase(),
   });
 }
 
