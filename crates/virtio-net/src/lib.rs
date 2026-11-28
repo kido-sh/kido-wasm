@@ -14,7 +14,8 @@ use kido_devices::virtio::{
 };
 
 pub use crate::stack::{
-    NetStack, DEFAULT_GUEST_MAC, DNS_IP, GATEWAY_IP, GUEST_IP, MAX_TCP_SESSIONS, ROUTER_MAC,
+    is_local_mirror_endpoint, NetStack, DEFAULT_GUEST_MAC, DNS_IP, GATEWAY_IP, GUEST_IP,
+    LOCAL_MIRROR_IP, LOCAL_MIRROR_PORT, MAX_TCP_SESSIONS, ROUTER_MAC,
 };
 pub use crate::wisp::WispTransport;
 
@@ -318,5 +319,9 @@ impl VirtioDevice for VirtioNet {
 
     fn set_wisp_connected(&mut self, connected: bool) {
         self.stack.set_wisp_connected(connected);
+    }
+
+    fn wisp_stream_rx_room(&self, stream_id: u32) -> Option<usize> {
+        self.stack.stream_rx_room(stream_id)
     }
 }

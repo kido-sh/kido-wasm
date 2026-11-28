@@ -620,7 +620,9 @@ fn run(cfg: CliArgs) -> Result<(), String> {
 
         if !input_sent {
             if let (Some(matched_at), Some(send)) = (input_matched_at, &pending_input) {
-                if total_steps.saturating_sub(matched_at) >= 10_000_000 {
+                if total_steps.saturating_sub(matched_at) >= 10_000_000
+                    || outcome.reason == ExitReason::WfiIdle
+                {
                     vm.push_console_input(send.as_bytes());
                     input_sent = true;
                     if !cfg.quiet_stats {
@@ -633,7 +635,11 @@ fn run(cfg: CliArgs) -> Result<(), String> {
             }
         }
 
-        if outcome.reason == ExitReason::WfiIdle && (wisp_client.is_some() || cfg.exit_wait.is_some()) {
+        let waiting_for_io = wisp_client.is_some()
+            || cfg.exit_wait.is_some()
+            || (cfg.save_snapshot.is_some() && snap_matched_at.is_none())
+            || (pending_input.is_some() && !input_sent);
+        if outcome.reason == ExitReason::WfiIdle && waiting_for_io {
             thread::sleep(Duration::from_millis(2));
             continue;
         }

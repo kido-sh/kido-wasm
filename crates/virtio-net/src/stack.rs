@@ -24,12 +24,14 @@ pub const ROUTER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
 pub const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
 pub const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 pub const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 3);
+pub const LOCAL_MIRROR_IP: Ipv4Addr = GATEWAY_IP;
+pub const LOCAL_MIRROR_PORT: u16 = 8080;
 
 pub const MAX_FRAME_LEN: usize = 1514;
 pub const MAX_TCP_SESSIONS: usize = 16;
 const TCP_SOCKET_BUF_SIZE: usize = 32 * 1024;
 const MAX_STREAM_TX_QUEUE: usize = 64 * 1024;
-const MAX_STREAM_RX_QUEUE: usize = 64 * 1024;
+const MAX_STREAM_RX_QUEUE: usize = 256 * 1024;
 const WISP_DATA_CHUNK_SIZE: usize = 1400;
 const MAX_WISP_TX_FRAMES: usize = 256;
 const WISP_CONTROL_HEADROOM: usize = 32;
@@ -49,6 +51,12 @@ fn smol_ipv4(ip: Ipv4Addr) -> Ipv4Address {
 fn std_ipv4(ip: Ipv4Address) -> Ipv4Addr {
     let o = ip.octets();
     Ipv4Addr::new(o[0], o[1], o[2], o[3])
+}
+
+/// Returns true if `(ip, port)` is the virtual host-local kl mirror endpoint (`10.0.2.2:8080`).
+#[inline]
+pub fn is_local_mirror_endpoint(ip: Ipv4Addr, port: u16) -> bool {
+    ip == LOCAL_MIRROR_IP && port == LOCAL_MIRROR_PORT
 }
 
 /// Block locally-scoped/non-routable guest outbound IPs before reaching Wisp.
@@ -230,6 +238,14 @@ impl NetStack {
 
     pub fn dns_cache_len(&self) -> usize {
         self.dns.len()
+    }
+
+    pub fn stream_rx_room(&self, stream_id: u32) -> Option<usize> {
+        let sess = self.tcp_sessions.get(&stream_id)?;
+        if sess.wisp_closed {
+            return None;
+        }
+        Some(MAX_STREAM_RX_QUEUE.saturating_sub(sess.pending_from_wisp.len()))
     }
 
     pub fn reset(&mut self) {
@@ -461,6 +477,8 @@ impl NetStack {
                     return;
                 }
             }
+        } else if is_local_mirror_endpoint(dst_ip, dst_port) {
+            dst_ip.to_string()
         } else if is_blocked_guest_outbound_ip(dst_ip) {
             self.emit_tcp_rst(dst_ip, dst_port, src_ip, src_port, rst_ack);
             return;

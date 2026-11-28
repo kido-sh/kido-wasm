@@ -713,6 +713,20 @@ pub unsafe extern "C" fn vm_net_push_wisp(ptr: *const u8, len: usize) {
     });
 }
 
+/// Return remaining downlink buffer room in bytes for an active Wisp stream, or `-1` if closed.
+#[no_mangle]
+pub extern "C" fn vm_net_stream_rx_room(stream_id: u32) -> i32 {
+    try_with_state(-1, |st| {
+        let Some(ref machine) = st.machine else {
+            return -1;
+        };
+        match machine.wisp_stream_rx_room(stream_id) {
+            Some(room) => i32::try_from(room).unwrap_or(i32::MAX),
+            None => -1,
+        }
+    })
+}
+
 /// Return pointer to the VirtIO-Metal 64-bit SHM BAR4 backing memory in Wasm linear memory.
 /// Returns null if VirtIO-Metal WebGPU SHM is not active.
 #[no_mangle]

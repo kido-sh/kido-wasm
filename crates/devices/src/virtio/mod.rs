@@ -72,6 +72,9 @@ pub trait VirtioDevice {
     }
     fn push_wisp_rx_frame(&mut self, _frame: &[u8]) {}
     fn set_wisp_connected(&mut self, _connected: bool) {}
+    fn wisp_stream_rx_room(&self, _stream_id: u32) -> Option<usize> {
+        None
+    }
     fn has_pending_metal_req(&self) -> bool {
         false
     }

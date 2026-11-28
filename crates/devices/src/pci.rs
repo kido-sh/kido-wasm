@@ -747,6 +747,15 @@ impl PciBus {
         }
     }
 
+    pub fn wisp_stream_rx_room(&self, stream_id: u32) -> Option<usize> {
+        for slot in &self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_NET {
+                return slot.virtio.wisp_stream_rx_room(stream_id);
+            }
+        }
+        None
+    }
+
     pub fn has_pending_metal_req(&self) -> bool {
         self.slots
             .iter()

@@ -12,7 +12,8 @@ use smoltcp::wire::{
 
 use crate::dns::{is_synthetic_dns_ip, SyntheticDns, MAX_DNS_ENTRIES};
 use crate::stack::{
-    NetStack, DEFAULT_GUEST_MAC, DNS_IP, GATEWAY_IP, GUEST_IP, MAX_TCP_SESSIONS, ROUTER_MAC,
+    NetStack, DEFAULT_GUEST_MAC, DNS_IP, GATEWAY_IP, GUEST_IP, LOCAL_MIRROR_IP, LOCAL_MIRROR_PORT,
+    MAX_TCP_SESSIONS, ROUTER_MAC,
 };
 use crate::wisp::{
     decode_packet, encode_close, encode_connect, encode_continue, encode_data, WispDecodeError,
@@ -585,4 +586,94 @@ fn virtio_net_rx_tx_and_snapshot_resets_ephemeral_state() {
     .unwrap();
     assert_eq!(restored.stack().dns_cache_len(), 0);
     assert_eq!(restored.stack().active_tcp_count(), 0);
+}
+
+#[test]
+fn local_mirror_endpoint_allowed_and_other_private_blocked() {
+    let mut stack = NetStack::new(DEFAULT_GUEST_MAC);
+    stack.set_wisp_connected(true);
+    stack.push_wisp_rx_frame(&encode_continue(0, 16));
+
+    // Only 10.0.2.2:8080 is routed as the host-local kl mirror endpoint.
+    stack.ingest_guest_frame(build_tcp_eth(
+        GUEST_IP,
+        42001,
+        LOCAL_MIRROR_IP,
+        LOCAL_MIRROR_PORT,
+        TcpControl::Syn,
+        5000,
+        None,
+        &[],
+    ));
+    let wisp_frames = stack.drain_wisp_tx_frames();
+    assert_eq!(wisp_frames.len(), 1);
+    let stream_id = match decode_packet(&wisp_frames[0]).unwrap() {
+        WispPacket::Connect {
+            stream_id,
+            stream_type,
+            port,
+            host,
+        } => {
+            assert_eq!(stream_type, WISP_STREAM_TCP);
+            assert_eq!(port, LOCAL_MIRROR_PORT);
+            assert_eq!(host, "10.0.2.2");
+            stream_id
+        }
+        other => panic!("expected CONNECT to 10.0.2.2:8080, got {other:?}"),
+    };
+    let room = stack.stream_rx_room(stream_id).expect("active mirror stream room");
+    assert!(room >= 65_536);
+    assert_eq!(stack.stream_rx_room(stream_id + 999), None);
+
+    let synack = drain_egress(&mut stack);
+    assert_eq!(synack.len(), 1);
+    let eth = EthernetFrame::new_checked(&synack[0]).unwrap();
+    let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+    assert!(tcp.syn() && tcp.ack());
+
+    // Push a downlink chunk and verify rx room stays valid and shrinks until drained.
+    let body = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello";
+    stack.push_wisp_rx_frame(&encode_data(stream_id, body));
+    stack.push_wisp_rx_frame(&encode_close(stream_id, WISP_CLOSE_VOLUNTARY));
+    assert_eq!(stack.stream_rx_room(stream_id), None);
+    let _ = drain_egress(&mut stack);
+
+    // Every other port on 10.0.2.2 and every other private/local IP MUST get an instant TCP RST.
+    let blocked_targets = [
+        (GATEWAY_IP, 80),
+        (GATEWAY_IP, 22),
+        (GATEWAY_IP, 8081),
+        (DNS_IP, 8080),
+        (Ipv4Addr::new(10, 0, 2, 4), 8080),
+        (GUEST_IP, 8080),
+        (Ipv4Addr::LOCALHOST, 8080),
+        (Ipv4Addr::new(169, 254, 169, 254), 80),
+        (Ipv4Addr::new(169, 254, 169, 254), 8080),
+    ];
+    for (idx, (dst_ip, dst_port)) in blocked_targets.into_iter().enumerate() {
+        stack.ingest_guest_frame(build_tcp_eth(
+            GUEST_IP,
+            43000 + idx as u16,
+            dst_ip,
+            dst_port,
+            TcpControl::Syn,
+            6000 + idx as i32,
+            None,
+            &[],
+        ));
+        assert!(
+            stack.drain_wisp_tx_frames().is_empty(),
+            "blocked target {dst_ip}:{dst_port} must not emit Wisp CONNECT"
+        );
+        let egress = drain_egress(&mut stack);
+        assert!(
+            egress.iter().any(|f| {
+                let eth = EthernetFrame::new_checked(f).unwrap();
+                let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+                TcpPacket::new_checked(ip.payload()).unwrap().rst()
+            }),
+            "blocked target {dst_ip}:{dst_port} must receive TCP RST"
+        );
+    }
 }

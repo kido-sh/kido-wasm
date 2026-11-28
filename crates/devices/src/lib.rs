@@ -328,6 +328,10 @@ impl Machine {
         self.bus.sync_device_irqs();
     }
 
+    pub fn wisp_stream_rx_room(&self, stream_id: u32) -> Option<usize> {
+        self.bus.pci.wisp_stream_rx_room(stream_id)
+    }
+
     pub fn load_images(
         &mut self,
         kernel: &[u8],

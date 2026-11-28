@@ -457,6 +457,10 @@ impl VirtioPciDevice {
         self.device.set_wisp_connected(connected);
     }
 
+    pub fn wisp_stream_rx_room(&self, stream_id: u32) -> Option<usize> {
+        self.device.wisp_stream_rx_room(stream_id)
+    }
+
     pub fn has_pending_metal_req(&self) -> bool {
         self.device.has_pending_metal_req()
     }
