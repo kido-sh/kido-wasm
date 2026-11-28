@@ -3,6 +3,7 @@ name = "kido-virtio-net"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure-Rust VirtIO-Net device with embedded smoltcp stack and Wisp v1 multiplexing for kido-wasm"
 
 [dependencies]

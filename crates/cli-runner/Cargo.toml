@@ -3,6 +3,7 @@ name = "kido-wasm-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Native CLI runner for kido-wasm AArch64 virtual machines"
 
 [[bin]]

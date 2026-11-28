@@ -1073,20 +1073,20 @@ impl ModuleDecoder {
         loop {
             match reader.next_item()? {
                 StreamItem::Record(rec) => match rec.code {
-                    VST_CODE_ENTRY => {
-                        if rec.ops.len() >= 2 && self.v1_value_names.len() < MAX_V1_VALUE_NAMES {
-                            let vid = rec.ops[0] as ValueId;
-                            let name = ops_to_string(&rec.ops[1..]);
-                            self.v1_value_names.insert(vid, name);
-                        }
+                    VST_CODE_ENTRY
+                        if rec.ops.len() >= 2 && self.v1_value_names.len() < MAX_V1_VALUE_NAMES =>
+                    {
+                        let vid = rec.ops[0] as ValueId;
+                        let name = ops_to_string(&rec.ops[1..]);
+                        self.v1_value_names.insert(vid, name);
                     }
-                    VST_CODE_FNENTRY => {
-                        if rec.ops.len() >= 3 && self.v1_value_names.len() < MAX_V1_VALUE_NAMES {
-                            let vid = rec.ops[0] as ValueId;
-                            let name = ops_to_string(&rec.ops[2..]);
-                            if !name.is_empty() {
-                                self.v1_value_names.insert(vid, name);
-                            }
+                    VST_CODE_FNENTRY
+                        if rec.ops.len() >= 3 && self.v1_value_names.len() < MAX_V1_VALUE_NAMES =>
+                    {
+                        let vid = rec.ops[0] as ValueId;
+                        let name = ops_to_string(&rec.ops[2..]);
+                        if !name.is_empty() {
+                            self.v1_value_names.insert(vid, name);
                         }
                     }
                     _ => {}

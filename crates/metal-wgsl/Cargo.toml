@@ -3,6 +3,7 @@ name = "kido-metal-wgsl"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure-Rust Apple .metallib and AIR bitcode to Naga IR / WebGPU WGSL translator for kido-wasm"
 
 [features]

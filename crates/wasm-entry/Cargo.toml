@@ -3,6 +3,7 @@ name = "kido-wasm-entry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Raw-ABI WebAssembly entrypoint for kido-wasm browser worker"
 
 [lib]

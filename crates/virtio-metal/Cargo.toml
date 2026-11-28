@@ -3,6 +3,7 @@ name = "kido-virtio-metal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Platform-agnostic VirtIO-PCI Metal device and kmtl_proto dispatcher for kido-wasm"
 
 [dependencies]

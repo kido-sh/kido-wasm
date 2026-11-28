@@ -3,6 +3,7 @@ name = "kido-devices"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Platform-agnostic virtual devices, FDT builder, PCIe ECAM, and VirtIO-PCI for kido-wasm"
 
 [dependencies]

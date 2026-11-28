@@ -3,6 +3,7 @@ name = "kido-arm64-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Platform-agnostic ARMv8-A (AArch64) CPU, Stage-1 MMU, GICv2, and timer core"
 
 [dependencies]

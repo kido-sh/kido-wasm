@@ -43,15 +43,15 @@ fn build_populated_vm() -> (Machine, Vec<u8>) {
     let mut vm = Machine::new_with_gic(4 * 1024 * 1024, 1_750_000_000, GicVersion::V3).unwrap();
 
     // Populate CPU, FP/SIMD, SysRegs, Timer, GIC, PL011, PL031, Guest RAM.
-    for i in 0..31 {
-        vm.cpu.x[i] = 0x1000_0000_0000_0000 + i as u64;
+    for (i, reg) in vm.cpu.x.iter_mut().enumerate() {
+        *reg = 0x1000_0000_0000_0000 + i as u64;
     }
     vm.cpu.sp_el0 = 0x7FFF_0000;
     vm.cpu.sp_el1 = 0xFFFF_8000_0010_0000;
     vm.cpu.pc = RAM_BASE + 0x20_0000;
     vm.cpu.pstate = 0x6000_03C5;
-    for i in 0..32 {
-        vm.cpu.v[i] = ((i as u128) << 64) | 0xDEAD_BEEF_CAFE_BABEu128;
+    for (i, reg) in vm.cpu.v.iter_mut().enumerate() {
+        *reg = ((i as u128) << 64) | 0xDEAD_BEEF_CAFE_BABEu128;
     }
     vm.cpu.fpcr = 0x0300_0000;
     vm.cpu.fpsr = 0x0000_001F;

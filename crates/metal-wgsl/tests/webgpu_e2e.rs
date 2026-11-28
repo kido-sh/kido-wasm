@@ -691,7 +691,7 @@ fn external_metallib_compatibility_survey() {
         wgsl_ok
     );
     let mut ranked: Vec<_> = err_buckets.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (msg, cnt) in ranked.iter().take(20) {
         println!("  [{cnt:4}] {msg}");
     }
