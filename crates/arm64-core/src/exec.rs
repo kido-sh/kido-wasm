@@ -815,10 +815,9 @@ fn exec_dp_reg(cpu: &mut Cpu, insn: u32) {
                     0b000010 => {
                         // UDIV
                         if sf {
-                            if rhs == 0 { 0 } else { lhs / rhs }
+                            lhs.checked_div(rhs).unwrap_or(0)
                         } else {
-                            let d = rhs as u32;
-                            if d == 0 { 0 } else { ((lhs as u32) / d) as u64 }
+                            (lhs as u32).checked_div(rhs as u32).unwrap_or(0) as u64
                         }
                     }
                     0b000011 => {
