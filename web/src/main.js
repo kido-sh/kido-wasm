@@ -26,15 +26,12 @@ const KIDO_THEME = {
 };
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: false });
+let decoder = new TextDecoder("utf-8", { fatal: false });
 
-const elStatusPill = document.getElementById("status-pill");
-const elStatusText = document.getElementById("status-text");
 const elStatMips = document.getElementById("stat-mips");
 const elStatChunks = document.getElementById("stat-chunks");
 const elStatCache = document.getElementById("stat-cache");
 const elTermMeta = document.getElementById("term-meta");
-const elTermTitle = document.getElementById("term-title");
 const elTerminal = document.getElementById("terminal");
 const elOverlay = document.getElementById("overlay");
 const elOverlayLabel = document.getElementById("overlay-label");
@@ -53,6 +50,7 @@ let fitAddon = null;
 let worker = null;
 let vmReady = false;
 let currentMode = "instant";
+let bootGeneration = 0;
 let transcript = "";
 let latestStats = {
   ready: false,
@@ -67,7 +65,6 @@ let latestStats = {
   downloadMs: 0,
   totalMs: 0,
   cached: false,
-  renderer: "ghostty-web",
 };
 
 function sanitizeTerminalText(str) {
@@ -111,9 +108,44 @@ function formatMiB(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function setStatus(state, text) {
-  elStatusPill.dataset.state = state;
-  elStatusText.textContent = text;
+function recreateTerminal() {
+  if (fitAddon) {
+    try {
+      fitAddon.dispose();
+    } catch {
+      // Ignore dispose errors during terminal teardown.
+    }
+    fitAddon = null;
+  }
+  if (term) {
+    try {
+      term.dispose();
+    } catch {
+      // Ignore dispose errors during terminal teardown.
+    }
+    term = null;
+  }
+  elTerminal.replaceChildren();
+
+  term = new Terminal({
+    cursorBlink: true,
+    cursorStyle: "block",
+    fontSize: 13.5,
+    fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, monospace',
+    scrollback: 5000,
+    convertEol: false,
+    theme: KIDO_THEME,
+  });
+
+  fitAddon = new FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(elTerminal);
+  fitAddon.fit();
+  fitAddon.observeResize();
+
+  term.onData((data) => {
+    sendInputString(data);
+  });
 }
 
 function setChipsEnabled(enabled) {
@@ -144,7 +176,6 @@ function setProgress(pct) {
 }
 
 function showError(message) {
-  setStatus("error", "VM error");
   elOverlayLabel.textContent = "Failed to start Darwin VM";
   elOverlaySub.textContent = "Check console or generate local demo assets";
   elOverlayError.textContent = message;
@@ -167,9 +198,11 @@ function sendInputString(str) {
 }
 
 function spawnBoot(mode) {
+  const gen = ++bootGeneration;
   currentMode = mode;
   vmReady = false;
   transcript = "";
+  decoder = new TextDecoder("utf-8", { fatal: false });
   latestStats = {
     ...latestStats,
     ready: false,
@@ -187,6 +220,8 @@ function spawnBoot(mode) {
   };
 
   if (worker) {
+    worker.onmessage = null;
+    worker.onerror = null;
     worker.terminate();
     worker = null;
   }
@@ -194,19 +229,14 @@ function spawnBoot(mode) {
   elStatMips.textContent = "-- MIPS";
   elStatChunks.textContent = "0 chunks";
   elStatCache.hidden = true;
+  elTermMeta.textContent = "";
   setChipsEnabled(false);
 
-  if (term) {
-    term.reset();
-  }
+  recreateTerminal();
 
   if (mode === "instant") {
-    setStatus("loading", "Restoring Darwin...");
-    elTermTitle.textContent = "darwin / pl011 / arm64";
     showOverlay("Loading Darwin snapshot...", "Fetching warm snapshot & sparse disk manifest", 4);
   } else {
-    setStatus("cold", "Cold booting XNU...");
-    elTermTitle.textContent = "darwin / cold-boot / arm64";
     showOverlay("Loading XNU kernel & initrd...", "Booting unmodified Apple XNU from instruction 0", 4);
   }
 
@@ -215,12 +245,12 @@ function spawnBoot(mode) {
   });
 
   worker.onmessage = (event) => {
+    if (gen !== bootGeneration) return;
     const msg = event.data;
     if (!msg || typeof msg.type !== "string") return;
 
     switch (msg.type) {
       case "status": {
-        setStatus(msg.state || "loading", msg.message || "Working...");
         elOverlayLabel.textContent = msg.message || "Working...";
         break;
       }
@@ -243,20 +273,11 @@ function spawnBoot(mode) {
         latestStats.cached = Boolean(msg.cached);
 
         elStatCache.hidden = !msg.cached;
-        const safeName = sanitizeTerminalText(msg.guestName || "Darwin 25.5.0");
-        const safeArch = sanitizeTerminalText(msg.guestArch || "arm64");
+        elTermMeta.textContent = msg.ramMib ? `${msg.ramMib} MiB` : "";
         const safePrompt = sanitizeTerminalText(msg.prompt || "# ");
         if (msg.mode === "instant") {
-          setStatus("ready", `${safeName} · ${safeArch} · Wasm`);
-          elTermMeta.textContent = `restored in ${Math.round(msg.restoreMs)} ms · ${msg.ramMib} MiB · ghostty-web`;
-          const banner =
-            `\x1b[38;2;163;159;152m# ${safeName} (${safeArch}) restored in ${Math.round(msg.restoreMs)} ms (${msg.cached ? "OPFS cache" : formatMiB(msg.snapshotBytes)})\x1b[0m\r\n` +
-            safePrompt;
-          term.write(banner);
-          appendTranscript(banner);
-        } else {
-          setStatus("cold", `Cold booting ${safeName} · ${safeArch}`);
-          elTermMeta.textContent = `cold boot · ${msg.ramMib} MiB · ghostty-web`;
+          term.write(safePrompt);
+          appendTranscript(safePrompt);
         }
         term.focus();
         break;
@@ -267,9 +288,6 @@ function spawnBoot(mode) {
         if (text) {
           term.write(text);
           appendTranscript(text);
-          if (currentMode === "cold" && transcript.includes("# ")) {
-            setStatus("ready", "Darwin 25.5.0 · arm64 · Wasm");
-          }
         }
         break;
       }
@@ -299,7 +317,6 @@ function spawnBoot(mode) {
       case "halted": {
         vmReady = false;
         setChipsEnabled(false);
-        setStatus("error", `Guest halted (code ${msg.exitReason})`);
         const note = `\r\n\x1b[38;2;255;123;102m[kido-wasm] guest halted (reason=${msg.exitReason})\x1b[0m\r\n`;
         term.write(note);
         appendTranscript(note);
@@ -315,6 +332,7 @@ function spawnBoot(mode) {
   };
 
   worker.onerror = (err) => {
+    if (gen !== bootGeneration) return;
     showError(err.message || "Web Worker crashed");
   };
 
@@ -329,32 +347,12 @@ async function bootUi() {
   try {
     await initGhostty();
   } catch (err) {
-    showError(`ghostty-web initialization failed: ${err instanceof Error ? err.message : String(err)}`);
+    showError(`Terminal initialization failed: ${err instanceof Error ? err.message : String(err)}`);
     return;
   }
 
-  term = new Terminal({
-    cursorBlink: true,
-    cursorStyle: "block",
-    fontSize: 13.5,
-    fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, monospace',
-    scrollback: 5000,
-    convertEol: false,
-    theme: KIDO_THEME,
-  });
-
-  fitAddon = new FitAddon();
-  term.loadAddon(fitAddon);
-  term.open(elTerminal);
-  fitAddon.fit();
-  fitAddon.observeResize();
-
-  term.onData((data) => {
-    sendInputString(data);
-  });
-
   elTerminal.addEventListener("click", () => {
-    term.focus();
+    if (term) term.focus();
   });
 
   btnReset.addEventListener("click", () => {
@@ -370,7 +368,7 @@ async function bootUi() {
       const cmd = chip.dataset.cmd;
       if (!cmd) return;
       sendInputString(`${cmd}\r`);
-      term.focus();
+      if (term) term.focus();
     });
   }
 

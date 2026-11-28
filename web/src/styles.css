@@ -131,73 +131,6 @@ button:focus-visible {
   color: var(--a);
 }
 
-.play-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--as);
-  border: 1px solid var(--ab);
-  color: var(--a);
-  font-family: var(--mono);
-  font-size: 11px;
-  font-weight: 650;
-  letter-spacing: 0.02em;
-  line-height: 1.4;
-}
-
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--c);
-  border: 1px solid var(--l);
-  color: var(--m);
-  font-size: 12.5px;
-  font-weight: 500;
-  line-height: 1.3;
-  transition: border-color 0.2s ease, background-color 0.2s ease, color 0.2s ease;
-}
-
-.status-pill[data-state="ready"] {
-  background: var(--ok-s);
-  border-color: var(--ok-b);
-  color: var(--ok-t);
-}
-
-.status-pill[data-state="cold"] {
-  background: var(--as);
-  border-color: var(--ab);
-  color: var(--a);
-}
-
-.status-pill[data-state="error"] {
-  background: var(--es);
-  border-color: var(--eb);
-  color: var(--er);
-}
-
-.status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--a);
-  flex-shrink: 0;
-  animation: pulse 1.3s ease-in-out infinite;
-}
-
-.status-pill[data-state="ready"] .status-dot {
-  background: var(--ok-t);
-  animation: none;
-}
-
-.status-pill[data-state="error"] .status-dot {
-  background: var(--er);
-  animation: none;
-}
-
 .stats {
   display: inline-flex;
   align-items: center;
@@ -337,7 +270,6 @@ button:focus-visible {
   background: var(--a);
 }
 
-.term-title,
 .term-meta {
   font-family: var(--mono);
   font-size: 11.5px;
@@ -517,11 +449,6 @@ button:focus-visible {
 .chip:disabled {
   opacity: 0.45;
   cursor: default;
-}
-
-@keyframes pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
 }
 
 @media (max-width: 720px) {

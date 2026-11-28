@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>play.kido.sh — Darwin arm64 in WebAssembly</title>
+  <title>play.kido.sh</title>
   <meta name="description" content="Run unmodified arm64 Darwin (XNU) inside your browser with a clean-room Rust AArch64 emulator compiled to WebAssembly.">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#090909">
@@ -34,11 +34,6 @@
           </svg>
           <span class="brand-word">ki<em>do</em></span>
         </a>
-        <span class="play-badge">play</span>
-        <span class="status-pill" id="status-pill" data-state="loading" role="status" aria-live="polite">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span id="status-text">Loading Darwin snapshot...</span>
-        </span>
       </div>
 
       <div class="topbar-right">
@@ -68,9 +63,8 @@
             <div class="term-dots" aria-hidden="true">
               <span></span><span></span><span></span>
             </div>
-            <span class="term-title" id="term-title">darwin / pl011 / arm64</span>
           </div>
-          <span class="term-meta" id="term-meta">ghostty-web</span>
+          <span class="term-meta" id="term-meta"></span>
         </div>
 
         <div class="term-body">
