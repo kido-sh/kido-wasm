@@ -31,7 +31,7 @@ export const CONNECT_TIMEOUT_MS = 10_000;
 export const STREAM_IDLE_TIMEOUT_MS = 60_000;
 
 export const DEFAULT_ALLOWED_ORIGINS = "https://play.kido.sh";
-export const DEFAULT_ALLOWED_PORTS = "80,443,22";
+export const DEFAULT_ALLOWED_PORTS = "80,443";
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 

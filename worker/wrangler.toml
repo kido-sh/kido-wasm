@@ -3,6 +3,10 @@ main = "src/index.js"
 compatibility_date = "2025-05-01"
 workers_dev = true
 
+routes = [
+  { pattern = "wisp.play.kido.sh", custom_domain = true }
+]
+
 [vars]
 ALLOWED_ORIGINS = "https://play.kido.sh"
-ALLOWED_PORTS = "80,443,22"
+ALLOWED_PORTS = "80,443"

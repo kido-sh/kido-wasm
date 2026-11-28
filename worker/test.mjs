@@ -162,6 +162,12 @@ assert.equal(isOriginAllowed(null, origins), false);
 assert.equal(parseAllowedOrigins("").size, 0);
 assert.equal(parseAllowedPorts("").size, 0);
 
+const defaultPorts = parseAllowedPorts(undefined);
+assert.equal(validateConnectTarget("example.com", 443, { allowedPorts: defaultPorts }).ok, true);
+assert.equal(validateConnectTarget("1.1.1.1", 80, { allowedPorts: defaultPorts }).ok, true);
+assert.equal(validateConnectTarget("example.com", 22, { allowedPorts: defaultPorts }).ok, false);
+assert.equal(validateConnectTarget("example.com", 8080, { allowedPorts: defaultPorts }).ok, false);
+
 const ports = parseAllowedPorts("80,443,22");
 assert.equal(validateConnectTarget("example.com", 443, { allowedPorts: ports }).ok, true);
 assert.equal(validateConnectTarget("1.1.1.1", 80, { allowedPorts: ports }).ok, true);

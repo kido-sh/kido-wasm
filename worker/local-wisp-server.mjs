@@ -632,7 +632,7 @@ function parseCliArgs(argv) {
     host: "127.0.0.1",
     port: 8787,
     allowedOriginsRaw: process.env.ALLOWED_ORIGINS || "https://play.kido.sh,http://localhost:4173,http://127.0.0.1:4173",
-    allowedPortsRaw: process.env.ALLOWED_PORTS || "80,443,22",
+    allowedPortsRaw: process.env.ALLOWED_PORTS || "80,443",
     allowLoopbackTest: false,
     allowAllPorts: false,
     allowAnyOrigin: false,

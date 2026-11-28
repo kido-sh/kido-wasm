@@ -11,7 +11,7 @@ Cloudflare Workers Wisp v1 TCP relay for `kido-wasm`, built on native `cloudflar
 
 - **Origin allowlist**: Only WebSocket upgrades whose `Origin` header matches `ALLOWED_ORIGINS` are accepted (default `https://play.kido.sh`).
 - **Optional access token**: Set `WISP_ACCESS_TOKEN` as a Wrangler secret to require `?token=<secret>` on WebSocket upgrades, and enable Cloudflare WAF per-IP rate limiting on the Worker route in production.
-- **Port allowlist**: Only outbound TCP ports in `ALLOWED_PORTS` are permitted (default `80,443,22`; narrow to `80,443` if SSH is not required).
+- **Port allowlist**: Only outbound TCP ports in `ALLOWED_PORTS` are permitted (default `80,443`; add `22` if SSH is required).
 - **SSRF blocklist and DNS rebinding defense**: Blocks loopback, RFC 1918 private networks, CGNAT `100.64.0.0/10`, link-local and cloud metadata `169.254.0.0/16`, `0.0.0.0/8`, multicast/reserved ranges, IPv6 private/link-local/loopback/IPv4-mapped/NAT64/IANA-special ranges, non-canonical integer/hex/octal IPv4 encodings, single-label hostnames, and internal suffixes (`localhost`, `*.local`, `*.internal`, `*.metadata.goog`, `*.home.arpa`). Hostnames are resolved via DNS-over-HTTPS (`cloudflare-dns.com`) before connecting, every returned IP is validated against the blocklist, and `cloudflare:sockets` connects directly to the validated IP.
 - **Socket and queue bounds**: Caps concurrent outbound TCP sockets at 6 per WebSocket session (returning Wisp `CLOSE 0x42` gracefully), enforces per-stream write queue caps (`0x49`), connect timeouts (`10s`), and idle timeouts (`60s`).
 
@@ -23,7 +23,7 @@ npx wrangler login
 npx wrangler deploy
 ```
 
-To allow local development origins alongside production:
+`wrangler.toml` binds the custom domain `wisp.play.kido.sh` and restricts `ALLOWED_ORIGINS` to `https://play.kido.sh`. To allow local development origins alongside production:
 
 ```bash
 npx wrangler deploy --var ALLOWED_ORIGINS:https://play.kido.sh,http://localhost:4173
