@@ -72,15 +72,24 @@ function sanitizeTerminalText(str) {
   return String(str).replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
 }
 
+const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
+
+function isTrustedAssetsOrigin(origin) {
+  return origin === window.location.origin || origin === PROD_ASSETS_ORIGIN;
+}
+
 function resolveAssetsBase() {
   const params = new URLSearchParams(window.location.search);
   const raw = params.get("assets");
   if (raw) {
-    // Allow only safe same-origin http/https paths with no traversal or query/fragment injection.
+    // Allow only safe same-origin or official R2 assets paths with no traversal or query/fragment injection.
     try {
       const parsed = new URL(raw, window.location.href);
-      const okProto = parsed.protocol === "http:" || parsed.protocol === "https:";
-      const okOrigin = parsed.origin === window.location.origin;
+      const okProto =
+        parsed.origin === PROD_ASSETS_ORIGIN
+          ? parsed.protocol === "https:"
+          : parsed.protocol === "http:" || parsed.protocol === "https:";
+      const okOrigin = isTrustedAssetsOrigin(parsed.origin);
       const segs = parsed.pathname.split("/").filter(Boolean);
       const hasTraversal = segs.some((seg) => {
         const d = decodeURIComponent(seg);
@@ -97,6 +106,14 @@ function resolveAssetsBase() {
     } catch {
       // Fall through to default.
     }
+  }
+  const envBase = import.meta.env.VITE_ASSETS_BASE;
+  if (typeof envBase === "string" && envBase.length > 0) {
+    return envBase.endsWith("/") ? envBase : `${envBase}/`;
+  }
+  const host = window.location.hostname.toLowerCase();
+  if (host === "play.kido.sh" || host.endsWith(".pages.dev")) {
+    return `${PROD_ASSETS_ORIGIN}/`;
   }
   return new URL("./vm/", window.location.href).href;
 }

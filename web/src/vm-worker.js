@@ -65,6 +65,8 @@ let metalPumping = false;
 let metalLastResetGen = 0n;
 let metalBootGen = 0;
 
+const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
+
 function assertSameOriginHttpUrl(rawUrl, requireDir) {
   const parsed = new URL(String(rawUrl), self.location.href);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -76,6 +78,28 @@ function assertSameOriginHttpUrl(rawUrl, requireDir) {
   parsed.search = "";
   parsed.hash = "";
   if (requireDir && !parsed.pathname.endsWith("/")) {
+    parsed.pathname += "/";
+  }
+  return parsed;
+}
+
+function assertTrustedAssetsBaseUrl(rawUrl) {
+  const parsed = new URL(String(rawUrl), self.location.href);
+  if (parsed.origin === PROD_ASSETS_ORIGIN) {
+    if (parsed.protocol !== "https:") {
+      throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
+    }
+  } else {
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
+    }
+    if (parsed.origin !== self.location.origin) {
+      throw new Error(`Cross-origin asset URL blocked: ${parsed.origin}`);
+    }
+  }
+  parsed.search = "";
+  parsed.hash = "";
+  if (!parsed.pathname.endsWith("/")) {
     parsed.pathname += "/";
   }
   return parsed;
@@ -1083,7 +1107,7 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
   const myBootGen = metalBootGen;
   bootMode = mode;
 
-  const baseUrl = assertSameOriginHttpUrl(rawAssetsBase, true);
+  const baseUrl = assertTrustedAssetsBaseUrl(rawAssetsBase);
   const tTotal0 = performance.now();
   self.postMessage({
     type: "status",
