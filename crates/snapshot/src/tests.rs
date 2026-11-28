@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use kido_arm64_core::{GicVersion, SystemBus};
 use kido_devices::boot::{PCIE_ECAM_HIGH_BASE, PL011_BASE, PL031_BASE};
 use kido_devices::memory::RAM_BASE;
-use kido_devices::pci::{VIRTIO_COMMON_OFF, VIRTIO_NOTIFY_OFF};
+use kido_devices::pci::{VIRTIO_COMMON_OFF, VIRTIO_NOTIFY_MULT, VIRTIO_NOTIFY_OFF};
 use kido_devices::virtio::blk::{BlockBackend, BlockError, MemoryDisk, COW_BLOCK_SIZE};
 use kido_devices::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
 use kido_devices::virtio::{
@@ -410,4 +410,387 @@ fn snapshot_roundtrip_with_virtio_net_slot2() {
     got_mac[0..4].copy_from_slice(&mac_lo.to_le_bytes());
     got_mac[4..6].copy_from_slice(&mac_hi.to_le_bytes());
     assert_eq!(got_mac, DEFAULT_GUEST_MAC);
+}
+
+fn ipv4_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn tcp_checksum(src: [u8; 4], dst: [u8; 4], tcp: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    sum += u16::from_be_bytes([src[0], src[1]]) as u32;
+    sum += u16::from_be_bytes([src[2], src[3]]) as u32;
+    sum += u16::from_be_bytes([dst[0], dst[1]]) as u32;
+    sum += u16::from_be_bytes([dst[2], dst[3]]) as u32;
+    sum += 6u32; // IPPROTO_TCP
+    sum += tcp.len() as u32;
+    let mut i = 0;
+    while i + 1 < tcp.len() {
+        sum += u16::from_be_bytes([tcp[i], tcp[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < tcp.len() {
+        sum += (tcp[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn build_guest_tcp_syn_frame(
+    guest_mac: [u8; 6],
+    router_mac: [u8; 6],
+    src_ip: [u8; 4],
+    src_port: u16,
+    dst_ip: [u8; 4],
+    dst_port: u16,
+) -> Vec<u8> {
+    let mut frame = vec![0u8; 14 + 20 + 20];
+    frame[0..6].copy_from_slice(&router_mac);
+    frame[6..12].copy_from_slice(&guest_mac);
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+    let ip = &mut frame[14..34];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+    ip[4..6].copy_from_slice(&1u16.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12..16].copy_from_slice(&src_ip);
+    ip[16..20].copy_from_slice(&dst_ip);
+    let ip_cksum = ipv4_checksum(ip);
+    ip[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+
+    let tcp = &mut frame[34..54];
+    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&1000u32.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = 0x02; // SYN
+    tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+    let t_cksum = tcp_checksum(src_ip, dst_ip, tcp);
+    tcp[16..18].copy_from_slice(&t_cksum.to_be_bytes());
+    frame
+}
+
+fn blk_io_sector(vm: &mut Machine, avail_idx: &mut u16, is_write: bool, sector: u64, data: &mut [u8; 512]) {
+    let desc = RAM_BASE + 0x1_0000;
+    let avail = RAM_BASE + 0x1_1000;
+    let hdr_gpa = RAM_BASE + 0x1_5000;
+    let buf_gpa = RAM_BASE + 0x1_6000;
+    let status_gpa = RAM_BASE + 0x1_5100;
+
+    let mut req = [0u8; 16];
+    req[0..4].copy_from_slice(&(if is_write { 1u32 } else { 0u32 }).to_le_bytes());
+    req[8..16].copy_from_slice(&sector.to_le_bytes());
+    vm.bus.ram.write_slice(hdr_gpa, &req).unwrap();
+    if is_write {
+        vm.bus.ram.write_slice(buf_gpa, data).unwrap();
+    } else {
+        vm.bus.ram.zero_range(buf_gpa, 512).unwrap();
+    }
+    vm.bus.ram.write_u8(status_gpa, 0xFF).unwrap();
+
+    let mut write_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&addr.to_le_bytes());
+        raw[8..12].copy_from_slice(&len.to_le_bytes());
+        raw[12..14].copy_from_slice(&flags.to_le_bytes());
+        raw[14..16].copy_from_slice(&next.to_le_bytes());
+        vm.bus
+            .ram
+            .write_slice(desc + (idx as u64) * 16, &raw)
+            .unwrap();
+    };
+    let data_flags = if is_write {
+        VRING_DESC_F_NEXT
+    } else {
+        VRING_DESC_F_NEXT | VRING_DESC_F_WRITE
+    };
+    write_desc(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+    write_desc(1, buf_gpa, 512, data_flags, 2);
+    write_desc(2, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+
+    let ring_slot = (*avail_idx as u64) % 16;
+    vm.bus
+        .ram
+        .store_u16_le(avail + 4 + ring_slot * 2, 0)
+        .unwrap();
+    *avail_idx = avail_idx.wrapping_add(1);
+    vm.bus.ram.store_u16_le(avail + 2, *avail_idx).unwrap();
+    vm.bus
+        .mmio_write(0x1000_0000 + VIRTIO_NOTIFY_OFF as u64, 2, 0);
+    assert_eq!(vm.bus.ram.read_u8(status_gpa).unwrap(), 0);
+    if !is_write {
+        vm.bus.ram.read_slice(buf_gpa, data).unwrap();
+    }
+}
+
+fn net_send_tx_frame(vm: &mut Machine, tx_avail: &mut u16, eth_frame: &[u8]) {
+    let tx_desc = RAM_BASE + 0x2_4000;
+    let tx_avail_gpa = RAM_BASE + 0x2_5000;
+    let pkt_gpa = RAM_BASE + 0x3_0000;
+
+    let mut buf = vec![0u8; 12 + eth_frame.len()];
+    buf[12..].copy_from_slice(eth_frame);
+    vm.bus.ram.write_slice(pkt_gpa, &buf).unwrap();
+
+    let mut d = [0u8; 16];
+    d[0..8].copy_from_slice(&pkt_gpa.to_le_bytes());
+    d[8..12].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+    vm.bus.ram.write_slice(tx_desc, &d).unwrap();
+
+    let ring_slot = (*tx_avail as u64) % 16;
+    vm.bus
+        .ram
+        .store_u16_le(tx_avail_gpa + 4 + ring_slot * 2, 0)
+        .unwrap();
+    *tx_avail = tx_avail.wrapping_add(1);
+    vm.bus
+        .ram
+        .store_u16_le(tx_avail_gpa + 2, *tx_avail)
+        .unwrap();
+    vm.bus
+        .mmio_write(0x1000_4000 + (VIRTIO_NOTIFY_OFF + VIRTIO_NOTIFY_MULT) as u64, 2, 1);
+}
+
+fn setup_net_slot2(vm: &mut Machine) {
+    use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
+
+    vm.attach_virtio_device(DEFAULT_NET_PCI_SLOT, Box::new(VirtioNet::new(DEFAULT_GUEST_MAC)))
+        .unwrap();
+    let ecam_slot2 = PCIE_ECAM_HIGH_BASE + (2u64 << 15);
+    let bar0: u64 = 0x1000_4000;
+    vm.bus.mmio_write(ecam_slot2 + 0x10, 4, bar0);
+    vm.bus.mmio_write(ecam_slot2 + 0x04, 2, 0x0006);
+    let common = bar0 + VIRTIO_COMMON_OFF as u64;
+    vm.bus.mmio_write(
+        common + 0x14,
+        1,
+        (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u64,
+    );
+    vm.bus.mmio_write(common + 0x08, 4, 1);
+    vm.bus.mmio_write(common + 0x0c, 4, 1);
+    vm.bus.mmio_write(
+        common + 0x14,
+        1,
+        (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK) as u64,
+    );
+    for q in 0u64..2 {
+        let base = RAM_BASE + 0x2_0000 + q * 0x4000;
+        vm.bus.mmio_write(common + 0x16, 2, q);
+        vm.bus.mmio_write(common + 0x20, 8, base);
+        vm.bus.mmio_write(common + 0x28, 8, base + 0x1000);
+        vm.bus.mmio_write(common + 0x30, 8, base + 0x2000);
+        vm.bus.mmio_write(common + 0x18, 2, 16);
+        vm.bus.mmio_write(common + 0x1c, 2, 1);
+    }
+    vm.bus.mmio_write(
+        common + 0x14,
+        1,
+        (VIRTIO_STATUS_ACKNOWLEDGE
+            | VIRTIO_STATUS_DRIVER
+            | VIRTIO_STATUS_FEATURES_OK
+            | VIRTIO_STATUS_DRIVER_OK) as u64,
+    );
+}
+
+#[test]
+fn live_snapshot_rollback_reverts_ram_dirty_disk_and_resets_net_streams() {
+    use kido_virtio_net::{DEFAULT_GUEST_MAC, GUEST_IP, LOCAL_MIRROR_IP, LOCAL_MIRROR_PORT, ROUTER_MAC};
+
+    let (mut vm, base_disk) = build_populated_vm();
+    setup_net_slot2(&mut vm);
+
+    // Activate Wisp on VM 1 and open a real TCP proxy session to 10.0.2.2:8080.
+    vm.set_wisp_connected(true);
+    let mut cont0 = [0u8; 9];
+    cont0[0] = 0x03; // WISP_PKT_CONTINUE
+    cont0[5..9].copy_from_slice(&32u32.to_le_bytes());
+    vm.push_wisp_rx_frame(&cont0);
+
+    let mut tx_avail = 0u16;
+    let syn1 = build_guest_tcp_syn_frame(
+        DEFAULT_GUEST_MAC,
+        ROUTER_MAC,
+        GUEST_IP.octets(),
+        42001,
+        LOCAL_MIRROR_IP.octets(),
+        LOCAL_MIRROR_PORT,
+    );
+    net_send_tx_frame(&mut vm, &mut tx_avail, &syn1);
+    let connect_frame = vm.drain_wisp_tx_frame().expect("expected Wisp CONNECT");
+    assert_eq!(connect_frame[0], 0x01);
+    let stream_id = u32::from_le_bytes(connect_frame[1..5].try_into().unwrap());
+    assert!(vm.wisp_stream_rx_room(stream_id).is_some());
+
+    // Write checkpoint data to RAM and dirty disk sector 8.
+    let mut blk_avail = 0u16;
+    let mut sec_buf = [0u8; 512];
+    sec_buf[0..13].copy_from_slice(b"CHECKPOINT_V1");
+    blk_io_sector(&mut vm, &mut blk_avail, true, 8, &mut sec_buf);
+    vm.bus.ram.write_slice(RAM_BASE + 0x8000, b"RAM_CHECKPOINT_V1").unwrap();
+    vm.cpu.x[0] = 0x1111_2222_3333_4444;
+
+    // Capture live LZ4 snapshot.
+    let (checkpoint_bytes, _stats) = save_snapshot(&vm, SnapshotCompression::Lz4).unwrap();
+
+    // Mutate VM 1 RAM, CPU, sector 8, and a new dirty sector 16.
+    let mut mut_buf = [0u8; 512];
+    mut_buf[0..10].copy_from_slice(b"MUTATED_V2");
+    blk_io_sector(&mut vm, &mut blk_avail, true, 8, &mut mut_buf);
+    let mut extra_buf = [0u8; 512];
+    extra_buf[0..11].copy_from_slice(b"EXTRA_DIRTY");
+    blk_io_sector(&mut vm, &mut blk_avail, true, 16, &mut extra_buf);
+    vm.bus.ram.write_slice(RAM_BASE + 0x8000, b"RAM_MUTATED_V2___").unwrap();
+    vm.cpu.x[0] = 0xDEAD_BEEF_DEAD_BEEF;
+
+    // Roll back from checkpoint onto a fresh base disk.
+    let (mut restored, _) = restore_snapshot(
+        &checkpoint_bytes,
+        vec![Box::new(MemoryDisk::new(base_disk, false))],
+    )
+    .unwrap();
+
+    // Verify exact rollback of CPU, RAM, and dirty disk blocks.
+    assert_eq!(restored.cpu.x[0], 0x1111_2222_3333_4444);
+    let mut ram_got = [0u8; 17];
+    restored.bus.ram.read_slice(RAM_BASE + 0x8000, &mut ram_got).unwrap();
+    assert_eq!(&ram_got, b"RAM_CHECKPOINT_V1");
+
+    let mut restored_avail = blk_avail;
+    let mut read_sec8 = [0u8; 512];
+    blk_io_sector(&mut restored, &mut restored_avail, false, 8, &mut read_sec8);
+    assert_eq!(&read_sec8[0..13], b"CHECKPOINT_V1");
+
+    let mut read_sec16 = [0u8; 512];
+    blk_io_sector(&mut restored, &mut restored_avail, false, 16, &mut read_sec16);
+    assert!(read_sec16.iter().all(|&b| b == 0));
+
+    // Verify stale Wisp stream handle from VM 1 was reset cleanly, and new connections work.
+    assert!(restored.wisp_stream_rx_room(stream_id).is_none());
+    restored.set_wisp_connected(true);
+    restored.push_wisp_rx_frame(&cont0);
+    let mut restored_tx = tx_avail;
+    let syn2 = build_guest_tcp_syn_frame(
+        DEFAULT_GUEST_MAC,
+        ROUTER_MAC,
+        GUEST_IP.octets(),
+        42002,
+        LOCAL_MIRROR_IP.octets(),
+        LOCAL_MIRROR_PORT,
+    );
+    net_send_tx_frame(&mut restored, &mut restored_tx, &syn2);
+    let new_connect = restored
+        .drain_wisp_tx_frame()
+        .expect("restored VM should open fresh Wisp stream");
+    assert_eq!(new_connect[0], 0x01);
+}
+
+#[test]
+fn live_snapshot_fork_isolates_vm1_and_vm2_ram_disk_and_net() {
+    use kido_virtio_net::{DEFAULT_GUEST_MAC, GUEST_IP, LOCAL_MIRROR_IP, LOCAL_MIRROR_PORT, ROUTER_MAC};
+
+    let (mut vm1, base_disk) = build_populated_vm();
+    setup_net_slot2(&mut vm1);
+
+    vm1.set_wisp_connected(true);
+    let mut cont0 = [0u8; 9];
+    cont0[0] = 0x03;
+    cont0[5..9].copy_from_slice(&32u32.to_le_bytes());
+    vm1.push_wisp_rx_frame(&cont0);
+
+    let mut tx1 = 0u16;
+    let syn1 = build_guest_tcp_syn_frame(
+        DEFAULT_GUEST_MAC,
+        ROUTER_MAC,
+        GUEST_IP.octets(),
+        43001,
+        LOCAL_MIRROR_IP.octets(),
+        LOCAL_MIRROR_PORT,
+    );
+    net_send_tx_frame(&mut vm1, &mut tx1, &syn1);
+    let f1 = vm1.drain_wisp_tx_frame().unwrap();
+    let vm1_stream = u32::from_le_bytes(f1[1..5].try_into().unwrap());
+    assert!(vm1.wisp_stream_rx_room(vm1_stream).is_some());
+
+    let mut blk1 = 0u16;
+    let mut shared_sec = [0u8; 512];
+    shared_sec[0..14].copy_from_slice(b"SHARED_FORK_V1");
+    blk_io_sector(&mut vm1, &mut blk1, true, 8, &mut shared_sec);
+    vm1.bus.ram.write_slice(RAM_BASE + 0x9000, b"RAM_SHARED_V1").unwrap();
+
+    // Fork VM 1 live state into an independent VM 2 instance.
+    let (fork_blob, _) = save_snapshot(&vm1, SnapshotCompression::Lz4).unwrap();
+    let (mut vm2, _) = restore_snapshot(
+        &fork_blob,
+        vec![Box::new(MemoryDisk::new(base_disk, false))],
+    )
+    .unwrap();
+    let mut blk2 = blk1;
+    let mut tx2 = tx1;
+
+    // VM 2 inherits RAM and dirty disk, and has zero leaked TCP/Wisp stream handles from VM 1.
+    let mut vm2_ram = [0u8; 13];
+    vm2.bus.ram.read_slice(RAM_BASE + 0x9000, &mut vm2_ram).unwrap();
+    assert_eq!(&vm2_ram, b"RAM_SHARED_V1");
+    let mut vm2_sec = [0u8; 512];
+    blk_io_sector(&mut vm2, &mut blk2, false, 8, &mut vm2_sec);
+    assert_eq!(&vm2_sec[0..14], b"SHARED_FORK_V1");
+    assert!(vm2.wisp_stream_rx_room(vm1_stream).is_none());
+
+    // Diverge VM 1 and VM 2 independently.
+    let mut vm1_new = [0u8; 512];
+    vm1_new[0..11].copy_from_slice(b"ONLY_IN_VM1");
+    blk_io_sector(&mut vm1, &mut blk1, true, 8, &mut vm1_new);
+    vm1.bus.ram.write_slice(RAM_BASE + 0x9000, b"RAM_ONLY_VM1!").unwrap();
+
+    let mut vm2_new = [0u8; 512];
+    vm2_new[0..11].copy_from_slice(b"ONLY_IN_VM2");
+    blk_io_sector(&mut vm2, &mut blk2, true, 8, &mut vm2_new);
+    vm2.bus.ram.write_slice(RAM_BASE + 0x9000, b"RAM_ONLY_VM2!").unwrap();
+
+    // Verify complete RAM and disk isolation.
+    let mut check_ram1 = [0u8; 13];
+    let mut check_ram2 = [0u8; 13];
+    vm1.bus.ram.read_slice(RAM_BASE + 0x9000, &mut check_ram1).unwrap();
+    vm2.bus.ram.read_slice(RAM_BASE + 0x9000, &mut check_ram2).unwrap();
+    assert_eq!(&check_ram1, b"RAM_ONLY_VM1!");
+    assert_eq!(&check_ram2, b"RAM_ONLY_VM2!");
+
+    let mut check_sec1 = [0u8; 512];
+    let mut check_sec2 = [0u8; 512];
+    blk_io_sector(&mut vm1, &mut blk1, false, 8, &mut check_sec1);
+    blk_io_sector(&mut vm2, &mut blk2, false, 8, &mut check_sec2);
+    assert_eq!(&check_sec1[0..11], b"ONLY_IN_VM1");
+    assert_eq!(&check_sec2[0..11], b"ONLY_IN_VM2");
+
+    // Verify VM 2 can independently open Wisp streams while VM 1 retains its existing stream.
+    vm2.set_wisp_connected(true);
+    vm2.push_wisp_rx_frame(&cont0);
+    let syn2 = build_guest_tcp_syn_frame(
+        DEFAULT_GUEST_MAC,
+        ROUTER_MAC,
+        GUEST_IP.octets(),
+        43002,
+        LOCAL_MIRROR_IP.octets(),
+        LOCAL_MIRROR_PORT,
+    );
+    net_send_tx_frame(&mut vm2, &mut tx2, &syn2);
+    let f2 = vm2.drain_wisp_tx_frame().expect("VM 2 should emit Wisp CONNECT");
+    assert_eq!(f2[0], 0x01);
+    assert!(vm1.wisp_stream_rx_room(vm1_stream).is_some());
 }

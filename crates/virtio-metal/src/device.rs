@@ -2924,6 +2924,10 @@ impl VirtioDevice for VirtioMetal {
         }))
     }
 
+    fn check_snapshot_idle(&self) -> Result<(), String> {
+        self.check_idle_for_snapshot()
+    }
+
     fn has_pending_metal_req(&self) -> bool {
         match self.mode {
             MetalMode::AsyncHost(ref a) => !a.pending_to_host.is_empty(),

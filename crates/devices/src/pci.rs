@@ -954,6 +954,21 @@ impl PciBus {
         }
     }
 
+    pub fn check_metal_snapshot_idle(&self) -> Result<(), String> {
+        for slot in &self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL {
+                if slot.bar4_probing {
+                    return Err(format!(
+                        "cannot snapshot PCI slot {} while BAR4 probe is in progress",
+                        slot.dev_num
+                    ));
+                }
+                slot.virtio.check_metal_snapshot_idle()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> Result<PciBusSnapshot, String> {
         let mut slots = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {

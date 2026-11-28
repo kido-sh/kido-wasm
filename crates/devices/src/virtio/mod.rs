@@ -63,6 +63,9 @@ pub trait VirtioDevice {
         self.snapshot_device_state()
             .ok_or_else(|| "unsupported VirtIO device for snapshot".to_string())
     }
+    fn check_snapshot_idle(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn poll_device(&mut self, _now_ms: u64) {}
     fn has_pending_rx(&self) -> bool {
         false

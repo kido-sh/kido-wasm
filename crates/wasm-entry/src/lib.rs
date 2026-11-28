@@ -18,7 +18,9 @@ use kido_metal_wgsl::{
 use kido_snapshot::disk_pack::{
     validate_chunked_disk_params, ChunkCompression, ChunkFetcher, ChunkedDisk, ChunkedDiskCounters,
 };
-use kido_snapshot::{decompress_gzip_bounded, restore_snapshot_with_metal};
+use kido_snapshot::{
+    decompress_gzip_bounded, restore_snapshot_with_metal, save_snapshot, SnapshotCompression,
+};
 use kido_virtio_metal::{
     DeviceCaps, VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB, KMTL_MAX_OUT_PAYLOAD,
 };
@@ -31,6 +33,11 @@ const MAX_METALLIB_FFI_BYTES: usize = 32 * 1024 * 1024;
 const MAX_METAL_CONSTS_FFI_BYTES: usize = 64 * 1024;
 const MAX_METAL_SHM_MIB: usize = 256;
 const MIN_METAL_SHM_MIB: usize = 16;
+
+/// Generic failure return code for `vm_save_snapshot`.
+pub const VM_SNAPSHOT_ERR_GENERIC: i32 = -1;
+/// Distinct return code when VirtIO-Metal is busy (active client, in-flight GPU work, or non-zero SHM).
+pub const VM_SNAPSHOT_ERR_METAL_BUSY: i32 = -2;
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "env")]
@@ -111,6 +118,7 @@ struct RuntimeState {
     wisp_tx_staging: Vec<u8>,
     metal_req_staging: Vec<u8>,
     metal_compile_out: Vec<u8>,
+    snapshot_staging: Vec<u8>,
     last_error: String,
 }
 
@@ -128,6 +136,7 @@ impl RuntimeState {
             wisp_tx_staging: Vec::new(),
             metal_req_staging: Vec::new(),
             metal_compile_out: Vec::new(),
+            snapshot_staging: Vec::new(),
             last_error: String::new(),
         }
     }
@@ -1051,6 +1060,63 @@ pub extern "C" fn vm_metal_compile_out_ptr() -> *const u8 {
     try_with_state(std::ptr::null(), |st| st.metal_compile_out.as_ptr())
 }
 
+/// Capture a complete live `KWSN` snapshot of the running VM into the snapshot staging buffer.
+///
+/// `compression`: `0 = raw`, `1 = lz4`, `2 = deflate`.
+/// Returns `0` on success (read via `vm_snapshot_ptr()` and `vm_snapshot_len()`, then release
+/// with `vm_snapshot_clear()`), `-2` if VirtIO-Metal is currently busy, or `-1` on other errors.
+#[no_mangle]
+pub extern "C" fn vm_save_snapshot(compression: u32) -> i32 {
+    try_with_state(VM_SNAPSHOT_ERR_GENERIC, |st| {
+        st.last_error.clear();
+        st.snapshot_staging.clear();
+
+        let Some(ref machine) = st.machine else {
+            return st.set_error("no active VM instance".to_string());
+        };
+        if let Err(e) = machine.check_metal_snapshot_idle() {
+            st.last_error = e;
+            return VM_SNAPSHOT_ERR_METAL_BUSY;
+        }
+        let Ok(comp_u8) = u8::try_from(compression) else {
+            return st.set_error(format!("invalid snapshot compression id {compression}"));
+        };
+        let comp = match SnapshotCompression::from_u8(comp_u8) {
+            Ok(c) => c,
+            Err(e) => return st.set_error(e),
+        };
+        match save_snapshot(machine, comp) {
+            Ok((bytes, _stats)) => {
+                st.snapshot_staging = bytes;
+                0
+            }
+            Err(e) => st.set_error(e),
+        }
+    })
+}
+
+/// Pointer to the most recently captured `KWSN` snapshot bytes (valid until next
+/// `vm_save_snapshot`, `vm_snapshot_clear`, or `vm_destroy`).
+#[no_mangle]
+pub extern "C" fn vm_snapshot_ptr() -> *const u8 {
+    try_with_state(std::ptr::null(), |st| st.snapshot_staging.as_ptr())
+}
+
+/// Byte length of the most recently captured `KWSN` snapshot in the staging buffer.
+#[no_mangle]
+pub extern "C" fn vm_snapshot_len() -> usize {
+    try_with_state(0, |st| st.snapshot_staging.len())
+}
+
+/// Clear and release memory backing the captured `KWSN` snapshot staging buffer.
+#[no_mangle]
+pub extern "C" fn vm_snapshot_clear() {
+    try_with_state((), |st| {
+        st.snapshot_staging.clear();
+        st.snapshot_staging.shrink_to_fit();
+    });
+}
+
 /// Destroy the current VM instance and release guest RAM.
 #[no_mangle]
 pub extern "C" fn vm_destroy() {
@@ -1062,6 +1128,8 @@ pub extern "C" fn vm_destroy() {
         st.wisp_tx_staging.clear();
         st.metal_req_staging.clear();
         st.metal_compile_out.clear();
+        st.snapshot_staging.clear();
+        st.snapshot_staging.shrink_to_fit();
         st.halted = false;
         st.last_exit_code = 0;
     });
@@ -1170,5 +1238,399 @@ mod tests {
             )
         };
         assert_eq!(rc, 0);
+    }
+
+    fn make_test_vm_for_wasm_entry(with_metal: bool) -> (Machine, Option<SharedMemoryRegion>) {
+        use kido_arm64_core::SystemBus;
+        use kido_devices::boot::{PCIE_ECAM_HIGH_BASE, PCIE_MMIO64_BASE};
+        use kido_devices::memory::RAM_BASE;
+        use kido_devices::pci::{VIRTIO_COMMON_OFF, VIRTIO_NOTIFY_OFF};
+        use kido_devices::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+        use kido_devices::virtio::{
+            VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+            VIRTIO_STATUS_FEATURES_OK,
+        };
+
+        let mut vm = Machine::new(4 * 1024 * 1024, 1_750_000_000).unwrap();
+        let counters = ChunkedDiskCounters::new();
+        let disk = ChunkedDisk::new(
+            WasmChunkFetcher,
+            64 * 1024,
+            16 * 1024,
+            ChunkCompression::Lz4,
+            vec![0u8; 1], // all chunks sparse/zero so base reads never invoke host fetch
+            counters,
+        )
+        .unwrap();
+        vm.attach_blk(Box::new(disk)).unwrap();
+        vm.attach_virtio_device(
+            DEFAULT_NET_PCI_SLOT,
+            Box::new(VirtioNet::new(DEFAULT_GUEST_MAC)),
+        )
+        .unwrap();
+
+        let mut metal_shm = None;
+        if with_metal {
+            let shm = SharedMemoryRegion::new(2 * 1024 * 1024).unwrap();
+            let shm_cfg = ShmBarConfig::from_region(&shm).unwrap();
+            let metal = VirtioMetal::new_async(shm.clone(), DeviceCaps::default());
+            vm.attach_virtio_device_at_with_shm(
+                DEFAULT_METAL_PCI_SLOT,
+                Box::new(metal),
+                Some(shm_cfg),
+            )
+            .unwrap();
+
+            let ecam3 = PCIE_ECAM_HIGH_BASE + ((DEFAULT_METAL_PCI_SLOT as u64) << 15);
+            let bar0_m: u64 = 0x1000_8000;
+            let bar4_m: u64 = PCIE_MMIO64_BASE + 0x0400_0000;
+            vm.bus.mmio_write(ecam3 + 0x10, 4, bar0_m);
+            vm.bus.mmio_write(ecam3 + 0x20, 4, bar4_m as u32 as u64);
+            vm.bus.mmio_write(ecam3 + 0x24, 4, (bar4_m >> 32) as u32 as u64);
+            vm.bus.mmio_write(ecam3 + 0x04, 2, 0x0006);
+            let common_m = bar0_m + VIRTIO_COMMON_OFF as u64;
+            vm.bus.mmio_write(
+                common_m + 0x14,
+                1,
+                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u64,
+            );
+            vm.bus.mmio_write(common_m + 0x08, 4, 1);
+            vm.bus.mmio_write(common_m + 0x0c, 4, 1);
+            vm.bus.mmio_write(
+                common_m + 0x14,
+                1,
+                (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
+                    as u64,
+            );
+            vm.bus.mmio_write(common_m + 0x16, 2, 0);
+            vm.bus.mmio_write(common_m + 0x20, 8, RAM_BASE + 0x4_0000);
+            vm.bus.mmio_write(common_m + 0x28, 8, RAM_BASE + 0x4_1000);
+            vm.bus.mmio_write(common_m + 0x30, 8, RAM_BASE + 0x4_2000);
+            vm.bus.mmio_write(common_m + 0x18, 2, 16);
+            vm.bus.mmio_write(common_m + 0x1c, 2, 1);
+            vm.bus.mmio_write(
+                common_m + 0x14,
+                1,
+                (VIRTIO_STATUS_ACKNOWLEDGE
+                    | VIRTIO_STATUS_DRIVER
+                    | VIRTIO_STATUS_FEATURES_OK
+                    | VIRTIO_STATUS_DRIVER_OK) as u64,
+            );
+            metal_shm = Some(shm);
+        }
+
+        // Probe VirtIO-Blk at slot 1 and write initial checkpoint data to sector 8.
+        let ecam1 = PCIE_ECAM_HIGH_BASE + (1u64 << 15);
+        let bar0: u64 = 0x1000_0000;
+        vm.bus.mmio_write(ecam1 + 0x10, 4, bar0);
+        vm.bus.mmio_write(ecam1 + 0x04, 2, 0x0006);
+        let common = bar0 + VIRTIO_COMMON_OFF as u64;
+        vm.bus.mmio_write(
+            common + 0x14,
+            1,
+            (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u64,
+        );
+        vm.bus.mmio_write(common + 0x08, 4, 1);
+        vm.bus.mmio_write(common + 0x0c, 4, 1);
+        vm.bus.mmio_write(
+            common + 0x14,
+            1,
+            (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK) as u64,
+        );
+        vm.bus.mmio_write(common + 0x16, 2, 0);
+        vm.bus.mmio_write(common + 0x20, 8, RAM_BASE + 0x1_0000);
+        vm.bus.mmio_write(common + 0x28, 8, RAM_BASE + 0x1_1000);
+        vm.bus.mmio_write(common + 0x30, 8, RAM_BASE + 0x1_2000);
+        vm.bus.mmio_write(common + 0x18, 2, 16);
+        vm.bus.mmio_write(common + 0x1c, 2, 1);
+        vm.bus.mmio_write(
+            common + 0x14,
+            1,
+            (VIRTIO_STATUS_ACKNOWLEDGE
+                | VIRTIO_STATUS_DRIVER
+                | VIRTIO_STATUS_FEATURES_OK
+                | VIRTIO_STATUS_DRIVER_OK) as u64,
+        );
+
+        // Write "CHECKPOINT_V1" into disk sector 8 via VirtIO-Blk VQ0.
+        let hdr_gpa = RAM_BASE + 0x1_5000;
+        let buf_gpa = RAM_BASE + 0x1_6000;
+        let status_gpa = RAM_BASE + 0x1_5100;
+        let mut req = [0u8; 16];
+        req[0..4].copy_from_slice(&1u32.to_le_bytes()); // VIRTIO_BLK_T_OUT
+        req[8..16].copy_from_slice(&8u64.to_le_bytes());
+        vm.bus.ram.write_slice(hdr_gpa, &req).unwrap();
+        let mut sec = [0u8; 512];
+        sec[0..13].copy_from_slice(b"CHECKPOINT_V1");
+        vm.bus.ram.write_slice(buf_gpa, &sec).unwrap();
+        vm.bus.ram.write_u8(status_gpa, 0xFF).unwrap();
+
+        let desc = RAM_BASE + 0x1_0000;
+        let mut write_d = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&addr.to_le_bytes());
+            raw[8..12].copy_from_slice(&len.to_le_bytes());
+            raw[12..14].copy_from_slice(&flags.to_le_bytes());
+            raw[14..16].copy_from_slice(&next.to_le_bytes());
+            vm.bus
+                .ram
+                .write_slice(desc + (idx as u64) * 16, &raw)
+                .unwrap();
+        };
+        write_d(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+        write_d(1, buf_gpa, 512, VRING_DESC_F_NEXT, 2);
+        write_d(2, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+        vm.bus.ram.store_u16_le(RAM_BASE + 0x1_1004, 0).unwrap();
+        vm.bus.ram.store_u16_le(RAM_BASE + 0x1_1002, 1).unwrap();
+        vm.bus.mmio_write(bar0 + VIRTIO_NOTIFY_OFF as u64, 2, 0);
+        assert_eq!(vm.bus.ram.read_u8(status_gpa).unwrap(), 0);
+
+        vm.bus.ram.write_slice(RAM_BASE + 0x8000, b"RAM_V1_MARKER").unwrap();
+        vm.cpu.x[0] = 0xCAFE_0001;
+        (vm, metal_shm)
+    }
+
+    fn blk_read_sector_in_state(sector: u64, next_avail: &mut u16) -> [u8; 512] {
+        use kido_arm64_core::SystemBus;
+        use kido_devices::memory::RAM_BASE;
+        use kido_devices::pci::VIRTIO_NOTIFY_OFF;
+        use kido_devices::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+
+        let mut out = [0u8; 512];
+        try_with_state((), |st| {
+            let vm = st.machine.as_mut().unwrap();
+            let hdr_gpa = RAM_BASE + 0x1_5000;
+            let buf_gpa = RAM_BASE + 0x1_6000;
+            let status_gpa = RAM_BASE + 0x1_5100;
+            let mut req = [0u8; 16];
+            req[8..16].copy_from_slice(&sector.to_le_bytes());
+            vm.bus.ram.write_slice(hdr_gpa, &req).unwrap();
+            vm.bus.ram.zero_range(buf_gpa, 512).unwrap();
+            vm.bus.ram.write_u8(status_gpa, 0xFF).unwrap();
+
+            let desc = RAM_BASE + 0x1_0000;
+            let mut write_d = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+                let mut raw = [0u8; 16];
+                raw[0..8].copy_from_slice(&addr.to_le_bytes());
+                raw[8..12].copy_from_slice(&len.to_le_bytes());
+                raw[12..14].copy_from_slice(&flags.to_le_bytes());
+                raw[14..16].copy_from_slice(&next.to_le_bytes());
+                vm.bus
+                    .ram
+                    .write_slice(desc + (idx as u64) * 16, &raw)
+                    .unwrap();
+            };
+            write_d(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+            write_d(1, buf_gpa, 512, VRING_DESC_F_NEXT | VRING_DESC_F_WRITE, 2);
+            write_d(2, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+            let slot = (*next_avail as u64) % 16;
+            vm.bus
+                .ram
+                .store_u16_le(RAM_BASE + 0x1_1004 + slot * 2, 0)
+                .unwrap();
+            *next_avail = next_avail.wrapping_add(1);
+            vm.bus
+                .ram
+                .store_u16_le(RAM_BASE + 0x1_1002, *next_avail)
+                .unwrap();
+            vm.bus.mmio_write(0x1000_0000 + VIRTIO_NOTIFY_OFF as u64, 2, 0);
+            assert_eq!(vm.bus.ram.read_u8(status_gpa).unwrap(), 0);
+            vm.bus.ram.read_slice(buf_gpa, &mut out).unwrap();
+        });
+        out
+    }
+
+    #[test]
+    fn wasm_entry_live_snapshot_save_mutate_restore_rollback() {
+        use kido_arm64_core::SystemBus;
+        use kido_devices::memory::RAM_BASE;
+        use kido_devices::pci::VIRTIO_NOTIFY_OFF;
+        use kido_devices::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+
+        vm_destroy();
+        // Configure disk and metal matching the test VM so vm_restore_snapshot succeeds.
+        let bmp = [0u8; 1];
+        assert_eq!(
+            unsafe { vm_configure_disk(64 * 1024, 16 * 1024, 1, bmp.as_ptr(), bmp.len()) },
+            0
+        );
+        let adapter = b"Test GPU";
+        assert_eq!(
+            unsafe {
+                vm_configure_metal(
+                    1,
+                    adapter.as_ptr(),
+                    adapter.len(),
+                    16,
+                    16 * 1024 * 1024,
+                    256,
+                    256,
+                    64,
+                    32768,
+                    32,
+                    65535,
+                )
+            },
+            0
+        );
+
+        let (vm, shm) = make_test_vm_for_wasm_entry(true);
+        try_with_state((), |st| {
+            st.machine = Some(vm);
+            st.metal_shm = shm;
+        });
+
+        // Capture live LZ4 snapshot via Wasm FFI export.
+        assert_eq!(vm_save_snapshot(1), 0);
+        let len = vm_snapshot_len();
+        assert!(len > 56);
+        let ptr = vm_snapshot_ptr();
+        assert!(!ptr.is_null());
+        let saved = unsafe { slice::from_raw_parts(ptr, len) }.to_vec();
+        assert_eq!(&saved[0..4], b"KWSN");
+        vm_snapshot_clear();
+        assert_eq!(vm_snapshot_len(), 0);
+
+        // Mutate live VM RAM, CPU, and dirty disk sector 8.
+        try_with_state((), |st| {
+            let vm = st.machine.as_mut().unwrap();
+            vm.cpu.x[0] = 0xDEAD_9999;
+            vm.bus.ram.write_slice(RAM_BASE + 0x8000, b"RAM_V2_MUTATE").unwrap();
+
+            let hdr_gpa = RAM_BASE + 0x1_5000;
+            let buf_gpa = RAM_BASE + 0x1_6000;
+            let status_gpa = RAM_BASE + 0x1_5100;
+            let mut req = [0u8; 16];
+            req[0..4].copy_from_slice(&1u32.to_le_bytes());
+            req[8..16].copy_from_slice(&8u64.to_le_bytes());
+            vm.bus.ram.write_slice(hdr_gpa, &req).unwrap();
+            let mut sec = [0u8; 512];
+            sec[0..10].copy_from_slice(b"MUTATED_V2");
+            vm.bus.ram.write_slice(buf_gpa, &sec).unwrap();
+            vm.bus.ram.write_u8(status_gpa, 0xFF).unwrap();
+
+            let desc = RAM_BASE + 0x1_0000;
+            let mut write_d = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+                let mut raw = [0u8; 16];
+                raw[0..8].copy_from_slice(&addr.to_le_bytes());
+                raw[8..12].copy_from_slice(&len.to_le_bytes());
+                raw[12..14].copy_from_slice(&flags.to_le_bytes());
+                raw[14..16].copy_from_slice(&next.to_le_bytes());
+                vm.bus
+                    .ram
+                    .write_slice(desc + (idx as u64) * 16, &raw)
+                    .unwrap();
+            };
+            write_d(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+            write_d(1, buf_gpa, 512, VRING_DESC_F_NEXT, 2);
+            write_d(2, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+            vm.bus.ram.store_u16_le(RAM_BASE + 0x1_1006, 0).unwrap();
+            vm.bus.ram.store_u16_le(RAM_BASE + 0x1_1002, 2).unwrap();
+            vm.bus.mmio_write(0x1000_0000 + VIRTIO_NOTIFY_OFF as u64, 2, 0);
+            assert_eq!(vm.bus.ram.read_u8(status_gpa).unwrap(), 0);
+        });
+
+        let mut avail = 2u16;
+        let mutated_sec = blk_read_sector_in_state(8, &mut avail);
+        assert_eq!(&mutated_sec[0..10], b"MUTATED_V2");
+
+        // Restore saved snapshot in-place and confirm exact rollback.
+        assert_eq!(unsafe { vm_restore_snapshot(saved.as_ptr(), saved.len()) }, 0);
+        try_with_state((), |st| {
+            let vm = st.machine.as_ref().unwrap();
+            assert_eq!(vm.cpu.x[0], 0xCAFE_0001);
+            let mut ram_got = [0u8; 13];
+            vm.bus.ram.read_slice(RAM_BASE + 0x8000, &mut ram_got).unwrap();
+            assert_eq!(&ram_got, b"RAM_V1_MARKER");
+        });
+        let mut restored_avail = 1u16;
+        let rolled_back_sec = blk_read_sector_in_state(8, &mut restored_avail);
+        assert_eq!(&rolled_back_sec[0..13], b"CHECKPOINT_V1");
+
+        vm_destroy();
+    }
+
+    #[test]
+    fn wasm_entry_live_snapshot_returns_distinct_metal_busy_error() {
+        use kido_arm64_core::SystemBus;
+        use kido_devices::memory::RAM_BASE;
+        use kido_devices::pci::VIRTIO_NOTIFY_OFF;
+        use kido_virtio_metal::{KmtlOpcode, KmtlReqHdr, KMTL_RESP_HDR_LEN};
+
+        vm_destroy();
+        // No active VM returns generic error (-1).
+        assert_eq!(vm_save_snapshot(1), VM_SNAPSHOT_ERR_GENERIC);
+
+        let (vm, shm) = make_test_vm_for_wasm_entry(true);
+        try_with_state((), |st| {
+            st.machine = Some(vm);
+            st.metal_shm = shm;
+        });
+
+        // Idle Metal VM snapshots cleanly.
+        assert_eq!(vm_save_snapshot(1), 0);
+        assert!(vm_snapshot_len() > 56);
+        vm_snapshot_clear();
+        assert_eq!(vm_snapshot_len(), 0);
+
+        // Open a Metal client via VQ0 so VirtioMetal becomes busy.
+        let send_metal_op = |avail_idx: u16, op: KmtlOpcode| {
+            try_with_state((), |st| {
+                let vm = st.machine.as_mut().unwrap();
+                let req = KmtlReqHdr::new(op, 7, 0, 0, 0).encode();
+                let req_gpa = RAM_BASE + 0x5_0000;
+                let resp_gpa = RAM_BASE + 0x5_1000;
+                vm.bus.ram.write_slice(req_gpa, &req).unwrap();
+                vm.bus
+                    .ram
+                    .zero_range(resp_gpa, KMTL_RESP_HDR_LEN + 64)
+                    .unwrap();
+                let desc = RAM_BASE + 0x4_0000;
+                vm.bus.ram.write_slice(desc, &req_gpa.to_le_bytes()).unwrap();
+                vm.bus
+                    .ram
+                    .write_slice(desc + 8, &(req.len() as u32).to_le_bytes())
+                    .unwrap();
+                vm.bus.ram.write_slice(desc + 12, &1u16.to_le_bytes()).unwrap();
+                vm.bus.ram.write_slice(desc + 14, &1u16.to_le_bytes()).unwrap();
+
+                let d1 = desc + 16;
+                vm.bus.ram.write_slice(d1, &resp_gpa.to_le_bytes()).unwrap();
+                vm.bus
+                    .ram
+                    .write_slice(d1 + 8, &((KMTL_RESP_HDR_LEN + 64) as u32).to_le_bytes())
+                    .unwrap();
+                vm.bus.ram.write_slice(d1 + 12, &2u16.to_le_bytes()).unwrap();
+                vm.bus.ram.write_slice(d1 + 14, &0u16.to_le_bytes()).unwrap();
+
+                let slot = (avail_idx as u64) % 16;
+                vm.bus
+                    .ram
+                    .store_u16_le(RAM_BASE + 0x4_1004 + slot * 2, 0)
+                    .unwrap();
+                vm.bus
+                    .ram
+                    .store_u16_le(RAM_BASE + 0x4_1002, avail_idx + 1)
+                    .unwrap();
+                vm.bus.mmio_write(0x1000_8000 + VIRTIO_NOTIFY_OFF as u64, 2, 0);
+            });
+        };
+
+        send_metal_op(0, KmtlOpcode::ClientOpen);
+        assert_eq!(vm_save_snapshot(1), VM_SNAPSHOT_ERR_METAL_BUSY);
+        assert_eq!(vm_snapshot_len(), 0);
+        let err_len = vm_last_error_len();
+        let err_str = std::str::from_utf8(unsafe {
+            slice::from_raw_parts(vm_last_error_ptr(), err_len)
+        })
+        .unwrap();
+        assert!(err_str.contains("active client"), "unexpected err: {err_str}");
+
+        // Close the Metal client; snapshot succeeds again.
+        send_metal_op(1, KmtlOpcode::ClientClose);
+        assert_eq!(vm_save_snapshot(1), 0);
+        assert!(vm_snapshot_len() > 56);
+        vm_snapshot_clear();
+        vm_destroy();
     }
 }

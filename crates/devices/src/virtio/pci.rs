@@ -505,6 +505,22 @@ impl VirtioPciDevice {
         Ok(())
     }
 
+    pub fn check_metal_snapshot_idle(&self) -> Result<(), String> {
+        if self.device.pci_device_id() != crate::pci::PCI_DEVICE_VIRTIO_METAL {
+            return Ok(());
+        }
+        self.device.check_snapshot_idle()?;
+        for (idx, q) in self.queues.iter().enumerate() {
+            let snap = q.snapshot();
+            if snap.next_avail != snap.next_used {
+                return Err(format!(
+                    "cannot snapshot VirtIO-Metal while VQ{idx} has unconsumed descriptors"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> Result<VirtioPciSnapshot, String> {
         let device = self.device.snapshot_device_state_checked()?;
         if matches!(device, VirtioDeviceSnapshot::Metal(_)) {

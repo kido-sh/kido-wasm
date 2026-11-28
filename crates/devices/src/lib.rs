@@ -377,6 +377,10 @@ impl Machine {
         self.bus.sync_device_irqs();
     }
 
+    pub fn check_metal_snapshot_idle(&self) -> Result<(), String> {
+        self.bus.pci.check_metal_snapshot_idle()
+    }
+
     pub fn snapshot_state(&self) -> Result<MachineStateSnapshot, String> {
         Ok(MachineStateSnapshot {
             cpu: self.cpu.snapshot(),

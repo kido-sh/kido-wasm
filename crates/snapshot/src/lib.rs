@@ -1120,7 +1120,13 @@ pub fn save_snapshot(
     let ram_base = vm.bus.ram.base();
     let ram_bytes = ram.len();
 
-    let mut out = vec![0u8; HEADER_LEN];
+    let reserve_hint = match compression {
+        SnapshotCompression::Raw => (ram_bytes / 4).min(64 * 1024 * 1024),
+        SnapshotCompression::Lz4 => (ram_bytes / 8).min(48 * 1024 * 1024),
+        SnapshotCompression::Deflate => (ram_bytes / 16).min(32 * 1024 * 1024),
+    };
+    let mut out = Vec::with_capacity(HEADER_LEN + reserve_hint);
+    out.resize(HEADER_LEN, 0);
     let (total_pages, present_pages, dirty_disk_blocks, uncompressed_len, uncompressed_crc) =
         match compression {
             SnapshotCompression::Raw => {
