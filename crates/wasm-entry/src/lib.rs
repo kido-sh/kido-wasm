@@ -33,6 +33,7 @@ const MAX_METAL_SHM_MIB: usize = 256;
 const MIN_METAL_SHM_MIB: usize = 16;
 
 #[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "env")]
 extern "C" {
     /// Synchronously fetch compressed chunk `chunk_idx` into Wasm linear memory.
     /// Returns bytes written (`>= 0`), or negative error code on failure.
