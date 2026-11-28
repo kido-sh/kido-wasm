@@ -4,10 +4,12 @@ Clean-room, Apache-2.0 full-system ARMv8-A (AArch64) emulator and WebAssembly VM
 
 ## Workspace Layout
 
-- `crates/arm64-core` (`kido-arm64-core`): Zero-dependency Rust AArch64 CPU core, A64 decoder/interpreter, Stage-1 MMU (4 KiB, 16 KiB, and 64 KiB granules with software TLB), EL0/EL1 synchronous/IRQ/FIQ exception delivery, exclusives, LSE atomics, ARMv8.3/8.4 RCPC (`LDAPR`/`LDAPUR`/`STLUR`), scalar FP and AdvSIMD (NEON), GICv2 (`GICD`/`GICC`) and GICv3 (`GICD`/`GICR`/`ICC_*_EL1` with Group 0 FIQ and Group 1 IRQ), ARM Generic Timer with `WFI` fast-forward, and PSCI 1.0 over `HVC`.
-- `crates/devices` (`kido-devices`): Platform-agnostic machine assembly (`Machine`, `MachineBus`), flat guest RAM, FDT generator (`vm-fdt`), ARM64 Image and initrd loader, PL011 UART, PL031 RTC (virtual clock driven by injected epoch), PCIe ECAM (40-bit PA layout), and Modern VirtIO-PCI (`virtio-blk` over a generic `BlockBackend` trait).
-- `crates/cli-runner` (`kido-wasm-cli` / `kido-wasm-run`): Native CLI runner with a non-destructive read-only plus in-memory 4 KiB copy-on-write disk overlay, selectable `--gic v2|v3`, live serial output, scripted console input injection, and execution telemetry.
-- `crates/wasm-entry` (`kido-wasm-entry`): `cdylib` crate targeting `wasm32-unknown-unknown` via `wasm-bindgen`, exporting a minimal `Vm` wrapper (`new`, `load_images`, `attach_memory_disk`, `step_batch`, `take_console_output`, `push_console_input`, `pc`, `insn_count`, `is_halted`).
+- `crates/arm64-core` (`kido-arm64-core`): Zero-dependency Rust AArch64 CPU core, A64 decoder/interpreter, Stage-1 MMU (4 KiB, 16 KiB, and 64 KiB granules with software TLB), EL0/EL1 synchronous/IRQ/FIQ exception delivery, exclusives, LSE atomics, ARMv8.3/8.4 RCPC (`LDAPR`/`LDAPUR`/`STLUR`), scalar FP and AdvSIMD (NEON), GICv2 (`GICD`/`GICC`) and GICv3 (`GICD`/`GICR`/`ICC_*_EL1` with Group 0 FIQ and Group 1 IRQ), ARM Generic Timer with `WFI` fast-forward, PSCI 1.0 over `HVC`, and full CPU/GIC/Timer state snapshots.
+- `crates/devices` (`kido-devices`): Platform-agnostic machine assembly (`Machine`, `MachineBus`), flat guest RAM, FDT generator (`vm-fdt`), ARM64 Image and initrd loader, PL011 UART, PL031 RTC, PCIe ECAM (40-bit PA layout), Modern VirtIO-PCI (`virtio-blk` over a generic `BlockBackend` trait with copy-on-write dirty block snapshot hooks), and full device state snapshots.
+- `crates/snapshot` (`kido-snapshot`): Versioned, dual-CRC32-checksummed binary warm-boot snapshot format (`KWSN`) with sparse 4 KiB RAM page bitmap and streaming pure-Rust compression (`deflate`, `lz4`, `raw`), plus sparse chunked disk packing (`disk.manifest.json` + non-zero 256 KiB compressed chunks) and an on-demand `ChunkedDisk` `BlockBackend` with 4 KiB copy-on-write dirty overlay.
+- `crates/cli-runner` (`kido-wasm-cli` / `kido-wasm-run`): Native CLI runner supporting cold boot, `--save-snapshot` / `--snapshot-wait`, sub-200ms `--restore-snapshot` over raw or packed disks, and `--pack-disk` for browser asset generation.
+- `crates/wasm-entry` (`kido-wasm-entry`): Raw `extern "C"` ABI WebAssembly `cdylib` targeting `wasm32-unknown-unknown` with zero `wasm-bindgen-cli` dependency, supporting warm snapshot restore, cold boot from instruction 0, and synchronous on-demand disk chunk fetching inside a browser Web Worker.
+- `web/`: Cloudflare Pages ready dark-themed browser playground (`play.kido.sh`) powered by `ghostty-web` (MIT `libghostty` VT100/Wasm terminal), OPFS snapshot caching, COOP/COEP/CORP isolation headers, Instant warm-snapshot boot, and Cold Boot mode.
 
 ## Hardware Contract
 
@@ -34,32 +36,48 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Build the WebAssembly artifact:
-
-```sh
-cargo build --target wasm32-unknown-unknown --release -p kido-wasm-entry
-```
-
-Build and run the native CLI runner:
+Build the native CLI runner and WebAssembly module:
 
 ```sh
 cargo build --release -p kido-wasm-cli
-./target/release/kido-wasm-run \
-  --kernel /path/to/kernel \
-  --initrd /path/to/initrd.cpio \
-  --disk /path/to/disk.img \
-  --memory 512 \
-  --boot-args "serial=3" \
-  --max-steps 5000000000
+cargo build --target wasm32-unknown-unknown --release -p kido-wasm-entry
 ```
 
-The CLI runner opens `--disk` read-only and stores all guest writes in an in-memory 4 KiB copy-on-write overlay, so disk images on host storage are never modified.
+## Warm Snapshots and Sparse Disk Packing
 
-## Current Status (Milestone 1)
+Capture a warm snapshot at the Darwin shell prompt and pack the sparse 8 GiB root disk:
 
-- Pure-Rust AArch64 full-system interpreter and device model compile cleanly to both native targets and `wasm32-unknown-unknown` with zero warnings.
-- Boots an unmodified Darwin (`arm64` XNU) kernel image, initrd bootloader, and ext4 root filesystem through EFI handoff, 16 KiB Stage-1 MMU setup, `corecrypto` self-tests, GICv2/GICv3 (Group 0 FIQ timer and Group 1 IRQ SPIs), PCIe ECAM, Modern VirtIO-PCI block storage, ext4 root mount, `dyld`, `launchd[1]`, and an interactive single-user shell.
-- Future milestones will add browser Web Worker and OPFS/HTTP Range block storage wiring, interactive xterm.js terminal integration, and interpreter hot-path optimizations.
+```sh
+./scripts/build-demo-assets.sh --image-dir ~/.kido/images/darwin/latest --out-dir ./demo-assets
+```
+
+Restore natively in under 200 ms without cold-booting XNU:
+
+```sh
+./target/release/kido-wasm-run \
+  --restore-snapshot ./demo-assets/snapshot.kwsn \
+  --packed-disk ./demo-assets \
+  --max-steps 500000000 \
+  --input-send "uname -a; id; ls /\r"
+```
+
+## Browser Playground (`web/`)
+
+Build the static bundle (`web/dist/`, deployable directly to Cloudflare Pages with `_headers`):
+
+```sh
+cd web
+npm install
+npm run build
+```
+
+Serve locally with `COOP`/`COEP`/`CORP` isolation headers and local demo assets:
+
+```sh
+python3 scripts/serve-local.py --root web/dist --assets ./demo-assets --port 8080
+```
+
+Open `http://127.0.0.1:8080/` in Chrome, Safari, or Firefox. Instant mode restores the warm snapshot straight into `# `, while the `Cold Boot` button boots unmodified Apple XNU from instruction 0.
 
 ## License
 

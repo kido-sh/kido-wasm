@@ -3,7 +3,7 @@ name = "kido-wasm-entry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "WebAssembly entrypoint for kido-wasm"
+description = "Raw-ABI WebAssembly entrypoint for kido-wasm browser worker"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -11,4 +11,4 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 kido-arm64-core = { path = "../arm64-core" }
 kido-devices = { path = "../devices" }
-wasm-bindgen = "0.2"
+kido-snapshot = { path = "../snapshot" }

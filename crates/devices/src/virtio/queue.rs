@@ -56,6 +56,18 @@ pub enum QueueError {
     TotalBytesExceeded,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtQueueSnapshot {
+    pub max_size: u16,
+    pub size: u16,
+    pub enabled: bool,
+    pub desc_table: u64,
+    pub avail_ring: u64,
+    pub used_ring: u64,
+    pub next_avail: u16,
+    pub next_used: u16,
+}
+
 pub struct VirtQueue {
     max_size: u16,
     size: u16,
@@ -361,5 +373,44 @@ impl VirtQueue {
         let _ = mem.store_u16_le(used_idx_gpa, self.next_used);
         let avail_flags = mem.load_u16_le(self.avail_ring).unwrap_or(0);
         (avail_flags & VRING_AVAIL_F_NO_INTERRUPT) == 0
+    }
+
+    pub fn snapshot(&self) -> VirtQueueSnapshot {
+        VirtQueueSnapshot {
+            max_size: self.max_size,
+            size: self.size,
+            enabled: self.enabled,
+            desc_table: self.desc_table,
+            avail_ring: self.avail_ring,
+            used_ring: self.used_ring,
+            next_avail: self.next_avail,
+            next_used: self.next_used,
+        }
+    }
+
+    pub fn from_snapshot(snap: VirtQueueSnapshot, mem: &GuestRam) -> Result<Self, String> {
+        if snap.max_size == 0 || !snap.max_size.is_power_of_two() {
+            return Err(format!("invalid virtqueue max_size {}", snap.max_size));
+        }
+        if snap.size == 0 || snap.size > snap.max_size || !snap.size.is_power_of_two() {
+            return Err(format!(
+                "invalid virtqueue size {} (max {})",
+                snap.size, snap.max_size
+            ));
+        }
+        let mut q = Self {
+            max_size: snap.max_size,
+            size: snap.size,
+            enabled: false,
+            desc_table: snap.desc_table,
+            avail_ring: snap.avail_ring,
+            used_ring: snap.used_ring,
+            next_avail: snap.next_avail,
+            next_used: snap.next_used,
+        };
+        if snap.enabled && !q.enable(mem) {
+            return Err("virtqueue ring addresses fail guest RAM validation".to_string());
+        }
+        Ok(q)
     }
 }

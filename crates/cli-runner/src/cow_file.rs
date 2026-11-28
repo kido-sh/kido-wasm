@@ -4,9 +4,9 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use kido_devices::virtio::blk::{BlockBackend, BlockError};
+use kido_devices::virtio::blk::{BlockBackend, BlockError, COW_BLOCK_SIZE};
 
-const BLOCK_SIZE: u64 = 4096;
+const BLOCK_SIZE: u64 = COW_BLOCK_SIZE as u64;
 
 /// Non-destructive Copy-on-Write block backend backed by a read-only file
 /// plus an in-memory 4 KiB dirty-block overlay. Never mutates the base file.
@@ -97,6 +97,27 @@ impl BlockBackend for CowFileDisk {
             page[in_blk..in_blk + take].copy_from_slice(&src[..take]);
             offset += take as u64;
             src = &src[take..];
+        }
+        Ok(())
+    }
+
+    fn snapshot_dirty_blocks(&self) -> Vec<(u64, [u8; COW_BLOCK_SIZE])> {
+        let mut out: Vec<(u64, [u8; COW_BLOCK_SIZE])> =
+            self.dirty.iter().map(|(&k, &v)| (k, v)).collect();
+        out.sort_unstable_by_key(|&(k, _)| k);
+        out
+    }
+
+    fn restore_dirty_blocks(
+        &mut self,
+        blocks: &[(u64, [u8; COW_BLOCK_SIZE])],
+    ) -> Result<(), BlockError> {
+        let max_blk = self.len_bytes.div_ceil(BLOCK_SIZE);
+        for &(blk_idx, page) in blocks {
+            if blk_idx >= max_blk {
+                return Err(BlockError::OutOfBounds);
+            }
+            self.dirty.insert(blk_idx, page);
         }
         Ok(())
     }

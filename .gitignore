@@ -1,4 +1,10 @@
 /target
 *.wasm
+*.kwsn
 *.log
 .DS_Store
+/demo-assets
+/web/node_modules
+/web/dist
+/web/public/kido_wasm_entry.wasm
+/web/public/vm

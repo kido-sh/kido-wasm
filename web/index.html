@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>play.kido.sh — Darwin arm64 in WebAssembly</title>
+  <meta name="description" content="Run unmodified arm64 Darwin (XNU) inside your browser with a clean-room Rust AArch64 emulator compiled to WebAssembly.">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#090909">
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./src/styles.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <a class="brand" href="https://kido.sh" target="_blank" rel="noopener noreferrer" aria-label="kido home">
+          <svg class="brand-mark" viewBox="5.2 5.2 53.6 53.6" aria-hidden="true">
+            <path class="bm-c" d="M32 13.6C35.5 13.6 38.0 12.8 40.2 10.9C42.6 8.9 44.8 6.6 46.7 6.9C48.4 7.2 49.4 9.2 49.7 13.0C50.1 16.5 50.2 20.0 51.0 23.8C51.8 27.4 51.5 31.4 50.2 34.8L13.8 34.8C12.5 31.4 12.2 27.4 13.0 23.8C13.8 20.0 13.9 16.5 14.3 13.0C14.6 9.2 15.6 7.2 17.3 6.9C19.2 6.6 21.4 8.9 23.8 10.9C26.0 12.8 28.5 13.6 32 13.6Z"/>
+            <ellipse class="bm-e" cx="23.8" cy="23.4" rx="3.55" ry="4.25"/>
+            <ellipse class="bm-e" cx="40.2" cy="23.4" rx="3.55" ry="4.25"/>
+            <circle class="bm-s" cx="22.4" cy="21.7" r="1.15"/>
+            <circle class="bm-s" cx="38.8" cy="21.7" r="1.15"/>
+            <path class="bm-n" d="M30.0 28.3C30.0 27.5 34.0 27.5 34.0 28.3C34.0 29.3 32.7 30.3 32.0 30.3C31.3 30.3 30.0 29.3 30.0 28.3Z"/>
+            <path class="bm-b" d="M11.2 33.4L52.8 33.4C55.2 33.4 56.8 35.0 56.8 37.4L56.8 49.4C56.8 54.2 53.0 57.6 48.2 57.6L15.8 57.6C11.0 57.6 7.2 54.2 7.2 49.4L7.2 37.4C7.2 35.0 8.8 33.4 11.2 33.4Z"/>
+            <rect class="bm-i" x="16.0" y="33.4" width="32.0" height="2.4" rx="1.2"/>
+            <rect class="bm-r" x="11.6" y="34.8" width="40.8" height="2.0" rx="1.0"/>
+            <rect class="bm-h" x="25.6" y="45.6" width="12.8" height="3.7" rx="1.85"/>
+            <path class="bm-cr" d="M11.6 35.8A6.8 5.8 0 0 0 25.2 35.8Z"/>
+            <path class="bm-cr" d="M38.8 35.8A6.8 5.8 0 0 0 52.4 35.8Z"/>
+            <ellipse class="bm-p" cx="18.4" cy="35.3" rx="5.5" ry="4.3"/>
+            <ellipse class="bm-p" cx="45.6" cy="35.3" rx="5.5" ry="4.3"/>
+            <path class="bm-t" d="M16.7 36.1L16.7 38.9M20.1 36.1L20.1 38.9M43.9 36.1L43.9 38.9M47.3 36.1L47.3 38.9"/>
+          </svg>
+          <span class="brand-word">ki<em>do</em></span>
+        </a>
+        <span class="play-badge">play</span>
+        <span class="status-pill" id="status-pill" data-state="loading" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-text">Loading Darwin snapshot...</span>
+        </span>
+      </div>
+
+      <div class="topbar-right">
+        <div class="stats" aria-label="Emulator telemetry">
+          <span class="stat-item" id="stat-mips" title="Active AArch64 interpreter throughput">-- MIPS</span>
+          <span class="stat-sep" aria-hidden="true">/</span>
+          <span class="stat-item" id="stat-chunks" title="On-demand 256 KiB disk chunks fetched">0 chunks</span>
+          <span class="cache-badge" id="stat-cache" hidden title="Warm snapshot loaded from local OPFS cache">OPFS</span>
+        </div>
+
+        <div class="actions">
+          <button type="button" class="btn btn-subtle" id="btn-cold-boot" title="Boot unmodified Apple XNU from instruction 0">Cold Boot</button>
+          <button type="button" class="btn btn-primary" id="btn-reset" title="Restore fresh warm snapshot">Reset</button>
+        </div>
+
+        <nav class="ext-links" aria-label="External links">
+          <a href="https://kido.sh" target="_blank" rel="noopener noreferrer">kido.sh</a>
+          <a href="https://github.com/kido-sh/kido-wasm" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="stage">
+      <div class="term-shell">
+        <div class="term-bar">
+          <div class="term-bar-left">
+            <div class="term-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <span class="term-title" id="term-title">darwin / pl011 / arm64</span>
+          </div>
+          <span class="term-meta" id="term-meta">ghostty-web</span>
+        </div>
+
+        <div class="term-body">
+          <div id="terminal" class="terminal-host" aria-label="Interactive Darwin arm64 serial console"></div>
+
+          <div class="overlay" id="overlay" role="region" aria-label="Startup progress">
+            <div class="overlay-card">
+              <div class="overlay-head">
+                <span class="overlay-label" id="overlay-label">Loading Darwin snapshot...</span>
+                <span class="overlay-pct" id="overlay-pct">0%</span>
+              </div>
+              <div class="progress-track" role="progressbar" id="progress-track" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div class="progress-fill" id="progress-fill"></div>
+              </div>
+              <div class="overlay-foot">
+                <span class="overlay-sub" id="overlay-sub">Preparing WebAssembly AArch64 VM</span>
+                <span class="overlay-cache" id="overlay-cache"></span>
+              </div>
+              <div class="overlay-error" id="overlay-error" hidden></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <footer class="cmdbar" aria-label="Quick commands">
+      <span class="cmdbar-label">Try</span>
+      <div class="cmd-chips" id="cmd-chips">
+        <button type="button" class="chip" data-cmd="uname -a">uname -a</button>
+        <button type="button" class="chip" data-cmd="id">id</button>
+        <button type="button" class="chip" data-cmd="ls /">ls /</button>
+        <button type="button" class="chip" data-cmd="sysctl hw">sysctl hw</button>
+        <button type="button" class="chip" data-cmd="cat /System/Library/CoreServices/SystemVersion.plist">SystemVersion.plist</button>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

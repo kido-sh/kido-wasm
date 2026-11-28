@@ -9,6 +9,17 @@ const RTCICR: u64 = 0x01c;
 
 const PRIMECELL_ID: [u8; 8] = [0x31, 0x10, 0x04, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pl031Snapshot {
+    pub base_epoch_secs: i64,
+    pub offset_secs: i64,
+    pub mr: u32,
+    pub lr: u32,
+    pub cr: u32,
+    pub imsc: u32,
+    pub ris: u32,
+}
+
 /// Platform-agnostic ARM PL031 RTC driven by an injected UNIX epoch base + virtual elapsed seconds.
 pub struct Pl031 {
     base_epoch_secs: i64,
@@ -72,5 +83,27 @@ impl Pl031 {
             RTCICR => self.ris &= !(v & 1),
             _ => {}
         }
+    }
+
+    pub fn snapshot(&self) -> Pl031Snapshot {
+        Pl031Snapshot {
+            base_epoch_secs: self.base_epoch_secs,
+            offset_secs: self.offset_secs,
+            mr: self.mr,
+            lr: self.lr,
+            cr: self.cr,
+            imsc: self.imsc,
+            ris: self.ris,
+        }
+    }
+
+    pub fn restore(&mut self, snap: Pl031Snapshot) {
+        self.base_epoch_secs = snap.base_epoch_secs;
+        self.offset_secs = snap.offset_secs;
+        self.mr = snap.mr;
+        self.lr = snap.lr;
+        self.cr = snap.cr & 1;
+        self.imsc = snap.imsc & 1;
+        self.ris = snap.ris & 1;
     }
 }

@@ -3,6 +3,10 @@ use std::fmt;
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const MIN_RAM_SIZE: usize = 64 * 1024 * 1024;
 pub const MAX_RAM_SIZE: usize = 2 * 1024 * 1024 * 1024;
+#[cfg(target_arch = "wasm32")]
+pub const PLATFORM_MAX_RAM_SIZE: usize = 1024 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+pub const PLATFORM_MAX_RAM_SIZE: usize = MAX_RAM_SIZE;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemError {
@@ -39,7 +43,12 @@ impl GuestRam {
                 align: 4096,
             });
         }
-        if size == 0 || (size & 0xfff) != 0 || base.checked_add(size as u64).is_none() {
+        if size == 0
+            || (size & 0xfff) != 0
+            || size > PLATFORM_MAX_RAM_SIZE
+            || size > isize::MAX as usize
+            || base.checked_add(size as u64).is_none()
+        {
             return Err(MemError::OutOfBounds { gpa: base, len: size });
         }
         Ok(Self {

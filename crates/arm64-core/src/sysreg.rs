@@ -9,6 +9,7 @@ pub const fn sysreg_key(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32
     ((op0 & 0x3) << 14) | ((op1 & 0x7) << 11) | ((crn & 0xF) << 7) | ((crm & 0xF) << 3) | (op2 & 0x7)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SysRegs {
     pub sctlr_el1: u64,
     pub actlr_el1: u64,

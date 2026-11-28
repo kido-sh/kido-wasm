@@ -7,12 +7,17 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cow_file::CowFileDisk;
 use kido_arm64_core::{ExitReason, GicVersion};
+use kido_devices::virtio::blk::BlockBackend;
 use kido_devices::Machine;
+use kido_snapshot::disk_pack::native::{open_packed_disk_dir, pack_disk_file};
+use kido_snapshot::disk_pack::{ChunkCompression, DEFAULT_CHUNK_SIZE};
+use kido_snapshot::{restore_snapshot, save_snapshot, SnapshotCompression};
 
 struct CliArgs {
-    kernel: PathBuf,
+    kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
     disk: Option<PathBuf>,
+    packed_disk: Option<PathBuf>,
     memory_mib: usize,
     gic_version: GicVersion,
     boot_args: String,
@@ -22,13 +27,26 @@ struct CliArgs {
     quiet_stats: bool,
     input_wait: Option<String>,
     input_send: Option<String>,
+    save_snapshot: Option<PathBuf>,
+    snapshot_wait: Option<String>,
+    snapshot_settle: u64,
+    snapshot_compression: SnapshotCompression,
+    restore_snapshot: Option<PathBuf>,
+    pack_disk_out: Option<PathBuf>,
+    chunk_size: usize,
+    chunk_compression: ChunkCompression,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: kido-wasm-run --kernel PATH [--initrd PATH] [--disk PATH] \
-         [--memory MIB] [--gic v2|v3] [--boot-args STR] [--max-steps N] [--batch N] \
-         [--input-wait SUBSTR --input-send TEXT] [--stop-on-undef] [--quiet-stats]"
+        "usage:\n  \
+         kido-wasm-run --kernel PATH [--initrd PATH] [--disk PATH | --packed-disk DIR]\n    \
+           [--memory MIB] [--gic v2|v3] [--boot-args STR] [--max-steps N] [--batch N]\n    \
+           [--input-wait SUBSTR --input-send TEXT] [--stop-on-undef] [--quiet-stats]\n    \
+           [--save-snapshot PATH [--snapshot-wait SUBSTR] [--snapshot-settle N] [--snapshot-compression deflate|lz4|raw]]\n  \
+         kido-wasm-run --restore-snapshot PATH [--disk PATH | --packed-disk DIR]\n    \
+           [--max-steps N] [--batch N] [--input-wait SUBSTR] [--input-send TEXT] [--quiet-stats]\n  \
+         kido-wasm-run --pack-disk OUT_DIR --disk PATH [--chunk-size BYTES] [--chunk-compression deflate|lz4|raw]"
     );
     std::process::exit(2);
 }
@@ -38,6 +56,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut kernel: Option<PathBuf> = None;
     let mut initrd: Option<PathBuf> = None;
     let mut disk: Option<PathBuf> = None;
+    let mut packed_disk: Option<PathBuf> = None;
     let mut memory_mib: usize = 512;
     let mut gic_version = GicVersion::V3;
     let mut boot_args = String::from("serial=3");
@@ -47,6 +66,14 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut quiet_stats = false;
     let mut input_wait: Option<String> = None;
     let mut input_send: Option<String> = None;
+    let mut save_snapshot_path: Option<PathBuf> = None;
+    let mut snapshot_wait: Option<String> = None;
+    let mut snapshot_settle: u64 = 10_000_000;
+    let mut snapshot_compression = SnapshotCompression::Deflate;
+    let mut restore_snapshot_path: Option<PathBuf> = None;
+    let mut pack_disk_out: Option<PathBuf> = None;
+    let mut chunk_size: usize = DEFAULT_CHUNK_SIZE;
+    let mut chunk_compression = ChunkCompression::Deflate;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -68,6 +95,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--kernel" => kernel = Some(PathBuf::from(val)),
             "--initrd" => initrd = Some(PathBuf::from(val)),
             "--disk" => disk = Some(PathBuf::from(val)),
+            "--packed-disk" => packed_disk = Some(PathBuf::from(val)),
             "--memory" => {
                 memory_mib = val
                     .parse::<usize>()
@@ -93,19 +121,59 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--input-wait" => input_wait = Some(val),
             "--input-send" => input_send = Some(val),
+            "--save-snapshot" => save_snapshot_path = Some(PathBuf::from(val)),
+            "--snapshot-wait" => snapshot_wait = Some(val),
+            "--snapshot-settle" => {
+                snapshot_settle = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --snapshot-settle '{val}'"))?;
+            }
+            "--snapshot-compression" => {
+                snapshot_compression = match val.as_str() {
+                    "deflate" => SnapshotCompression::Deflate,
+                    "lz4" => SnapshotCompression::Lz4,
+                    "raw" | "none" => SnapshotCompression::Raw,
+                    _ => {
+                        return Err(format!(
+                            "invalid --snapshot-compression '{val}' (expected deflate|lz4|raw)"
+                        ));
+                    }
+                };
+            }
+            "--restore-snapshot" => restore_snapshot_path = Some(PathBuf::from(val)),
+            "--pack-disk" => pack_disk_out = Some(PathBuf::from(val)),
+            "--chunk-size" => {
+                chunk_size = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --chunk-size '{val}'"))?;
+            }
+            "--chunk-compression" => {
+                chunk_compression = ChunkCompression::from_str_name(&val)?;
+            }
             other => return Err(format!("unknown flag '{other}'")),
         }
     }
 
-    let kernel = kernel.ok_or_else(|| "--kernel is required".to_string())?;
+    if disk.is_some() && packed_disk.is_some() {
+        return Err("cannot specify both --disk and --packed-disk".to_string());
+    }
+
+    if pack_disk_out.is_none() && restore_snapshot_path.is_none() && kernel.is_none() {
+        return Err("--kernel, --restore-snapshot, or --pack-disk is required".to_string());
+    }
     if !(64..=2048).contains(&memory_mib) {
         return Err(format!("--memory {memory_mib} MiB out of range 64..=2048"));
+    }
+
+    if save_snapshot_path.is_some() && snapshot_wait.is_none() {
+        snapshot_wait = Some("# ".to_string());
     }
 
     Ok(CliArgs {
         kernel,
         initrd,
         disk,
+        packed_disk,
         memory_mib,
         gic_version,
         boot_args,
@@ -115,6 +183,14 @@ fn parse_args() -> Result<CliArgs, String> {
         quiet_stats,
         input_wait,
         input_send,
+        save_snapshot: save_snapshot_path,
+        snapshot_wait,
+        snapshot_settle,
+        snapshot_compression,
+        restore_snapshot: restore_snapshot_path,
+        pack_disk_out,
+        chunk_size,
+        chunk_compression,
     })
 }
 
@@ -137,6 +213,18 @@ fn deterministic_rng_seed(epoch: i64) -> [u8; 32] {
     seed
 }
 
+fn open_disk_backend(cfg: &CliArgs) -> Result<Option<Box<dyn BlockBackend>>, String> {
+    if let Some(ref disk_path) = cfg.disk {
+        let cow = CowFileDisk::open_readonly(disk_path)?;
+        return Ok(Some(Box::new(cow)));
+    }
+    if let Some(ref packed_dir) = cfg.packed_disk {
+        let (disk, _) = open_packed_disk_dir(packed_dir)?;
+        return Ok(Some(Box::new(disk)));
+    }
+    Ok(None)
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -153,36 +241,98 @@ fn main() {
 }
 
 fn run(cfg: CliArgs) -> Result<(), String> {
-    let kernel_bytes = fs::read(&cfg.kernel)
-        .map_err(|e| format!("read kernel '{}': {e}", cfg.kernel.display()))?;
-    let initrd_bytes = match &cfg.initrd {
-        Some(p) => fs::read(p).map_err(|e| format!("read initrd '{}': {e}", p.display()))?,
-        None => Vec::new(),
-    };
-
-    let epoch = host_epoch_secs();
-    let ram_bytes = cfg.memory_mib * 1024 * 1024;
-    let mut vm = Machine::new_with_gic(ram_bytes, epoch, cfg.gic_version)?;
-    vm.cpu.stop_on_undef = cfg.stop_on_undef;
-
-    if let Some(ref disk_path) = cfg.disk {
-        let cow = CowFileDisk::open_readonly(disk_path)?;
-        vm.attach_blk(Box::new(cow))?;
-    }
-
-    let loaded = vm.load_images(
-        &kernel_bytes,
-        &initrd_bytes,
-        &cfg.boot_args,
-        deterministic_rng_seed(epoch),
-    )?;
-
-    if !cfg.quiet_stats {
+    // Mode 1: Sparse chunked disk packer
+    if let Some(ref out_dir) = cfg.pack_disk_out {
+        let disk_path = cfg
+            .disk
+            .as_ref()
+            .ok_or_else(|| "--pack-disk requires --disk PATH".to_string())?;
+        let t0 = Instant::now();
+        let report = pack_disk_file(disk_path, out_dir, cfg.chunk_size, cfg.chunk_compression)?;
+        let secs = t0.elapsed().as_secs_f64();
+        let raw_mib = (report.total_bytes as f64) / (1024.0 * 1024.0);
+        let packed_mib = (report.packed_bytes as f64) / (1024.0 * 1024.0);
+        let pct = (report.present_chunks as f64) * 100.0 / (report.total_chunks.max(1) as f64);
         eprintln!(
-            "[kido-wasm] RAM={}MiB kernel={:#x} initrd={:#x}..{:#x} bootargs=\"{}\"",
-            cfg.memory_mib, loaded.kernel_gpa, loaded.initrd_gpa, loaded.initrd_end, cfg.boot_args
+            "[kido-wasm] packed disk '{}' -> '{}' in {:.2}s: {}/{} non-zero chunks ({:.2}%), chunk={}KiB, comp={}, raw={:.1}MiB -> packed={:.2}MiB",
+            disk_path.display(),
+            out_dir.display(),
+            secs,
+            report.present_chunks,
+            report.total_chunks,
+            pct,
+            report.chunk_size / 1024,
+            report.compression.as_str(),
+            raw_mib,
+            packed_mib,
         );
+        return Ok(());
     }
+
+    // Mode 2: Restore warm snapshot OR Mode 3: Cold boot
+    let is_restored;
+    let mut vm = if let Some(ref snap_path) = cfg.restore_snapshot {
+        is_restored = true;
+        let t0 = Instant::now();
+        let snap_bytes = fs::read(snap_path)
+            .map_err(|e| format!("read snapshot '{}': {e}", snap_path.display()))?;
+        let mut backends: Vec<Box<dyn BlockBackend>> = Vec::new();
+        if let Some(backend) = open_disk_backend(&cfg)? {
+            backends.push(backend);
+        }
+        let (mut restored, hdr) = restore_snapshot(&snap_bytes, backends)?;
+        restored.cpu.stop_on_undef = cfg.stop_on_undef;
+        let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if !cfg.quiet_stats {
+            eprintln!(
+                "[kido-wasm] restored snapshot '{}' in {:.1}ms (RAM={}MiB comp={} file={:.2}MiB pc={:#018x})",
+                snap_path.display(),
+                restore_ms,
+                hdr.ram_size / (1024 * 1024),
+                hdr.compression.name(),
+                (snap_bytes.len() as f64) / (1024.0 * 1024.0),
+                restored.cpu.pc,
+            );
+        }
+        restored
+    } else {
+        is_restored = false;
+        let kernel_path = cfg.kernel.as_ref().unwrap();
+        let kernel_bytes = fs::read(kernel_path)
+            .map_err(|e| format!("read kernel '{}': {e}", kernel_path.display()))?;
+        let initrd_bytes = match &cfg.initrd {
+            Some(p) => fs::read(p).map_err(|e| format!("read initrd '{}': {e}", p.display()))?,
+            None => Vec::new(),
+        };
+
+        let epoch = host_epoch_secs();
+        let ram_bytes = cfg.memory_mib * 1024 * 1024;
+        let mut vm = Machine::new_with_gic(ram_bytes, epoch, cfg.gic_version)?;
+        vm.cpu.stop_on_undef = cfg.stop_on_undef;
+
+        if let Some(backend) = open_disk_backend(&cfg)? {
+            vm.attach_blk(backend)?;
+        }
+
+        let loaded = vm.load_images(
+            &kernel_bytes,
+            &initrd_bytes,
+            &cfg.boot_args,
+            deterministic_rng_seed(epoch),
+        )?;
+
+        if !cfg.quiet_stats {
+            eprintln!(
+                "[kido-wasm] RAM={}MiB kernel={:#x} initrd={:#x}..{:#x} bootargs=\"{}\"",
+                cfg.memory_mib,
+                loaded.kernel_gpa,
+                loaded.initrd_gpa,
+                loaded.initrd_end,
+                cfg.boot_args
+            );
+        }
+        vm
+    };
 
     let start = Instant::now();
     let mut total_steps = 0u64;
@@ -191,10 +341,25 @@ fn run(cfg: CliArgs) -> Result<(), String> {
     let mut recent_console = String::new();
     let mut input_matched_at: Option<u64> = None;
     let mut input_sent = false;
+    let mut snap_matched_at: Option<u64> = None;
     let pending_input = cfg
         .input_send
         .as_ref()
         .map(|s| s.replace("\\r", "\r").replace("\\n", "\n"));
+
+    // On warm-snapshot restore with --input-send and no --input-wait, inject immediately.
+    if is_restored && cfg.input_wait.is_none() {
+        if let Some(ref send) = pending_input {
+            vm.push_console_input(send.as_bytes());
+            input_sent = true;
+            if !cfg.quiet_stats {
+                eprintln!(
+                    "[kido-wasm] injected {} console input bytes immediately after restore",
+                    send.len()
+                );
+            }
+        }
+    }
 
     while total_steps < cfg.max_steps {
         let step_budget = cfg.batch_size.min(cfg.max_steps - total_steps);
@@ -205,22 +370,84 @@ fn run(cfg: CliArgs) -> Result<(), String> {
         if !out.is_empty() {
             let _ = stdout.write_all(&out);
             let _ = stdout.flush();
-            if input_matched_at.is_none() && cfg.input_wait.is_some() {
+            if (input_matched_at.is_none() && cfg.input_wait.is_some())
+                || (snap_matched_at.is_none() && cfg.save_snapshot.is_some())
+            {
                 recent_console.push_str(&String::from_utf8_lossy(&out));
                 if recent_console.len() > 4096 {
-                    let trim = recent_console.len() - 2048;
+                    let target = recent_console.len() - 2048;
+                    let mut trim = target;
+                    while trim < recent_console.len() && !recent_console.is_char_boundary(trim) {
+                        trim += 1;
+                    }
                     recent_console.drain(..trim);
                 }
-                if let Some(wait) = &cfg.input_wait {
-                    if recent_console.contains(wait.as_str()) {
-                        input_matched_at = Some(total_steps);
-                        if !cfg.quiet_stats {
-                            eprintln!("\n[kido-wasm] input-wait matched at insns={total_steps}");
+                if input_matched_at.is_none() {
+                    if let Some(wait) = &cfg.input_wait {
+                        if recent_console.contains(wait.as_str()) {
+                            input_matched_at = Some(total_steps);
+                            if !cfg.quiet_stats {
+                                eprintln!("\n[kido-wasm] input-wait matched at insns={total_steps}");
+                            }
+                        }
+                    }
+                }
+                if snap_matched_at.is_none() {
+                    if let Some(wait) = &cfg.snapshot_wait {
+                        if recent_console.contains(wait.as_str()) {
+                            snap_matched_at = Some(total_steps);
+                            if !cfg.quiet_stats {
+                                eprintln!(
+                                    "\n[kido-wasm] snapshot-wait '{wait}' matched at insns={total_steps}"
+                                );
+                            }
                         }
                     }
                 }
             }
         }
+
+        if let (Some(snap_path), Some(matched_at)) = (&cfg.save_snapshot, snap_matched_at) {
+            let settled = total_steps.saturating_sub(matched_at) >= cfg.snapshot_settle
+                || outcome.reason == ExitReason::WfiIdle;
+            if settled {
+                // Drain any residual TX bytes before capturing snapshot.
+                let tail = vm.take_console_output();
+                if !tail.is_empty() {
+                    let _ = stdout.write_all(&tail);
+                    let _ = stdout.flush();
+                }
+                let t_save = Instant::now();
+                let (snap_bytes, stats) = save_snapshot(&vm, cfg.snapshot_compression)?;
+                if let Some(parent) = snap_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("create '{}': {e}", parent.display()))?;
+                    }
+                }
+                fs::write(snap_path, &snap_bytes)
+                    .map_err(|e| format!("write snapshot '{}': {e}", snap_path.display()))?;
+                let save_secs = t_save.elapsed().as_secs_f64();
+                let uncomp_mib = (stats.uncompressed_bytes as f64) / (1024.0 * 1024.0);
+                let total_mib = (stats.total_bytes as f64) / (1024.0 * 1024.0);
+                let ratio = (stats.ram_bytes as f64) / (stats.total_bytes.max(1) as f64);
+                eprintln!(
+                    "\n[kido-wasm] saved warm snapshot '{}' in {:.2}s: pages={}/{} ({:.1}% non-zero), dirty_blk={}, raw_payload={:.2}MiB -> file={:.2}MiB (comp={}, {:.1}x vs RAM)",
+                    snap_path.display(),
+                    save_secs,
+                    stats.present_pages,
+                    stats.total_pages,
+                    (stats.present_pages as f64) * 100.0 / (stats.total_pages.max(1) as f64),
+                    stats.dirty_disk_blocks,
+                    uncomp_mib,
+                    total_mib,
+                    stats.compression.name(),
+                    ratio,
+                );
+                return Ok(());
+            }
+        }
+
         if !input_sent {
             if let (Some(matched_at), Some(send)) = (input_matched_at, &pending_input) {
                 if total_steps.saturating_sub(matched_at) >= 10_000_000 {
@@ -240,6 +467,13 @@ fn run(cfg: CliArgs) -> Result<(), String> {
             final_reason = outcome.reason;
             break;
         }
+    }
+
+    if cfg.save_snapshot.is_some() && snap_matched_at.is_none() {
+        return Err(format!(
+            "snapshot-wait {:?} was not observed before reaching max-steps {}",
+            cfg.snapshot_wait, cfg.max_steps
+        ));
     }
 
     let elapsed = start.elapsed();

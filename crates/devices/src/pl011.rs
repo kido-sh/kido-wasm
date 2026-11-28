@@ -24,7 +24,24 @@ const INT_TX: u32 = 1 << 5;
 const INT_RT: u32 = 1 << 6;
 
 const RX_FIFO_CAP: usize = 512;
+const TX_BUF_SNAP_CAP: usize = 65536;
 const PRIMECELL_ID: [u8; 8] = [0x11, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pl011Snapshot {
+    pub rx_fifo: Vec<u8>,
+    pub tx_buf: Vec<u8>,
+    pub rsr: u32,
+    pub ilpr: u32,
+    pub ibrd: u32,
+    pub fbrd: u32,
+    pub lcr_h: u32,
+    pub cr: u32,
+    pub ifls: u32,
+    pub imsc: u32,
+    pub ris: u32,
+    pub dmacr: u32,
+}
 
 /// Platform-agnostic ARM PL011 UART (works natively and under wasm32).
 pub struct Pl011 {
@@ -168,5 +185,41 @@ impl Pl011 {
             UARTDMACR => self.dmacr = val & 0x7,
             _ => {}
         }
+    }
+
+    pub fn snapshot(&self) -> Pl011Snapshot {
+        let tx_start = self.tx_buf.len().saturating_sub(TX_BUF_SNAP_CAP);
+        Pl011Snapshot {
+            rx_fifo: self.rx_fifo.iter().copied().take(RX_FIFO_CAP).collect(),
+            tx_buf: self.tx_buf[tx_start..].to_vec(),
+            rsr: self.rsr,
+            ilpr: self.ilpr,
+            ibrd: self.ibrd,
+            fbrd: self.fbrd,
+            lcr_h: self.lcr_h,
+            cr: self.cr,
+            ifls: self.ifls,
+            imsc: self.imsc,
+            ris: self.ris,
+            dmacr: self.dmacr,
+        }
+    }
+
+    pub fn restore(&mut self, snap: Pl011Snapshot) {
+        self.rx_fifo.clear();
+        for b in snap.rx_fifo.into_iter().take(RX_FIFO_CAP) {
+            self.rx_fifo.push_back(b);
+        }
+        self.tx_buf = snap.tx_buf.into_iter().take(TX_BUF_SNAP_CAP).collect();
+        self.rsr = snap.rsr;
+        self.ilpr = snap.ilpr & 0xff;
+        self.ibrd = snap.ibrd & 0xffff;
+        self.fbrd = snap.fbrd & 0x3f;
+        self.lcr_h = snap.lcr_h & 0xff;
+        self.cr = snap.cr & 0xffff;
+        self.ifls = snap.ifls & 0x3f;
+        self.imsc = snap.imsc & 0x7ff;
+        self.ris = snap.ris & 0x7ff;
+        self.dmacr = snap.dmacr & 0x7;
     }
 }

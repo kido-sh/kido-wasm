@@ -1,6 +1,7 @@
 use crate::boot::{PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE};
 use crate::memory::GuestRam;
-use crate::virtio::pci::VirtioPciDevice;
+use crate::virtio::blk::BlockBackend;
+use crate::virtio::pci::{VirtioPciDevice, VirtioPciSnapshot};
 
 pub const PCI_VENDOR_VIRTIO: u16 = 0x1af4;
 pub const PCI_DEVICE_VIRTIO_NET: u16 = 0x1041;
@@ -277,6 +278,20 @@ impl PciSlot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciSlotSnapshot {
+    pub dev_num: u8,
+    pub config: [u8; 256],
+    pub active_bar0: u64,
+    pub virtio: VirtioPciSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciBusSnapshot {
+    pub host_bridge_config: [u8; 256],
+    pub slots: Vec<PciSlotSnapshot>,
+}
+
 pub struct PciBus {
     host_bridge: HostBridge,
     slots: Vec<PciSlot>,
@@ -392,5 +407,84 @@ impl PciBus {
                 }
             }
         }
+    }
+
+    pub fn snapshot(&self) -> Result<PciBusSnapshot, String> {
+        let mut slots = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            slots.push(PciSlotSnapshot {
+                dev_num: slot.dev_num,
+                config: slot.config,
+                active_bar0: slot.active_bar0,
+                virtio: slot.virtio.snapshot()?,
+            });
+        }
+        Ok(PciBusSnapshot {
+            host_bridge_config: self.host_bridge.config,
+            slots,
+        })
+    }
+
+    pub fn from_snapshot(
+        snap: &PciBusSnapshot,
+        backends: Vec<Box<dyn BlockBackend>>,
+        mem: &GuestRam,
+    ) -> Result<Self, String> {
+        if snap.slots.len() != backends.len() {
+            return Err(format!(
+                "snapshot requires {} block device(s), got {}",
+                snap.slots.len(),
+                backends.len()
+            ));
+        }
+        let mut host_bridge = HostBridge::new();
+        host_bridge.config = snap.host_bridge_config;
+
+        let mut slots = Vec::with_capacity(snap.slots.len());
+        for (slot_snap, backend) in snap.slots.iter().zip(backends.into_iter()) {
+            if slot_snap.dev_num == 0 || slot_snap.dev_num > 31 {
+                return Err(format!(
+                    "invalid PCI slot {} in snapshot",
+                    slot_snap.dev_num
+                ));
+            }
+            if slots.iter().any(|s: &PciSlot| s.dev_num == slot_snap.dev_num) {
+                return Err(format!(
+                    "duplicate PCI slot {} in snapshot",
+                    slot_snap.dev_num
+                ));
+            }
+            let virtio = VirtioPciDevice::from_snapshot(&slot_snap.virtio, backend, mem)?;
+            let mut slot = PciSlot {
+                dev_num: slot_snap.dev_num,
+                config: slot_snap.config,
+                active_bar0: 0,
+                virtio,
+            };
+            // Re-derive active_bar0 and PCI command flags from config space to guarantee invariants.
+            let cmd = read_le16(&slot.config, 0x04) & PCI_COMMAND_WRITABLE;
+            write_le16(&mut slot.config, 0x04, cmd);
+            let bar0 = read_le32(&slot.config, 0x10) & BAR0_SIZE_MASK;
+            write_le32(&mut slot.config, 0x10, bar0);
+            slot.virtio
+                .set_intx_disabled((cmd & PCI_COMMAND_INTX_DISABLE) != 0);
+            slot.virtio
+                .set_bus_master((cmd & PCI_COMMAND_BUS_MASTER) != 0);
+            slot.update_active_bar0();
+            if slot.active_bar0 != 0
+                && slots.iter().any(|s: &PciSlot| {
+                    s.active_bar0 != 0
+                        && s.active_bar0 < slot.active_bar0 + BAR0_SIZE
+                        && slot.active_bar0 < s.active_bar0 + BAR0_SIZE
+                })
+            {
+                return Err(format!(
+                    "overlapping PCI BAR0 {:#x} in snapshot",
+                    slot.active_bar0
+                ));
+            }
+            slots.push(slot);
+        }
+        Ok(Self { host_bridge, slots })
     }
 }

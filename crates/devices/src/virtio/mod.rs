@@ -3,6 +3,7 @@ pub mod pci;
 pub mod queue;
 
 use crate::memory::GuestRam;
+use crate::virtio::blk::VirtioBlkSnapshot;
 use crate::virtio::queue::VirtQueue;
 
 pub const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
@@ -35,4 +36,7 @@ pub trait VirtioDevice {
     ) -> QueueOutcome;
     fn reset(&mut self) {}
     fn flush(&mut self) {}
+    fn snapshot_blk_state(&self) -> Option<VirtioBlkSnapshot> {
+        None
+    }
 }

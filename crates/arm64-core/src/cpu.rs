@@ -1,7 +1,7 @@
 use crate::exception::{self, ExceptionClass};
 use crate::mmu::{self, TlbEntry, TLB_SIZE};
 use crate::sysreg::SysRegs;
-use crate::timer::GenericTimer;
+use crate::timer::{GenericTimer, TimerSnapshot};
 use crate::SystemBus;
 
 pub const PSTATE_N: u64 = 1 << 31;
@@ -36,10 +36,30 @@ pub struct StepOutcome {
     pub reason: ExitReason,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExclusiveMonitor {
     pub valid: bool,
     pub pa_granule: u64,
+}
+
+/// Complete serializable architectural CPU state (excluding software TLB / fetch caches).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuSnapshot {
+    pub x: [u64; 31],
+    pub sp_el0: u64,
+    pub sp_el1: u64,
+    pub pc: u64,
+    pub pstate: u64,
+    pub v: [u128; 32],
+    pub fpcr: u32,
+    pub fpsr: u32,
+    pub sys: SysRegs,
+    pub timer: TimerSnapshot,
+    pub excl: ExclusiveMonitor,
+    pub insn_count: u64,
+    pub halt_reason: Option<ExitReason>,
+    pub wfi_waiting: bool,
+    pub stop_on_undef: bool,
 }
 
 pub struct Cpu {
@@ -414,5 +434,46 @@ impl Cpu {
             executed: self.insn_count - start_count,
             reason: ExitReason::StepLimit,
         }
+    }
+
+    pub fn snapshot(&self) -> CpuSnapshot {
+        CpuSnapshot {
+            x: self.x,
+            sp_el0: self.sp_el0,
+            sp_el1: self.sp_el1,
+            pc: self.pc,
+            pstate: self.pstate,
+            v: self.v,
+            fpcr: self.fpcr,
+            fpsr: self.fpsr,
+            sys: self.sys.clone(),
+            timer: self.timer.snapshot(),
+            excl: self.excl,
+            insn_count: self.insn_count,
+            halt_reason: self.halt_reason.clone(),
+            wfi_waiting: self.wfi_waiting,
+            stop_on_undef: self.stop_on_undef,
+        }
+    }
+
+    pub fn restore(&mut self, snap: CpuSnapshot) {
+        self.x = snap.x;
+        self.sp_el0 = snap.sp_el0;
+        self.sp_el1 = snap.sp_el1;
+        self.pc = snap.pc;
+        self.pstate = snap.pstate;
+        self.v = snap.v;
+        self.fpcr = snap.fpcr;
+        self.fpsr = snap.fpsr;
+        self.sys = snap.sys;
+        self.timer.restore(snap.timer);
+        self.excl = snap.excl;
+        self.insn_count = snap.insn_count;
+        self.halt_reason = snap.halt_reason;
+        self.wfi_waiting = snap.wfi_waiting;
+        self.stop_on_undef = snap.stop_on_undef;
+        self.unknown_sysregs.clear();
+        self.undef_log.clear();
+        self.flush_tlb_all();
     }
 }

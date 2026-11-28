@@ -19,10 +19,19 @@ const VIRTIO_BLK_S_IOERR: u8 = 1;
 const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 pub const SECTOR_SIZE: u64 = 512;
+pub const COW_BLOCK_SIZE: usize = 4096;
 const DEFAULT_BLK_SIZE: u32 = 512;
 const DEFAULT_SIZE_MAX: u32 = 1024 * 1024;
 const DEFAULT_SEG_MAX: u32 = 126;
 const QUEUE_MAX_SIZE: u16 = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtioBlkSnapshot {
+    pub disk_bytes: u64,
+    pub read_only: bool,
+    pub disk_id: [u8; 20],
+    pub dirty_blocks: Vec<(u64, [u8; COW_BLOCK_SIZE])>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockError {
@@ -40,6 +49,27 @@ pub trait BlockBackend {
     fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), BlockError>;
     fn write_at(&mut self, offset: u64, src: &[u8]) -> Result<(), BlockError>;
     fn flush(&mut self) -> Result<(), BlockError> {
+        Ok(())
+    }
+    /// Return sorted `(block_index_4k, page)` pairs for modified copy-on-write blocks.
+    fn snapshot_dirty_blocks(&self) -> Vec<(u64, [u8; COW_BLOCK_SIZE])> {
+        Vec::new()
+    }
+    /// Apply dirty 4 KiB blocks captured in a snapshot into this backend's overlay.
+    fn restore_dirty_blocks(
+        &mut self,
+        blocks: &[(u64, [u8; COW_BLOCK_SIZE])],
+    ) -> Result<(), BlockError> {
+        for &(blk_idx, ref data) in blocks {
+            let off = blk_idx
+                .checked_mul(COW_BLOCK_SIZE as u64)
+                .ok_or(BlockError::OutOfBounds)?;
+            if off >= self.len_bytes() {
+                return Err(BlockError::OutOfBounds);
+            }
+            let valid = (self.len_bytes() - off).min(COW_BLOCK_SIZE as u64) as usize;
+            self.write_at(off, &data[..valid])?;
+        }
         Ok(())
     }
 }
@@ -123,6 +153,49 @@ impl VirtioBlk {
             disk_bytes,
             read_only,
             disk_id,
+            config,
+            scratch: Vec::with_capacity(65536),
+        })
+    }
+
+    pub fn from_snapshot(
+        mut backend: Box<dyn BlockBackend>,
+        snap: &VirtioBlkSnapshot,
+    ) -> Result<Self, String> {
+        let backend_bytes = (backend.len_bytes() / SECTOR_SIZE) * SECTOR_SIZE;
+        if snap.disk_bytes == 0 || !snap.disk_bytes.is_multiple_of(SECTOR_SIZE) {
+            return Err(format!("invalid snapshot disk_bytes {}", snap.disk_bytes));
+        }
+        if backend_bytes != snap.disk_bytes {
+            return Err(format!(
+                "disk size mismatch: backend has {backend_bytes} bytes, snapshot expects {}",
+                snap.disk_bytes
+            ));
+        }
+        if backend.read_only() && !snap.read_only {
+            return Err(
+                "read-only block backend cannot restore writable snapshot disk".to_string(),
+            );
+        }
+        if !snap.dirty_blocks.is_empty() {
+            if snap.read_only || backend.read_only() {
+                return Err("snapshot contains dirty blocks for a read-only disk".to_string());
+            }
+            backend
+                .restore_dirty_blocks(&snap.dirty_blocks)
+                .map_err(|e| format!("failed to restore dirty disk blocks: {e:?}"))?;
+        }
+        let capacity_sectors = snap.disk_bytes / SECTOR_SIZE;
+        let mut config = [0u8; 64];
+        config[0..8].copy_from_slice(&capacity_sectors.to_le_bytes());
+        config[8..12].copy_from_slice(&DEFAULT_SIZE_MAX.to_le_bytes());
+        config[12..16].copy_from_slice(&DEFAULT_SEG_MAX.to_le_bytes());
+        config[20..24].copy_from_slice(&DEFAULT_BLK_SIZE.to_le_bytes());
+        Ok(Self {
+            backend,
+            disk_bytes: snap.disk_bytes,
+            read_only: snap.read_only,
+            disk_id: snap.disk_id,
             config,
             scratch: Vec::with_capacity(65536),
         })
@@ -319,5 +392,14 @@ impl VirtioDevice for VirtioBlk {
         if !self.read_only {
             let _ = self.backend.flush();
         }
+    }
+
+    fn snapshot_blk_state(&self) -> Option<VirtioBlkSnapshot> {
+        Some(VirtioBlkSnapshot {
+            disk_bytes: self.disk_bytes,
+            read_only: self.read_only,
+            disk_id: self.disk_id,
+            dirty_blocks: self.backend.snapshot_dirty_blocks(),
+        })
     }
 }

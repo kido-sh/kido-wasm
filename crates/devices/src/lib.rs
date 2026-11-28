@@ -9,8 +9,8 @@ pub mod virtio;
 mod tests;
 
 use kido_arm64_core::{
-    Cpu, GicV2, GicVersion, StepOutcome, SystemBus, GICC_BASE, GICC_SIZE, GICD_BASE, GICD_SIZE,
-    GICR_BASE, GICR_SIZE, TIMER_FREQ_HZ,
+    Cpu, CpuSnapshot, GicSnapshot, GicV2, GicVersion, StepOutcome, SystemBus, GICC_BASE, GICC_SIZE,
+    GICD_BASE, GICD_SIZE, GICR_BASE, GICR_SIZE, TIMER_FREQ_HZ,
 };
 
 use crate::boot::{
@@ -19,11 +19,24 @@ use crate::boot::{
     PL011_SPI, PL031_BASE, PL031_SIZE,
 };
 use crate::memory::{GuestRam, RAM_BASE};
-use crate::pci::PciBus;
-use crate::pl011::Pl011;
-use crate::pl031::Pl031;
+use crate::pci::{PciBus, PciBusSnapshot};
+use crate::pl011::{Pl011, Pl011Snapshot};
+use crate::pl031::{Pl031, Pl031Snapshot};
 use crate::virtio::blk::{BlockBackend, VirtioBlk};
 use crate::virtio::pci::VirtioPciDevice;
+
+/// Complete serializable machine state (excluding Guest RAM, which is stored sparsely).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineStateSnapshot {
+    pub cpu: CpuSnapshot,
+    pub gic: GicSnapshot,
+    pub pl011: Pl011Snapshot,
+    pub pl031: Pl031Snapshot,
+    pub pci: PciBusSnapshot,
+    pub ecam: EcamLayout,
+    pub elapsed_secs: u64,
+    pub next_pci_slot: u8,
+}
 
 pub struct MachineBus {
     pub ram: GuestRam,
@@ -235,5 +248,76 @@ impl Machine {
     pub fn push_console_input(&mut self, bytes: &[u8]) {
         self.bus.pl011.push_rx(bytes);
         self.bus.sync_device_irqs();
+    }
+
+    pub fn snapshot_state(&self) -> Result<MachineStateSnapshot, String> {
+        Ok(MachineStateSnapshot {
+            cpu: self.cpu.snapshot(),
+            gic: self.bus.gic.snapshot(),
+            pl011: self.bus.pl011.snapshot(),
+            pl031: self.bus.pl031.snapshot(),
+            pci: self.bus.pci.snapshot()?,
+            ecam: self.bus.ecam,
+            elapsed_secs: self.bus.elapsed_secs,
+            next_pci_slot: self.next_pci_slot,
+        })
+    }
+
+    pub fn from_snapshot(
+        ram: GuestRam,
+        state: MachineStateSnapshot,
+        block_backends: Vec<Box<dyn BlockBackend>>,
+    ) -> Result<Self, String> {
+        if state.next_pci_slot == 0 || state.next_pci_slot > 32 {
+            return Err(format!(
+                "invalid next_pci_slot {} in snapshot",
+                state.next_pci_slot
+            ));
+        }
+        if state
+            .pci
+            .slots
+            .iter()
+            .any(|s| s.dev_num >= state.next_pci_slot)
+        {
+            return Err("snapshot PCI slot number >= next_pci_slot".to_string());
+        }
+        if state.ecam != ecam_layout_for_pa_bits(40) && state.ecam != ecam_layout_for_pa_bits(36) {
+            return Err("unsupported ECAM layout in snapshot".to_string());
+        }
+        let el = (state.cpu.pstate >> 2) & 0x3;
+        if el > 1 {
+            return Err(format!("unsupported CPU exception level EL{el} in snapshot"));
+        }
+        let mut cpu = Cpu::new();
+        cpu.restore(state.cpu);
+
+        let mut gic = GicV2::new_with_version(state.gic.version);
+        gic.restore(state.gic);
+
+        let mut pl011 = Pl011::new();
+        pl011.restore(state.pl011);
+
+        let mut pl031 = Pl031::new(state.pl031.base_epoch_secs);
+        pl031.restore(state.pl031);
+
+        let pci = PciBus::from_snapshot(&state.pci, block_backends, &ram)?;
+
+        let mut bus = MachineBus {
+            ram,
+            gic,
+            pl011,
+            pl031,
+            pci,
+            ecam: state.ecam,
+            elapsed_secs: state.elapsed_secs,
+        };
+        cpu.timer.sync_to_gic(cpu.insn_count, &mut bus.gic);
+        bus.sync_device_irqs();
+        Ok(Self {
+            cpu,
+            bus,
+            next_pci_slot: state.next_pci_slot,
+        })
     }
 }

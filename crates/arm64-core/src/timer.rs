@@ -68,6 +68,16 @@ impl TimerChannel {
     }
 }
 
+/// Serializable ARMv8-A Generic Timer state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TimerSnapshot {
+    pub wfi_offset: u64,
+    pub virt_cval: u64,
+    pub virt_ctl: u64,
+    pub phys_cval: u64,
+    pub phys_ctl: u64,
+}
+
 /// ARMv8-A Generic Timer (Virtual + Non-Secure Physical channels).
 pub struct GenericTimer {
     /// Additional counter ticks skipped during WFI fast-forward.
@@ -188,5 +198,23 @@ impl GenericTimer {
         }
         self.sync_to_gic(insn_count, gic);
         true
+    }
+
+    pub fn snapshot(&self) -> TimerSnapshot {
+        TimerSnapshot {
+            wfi_offset: self.wfi_offset,
+            virt_cval: self.virt.cval,
+            virt_ctl: self.virt.ctl,
+            phys_cval: self.phys.cval,
+            phys_ctl: self.phys.ctl,
+        }
+    }
+
+    pub fn restore(&mut self, snap: TimerSnapshot) {
+        self.wfi_offset = snap.wfi_offset;
+        self.virt.cval = snap.virt_cval;
+        self.virt.ctl = snap.virt_ctl & (CTL_ENABLE | CTL_IMASK);
+        self.phys.cval = snap.phys_cval;
+        self.phys.ctl = snap.phys_ctl & (CTL_ENABLE | CTL_IMASK);
     }
 }

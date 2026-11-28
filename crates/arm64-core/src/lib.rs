@@ -12,9 +12,13 @@ pub mod timer;
 #[cfg(test)]
 mod tests;
 
-pub use cpu::{Cpu, ExitReason, StepOutcome};
-pub use gic::{GicV2, GicVersion, GICC_BASE, GICC_SIZE, GICD_BASE, GICD_SIZE, GICR_BASE, GICR_SIZE};
-pub use timer::{GenericTimer, TIMER_FREQ_HZ, TIMER_PPI_PHYS, TIMER_PPI_VIRT};
+pub use cpu::{Cpu, CpuSnapshot, ExclusiveMonitor, ExitReason, StepOutcome};
+pub use gic::{
+    GicSnapshot, GicV2, GicVersion, GICC_BASE, GICC_SIZE, GICD_BASE, GICD_SIZE, GICR_BASE,
+    GICR_SIZE, GIC_NUM_IRQS,
+};
+pub use sysreg::SysRegs;
+pub use timer::{GenericTimer, TimerSnapshot, TIMER_FREQ_HZ, TIMER_PPI_PHYS, TIMER_PPI_VIRT};
 
 /// Platform-agnostic physical memory and MMIO bus interface.
 ///

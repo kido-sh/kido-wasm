@@ -20,6 +20,30 @@ pub enum GicVersion {
     V3,
 }
 
+/// Complete serializable state of the ARM GIC (GICv2 and GICv3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GicSnapshot {
+    pub version: GicVersion,
+    pub dist_ctlr: u32,
+    pub cpu_ctlr: u32,
+    pub pmr: u32,
+    pub bpr: u32,
+    pub bpr1: u32,
+    pub icc_ctlr: u32,
+    pub gicr_waker: u32,
+    pub igrpmod0: u32,
+    pub igroup: [u32; NUM_WORDS],
+    pub enabled: [u32; NUM_WORDS],
+    pub pending: [u32; NUM_WORDS],
+    pub level: [u32; NUM_WORDS],
+    pub active: [u32; NUM_WORDS],
+    pub priority: [u8; GIC_NUM_IRQS],
+    pub target: [u8; GIC_NUM_IRQS],
+    pub irouter: [u64; GIC_NUM_IRQS],
+    pub icfgr: [u32; GIC_NUM_IRQS / 16],
+    pub active_prios: Vec<(u32, u8)>,
+}
+
 /// Platform-agnostic single-vCPU ARM GIC (supports both GICv2 MMIO and GICv3 Redistributor + ICC_*_EL1).
 pub struct GicV2 {
     version: GicVersion,
@@ -790,5 +814,66 @@ impl GicV2 {
             self.pending[0] |= 1u32 << intid;
             self.recompute_irq();
         }
+    }
+
+    pub fn snapshot(&self) -> GicSnapshot {
+        GicSnapshot {
+            version: self.version,
+            dist_ctlr: self.dist_ctlr,
+            cpu_ctlr: self.cpu_ctlr,
+            pmr: self.pmr,
+            bpr: self.bpr,
+            bpr1: self.bpr1,
+            icc_ctlr: self.icc_ctlr,
+            gicr_waker: self.gicr_waker,
+            igrpmod0: self.igrpmod0,
+            igroup: self.igroup,
+            enabled: self.enabled,
+            pending: self.pending,
+            level: self.level,
+            active: self.active,
+            priority: self.priority,
+            target: self.target,
+            irouter: self.irouter,
+            icfgr: self.icfgr,
+            active_prios: self.active_prios.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, snap: GicSnapshot) {
+        self.version = snap.version;
+        self.dist_ctlr = if self.version == GicVersion::V3 {
+            (snap.dist_ctlr & 0x37) | GICD_CTLR_DS
+        } else {
+            snap.dist_ctlr & 0x3
+        };
+        self.cpu_ctlr = snap.cpu_ctlr & 0x3FF;
+        self.pmr = snap.pmr & 0xFF;
+        self.bpr = snap.bpr & 0x7;
+        self.bpr1 = snap.bpr1 & 0x7;
+        self.icc_ctlr = snap.icc_ctlr & 0x7F;
+        let sleep = snap.gicr_waker & (1 << 1);
+        self.gicr_waker = sleep | (sleep << 1);
+        self.igrpmod0 = snap.igrpmod0;
+        self.igroup = snap.igroup;
+        self.enabled = snap.enabled;
+        if self.version == GicVersion::V2 {
+            self.enabled[0] |= 0x0000_FFFF;
+        }
+        self.pending = snap.pending;
+        self.level = snap.level;
+        self.active = snap.active;
+        self.priority = snap.priority;
+        self.target = snap.target;
+        self.irouter = snap.irouter;
+        self.icfgr = snap.icfgr;
+        self.icfgr[0] = 0xAAAA_AAAA;
+        self.active_prios = snap
+            .active_prios
+            .into_iter()
+            .filter(|&(id, _)| (id as usize) < GIC_NUM_IRQS)
+            .take(GIC_NUM_IRQS)
+            .collect();
+        self.recompute_irq();
     }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "kido-snapshot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Versioned binary snapshot serialization and sparse chunked disk pack for kido-wasm"
+
+[dependencies]
+crc32fast = "1.5"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+kido-arm64-core = { path = "../arm64-core" }
+kido-devices = { path = "../devices" }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "frame", "checked-decode"] }
