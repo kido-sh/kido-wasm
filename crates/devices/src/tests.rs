@@ -179,3 +179,125 @@ fn pl011_rx_timeout_irq_and_pl031_virtual_clock() {
     vm.bus.elapsed_secs = 42;
     assert_eq!(vm.bus.mmio_read(PL031_BASE, 4), 1_750_000_042);
 }
+
+#[test]
+fn pci_64bit_shm_bar_probe_map_rw_and_unmap() {
+    use crate::boot::PCIE_MMIO64_BASE;
+    use crate::pci::{
+        SharedMemoryRegion, ShmBarConfig, PCI_BAR_MEM64_PREFETCH, PCI_DEVICE_VIRTIO_METAL,
+        VIRTIO_PCI_CAP_SHARED_MEMORY_CFG,
+    };
+    use crate::virtio::{QueueOutcome, VirtioDevice, VIRTIO_F_VERSION_1};
+
+    struct DummyMetal;
+    impl VirtioDevice for DummyMetal {
+        fn pci_device_id(&self) -> u16 {
+            PCI_DEVICE_VIRTIO_METAL
+        }
+        fn pci_subsystem_id(&self) -> u16 {
+            0x0050
+        }
+        fn pci_class_code(&self) -> u32 {
+            0x030200
+        }
+        fn features(&self) -> u64 {
+            VIRTIO_F_VERSION_1
+        }
+        fn queue_max_sizes(&self) -> &[u16] {
+            &[128, 128]
+        }
+        fn read_config(&self, _offset: u64, data: &mut [u8]) {
+            data.fill(0);
+        }
+        fn process_queue(
+            &mut self,
+            _queue_index: u16,
+            _queue: &mut crate::virtio::queue::VirtQueue,
+            _mem: &mut GuestRam,
+        ) -> QueueOutcome {
+            QueueOutcome::default()
+        }
+    }
+
+    let shm_size = 64 * 1024usize;
+    let shm = SharedMemoryRegion::new(shm_size).unwrap();
+    let shm_cfg = ShmBarConfig::from_region(&shm).unwrap();
+
+    let mut vm = Machine::new(4 * 1024 * 1024, 1_750_000_000).unwrap();
+    let slot = vm
+        .attach_virtio_device_with_shm(Box::new(DummyMetal), Some(shm_cfg))
+        .unwrap();
+    assert_eq!(slot, 1);
+
+    let ecam = PCIE_ECAM_HIGH_BASE + ((slot as u64) << 15);
+    // Vendor 0x1af4, Device 0x1090
+    assert_eq!(vm.bus.mmio_read(ecam, 4), 0x1090_1af4);
+    // Class code 0x030200 (3D controller) at offset 0x08 (rev=1)
+    assert_eq!(vm.bus.mmio_read(ecam + 0x08, 4), 0x0302_0001);
+    // Cap 4 next pointer -> 0x84, Cap 5 = SHARED_MEMORY_CFG (bar=4, len=24)
+    assert_eq!(vm.bus.mmio_read(ecam + 0x75, 1), 0x84);
+    assert_eq!(vm.bus.mmio_read(ecam + 0x84, 4), 0x0818_0009);
+    assert_eq!(vm.bus.mmio_read(ecam + 0x84 + 3, 1), VIRTIO_PCI_CAP_SHARED_MEMORY_CFG as u64);
+    assert_eq!(vm.bus.mmio_read(ecam + 0x84 + 4, 1), 4);
+    assert_eq!(vm.bus.mmio_read(ecam + 0x84 + 12, 4), shm_size as u64);
+
+    // Probe 64-bit BAR4/BAR5 size (min 64 MiB aperture -> mask 0xFC00_0000 | 0x0C, hi 0xFFFF_FFFF)
+    vm.bus.mmio_write(ecam + 0x20, 4, 0xFFFF_FFFF);
+    vm.bus.mmio_write(ecam + 0x24, 4, 0xFFFF_FFFF);
+    assert_eq!(
+        vm.bus.mmio_read(ecam + 0x20, 4),
+        (0xFC00_0000u32 | PCI_BAR_MEM64_PREFETCH) as u64
+    );
+    assert_eq!(vm.bus.mmio_read(ecam + 0x24, 4), 0xFFFF_FFFF);
+
+    // Program BAR4/BAR5 to PCIE_MMIO64_BASE without memory space enabled -> reads return 0
+    vm.bus.mmio_write(ecam + 0x20, 4, PCIE_MMIO64_BASE as u32 as u64);
+    vm.bus
+        .mmio_write(ecam + 0x24, 4, (PCIE_MMIO64_BASE >> 32) as u32 as u64);
+    vm.bus.mmio_write(PCIE_MMIO64_BASE + 0x100, 8, 0xDEAD_BEEF_CAFE_BABE);
+    assert_eq!(vm.bus.mmio_read(PCIE_MMIO64_BASE + 0x100, 8), 0);
+
+    // Enable PCI_COMMAND_MEMORY -> BAR4 SHM reads/writes work directly!
+    vm.bus.mmio_write(ecam + 0x04, 2, 0x0002);
+    vm.bus.mmio_write(PCIE_MMIO64_BASE + 0x100, 8, 0xDEAD_BEEF_CAFE_BABE);
+    assert_eq!(
+        vm.bus.mmio_read(PCIE_MMIO64_BASE + 0x100, 8),
+        0xDEAD_BEEF_CAFE_BABE
+    );
+    let mut host_bytes = [0u8; 8];
+    shm.read_bytes(0x100, &mut host_bytes).unwrap();
+    assert_eq!(u64::from_le_bytes(host_bytes), 0xDEAD_BEEF_CAFE_BABE);
+
+    // Torn BAR4 size probe while PCI_COMMAND_MEMORY is enabled keeps active mapping intact
+    vm.bus.mmio_write(ecam + 0x20, 4, 0xFFFF_FFFF);
+    assert_eq!(
+        vm.bus.mmio_read(PCIE_MMIO64_BASE + 0x100, 8),
+        0xDEAD_BEEF_CAFE_BABE
+    );
+    vm.bus.mmio_write(ecam + 0x20, 4, PCIE_MMIO64_BASE as u32 as u64);
+    vm.bus
+        .mmio_write(ecam + 0x24, 4, (PCIE_MMIO64_BASE >> 32) as u32 as u64);
+
+    // Disabling PCI_COMMAND_MEMORY unmaps BAR4 SHM
+    vm.bus.mmio_write(ecam + 0x04, 2, 0x0000);
+    assert_eq!(vm.bus.mmio_read(PCIE_MMIO64_BASE + 0x100, 8), 0);
+
+    // Re-enable and live-relocate BAR4 to a different aligned address in the 64-bit window
+    vm.bus.mmio_write(ecam + 0x04, 2, 0x0002);
+    assert_eq!(
+        vm.bus.mmio_read(PCIE_MMIO64_BASE + 0x100, 8),
+        0xDEAD_BEEF_CAFE_BABE
+    );
+    let relocated = PCIE_MMIO64_BASE + 0x0400_0000;
+    vm.bus.mmio_write(ecam + 0x20, 4, relocated as u32 as u64);
+    vm.bus
+        .mmio_write(ecam + 0x24, 4, (relocated >> 32) as u32 as u64);
+    // Old base must be unmapped; new base must serve the exact same backing SHM
+    assert_eq!(vm.bus.mmio_read(PCIE_MMIO64_BASE + 0x100, 8), 0);
+    assert_eq!(
+        vm.bus.mmio_read(relocated + 0x100, 8),
+        0xDEAD_BEEF_CAFE_BABE
+    );
+    // Out-of-bounds offset within the 64 MiB BAR aperture past `shm_size` must return 0 safely
+    assert_eq!(vm.bus.mmio_read(relocated + shm_size as u64 + 16, 8), 0);
+}

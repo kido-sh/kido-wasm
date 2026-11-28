@@ -1,0 +1,17 @@
+[package]
+name = "kido-virtio-metal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-agnostic VirtIO-PCI Metal device and kmtl_proto dispatcher for kido-wasm"
+
+[dependencies]
+kido-devices = { path = "../devices" }
+
+[dev-dependencies]
+kido-arm64-core = { path = "../arm64-core" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+kido-metal-wgsl = { path = "../metal-wgsl" }
+wgpu = "30.0.2"
+pollster = "1.0"

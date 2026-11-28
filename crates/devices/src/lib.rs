@@ -15,11 +15,11 @@ use kido_arm64_core::{
 
 use crate::boot::{
     build_fdt, ecam_layout_for_pa_bits, load_kernel_and_initrd_bytes, write_fdt_to_ram, EcamLayout,
-    FdtConfig, LoadedImages, FDT_GPA, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PL011_BASE, PL011_SIZE,
-    PL011_SPI, PL031_BASE, PL031_SIZE,
+    FdtConfig, LoadedImages, FDT_GPA, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE,
+    PCIE_MMIO64_SIZE, PL011_BASE, PL011_SIZE, PL011_SPI, PL031_BASE, PL031_SIZE,
 };
 use crate::memory::{GuestRam, RAM_BASE};
-use crate::pci::{PciBus, PciBusSnapshot};
+use crate::pci::{PciBus, PciBusSnapshot, ShmBarConfig};
 use crate::pl011::{Pl011, Pl011Snapshot};
 use crate::pl031::{Pl031, Pl031Snapshot};
 use crate::virtio::blk::{BlockBackend, VirtioBlk};
@@ -134,6 +134,10 @@ impl SystemBus for MachineBus {
             self.pci.bar_read(addr, &mut buf[..size]);
             self.sync_device_irqs();
             u64::from_le_bytes(buf)
+        } else if Self::in_range(addr, size, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE).is_some() {
+            let mut buf = [0u8; 8];
+            self.pci.bar64_read(addr, &mut buf[..size]);
+            u64::from_le_bytes(buf)
         } else {
             0
         }
@@ -162,6 +166,9 @@ impl SystemBus for MachineBus {
             let bytes = val.to_le_bytes();
             self.pci.bar_write(addr, &bytes[..size], &mut self.ram);
             self.sync_device_irqs();
+        } else if Self::in_range(addr, size, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE).is_some() {
+            let bytes = val.to_le_bytes();
+            self.pci.bar64_write(addr, &bytes[..size]);
         }
     }
 
@@ -214,8 +221,24 @@ impl Machine {
         let slot = self.next_pci_slot;
         let idx = (slot - 1) as usize;
         let blk = VirtioBlk::new(backend, idx)?;
-        let vpci = VirtioPciDevice::new(Box::new(blk));
-        self.bus.pci.add_virtio_device(slot, vpci)?;
+        self.attach_virtio_device_with_shm(Box::new(blk), None)
+    }
+
+    pub fn attach_virtio_device_with_shm(
+        &mut self,
+        device: Box<dyn VirtioDevice>,
+        shm: Option<ShmBarConfig>,
+    ) -> Result<u8, String> {
+        while self.bus.pci.has_slot(self.next_pci_slot) {
+            self.next_pci_slot = self
+                .next_pci_slot
+                .checked_add(1)
+                .filter(|&s| s <= 31)
+                .ok_or_else(|| "no free PCI slots available".to_string())?;
+        }
+        let slot = self.next_pci_slot;
+        let vpci = VirtioPciDevice::new(device);
+        self.bus.pci.add_virtio_device_with_shm(slot, vpci, shm)?;
         self.next_pci_slot = self.next_pci_slot.saturating_add(1);
         Ok(slot)
     }

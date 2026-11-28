@@ -4,6 +4,8 @@ members = [
     "crates/arm64-core",
     "crates/devices",
     "crates/virtio-net",
+    "crates/virtio-metal",
+    "crates/metal-wgsl",
     "crates/snapshot",
     "crates/cli-runner",
     "crates/wasm-entry",

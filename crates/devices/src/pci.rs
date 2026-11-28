@@ -1,4 +1,6 @@
-use crate::boot::{PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE};
+use std::sync::{Arc, Mutex};
+
+use crate::boot::{PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE};
 use crate::memory::GuestRam;
 use crate::virtio::blk::BlockBackend;
 use crate::virtio::pci::{VirtioPciDevice, VirtioPciSnapshot};
@@ -8,12 +10,15 @@ pub const PCI_VENDOR_VIRTIO: u16 = 0x1af4;
 pub const PCI_DEVICE_VIRTIO_NET: u16 = 0x1041;
 pub const PCI_DEVICE_VIRTIO_BLK: u16 = 0x1042;
 pub const PCI_DEVICE_VIRTIO_FS: u16 = 0x105a;
+pub const PCI_DEVICE_VIRTIO_METAL: u16 = 0x1090;
 
 const HOST_BRIDGE_VENDOR: u16 = 0x1b36;
 const HOST_BRIDGE_DEVICE: u16 = 0x0008;
 
 pub const BAR0_SIZE: u64 = 0x4000;
 pub const BAR0_SIZE_MASK: u32 = !(BAR0_SIZE as u32 - 1);
+pub const SHM_MIN_BAR_SIZE: u64 = 64 * 1024 * 1024;
+pub const SHM_PAGE_ALIGN: u64 = 0x4000;
 
 const PCI_COMMAND_IO: u16 = 1 << 0;
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
@@ -30,6 +35,182 @@ const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
 const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+pub const VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: u8 = 8;
+
+pub const PCI_BAR_MEM64_PREFETCH: u32 = 0x0c;
+
+/// Backing storage interface for a 64-bit PCIe VirtIO shared memory BAR.
+pub trait ShmBarBackend: Send + Sync {
+    fn read(&self, offset: u64, data: &mut [u8]);
+    fn write(&self, offset: u64, data: &[u8]);
+    fn on_map(&self, _gpa: u64) {}
+    fn on_unmap(&self) {}
+}
+
+/// Platform-agnostic in-memory shared memory aperture for VirtIO SHM BAR4.
+#[derive(Clone)]
+pub struct SharedMemoryRegion {
+    data: Arc<Mutex<Vec<u8>>>,
+    size: u64,
+}
+
+impl SharedMemoryRegion {
+    pub fn new(size: usize) -> Result<Self, String> {
+        let size_u64 = size as u64;
+        if size == 0 || (size_u64 & (SHM_PAGE_ALIGN - 1)) != 0 {
+            return Err(format!(
+                "SHM size {size:#x} must be non-zero and 16 KiB aligned"
+            ));
+        }
+        Ok(Self {
+            data: Arc::new(Mutex::new(vec![0u8; size])),
+            size: size_u64,
+        })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn read_bytes(&self, offset: u64, dst: &mut [u8]) -> Result<(), String> {
+        let off = usize::try_from(offset).map_err(|_| "SHM offset overflow".to_string())?;
+        let end = off
+            .checked_add(dst.len())
+            .ok_or_else(|| "SHM range overflow".to_string())?;
+        let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if end > guard.len() {
+            return Err(format!(
+                "SHM read out of bounds: off={off:#x} len={:#x} size={:#x}",
+                dst.len(),
+                guard.len()
+            ));
+        }
+        dst.copy_from_slice(&guard[off..end]);
+        Ok(())
+    }
+
+    pub fn write_bytes(&self, offset: u64, src: &[u8]) -> Result<(), String> {
+        let off = usize::try_from(offset).map_err(|_| "SHM offset overflow".to_string())?;
+        let end = off
+            .checked_add(src.len())
+            .ok_or_else(|| "SHM range overflow".to_string())?;
+        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if end > guard.len() {
+            return Err(format!(
+                "SHM write out of bounds: off={off:#x} len={:#x} size={:#x}",
+                src.len(),
+                guard.len()
+            ));
+        }
+        guard[off..end].copy_from_slice(src);
+        Ok(())
+    }
+
+    pub fn fill_bytes(&self, offset: u64, len: usize, value: u8) -> Result<(), String> {
+        let off = usize::try_from(offset).map_err(|_| "SHM offset overflow".to_string())?;
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| "SHM range overflow".to_string())?;
+        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if end > guard.len() {
+            return Err(format!(
+                "SHM fill out of bounds: off={off:#x} len={len:#x} size={:#x}",
+                guard.len()
+            ));
+        }
+        guard[off..end].fill(value);
+        Ok(())
+    }
+
+    pub fn copy_within(&self, src_off: u64, dst_off: u64, len: usize) -> Result<(), String> {
+        let s = usize::try_from(src_off).map_err(|_| "SHM src offset overflow".to_string())?;
+        let d = usize::try_from(dst_off).map_err(|_| "SHM dst offset overflow".to_string())?;
+        let s_end = s
+            .checked_add(len)
+            .ok_or_else(|| "SHM src range overflow".to_string())?;
+        let d_end = d
+            .checked_add(len)
+            .ok_or_else(|| "SHM dst range overflow".to_string())?;
+        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if s_end > guard.len() || d_end > guard.len() {
+            return Err("SHM copy out of bounds".to_string());
+        }
+        guard.copy_within(s..s_end, d);
+        Ok(())
+    }
+
+    pub fn with_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    pub fn with_mut_slice<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+}
+
+impl ShmBarBackend for SharedMemoryRegion {
+    fn read(&self, offset: u64, data: &mut [u8]) {
+        data.fill(0);
+        let Ok(off) = usize::try_from(offset) else {
+            return;
+        };
+        let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if off >= guard.len() {
+            return;
+        }
+        let avail = (guard.len() - off).min(data.len());
+        data[..avail].copy_from_slice(&guard[off..off + avail]);
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) {
+        let Ok(off) = usize::try_from(offset) else {
+            return;
+        };
+        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if off >= guard.len() {
+            return;
+        }
+        let avail = (guard.len() - off).min(data.len());
+        guard[off..off + avail].copy_from_slice(&data[..avail]);
+    }
+}
+
+/// Configuration for a 64-bit prefetchable VirtIO Shared Memory BAR4/BAR5.
+pub struct ShmBarConfig {
+    pub size: u64,
+    pub bar_size: u64,
+    pub backend: Arc<dyn ShmBarBackend>,
+}
+
+impl ShmBarConfig {
+    pub fn new(size: u64, backend: Arc<dyn ShmBarBackend>) -> Result<Self, String> {
+        if size == 0 || (size & (SHM_PAGE_ALIGN - 1)) != 0 {
+            return Err(format!(
+                "SHM size {size:#x} must be non-zero and 16 KiB aligned"
+            ));
+        }
+        let bar_size = size
+            .checked_next_power_of_two()
+            .ok_or_else(|| format!("SHM size {size:#x} overflows power-of-two BAR"))?
+            .max(SHM_MIN_BAR_SIZE);
+        if bar_size > PCIE_MMIO64_SIZE {
+            return Err(format!(
+                "SHM BAR size {bar_size:#x} exceeds 64-bit PCIe window {PCIE_MMIO64_SIZE:#x}"
+            ));
+        }
+        Ok(Self {
+            size,
+            bar_size,
+            backend,
+        })
+    }
+
+    pub fn from_region(region: &SharedMemoryRegion) -> Result<Self, String> {
+        Self::new(region.size(), Arc::new(region.clone()))
+    }
+}
 
 pub const VIRTIO_COMMON_OFF: u32 = 0x0000;
 pub const VIRTIO_COMMON_LEN: u32 = 0x0040;
@@ -110,11 +291,14 @@ struct PciSlot {
     dev_num: u8,
     config: [u8; 256],
     active_bar0: u64,
+    active_bar4: u64,
+    bar4_probing: bool,
+    shm: Option<ShmBarConfig>,
     virtio: VirtioPciDevice,
 }
 
 impl PciSlot {
-    fn new(dev_num: u8, mut virtio: VirtioPciDevice) -> Self {
+    fn new(dev_num: u8, mut virtio: VirtioPciDevice, shm: Option<ShmBarConfig>) -> Self {
         let mut cfg = [0u8; 256];
         write_le16(&mut cfg, 0x00, PCI_VENDOR_VIRTIO);
         write_le16(&mut cfg, 0x02, virtio.pci_device_id());
@@ -126,6 +310,9 @@ impl PciSlot {
         cfg[0x0a] = ((class >> 8) & 0xff) as u8;
         cfg[0x0b] = ((class >> 16) & 0xff) as u8;
         cfg[0x0e] = 0x00;
+        if shm.is_some() {
+            write_le32(&mut cfg, 0x20, PCI_BAR_MEM64_PREFETCH);
+        }
         write_le16(&mut cfg, 0x2c, PCI_VENDOR_VIRTIO);
         write_le16(&mut cfg, 0x2e, virtio.pci_subsystem_id());
         cfg[0x34] = 0x40; // Capabilities pointer
@@ -166,19 +353,36 @@ impl PciSlot {
         Self::write_virtio_cap(
             &mut cfg,
             0x74,
-            0x00,
+            if shm.is_some() { 0x84 } else { 0x00 },
             16,
             VIRTIO_PCI_CAP_DEVICE_CFG,
             0,
             VIRTIO_DEVICE_OFF,
             VIRTIO_DEVICE_LEN,
         );
+        if let Some(ref sc) = shm {
+            Self::write_virtio_cap(
+                &mut cfg,
+                0x84,
+                0x00,
+                24,
+                VIRTIO_PCI_CAP_SHARED_MEMORY_CFG,
+                4,
+                0,
+                sc.size as u32,
+            );
+            write_le32(&mut cfg, 0x84 + 16, 0);
+            write_le32(&mut cfg, 0x84 + 20, (sc.size >> 32) as u32);
+        }
 
         virtio.set_bus_master(false);
         Self {
             dev_num,
             config: cfg,
             active_bar0: 0,
+            active_bar4: 0,
+            bar4_probing: false,
+            shm,
             virtio,
         }
     }
@@ -206,7 +410,7 @@ impl PciSlot {
         write_le32(cfg, off + 12, bar_len);
     }
 
-    fn update_active_bar0(&mut self) {
+    fn desired_bar0(&self) -> u64 {
         let cmd = read_le16(&self.config, 0x04);
         let mem_enabled = (cmd & PCI_COMMAND_MEMORY) != 0;
         let bar0 = read_le32(&self.config, 0x10);
@@ -216,7 +420,51 @@ impl PciSlot {
             && bar_u64
                 .checked_add(BAR0_SIZE)
                 .is_some_and(|end| end <= PCIE_MMIO32_BASE + PCIE_MMIO32_SIZE);
-        self.active_bar0 = if mem_enabled && in_window { bar_u64 } else { 0 };
+        if mem_enabled && in_window {
+            bar_u64
+        } else {
+            0
+        }
+    }
+
+    fn desired_bar4(&self) -> Option<u64> {
+        let sc = self.shm.as_ref()?;
+        let cmd = read_le16(&self.config, 0x04);
+        let mem_enabled = (cmd & PCI_COMMAND_MEMORY) != 0;
+        if mem_enabled && self.bar4_probing {
+            return None; // Preserve existing mapping while probing with MEM=1.
+        }
+        let lo = read_le32(&self.config, 0x20);
+        let hi = read_le32(&self.config, 0x24);
+        let mask = !(sc.bar_size - 1);
+        let probe_lo = ((mask as u32) & !0x0f) | PCI_BAR_MEM64_PREFETCH;
+        let probe_hi = (mask >> 32) as u32;
+        let gpa = ((hi as u64) << 32) | ((lo & !0x0f) as u64);
+        let not_probe = !(lo == probe_lo && hi == probe_hi);
+        let in_window = not_probe
+            && gpa >= PCIE_MMIO64_BASE
+            && (gpa & (sc.bar_size - 1)) == 0
+            && gpa
+                .checked_add(sc.bar_size)
+                .is_some_and(|end| end <= PCIE_MMIO64_BASE + PCIE_MMIO64_SIZE);
+        Some(if mem_enabled && in_window { gpa } else { 0 })
+    }
+
+    fn apply_active_bar4(&mut self, desired: u64) {
+        let Some(ref sc) = self.shm else {
+            return;
+        };
+        if desired == self.active_bar4 {
+            return;
+        }
+        let old = self.active_bar4;
+        self.active_bar4 = desired;
+        if old != 0 {
+            sc.backend.on_unmap();
+        }
+        if desired != 0 {
+            sc.backend.on_map(desired);
+        }
     }
 
     fn config_read(&mut self, reg: usize, data: &mut [u8]) {
@@ -241,8 +489,12 @@ impl PciSlot {
         }
         let mut cmd_bytes = read_le16(&self.config, 0x04).to_le_bytes();
         let mut bar0_bytes = read_le32(&self.config, 0x10).to_le_bytes();
+        let mut bar4_bytes = read_le32(&self.config, 0x20).to_le_bytes();
+        let mut bar5_bytes = read_le32(&self.config, 0x24).to_le_bytes();
         let mut cmd_touched = false;
         let mut bar0_touched = false;
+        let mut bar4_touched = false;
+        let mut bar5_touched = false;
 
         for (i, &byte) in data.iter().enumerate() {
             let idx = reg + i;
@@ -256,25 +508,74 @@ impl PciSlot {
                     bar0_bytes[idx - 0x10] = byte;
                     bar0_touched = true;
                 }
+                0x20..=0x23 if self.shm.is_some() => {
+                    bar4_bytes[idx - 0x20] = byte;
+                    bar4_touched = true;
+                }
+                0x24..=0x27 if self.shm.is_some() => {
+                    bar5_bytes[idx - 0x24] = byte;
+                    bar5_touched = true;
+                }
                 _ => {}
             }
         }
 
         if cmd_touched {
+            let prev_cmd = read_le16(&self.config, 0x04);
             let cmd = u16::from_le_bytes(cmd_bytes) & PCI_COMMAND_WRITABLE;
             write_le16(&mut self.config, 0x04, cmd);
+            if (prev_cmd & PCI_COMMAND_MEMORY) == 0 && (cmd & PCI_COMMAND_MEMORY) != 0 {
+                // Enabling memory space exits any prior disabled-MEM probe state.
+                self.bar4_probing = false;
+            }
             self.virtio
                 .set_intx_disabled((cmd & PCI_COMMAND_INTX_DISABLE) != 0);
             self.virtio
                 .set_bus_master((cmd & PCI_COMMAND_BUS_MASTER) != 0);
-            self.update_active_bar0();
         }
 
         if bar0_touched {
             let raw = u32::from_le_bytes(bar0_bytes);
             let masked = raw & BAR0_SIZE_MASK;
             write_le32(&mut self.config, 0x10, masked);
-            self.update_active_bar0();
+        }
+
+        if bar4_touched || bar5_touched {
+            if let Some(ref sc) = self.shm {
+                let mask = !(sc.bar_size - 1);
+                if bar4_touched {
+                    let raw = u32::from_le_bytes(bar4_bytes);
+                    let masked = ((raw & (mask as u32)) & !0x0f) | PCI_BAR_MEM64_PREFETCH;
+                    write_le32(&mut self.config, 0x20, masked);
+                    if (raw & !0x0f) == 0xffff_fff0 {
+                        self.bar4_probing = true;
+                    } else {
+                        let hi = read_le32(&self.config, 0x24);
+                        if hi != ((mask >> 32) as u32) {
+                            self.bar4_probing = false;
+                        }
+                    }
+                }
+                if bar5_touched {
+                    let raw = u32::from_le_bytes(bar5_bytes);
+                    let masked = raw & ((mask >> 32) as u32);
+                    write_le32(&mut self.config, 0x24, masked);
+                    if raw == 0xffff_ffff {
+                        self.bar4_probing = true;
+                    } else {
+                        let lo = read_le32(&self.config, 0x20);
+                        let gpa = ((masked as u64) << 32) | ((lo & !0x0f) as u64);
+                        let in_window = gpa >= PCIE_MMIO64_BASE
+                            && (gpa & (sc.bar_size - 1)) == 0
+                            && gpa
+                                .checked_add(sc.bar_size)
+                                .is_some_and(|e| e <= PCIE_MMIO64_BASE + PCIE_MMIO64_SIZE);
+                        if in_window {
+                            self.bar4_probing = false;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -317,13 +618,22 @@ impl PciBus {
     }
 
     pub fn add_virtio_device(&mut self, dev_num: u8, virtio: VirtioPciDevice) -> Result<(), String> {
+        self.add_virtio_device_with_shm(dev_num, virtio, None)
+    }
+
+    pub fn add_virtio_device_with_shm(
+        &mut self,
+        dev_num: u8,
+        virtio: VirtioPciDevice,
+        shm: Option<ShmBarConfig>,
+    ) -> Result<(), String> {
         if dev_num == 0 || dev_num > 31 {
             return Err(format!("invalid PCI slot {dev_num} (must be 1..=31)"));
         }
         if self.slots.iter().any(|s| s.dev_num == dev_num) {
             return Err(format!("PCI slot {dev_num} already occupied"));
         }
-        self.slots.push(PciSlot::new(dev_num, virtio));
+        self.slots.push(PciSlot::new(dev_num, virtio, shm));
         Ok(())
     }
 
@@ -385,7 +695,7 @@ impl PciBus {
         let dev = ((offset >> 15) & 0x1f) as u8;
         let func = (offset >> 12) & 0x07;
         let reg = (offset & 0xfff) as usize;
-        if bus != 0 || func != 0 || reg + data.len() > 4096 {
+        if bus != 0 || func != 0 || reg.checked_add(data.len()).is_none_or(|e| e > 4096) {
             data.fill(0xff);
             return;
         }
@@ -405,15 +715,46 @@ impl PciBus {
         let dev = ((offset >> 15) & 0x1f) as u8;
         let func = (offset >> 12) & 0x07;
         let reg = (offset & 0xfff) as usize;
-        if bus != 0 || func != 0 || reg + data.len() > 4096 {
+        if bus != 0 || func != 0 || reg.checked_add(data.len()).is_none_or(|e| e > 4096) {
             return;
         }
         if dev == 0 {
             self.host_bridge.write(reg, data);
             return;
         }
-        if let Some(slot) = self.slots.iter_mut().find(|s| s.dev_num == dev) {
-            slot.config_write(reg, data);
+        let Some(idx) = self.slots.iter().position(|s| s.dev_num == dev) else {
+            return;
+        };
+        self.slots[idx].config_write(reg, data);
+        self.refresh_slot_bars(idx);
+    }
+
+    fn refresh_slot_bars(&mut self, idx: usize) {
+        let desired0 = self.slots[idx].desired_bar0();
+        let overlaps0 = desired0 != 0
+            && self.slots.iter().enumerate().any(|(i, s)| {
+                i != idx
+                    && s.active_bar0 != 0
+                    && ranges_overlap(desired0, BAR0_SIZE, s.active_bar0, BAR0_SIZE)
+            });
+        self.slots[idx].active_bar0 = if overlaps0 { 0 } else { desired0 };
+
+        if let Some(desired4) = self.slots[idx].desired_bar4() {
+            let my_size = self.slots[idx]
+                .shm
+                .as_ref()
+                .map(|s| s.bar_size)
+                .unwrap_or(0);
+            let overlaps4 = desired4 != 0
+                && self.slots.iter().enumerate().any(|(i, s)| {
+                    if i == idx || s.active_bar4 == 0 {
+                        return false;
+                    }
+                    let other_sz = s.shm.as_ref().map(|sc| sc.bar_size).unwrap_or(0);
+                    ranges_overlap(desired4, my_size, s.active_bar4, other_sz)
+                });
+            let final4 = if overlaps4 { 0 } else { desired4 };
+            self.slots[idx].apply_active_bar4(final4);
         }
     }
 
@@ -446,9 +787,48 @@ impl PciBus {
         }
     }
 
+    pub fn bar64_read(&self, addr: u64, data: &mut [u8]) {
+        for slot in &self.slots {
+            let base = slot.active_bar4;
+            if base != 0 && addr >= base {
+                if let Some(ref sc) = slot.shm {
+                    if let Some(end) = addr.checked_add(data.len() as u64) {
+                        if end <= base.saturating_add(sc.size) {
+                            sc.backend.read(addr - base, data);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        data.fill(0);
+    }
+
+    pub fn bar64_write(&self, addr: u64, data: &[u8]) {
+        for slot in &self.slots {
+            let base = slot.active_bar4;
+            if base != 0 && addr >= base {
+                if let Some(ref sc) = slot.shm {
+                    if let Some(end) = addr.checked_add(data.len() as u64) {
+                        if end <= base.saturating_add(sc.size) {
+                            sc.backend.write(addr - base, data);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> Result<PciBusSnapshot, String> {
         let mut slots = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
+            if slot.shm.is_some() {
+                return Err(format!(
+                    "cannot snapshot PCI slot {} with active shared memory BAR4",
+                    slot.dev_num
+                ));
+            }
             slots.push(PciSlotSnapshot {
                 dev_num: slot.dev_num,
                 config: slot.config,
@@ -548,6 +928,9 @@ impl PciBus {
                 dev_num: slot_snap.dev_num,
                 config: slot_snap.config,
                 active_bar0: 0,
+                active_bar4: 0,
+                bar4_probing: false,
+                shm: None,
                 virtio,
             };
             // Re-derive active_bar0 and PCI command flags from config space to guarantee invariants.
@@ -559,12 +942,11 @@ impl PciBus {
                 .set_intx_disabled((cmd & PCI_COMMAND_INTX_DISABLE) != 0);
             slot.virtio
                 .set_bus_master((cmd & PCI_COMMAND_BUS_MASTER) != 0);
-            slot.update_active_bar0();
+            slot.active_bar0 = slot.desired_bar0();
             if slot.active_bar0 != 0
                 && slots.iter().any(|s: &PciSlot| {
                     s.active_bar0 != 0
-                        && s.active_bar0 < slot.active_bar0 + BAR0_SIZE
-                        && slot.active_bar0 < s.active_bar0 + BAR0_SIZE
+                        && ranges_overlap(slot.active_bar0, BAR0_SIZE, s.active_bar0, BAR0_SIZE)
                 })
             {
                 return Err(format!(
@@ -576,4 +958,10 @@ impl PciBus {
         }
         Ok(Self { host_bridge, slots })
     }
+}
+
+fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    let a_end = a_start.saturating_add(a_len);
+    let b_end = b_start.saturating_add(b_len);
+    a_start < b_end && b_start < a_end
 }
