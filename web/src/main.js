@@ -73,6 +73,7 @@ function sanitizeTerminalText(str) {
 }
 
 const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
+const PROD_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/r1/`;
 
 function isTrustedAssetsOrigin(origin) {
   return origin === window.location.origin || origin === PROD_ASSETS_ORIGIN;
@@ -113,7 +114,7 @@ function resolveAssetsBase() {
   }
   const host = window.location.hostname.toLowerCase();
   if (host === "play.kido.sh" || host.endsWith(".pages.dev")) {
-    return `${PROD_ASSETS_ORIGIN}/`;
+    return PROD_ASSETS_BASE;
   }
   return new URL("./vm/", window.location.href).href;
 }
