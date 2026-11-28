@@ -34,7 +34,7 @@
   <link rel="stylesheet" href="./src/styles.css">
 </head>
 <body>
-  <div class="app">
+  <div class="app" id="app">
     <header class="topbar">
       <div class="topbar-left">
         <a class="brand" href="https://kido.sh" target="_blank" rel="noopener noreferrer" aria-label="kido home">
@@ -67,9 +67,22 @@
           <span class="cache-badge" id="stat-cache" hidden title="Warm snapshot loaded from local OPFS cache">OPFS</span>
         </div>
 
+        <div class="snap-status" id="snap-status" hidden>
+          <span class="snap-pill" id="snap-pill" role="status" aria-live="polite"></span>
+          <button type="button" class="btn btn-icon" id="btn-download-snap" hidden title="Download saved .kwsn snapshot" aria-label="Download saved snapshot">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2.25v7.5m0 0L5 6.75m3 3 3-3M3 12.25h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+
         <div class="actions">
+          <button type="button" class="btn btn-subtle" id="btn-snapshot" disabled title="Save live VM 1 checkpoint in browser memory">Snapshot</button>
+          <button type="button" class="btn btn-subtle" id="btn-restore" disabled title="Take a snapshot first">Restore</button>
+          <button type="button" class="btn btn-primary" id="btn-fork" disabled title="Clone live VM 1 into a second browser worker. Playground caps at 2 VMs for tab RAM, while native kido fork scales with OS copy-on-write.">Fork</button>
+          <span class="actions-sep" aria-hidden="true"></span>
           <button type="button" class="btn btn-subtle" id="btn-cold-boot" title="Boot unmodified Apple XNU from instruction 0">Cold Boot</button>
-          <button type="button" class="btn btn-primary" id="btn-reset" title="Restore fresh warm snapshot">Reset</button>
+          <button type="button" class="btn btn-subtle" id="btn-reset" title="Restore fresh warm snapshot">Reset</button>
         </div>
 
         <nav class="ext-links" aria-label="External links">
@@ -80,15 +93,19 @@
       </div>
     </header>
 
-    <main class="stage">
-      <div class="term-shell">
+    <main class="stage" id="stage">
+      <section class="term-shell is-active" id="pane-primary" data-pane="primary">
         <div class="term-bar">
           <div class="term-bar-left">
             <div class="term-dots" aria-hidden="true">
               <span></span><span></span><span></span>
             </div>
+            <span class="pane-title" id="pane-primary-title">VM 1</span>
+            <span class="pane-badge pane-badge-ok" id="pane-primary-badge" hidden></span>
           </div>
-          <span class="term-meta" id="term-meta"></span>
+          <div class="term-bar-right">
+            <span class="term-meta" id="term-meta"></span>
+          </div>
         </div>
 
         <div class="term-body">
@@ -111,7 +128,45 @@
             </div>
           </div>
         </div>
-      </div>
+      </section>
+
+      <section class="term-shell pane-fork" id="pane-fork" data-pane="fork" hidden>
+        <div class="term-bar">
+          <div class="term-bar-left">
+            <div class="term-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <span class="pane-title">VM 2</span>
+            <span class="pane-badge pane-badge-amber">Fork</span>
+            <span class="pane-latency" id="fork-latency"></span>
+          </div>
+          <div class="term-bar-right">
+            <span class="term-meta" id="fork-meta"></span>
+            <button type="button" class="btn-pane-close" id="btn-close-fork" title="Terminate VM 2 and return to single pane" aria-label="Close forked VM">Close</button>
+          </div>
+        </div>
+
+        <div class="term-body">
+          <div id="terminal-fork" class="terminal-host" aria-label="Forked Darwin arm64 serial console"></div>
+
+          <div class="overlay is-hidden" id="overlay-fork" role="region" aria-label="Fork startup progress">
+            <div class="overlay-card">
+              <div class="overlay-head">
+                <span class="overlay-label" id="overlay-fork-label">Forking live Darwin VM...</span>
+                <span class="overlay-pct" id="overlay-fork-pct">0%</span>
+              </div>
+              <div class="progress-track" role="progressbar" id="progress-fork-track" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div class="progress-fill" id="progress-fork-fill"></div>
+              </div>
+              <div class="overlay-foot">
+                <span class="overlay-sub" id="overlay-fork-sub">Cloning live RAM and dirty disk blocks</span>
+                <span class="overlay-cache" id="overlay-fork-cache"></span>
+              </div>
+              <div class="overlay-error" id="overlay-fork-error" hidden></div>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
 
     <footer class="cmdbar" aria-label="Quick commands">

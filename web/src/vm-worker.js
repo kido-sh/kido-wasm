@@ -49,6 +49,8 @@ const COMPRESSION_ID = {
 };
 
 const EXIT_WFI_IDLE = 1;
+const SNAPSHOT_ERR_METAL_BUSY = -2;
+const METAL_IDLE_WAIT_MS = 1_500;
 const BATCH_INSNS_ACTIVE = 250_000;
 const STATS_INTERVAL_MS = 250;
 const MAX_TOTAL_CHUNKS = 16_777_216;
@@ -70,6 +72,7 @@ let diskBaseUrl = null;
 let chunkPathTemplate = "chunks/{idx}.bin";
 
 let running = false;
+let pausedForSnapshot = false;
 let stepTimer = null;
 let statsTimer = null;
 let bootMode = "instant";
@@ -77,6 +80,14 @@ let activeInsnsDelta = 0;
 let activeTimeMs = 0;
 let lastMips = 0;
 let lastIdle = false;
+
+let currentAssetsBase = null;
+let currentDiskManifest = null;
+let currentGuestName = "Darwin 25.5.0";
+let currentGuestArch = "arm64";
+let currentPrompt = "# ";
+let currentEffectiveWispUrl = null;
+let currentMirrorBaseUrl = null;
 
 let wispUrl = null;
 let wispSocket = null;
@@ -93,6 +104,7 @@ let klMirrorHandler = null;
 
 let metalBridge = null;
 let metalPumping = false;
+let metalIdleWaiters = [];
 let metalLastResetGen = 0n;
 let metalBootGen = 0;
 
@@ -371,31 +383,42 @@ async function fetchBinaryWithProgress(url, cacheKey, expectedBytes, label) {
   return { bytes: merged, cached: false };
 }
 
-async function ensureWasm(wasmUrl) {
+async function ensureWasm(wasmUrl, precompiledModule) {
   if (wasmExports) return;
-  const validatedWasm = assertSameOriginHttpUrl(wasmUrl, false);
   const imports = {
     env: {
       host_fetch_disk_chunk: hostFetchDiskChunk,
     },
   };
-  let result;
-  const res = await fetch(validatedWasm.href);
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} fetching ${validatedWasm.href}`);
-  }
-  if (WebAssembly.instantiateStreaming) {
+  let instance = null;
+  if (precompiledModule instanceof WebAssembly.Module) {
     try {
-      result = await WebAssembly.instantiateStreaming(res.clone(), imports);
+      instance = await WebAssembly.instantiate(precompiledModule, imports);
     } catch {
+      instance = null;
+    }
+  }
+  if (!instance) {
+    const validatedWasm = assertSameOriginHttpUrl(wasmUrl, false);
+    const res = await fetch(validatedWasm.href);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching ${validatedWasm.href}`);
+    }
+    let result;
+    if (WebAssembly.instantiateStreaming) {
+      try {
+        result = await WebAssembly.instantiateStreaming(res.clone(), imports);
+      } catch {
+        const buf = await res.arrayBuffer();
+        result = await WebAssembly.instantiate(buf, imports);
+      }
+    } else {
       const buf = await res.arrayBuffer();
       result = await WebAssembly.instantiate(buf, imports);
     }
-  } else {
-    const buf = await res.arrayBuffer();
-    result = await WebAssembly.instantiate(buf, imports);
+    instance = result.instance;
   }
-  wasmExports = result.instance.exports;
+  wasmExports = instance.exports;
   wasmMemory = wasmExports.memory;
   statsPtr = wasmExports.wasm_alloc(64) >>> 0;
   if (!statsPtr) {
@@ -1185,17 +1208,48 @@ async function processPendingMetalRequests(gen) {
   } finally {
     if (gen === metalBootGen) {
       metalPumping = false;
-      if (running) {
+      notifyMetalIdleWaiters();
+      if (running && !pausedForSnapshot) {
         stepTimer = setTimeout(pumpStep, 0);
       }
     }
   }
 }
 
+function notifyMetalIdleWaiters() {
+  if (metalIdleWaiters.length === 0) return;
+  const waiters = metalIdleWaiters.splice(0);
+  for (const resolve of waiters) {
+    resolve();
+  }
+}
+
+function waitForMetalPumpIdle(timeoutMs) {
+  if (!metalPumping) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      metalIdleWaiters = metalIdleWaiters.filter((fn) => fn !== onIdle);
+      resolve(!metalPumping);
+    }, timeoutMs);
+    const onIdle = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(!metalPumping);
+    };
+    metalIdleWaiters.push(onIdle);
+  });
+}
+
 function stopLoop() {
   running = false;
+  pausedForSnapshot = false;
   metalBootGen++;
   metalPumping = false;
+  notifyMetalIdleWaiters();
   metalLastResetGen = 0n;
   metalBridge?.reset();
   if (klMirrorHandler) {
@@ -1217,14 +1271,14 @@ function stopLoop() {
 }
 
 function wakeFromIdle() {
-  if (running && !metalPumping && lastIdle && stepTimer !== null) {
+  if (running && !pausedForSnapshot && !metalPumping && lastIdle && stepTimer !== null) {
     clearTimeout(stepTimer);
     stepTimer = setTimeout(pumpStep, 0);
   }
 }
 
 function pumpStep() {
-  if (!running || !wasmExports || metalPumping) return;
+  if (!running || pausedForSnapshot || !wasmExports || metalPumping) return;
   const t0 = performance.now();
   if (wasmExports.vm_net_poll) {
     wasmExports.vm_net_poll(t0);
@@ -1333,7 +1387,14 @@ function startLoop(targetWispUrl, mirrorBaseUrl) {
   stepTimer = setTimeout(pumpStep, 0);
 }
 
-async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl, rawKlMirrorBase) {
+async function bootVm(
+  mode,
+  rawAssetsBase,
+  rawWasmUrl,
+  explicitWispUrl,
+  rawKlMirrorBase,
+  precompiledWasm,
+) {
   stopLoop();
   const myBootGen = metalBootGen;
   bootMode = mode;
@@ -1369,7 +1430,7 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl, rawKlMir
   ]);
   if (myBootGen !== metalBootGen) return;
 
-  await ensureWasm(rawWasmUrl);
+  await ensureWasm(rawWasmUrl, precompiledWasm);
   if (myBootGen !== metalBootGen) return;
   configureDiskFromManifest(diskManifest, baseUrl);
   await initWebGpuMetal();
@@ -1384,6 +1445,14 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl, rawKlMir
     const queryWisp = validateWispUrl(explicitWispUrl, false);
     effectiveWispUrl = queryWisp || manifestWisp || null;
   }
+
+  currentAssetsBase = baseUrl.href;
+  currentDiskManifest = diskManifest;
+  currentGuestName = manifest.guest?.name || "Darwin 25.5.0";
+  currentGuestArch = manifest.guest?.arch || "arm64";
+  currentPrompt = manifest.snapshot?.prompt || "# ";
+  currentEffectiveWispUrl = effectiveWispUrl;
+  currentMirrorBaseUrl = mirrorBaseUrl.href;
 
   if (mode === "instant") {
     const snap = manifest.snapshot;
@@ -1430,9 +1499,9 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl, rawKlMir
     self.postMessage({
       type: "ready",
       mode: "instant",
-      guestName: manifest.guest?.name || "Darwin 25.5.0",
-      guestArch: manifest.guest?.arch || "arm64",
-      prompt: snap.prompt || "# ",
+      guestName: currentGuestName,
+      guestArch: currentGuestArch,
+      prompt: currentPrompt,
       restoreMs,
       downloadMs,
       totalMs,
@@ -1441,6 +1510,10 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl, rawKlMir
       ramMib: st.ramMib,
       diskPresentChunks: diskManifest.presentCount || 0,
       diskTotalChunks: diskManifest.totalChunks || 0,
+      diskManifest,
+      assetsBase: baseUrl.href,
+      wispUrl: effectiveWispUrl,
+      klMirrorBase: mirrorBaseUrl.href,
     });
     startLoop(effectiveWispUrl, mirrorBaseUrl);
     return;
@@ -1520,8 +1593,9 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl, rawKlMir
   self.postMessage({
     type: "ready",
     mode: "cold",
-    guestName: manifest.guest?.name || "Darwin 25.5.0",
-    guestArch: manifest.guest?.arch || "arm64",
+    guestName: currentGuestName,
+    guestArch: currentGuestArch,
+    prompt: currentPrompt,
     restoreMs,
     downloadMs,
     totalMs,
@@ -1529,8 +1603,301 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl, rawKlMir
     ramMib: st.ramMib,
     diskPresentChunks: diskManifest.presentCount || 0,
     diskTotalChunks: diskManifest.totalChunks || 0,
+    diskManifest,
+    assetsBase: baseUrl.href,
+    wispUrl: effectiveWispUrl,
+    klMirrorBase: mirrorBaseUrl.href,
   });
   startLoop(effectiveWispUrl, mirrorBaseUrl);
+}
+
+async function bootFromSnapshotBuffer(msg) {
+  stopLoop();
+  const myBootGen = metalBootGen;
+  bootMode = "fork";
+
+  const snapBytes =
+    msg.snapshotBytes instanceof Uint8Array ? msg.snapshotBytes : new Uint8Array(msg.snapshotBytes);
+  if (!snapBytes || snapBytes.byteLength === 0) {
+    throw new Error("Empty snapshot buffer for fork");
+  }
+  if (!msg.diskManifest || typeof msg.diskManifest !== "object") {
+    throw new Error("Missing disk manifest for forked VM");
+  }
+
+  const baseUrl = assertTrustedAssetsBaseUrl(msg.assetsBase);
+  const mirrorBaseUrl = assertTrustedKlMirrorBaseUrl(
+    msg.klMirrorBase || `${PROD_KL_MIRROR_ORIGIN}/`,
+    self.location,
+  );
+  const effectiveWispUrl =
+    msg.wispUrl && msg.wispUrl !== "off" ? validateWispUrl(msg.wispUrl, true) : null;
+
+  const tTotal0 = performance.now();
+  self.postMessage({
+    type: "status",
+    state: "loading",
+    message: "Starting isolated VM 2 worker...",
+  });
+
+  await ensureWasm(msg.wasmUrl, msg.wasmModule);
+  if (myBootGen !== metalBootGen) return;
+  configureDiskFromManifest(msg.diskManifest, baseUrl);
+  await initWebGpuMetal();
+  if (myBootGen !== metalBootGen) return;
+  metalLastResetGen = 0n;
+
+  currentAssetsBase = baseUrl.href;
+  currentDiskManifest = msg.diskManifest;
+  currentGuestName = msg.guestName || "Darwin 25.5.0";
+  currentGuestArch = msg.guestArch || "arm64";
+  currentPrompt = msg.prompt || "# ";
+  currentEffectiveWispUrl = effectiveWispUrl;
+  currentMirrorBaseUrl = mirrorBaseUrl.href;
+
+  self.postMessage({
+    type: "status",
+    state: "loading",
+    message: "Restoring forked Darwin memory...",
+  });
+
+  const tRestore0 = performance.now();
+  let snapPtr = 0;
+  try {
+    snapPtr = copyIntoWasm(snapBytes);
+    const rc = wasmExports.vm_restore_snapshot(snapPtr, snapBytes.byteLength);
+    if (rc !== 0) {
+      throw new Error(`vm_restore_snapshot failed: ${readLastError()}`);
+    }
+  } finally {
+    if (snapPtr) {
+      wasmExports.wasm_dealloc(snapPtr, snapBytes.byteLength);
+    }
+  }
+  const restoreMs = performance.now() - tRestore0;
+  const totalMs = performance.now() - tTotal0;
+  metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
+  const st = readStats();
+
+  self.postMessage({
+    type: "ready",
+    mode: "fork",
+    guestName: currentGuestName,
+    guestArch: currentGuestArch,
+    prompt: currentPrompt,
+    restoreMs,
+    downloadMs: 0,
+    totalMs,
+    cached: false,
+    snapshotBytes: snapBytes.byteLength,
+    ramMib: st.ramMib,
+    diskPresentChunks: msg.diskManifest.presentCount || 0,
+    diskTotalChunks: msg.diskManifest.totalChunks || 0,
+    diskManifest: msg.diskManifest,
+    assetsBase: baseUrl.href,
+    wispUrl: effectiveWispUrl,
+    klMirrorBase: mirrorBaseUrl.href,
+  });
+  startLoop(effectiveWispUrl, mirrorBaseUrl);
+}
+
+async function captureLiveSnapshot(msg) {
+  const requestId = msg.requestId;
+  const purpose = msg.purpose || "snapshot";
+  const compName = msg.compression || "lz4";
+  const compId = COMPRESSION_ID[compName];
+  if (compId === undefined) {
+    self.postMessage({
+      type: "snapshot-error",
+      requestId,
+      purpose,
+      code: "error",
+      message: `Unsupported snapshot compression '${compName}'`,
+    });
+    return;
+  }
+  if (!wasmExports || !wasmExports.vm_save_snapshot || !running) {
+    self.postMessage({
+      type: "snapshot-error",
+      requestId,
+      purpose,
+      code: "error",
+      message: "VM is not running",
+    });
+    return;
+  }
+  if (pausedForSnapshot) {
+    self.postMessage({
+      type: "snapshot-error",
+      requestId,
+      purpose,
+      code: "busy",
+      message: "Snapshot capture already in progress",
+    });
+    return;
+  }
+
+  const myBootGen = metalBootGen;
+  pausedForSnapshot = true;
+  if (stepTimer !== null) {
+    clearTimeout(stepTimer);
+    stepTimer = null;
+  }
+
+  try {
+    if (metalPumping) {
+      await waitForMetalPumpIdle(METAL_IDLE_WAIT_MS);
+    }
+    if (!running || myBootGen !== metalBootGen || !wasmExports) {
+      return;
+    }
+
+    drainConsole();
+    const t0 = performance.now();
+    const rc = wasmExports.vm_save_snapshot(compId >>> 0) | 0;
+    if (rc === SNAPSHOT_ERR_METAL_BUSY) {
+      self.postMessage({
+        type: "snapshot-error",
+        requestId,
+        purpose,
+        code: "metal-busy",
+        message: readLastError(),
+      });
+      return;
+    }
+    if (rc !== 0) {
+      self.postMessage({
+        type: "snapshot-error",
+        requestId,
+        purpose,
+        code: "error",
+        message: readLastError(),
+      });
+      return;
+    }
+
+    let copy = null;
+    try {
+      const snapLen = wasmExports.vm_snapshot_len() >>> 0;
+      const snapPtr = wasmExports.vm_snapshot_ptr() >>> 0;
+      if (!snapPtr || snapLen === 0) {
+        throw new Error("Empty snapshot buffer produced by Wasm");
+      }
+      copy = new Uint8Array(snapLen);
+      copy.set(new Uint8Array(wasmMemory.buffer, snapPtr, snapLen));
+    } finally {
+      if (wasmExports.vm_snapshot_clear) {
+        wasmExports.vm_snapshot_clear();
+      }
+    }
+
+    const captureMs = performance.now() - t0;
+    const st = readStats();
+    self.postMessage(
+      {
+        type: "snapshot-captured",
+        requestId,
+        purpose,
+        data: copy,
+        captureMs,
+        snapshotBytes: copy.byteLength,
+        compression: compName,
+        ramMib: st.ramMib,
+        dirtyBlocks: st.dirtyBlocks,
+      },
+      [copy.buffer],
+    );
+  } catch (err) {
+    self.postMessage({
+      type: "snapshot-error",
+      requestId,
+      purpose,
+      code: "error",
+      message: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    if (myBootGen === metalBootGen) {
+      pausedForSnapshot = false;
+      if (running && !metalPumping && stepTimer === null) {
+        stepTimer = setTimeout(pumpStep, 0);
+      }
+    }
+  }
+}
+
+async function restoreSnapshotInPlace(msg) {
+  const requestId = msg.requestId;
+  if (!wasmExports || !currentDiskManifest || !currentAssetsBase) {
+    self.postMessage({
+      type: "restore-error",
+      requestId,
+      message: "VM is not initialized for in-place restore",
+    });
+    return;
+  }
+  const snapBytes =
+    msg.snapshotBytes instanceof Uint8Array ? msg.snapshotBytes : new Uint8Array(msg.snapshotBytes);
+  if (!snapBytes || snapBytes.byteLength === 0) {
+    self.postMessage({
+      type: "restore-error",
+      requestId,
+      message: "Empty snapshot buffer",
+    });
+    return;
+  }
+
+  stopLoop();
+  const myBootGen = metalBootGen;
+
+  try {
+    if (metalBridge && !metalBridge.isLost()) {
+      await metalBridge.waitQueue().catch(() => {});
+      metalBridge.reset();
+    } else if (metalBridge?.isLost()) {
+      await initWebGpuMetal();
+    }
+    if (myBootGen !== metalBootGen) return;
+
+    const t0 = performance.now();
+    let snapPtr = 0;
+    try {
+      snapPtr = copyIntoWasm(snapBytes);
+      const rc = wasmExports.vm_restore_snapshot(snapPtr, snapBytes.byteLength);
+      if (rc !== 0) {
+        throw new Error(`vm_restore_snapshot failed: ${readLastError()}`);
+      }
+    } finally {
+      if (snapPtr) {
+        wasmExports.wasm_dealloc(snapPtr, snapBytes.byteLength);
+      }
+    }
+    const restoreMs = performance.now() - t0;
+    metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
+    const st = readStats();
+
+    self.postMessage({
+      type: "restored",
+      requestId,
+      restoreMs,
+      snapshotBytes: snapBytes.byteLength,
+      ramMib: st.ramMib,
+      fetchedChunks: st.fetchedChunks,
+      fetchedBytes: st.fetchedBytes,
+      dirtyBlocks: st.dirtyBlocks,
+      prompt: currentPrompt,
+    });
+    startLoop(
+      currentEffectiveWispUrl,
+      currentMirrorBaseUrl ? new URL(currentMirrorBaseUrl) : null,
+    );
+  } catch (err) {
+    stopLoop();
+    self.postMessage({
+      type: "restore-error",
+      requestId,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 self.onmessage = async (event) => {
@@ -1538,7 +1905,7 @@ self.onmessage = async (event) => {
   if (!msg || typeof msg.type !== "string") return;
 
   if (msg.type === "input") {
-    if (!wasmExports || !msg.data) return;
+    if (!running || !wasmExports || !msg.data) return;
     const bytes = msg.data instanceof Uint8Array ? msg.data : new Uint8Array(msg.data);
     if (bytes.byteLength === 0) return;
     let ptr = 0;
@@ -1554,10 +1921,40 @@ self.onmessage = async (event) => {
     return;
   }
 
+  if (msg.type === "capture-snapshot") {
+    await captureLiveSnapshot(msg);
+    return;
+  }
+
+  if (msg.type === "restore-snapshot") {
+    await restoreSnapshotInPlace(msg);
+    return;
+  }
+
+  if (msg.type === "boot-snapshot") {
+    try {
+      await bootFromSnapshotBuffer(msg);
+    } catch (err) {
+      stopLoop();
+      self.postMessage({
+        type: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
   if (msg.type === "boot-instant" || msg.type === "boot-cold") {
     const mode = msg.type === "boot-instant" ? "instant" : "cold";
     try {
-      await bootVm(mode, msg.assetsBase, msg.wasmUrl, msg.wispUrl, msg.klMirrorBase);
+      await bootVm(
+        mode,
+        msg.assetsBase,
+        msg.wasmUrl,
+        msg.wispUrl,
+        msg.klMirrorBase,
+        msg.wasmModule,
+      );
     } catch (err) {
       stopLoop();
       self.postMessage({
