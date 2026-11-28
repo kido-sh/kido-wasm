@@ -28,7 +28,7 @@ use kido_virtio_metal::{
 use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
 
 const MAX_COLD_INITRD_BYTES: usize = 128 * 1024 * 1024;
-const MAX_FFI_SLICE_LEN: usize = 512 * 1024 * 1024;
+const MAX_FFI_SLICE_LEN: usize = 640 * 1024 * 1024;
 const MAX_WISP_FFI_FRAME_BYTES: usize = 65_536;
 const MAX_METALLIB_FFI_BYTES: usize = 32 * 1024 * 1024;
 const MAX_METAL_CONSTS_FFI_BYTES: usize = 64 * 1024;
@@ -1691,6 +1691,81 @@ mod tests {
         assert_eq!(vm_save_snapshot(1), 0);
         assert!(vm_snapshot_len() > 56);
         vm_snapshot_clear();
+        vm_destroy();
+    }
+
+    #[test]
+    fn wasm_entry_live_snapshot_raw_roundtrip() {
+        use kido_devices::memory::RAM_BASE;
+
+        vm_destroy();
+        let bmp = [0u8; 1];
+        assert_eq!(
+            unsafe { vm_configure_disk(64 * 1024, 16 * 1024, 1, bmp.as_ptr(), bmp.len()) },
+            0
+        );
+        let adapter = b"Test GPU";
+        assert_eq!(
+            unsafe {
+                vm_configure_metal(
+                    1,
+                    adapter.as_ptr(),
+                    adapter.len(),
+                    16,
+                    16 * 1024 * 1024,
+                    256,
+                    256,
+                    64,
+                    32768,
+                    32,
+                    65535,
+                )
+            },
+            0
+        );
+
+        let (vm, shm) = make_test_vm_for_wasm_entry(true);
+        try_with_state((), |st| {
+            st.machine = Some(vm);
+            st.metal_shm = shm;
+        });
+
+        // Capture live Raw sparse snapshot (compression id 0) for fast worker-to-worker fork.
+        assert_eq!(vm_save_snapshot(0), 0);
+        let len = vm_snapshot_len();
+        assert!(len > 56);
+        let ptr = vm_snapshot_ptr();
+        assert!(!ptr.is_null());
+        let saved = unsafe { slice::from_raw_parts(ptr, len) }.to_vec();
+        assert_eq!(&saved[0..4], b"KWSN");
+        assert_eq!(saved[12], SnapshotCompression::Raw as u8);
+        vm_snapshot_clear();
+
+        // Mutate CPU and RAM, then restore from Raw snapshot and confirm exact rollback.
+        try_with_state((), |st| {
+            let vm = st.machine.as_mut().unwrap();
+            vm.cpu.x[0] = 0xBEEF_1234;
+            vm.bus
+                .ram
+                .write_slice(RAM_BASE + 0x8000, b"RAW_MUTATED!!")
+                .unwrap();
+        });
+
+        assert_eq!(
+            unsafe { vm_restore_snapshot(saved.as_ptr(), saved.len()) },
+            0
+        );
+        try_with_state((), |st| {
+            let vm = st.machine.as_ref().unwrap();
+            assert_eq!(vm.cpu.x[0], 0xCAFE_0001);
+            let mut ram_got = [0u8; 13];
+            vm.bus
+                .ram
+                .read_slice(RAM_BASE + 0x8000, &mut ram_got)
+                .unwrap();
+            assert_eq!(&ram_got, b"RAM_V1_MARKER");
+        });
+
         vm_destroy();
     }
 }

@@ -354,10 +354,31 @@ fn read_exit_reason<R: Read>(r: &mut BoundedCrcReader<R>) -> Result<Option<ExitR
     }
 }
 
+fn scan_ram_bitmap(ram: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    if !ram.len().is_multiple_of(PAGE_SIZE) {
+        return Err("guest RAM size is not 4 KiB aligned".to_string());
+    }
+    let total_pages = ram.len() / PAGE_SIZE;
+    let bitmap_len = total_pages.div_ceil(8);
+    let mut bitmap = vec![0u8; bitmap_len];
+    let mut present_pages = 0usize;
+    let (pages, _) = ram.as_chunks::<PAGE_SIZE>();
+    for (p, page) in pages.iter().enumerate() {
+        if !is_zero_page(page) {
+            bitmap[p / 8] |= 1u8 << (p % 8);
+            present_pages += 1;
+        }
+    }
+    Ok((total_pages, present_pages, bitmap))
+}
+
 fn write_payload<W: Write>(
     w: &mut CrcCountingWriter<W>,
     state: &MachineStateSnapshot,
     ram: &[u8],
+    total_pages: usize,
+    present_pages: usize,
+    bitmap: &[u8],
 ) -> Result<(usize, usize, usize), String> {
     // Section 1: Machine metadata & CPU
     w.write_u64(state.ecam.base)?;
@@ -564,26 +585,12 @@ fn write_payload<W: Write>(
     }
 
     // Section 5: Sparse 4 KiB Guest RAM
-    if !ram.len().is_multiple_of(PAGE_SIZE) {
-        return Err("guest RAM size is not 4 KiB aligned".to_string());
-    }
-    let total_pages = ram.len() / PAGE_SIZE;
-    let bitmap_len = total_pages.div_ceil(8);
-    let mut bitmap = vec![0u8; bitmap_len];
-    let mut present_pages = 0usize;
     let (pages, _) = ram.as_chunks::<PAGE_SIZE>();
-    for (p, page) in pages.iter().enumerate() {
-        if !is_zero_page(page) {
-            bitmap[p / 8] |= 1u8 << (p % 8);
-            present_pages += 1;
-        }
-    }
-
     w.write_u32(PAGE_SIZE as u32)?;
     w.write_u32(total_pages as u32)?;
     w.write_u32(present_pages as u32)?;
-    w.write_u32(bitmap_len as u32)?;
-    w.write_bytes(&bitmap)?;
+    w.write_u32(bitmap.len() as u32)?;
+    w.write_bytes(bitmap)?;
     for (p, page) in pages.iter().enumerate() {
         if (bitmap[p / 8] & (1u8 << (p % 8))) != 0 {
             w.write_bytes(page)?;
@@ -1119,9 +1126,19 @@ pub fn save_snapshot(
     let ram = vm.bus.ram.as_slice();
     let ram_base = vm.bus.ram.base();
     let ram_bytes = ram.len();
+    let (total_pages, present_pages, bitmap) = scan_ram_bitmap(ram)?;
 
+    let dirty_bytes: usize = state
+        .pci
+        .slots
+        .iter()
+        .map(|slot| match slot.virtio.device {
+            VirtioDeviceSnapshot::Blk(ref blk) => blk.dirty_blocks.len() * (8 + COW_BLOCK_SIZE),
+            _ => 0,
+        })
+        .sum();
     let reserve_hint = match compression {
-        SnapshotCompression::Raw => (ram_bytes / 4).min(64 * 1024 * 1024),
+        SnapshotCompression::Raw => 65_536 + dirty_bytes + bitmap.len() + present_pages * PAGE_SIZE,
         SnapshotCompression::Lz4 => (ram_bytes / 8).min(48 * 1024 * 1024),
         SnapshotCompression::Deflate => (ram_bytes / 16).min(32 * 1024 * 1024),
     };
@@ -1131,14 +1148,16 @@ pub fn save_snapshot(
         match compression {
             SnapshotCompression::Raw => {
                 let mut w = CrcCountingWriter::new(&mut out);
-                let (tp, pp, db) = write_payload(&mut w, &state, ram)?;
+                let (tp, pp, db) =
+                    write_payload(&mut w, &state, ram, total_pages, present_pages, &bitmap)?;
                 let (_, len, crc) = w.finish()?;
                 (tp, pp, db, len, crc)
             }
             SnapshotCompression::Lz4 => {
                 let enc = lz4_flex::frame::FrameEncoder::new(&mut out);
                 let mut w = CrcCountingWriter::new(enc);
-                let (tp, pp, db) = write_payload(&mut w, &state, ram)?;
+                let (tp, pp, db) =
+                    write_payload(&mut w, &state, ram, total_pages, present_pages, &bitmap)?;
                 let (enc, len, crc) = w.finish()?;
                 enc.finish()
                     .map_err(|e| format!("lz4 frame finish error: {e}"))?;
@@ -1147,7 +1166,8 @@ pub fn save_snapshot(
             SnapshotCompression::Deflate => {
                 let enc = DeflateEncoder::new(&mut out, Compression::default());
                 let mut w = CrcCountingWriter::new(enc);
-                let (tp, pp, db) = write_payload(&mut w, &state, ram)?;
+                let (tp, pp, db) =
+                    write_payload(&mut w, &state, ram, total_pages, present_pages, &bitmap)?;
                 let (enc, len, crc) = w.finish()?;
                 enc.finish()
                     .map_err(|e| format!("deflate finish error: {e}"))?;
@@ -1157,9 +1177,13 @@ pub fn save_snapshot(
 
     let compressed_payload = &out[HEADER_LEN..];
     let compressed_len = compressed_payload.len() as u64;
-    let mut comp_hasher = Crc32::new();
-    comp_hasher.update(compressed_payload);
-    let compressed_crc = comp_hasher.finalize();
+    let compressed_crc = if compression == SnapshotCompression::Raw {
+        uncompressed_crc
+    } else {
+        let mut comp_hasher = Crc32::new();
+        comp_hasher.update(compressed_payload);
+        comp_hasher.finalize()
+    };
 
     out[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
     out[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
@@ -1206,14 +1230,29 @@ where
     let hdr = inspect_snapshot_header(bytes)?;
     let compressed_payload = &bytes[HEADER_LEN..];
 
-    let mut comp_hasher = Crc32::new();
-    comp_hasher.update(compressed_payload);
-    let actual_comp_crc = comp_hasher.finalize();
-    if actual_comp_crc != hdr.compressed_crc32 {
-        return Err(format!(
-            "snapshot compressed CRC32 mismatch: expected {:#010x}, got {actual_comp_crc:#010x}",
-            hdr.compressed_crc32
-        ));
+    if hdr.compression == SnapshotCompression::Raw {
+        if hdr.compressed_len != hdr.uncompressed_len {
+            return Err(format!(
+                "raw snapshot length mismatch: compressed={}, uncompressed={}",
+                hdr.compressed_len, hdr.uncompressed_len
+            ));
+        }
+        if hdr.compressed_crc32 != hdr.uncompressed_crc32 {
+            return Err(format!(
+                "raw snapshot CRC32 header mismatch: compressed={:#010x}, uncompressed={:#010x}",
+                hdr.compressed_crc32, hdr.uncompressed_crc32
+            ));
+        }
+    } else {
+        let mut comp_hasher = Crc32::new();
+        comp_hasher.update(compressed_payload);
+        let actual_comp_crc = comp_hasher.finalize();
+        if actual_comp_crc != hdr.compressed_crc32 {
+            return Err(format!(
+                "snapshot compressed CRC32 mismatch: expected {:#010x}, got {actual_comp_crc:#010x}",
+                hdr.compressed_crc32
+            ));
+        }
     }
 
     let ram_size =

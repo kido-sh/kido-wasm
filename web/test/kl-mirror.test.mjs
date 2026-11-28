@@ -22,7 +22,6 @@ import {
   encodeWispContinue,
   encodeWispData,
   isLocalKlMirrorConnect,
-  isPrimaryKlFastFailConnect,
   parseMirrorHttpRequest,
   validateKlRepoPath,
 } from "../src/kl-mirror.js";
@@ -43,17 +42,16 @@ function encodeConnect(streamId, streamType, port, host) {
 }
 
 // 1. Wisp codec and endpoint matching.
+// Local kl mirror intercepts only 10.0.2.2:8080; primary kl.kido.sh:443 must pass
+// through to Wisp TLS 1.3 for mandatory TUF two-tier root verification.
 const mirrorConn = decodeWispFrame(encodeConnect(5, WISP_STREAM_TCP, LOCAL_KL_MIRROR_PORT, LOCAL_KL_MIRROR_HOST));
 assert.equal(isLocalKlMirrorConnect(mirrorConn), true);
-assert.equal(isPrimaryKlFastFailConnect(mirrorConn), false);
 
 const primaryConn = decodeWispFrame(encodeConnect(6, WISP_STREAM_TCP, 443, PRIMARY_KL_HOST));
 assert.equal(isLocalKlMirrorConnect(primaryConn), false);
-assert.equal(isPrimaryKlFastFailConnect(primaryConn), true);
 
 const otherConn = decodeWispFrame(encodeConnect(7, WISP_STREAM_TCP, 80, "example.com"));
 assert.equal(isLocalKlMirrorConnect(otherConn), false);
-assert.equal(isPrimaryKlFastFailConnect(otherConn), false);
 
 // 2. Trusted mirror origin policy.
 assert.equal(

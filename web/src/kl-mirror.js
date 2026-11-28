@@ -357,14 +357,6 @@ export function isLocalKlMirrorConnect(pkt) {
   return host === LOCAL_KL_MIRROR_HOST && pkt.port === LOCAL_KL_MIRROR_PORT;
 }
 
-export function isPrimaryKlFastFailConnect(pkt) {
-  if (!pkt || pkt.type !== WISP_PKT_CONNECT || pkt.streamType !== WISP_STREAM_TCP) {
-    return false;
-  }
-  const host = pkt.host.replace(/\.$/, "").toLowerCase();
-  return host === PRIMARY_KL_HOST && (pkt.port === 443 || pkt.port === 80);
-}
-
 export class LocalKlMirrorHandler {
   constructor({ mirrorBaseUrl, fetchImpl, pushWispFrame, getRxRoom, onWake }) {
     this.mirrorBaseUrl = mirrorBaseUrl;

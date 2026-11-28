@@ -602,3 +602,227 @@ fn advsimd_scalar_and_vector_fabd() {
     assert_eq!((cpu2.v[3] as u64) >> 63, 0, "FABD clears sign bit on negative NaN");
     assert_eq!(f64::from_bits((cpu2.v[3] >> 64) as u64), 4.0);
 }
+
+#[test]
+fn armv8_crypto_aes_fips197_and_pmull_and_isar0() {
+    let mut bus = TestBus::new(0x10_0000);
+    let entry = TEST_RAM_BASE;
+
+    // NIST FIPS-197 Appendix C.1 AES-128 test vector:
+    // Key:       000102030405060708090a0b0c0d0e0f
+    // Plaintext: 00112233445566778899aabbccddeeff
+    // Ciphertext: 69c4e0d86a7b0430d8cdb78070b4c55a
+    // Round keys k0..k10 for AES-128(0001..0f):
+    let rkeys: [[u8; 16]; 11] = [
+        [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f],
+        [0xd6, 0xaa, 0x74, 0xfd, 0xd2, 0xaf, 0x72, 0xfa, 0xda, 0xa6, 0x78, 0xf1, 0xd6, 0xab, 0x76, 0xfe],
+        [0xb6, 0x92, 0xcf, 0x0b, 0x64, 0x3d, 0xbd, 0xf1, 0xbe, 0x9b, 0xc5, 0x00, 0x68, 0x30, 0xb3, 0xfe],
+        [0xb6, 0xff, 0x74, 0x4e, 0xd2, 0xc2, 0xc9, 0xbf, 0x6c, 0x59, 0x0c, 0xbf, 0x04, 0x69, 0xbf, 0x41],
+        [0x47, 0xf7, 0xf7, 0xbc, 0x95, 0x35, 0x3e, 0x03, 0xf9, 0x6c, 0x32, 0xbc, 0xfd, 0x05, 0x8d, 0xfd],
+        [0x3c, 0xaa, 0xa3, 0xe8, 0xa9, 0x9f, 0x9d, 0xeb, 0x50, 0xf3, 0xaf, 0x57, 0xad, 0xf6, 0x22, 0xaa],
+        [0x5e, 0x39, 0x0f, 0x7d, 0xf7, 0xa6, 0x92, 0x96, 0xa7, 0x55, 0x3d, 0xc1, 0x0a, 0xa3, 0x1f, 0x6b],
+        [0x14, 0xf9, 0x70, 0x1a, 0xe3, 0x5f, 0xe2, 0x8c, 0x44, 0x0a, 0xdf, 0x4d, 0x4e, 0xa9, 0xc0, 0x26],
+        [0x47, 0x43, 0x87, 0x35, 0xa4, 0x1c, 0x65, 0xb9, 0xe0, 0x16, 0xba, 0xf4, 0xae, 0xbf, 0x7a, 0xd2],
+        [0x54, 0x99, 0x32, 0xd1, 0xf0, 0x85, 0x57, 0x68, 0x10, 0x93, 0xed, 0x9c, 0xbe, 0x2c, 0x97, 0x4e],
+        [0x13, 0x11, 0x1d, 0x7f, 0xe3, 0x94, 0x4a, 0x17, 0xf3, 0x07, 0xa7, 0x8b, 0x4d, 0x2b, 0x30, 0xc5],
+    ];
+    let plaintext: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    ];
+    let expected_ct: [u8; 16] = [
+        0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
+        0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a,
+    ];
+
+    let mut cpu = Cpu::new();
+    cpu.reset_boot(entry, 0);
+    cpu.sys.cpacr_el1 = 3 << 20;
+    cpu.stop_on_undef = true;
+
+    // Load round keys k0..k10 into v10..v20 and plaintext into v6.
+    // Also place k0 in v0 to exercise exact opcode 0x4e28_4806 (aese v6.16b, v0.16b).
+    cpu.v[0] = u128::from_le_bytes(rkeys[0]);
+    for (i, rk) in rkeys.iter().enumerate() {
+        cpu.v[10 + i] = u128::from_le_bytes(*rk);
+    }
+    cpu.v[6] = u128::from_le_bytes(plaintext);
+
+    let aese = |rd: u32, rn: u32| 0x4e28_4800 | (rn << 5) | rd;
+    let aesd = |rd: u32, rn: u32| 0x4e28_5800 | (rn << 5) | rd;
+    let aesmc = |rd: u32, rn: u32| 0x4e28_6800 | (rn << 5) | rd;
+    let aesimc = |rd: u32, rn: u32| 0x4e28_7800 | (rn << 5) | rd;
+    let eor16b = |rd: u32, rn: u32, rm: u32| 0x6e20_1c00 | (rm << 16) | (rn << 5) | rd;
+    assert_eq!(aese(6, 0), 0x4e28_4806);
+
+    let mut code = Vec::new();
+    // 10 rounds AES-128 encryption into v6:
+    // Round 0 uses v0 (= k0) via exact 0x4e284806; rounds 1..9 use v11..v19; final EOR uses v20 (k10).
+    code.push(aese(6, 0));
+    code.push(aesmc(6, 6));
+    for r in 1..9u32 {
+        code.push(aese(6, 10 + r));
+        code.push(aesmc(6, 6));
+    }
+    code.push(aese(6, 19));
+    code.push(eor16b(6, 6, 20));
+
+    // Copy ciphertext into v7 (via ORR v7.16b, v6.16b, v6.16b) and decrypt back with Equivalent Inverse Cipher:
+    // First apply AESIMC to middle round keys k1..k9 into v21..v29.
+    code.push(0x4ea6_1cc7); // orr v7.16b, v6.16b, v6.16b
+    for r in 1..10u32 {
+        code.push(aesimc(20 + r, 10 + r));
+    }
+    code.push(aesd(7, 20)); // k10
+    code.push(aesimc(7, 7));
+    for r in (2..=9u32).rev() {
+        code.push(aesd(7, 20 + r));
+        code.push(aesimc(7, 7));
+    }
+    code.push(aesd(7, 21)); // inv_mix(k1)
+    code.push(eor16b(7, 7, 10)); // k0
+
+    // PMULL / PMULL2 tests (64x64->128 and 8x8->16):
+    // v1 = [lo=0x0123_4567_89ab_cdef, hi=0x8000_0000_0000_0001]
+    // v2 = [lo=0xfedc_ba98_7654_3210, hi=0x8000_0000_0000_0003]
+    cpu.v[1] = (0x0123_4567_89ab_cdefu64 as u128) | ((0x8000_0000_0000_0001u64 as u128) << 64);
+    cpu.v[2] = (0xfedc_ba98_7654_3210u64 as u128) | ((0x8000_0000_0000_0003u64 as u128) << 64);
+    // pmull v3.1q, v1.1d, v2.1d (Q=0, U=0, size=11, Rm=2, op=1110, Rn=1, Rd=3)
+    code.push(0x0ee2_e023);
+    // pmull2 v4.1q, v1.2d, v2.2d (Q=1, U=0, size=11, Rm=2, op=1110, Rn=1, Rd=4)
+    code.push(0x4ee2_e024);
+    // pmull v5.8h, v1.8b, v2.8b (Q=0, U=0, size=00, Rm=2, op=1110, Rn=1, Rd=5)
+    code.push(0x0e22_e025);
+    // pmull2 v8.8h, v1.16b, v2.16b (Q=1, U=0, size=00, Rm=2, op=1110, Rn=1, Rd=8)
+    code.push(0x4e22_e028);
+
+    // Read ID_AA64ISAR0_EL1 into x1: mrs x1, id_aa64isar0_el1 (op0=3, op1=0, crn=0, crm=6, op2=0)
+    code.push(0xd538_0601);
+    // PSCI SYSTEM_OFF (clobbers x0)
+    code.extend_from_slice(&[0xD280_0100, 0xF2B0_8000, 0xD400_0002]);
+
+    bus.write_insns(entry, &code);
+    let out = cpu.step_batch(&mut bus, 128);
+    assert_eq!(out.reason, ExitReason::SystemOff);
+
+    assert_eq!(cpu.v[6].to_le_bytes(), expected_ct, "AES-128 FIPS-197 encrypt mismatch");
+    assert_eq!(cpu.v[7].to_le_bytes(), plaintext, "AES-128 FIPS-197 decrypt mismatch");
+
+    // Verify 64-bit PMULL2: (x^63 + 1) * (x^63 + x + 1) = x^126 + x^64 + x + 1
+    let expected_pmull2: u128 = (1u128 << 126) ^ (1u128 << 64) ^ 3u128;
+    assert_eq!(cpu.v[4], expected_pmull2, "PMULL2 64x64->128 mismatch");
+
+    // Reference check for 64-bit PMULL on low lanes
+    let mut ref_pmull = 0u128;
+    for i in 0..64 {
+        if ((0xfedc_ba98_7654_3210u64 >> i) & 1) != 0 {
+            ref_pmull ^= (0x0123_4567_89ab_cdefu64 as u128) << i;
+        }
+    }
+    assert_eq!(cpu.v[3], ref_pmull, "PMULL 64x64->128 mismatch");
+
+    // Verify 8-bit PMULL/PMULL2 lane 0 (0xef * 0x10 = 0x0ef0 in GF(2)) and upper lane 0 (0x01 * 0x03 = 0x0003)
+    assert_eq!((cpu.v[5] & 0xFFFF) as u16, 0x0ef0, "PMULL 8B->8H lane 0 mismatch");
+    assert_eq!((cpu.v[8] & 0xFFFF) as u16, 0x0003, "PMULL2 16B->8H lane 0 mismatch");
+
+    // Verify ID_AA64ISAR0_EL1 advertises AES = 2 (AES + PMULL) and SHA2 = 1 (SHA-256)
+    let isar0 = cpu.x[1];
+    assert_eq!((isar0 >> 4) & 0xF, 2, "ID_AA64ISAR0_EL1.AES must be 2");
+    assert_eq!((isar0 >> 12) & 0xF, 1, "ID_AA64ISAR0_EL1.SHA2 must be 1");
+}
+
+#[test]
+fn armv8_crypto_sha256_fips180_4_abc() {
+    let mut bus = TestBus::new(0x10_0000);
+    let entry = TEST_RAM_BASE;
+
+    // NIST FIPS 180-4 SHA-256("abc") =
+    // ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let pack4 = |w: [u32; 4]| -> u128 {
+        (w[0] as u128)
+            | ((w[1] as u128) << 32)
+            | ((w[2] as u128) << 64)
+            | ((w[3] as u128) << 96)
+    };
+
+    let mut cpu = Cpu::new();
+    cpu.reset_boot(entry, 0);
+    cpu.sys.cpacr_el1 = 3 << 20;
+    cpu.stop_on_undef = true;
+
+    // Initial SHA-256 IV in v0 (abcd) and v1 (efgh)
+    let iv0 = [0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a];
+    let iv1 = [0x510e527fu32, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    cpu.v[0] = pack4(iv0);
+    cpu.v[1] = pack4(iv1);
+    // Message block for "abc" (padded big-endian u32 words) in v4..v7
+    cpu.v[4] = pack4([0x61626380, 0, 0, 0]);
+    cpu.v[5] = 0;
+    cpu.v[6] = 0;
+    cpu.v[7] = pack4([0, 0, 0, 24]);
+
+    // Store K table at TEST_RAM_BASE + 0x1000
+    let k_addr = TEST_RAM_BASE + 0x1000;
+    for (i, &kw) in K.iter().enumerate() {
+        let off = (k_addr - TEST_RAM_BASE) as usize + i * 4;
+        bus.ram[off..off + 4].copy_from_slice(&kw.to_le_bytes());
+    }
+    cpu.x[0] = k_addr;
+
+    let ldr_q = |rt: u32, rn: u32, imm16: u32| 0x3dc0_0000 | (imm16 << 10) | (rn << 5) | rt;
+    let add4s = |rd: u32, rn: u32, rm: u32| 0x4ea0_8400 | (rm << 16) | (rn << 5) | rd;
+    let mov16b = |rd: u32, rn: u32| 0x4ea0_1c00 | (rn << 16) | (rn << 5) | rd;
+    let sha256h = |rd: u32, rn: u32, rm: u32| 0x5e00_4000 | (rm << 16) | (rn << 5) | rd;
+    let sha256h2 = |rd: u32, rn: u32, rm: u32| 0x5e00_5000 | (rm << 16) | (rn << 5) | rd;
+    let sha256su0 = |rd: u32, rn: u32| 0x5e28_2800 | (rn << 5) | rd;
+    let sha256su1 = |rd: u32, rn: u32, rm: u32| 0x5e00_6000 | (rm << 16) | (rn << 5) | rd;
+    assert_eq!(sha256su0(4, 5), 0x5e28_28a4);
+
+    let mut code = Vec::new();
+    // Save initial IV in v8, v9
+    code.push(mov16b(8, 0));
+    code.push(mov16b(9, 1));
+    // 16 groups of 4 rounds (64 rounds total)
+    for grp in 0..16u32 {
+        let w0 = 4 + (grp % 4);
+        let w1 = 4 + ((grp + 1) % 4);
+        let w2 = 4 + ((grp + 2) % 4);
+        let w3 = 4 + ((grp + 3) % 4);
+        // Load K[grp*4..grp*4+4] into v2, compute v3 = w0 + K
+        code.push(ldr_q(2, 0, grp));
+        code.push(add4s(3, w0, 2));
+        // Save v0 into v10, run SHA256H + SHA256H2
+        code.push(mov16b(10, 0));
+        code.push(sha256h(0, 1, 3));
+        code.push(sha256h2(1, 10, 3));
+        // Advance message schedule for next 4 words (not needed on final 4 groups)
+        if grp < 12 {
+            code.push(sha256su0(w0, w1));
+            code.push(sha256su1(w0, w2, w3));
+        }
+    }
+    // Add initial IV back
+    code.push(add4s(0, 0, 8));
+    code.push(add4s(1, 1, 9));
+    // PSCI SYSTEM_OFF
+    code.extend_from_slice(&[0xD280_0100, 0xF2B0_8000, 0xD400_0002]);
+
+    bus.write_insns(entry, &code);
+    let out = cpu.step_batch(&mut bus, 256);
+    assert_eq!(out.reason, ExitReason::SystemOff);
+
+    let expected_abcd = pack4([0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223]);
+    let expected_efgh = pack4([0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad]);
+    assert_eq!(cpu.v[0], expected_abcd, "SHA-256(\"abc\") abcd mismatch");
+    assert_eq!(cpu.v[1], expected_efgh, "SHA-256(\"abc\") efgh mismatch");
+}

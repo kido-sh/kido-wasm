@@ -321,8 +321,8 @@ pub fn mrs<B: SystemBus>(
         // DebugVer=6 (ARMv8), BRPs=1 (2), WRPs=1 (2), PMUVer=0
         ID_AA64DFR0_EL1 => 0x0000_0000_0010_1006,
         ID_AA64DFR1_EL1 | ID_AA64AFR0_EL1 | ID_AA64AFR1_EL1 => 0,
-        // Atomic=2 (LSE), CRC32=1
-        ID_AA64ISAR0_EL1 => 0x0000_0000_0021_0000,
+        // Atomic=2 (LSE), CRC32=1, SHA2=1 (SHA-256), AES=2 (AES + PMULL)
+        ID_AA64ISAR0_EL1 => 0x0000_0000_0021_1020,
         ID_AA64ISAR1_EL1 | ID_AA64ISAR2_EL1 => 0,
         // PARange=2 (40-bit), ASIDBits=2 (16-bit), TGran16=1 (supported), TGran64=0, TGran4=0
         ID_AA64MMFR0_EL1 => 0x0000_0000_0010_0022,

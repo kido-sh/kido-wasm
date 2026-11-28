@@ -1,0 +1,209 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+
+import {
+  FORK_TOOLTIP_CAP_REACHED,
+  FORK_TOOLTIP_DEFAULT,
+  canStartFork,
+  canStartRestore,
+  canStartSnapshot,
+  computeToolbarState,
+  formatSnapshotFilename,
+  normalizeFocusedVmId,
+  resolveTargetVmId,
+} from "../src/vm-ui-state.js";
+
+function makeState(overrides = {}) {
+  return {
+    vm1Ready: true,
+    vm2Ready: false,
+    forkOpen: false,
+    focusedVmId: 1,
+    hasPrimaryBootInfo: true,
+    savedSnapshot: null,
+    vmOpInFlight: null,
+    ...overrides,
+  };
+}
+
+// 1. Single-VM ready state: clean labels, Fork enabled, Restore disabled until snapshot exists.
+const single = computeToolbarState(makeState());
+assert.equal(single.targetVmId, 1);
+assert.equal(single.snapshot.label, "Snapshot");
+assert.equal(single.snapshot.disabled, false);
+assert.equal(single.restore.label, "Restore");
+assert.equal(single.restore.disabled, true);
+assert.equal(single.restore.title, "Take a snapshot first");
+assert.equal(single.fork.label, "Fork");
+assert.equal(single.fork.disabled, false);
+assert.equal(single.fork.title, FORK_TOOLTIP_DEFAULT);
+assert.equal(single.panes.primaryActive, true);
+assert.equal(single.panes.forkActive, false);
+assert.equal(single.panes.primaryShowFocusedBadge, false);
+assert.equal(single.panes.forkShowFocusedBadge, false);
+assert.equal(canStartFork(makeState()), true);
+
+// 2. Focus normalization falls back to VM 1 when split-screen is closed.
+assert.equal(normalizeFocusedVmId(2, false), 1);
+assert.equal(normalizeFocusedVmId(2, true), 2);
+assert.equal(normalizeFocusedVmId(1, true), 1);
+assert.equal(resolveTargetVmId(makeState({ forkOpen: false, focusedVmId: 2 })), 1);
+assert.equal(resolveTargetVmId(makeState({ forkOpen: false }), 2), null);
+assert.equal(resolveTargetVmId(makeState({ forkOpen: true, focusedVmId: 2 })), 2);
+
+// 3. Split-screen open with VM 2 focused: Fork is disabled with 2-VM cap tooltip, labels target VM 2.
+const splitVm2State = makeState({
+  forkOpen: true,
+  vm2Ready: true,
+  focusedVmId: 2,
+});
+const splitVm2 = computeToolbarState(splitVm2State);
+assert.equal(splitVm2.targetVmId, 2);
+assert.equal(splitVm2.fork.disabled, true);
+assert.equal(splitVm2.fork.title, FORK_TOOLTIP_CAP_REACHED);
+assert.equal(canStartFork(splitVm2State), false);
+assert.equal(splitVm2.snapshot.label, "Snapshot (VM 2)");
+assert.equal(splitVm2.snapshot.disabled, false);
+assert.match(splitVm2.snapshot.title, /VM 2/);
+assert.equal(splitVm2.restore.label, "Restore (VM 2)");
+assert.equal(splitVm2.restore.disabled, true);
+assert.equal(splitVm2.panes.primaryActive, false);
+assert.equal(splitVm2.panes.forkActive, true);
+assert.equal(splitVm2.panes.primaryShowFocusedBadge, false);
+assert.equal(splitVm2.panes.forkShowFocusedBadge, true);
+
+// 4. Switching focus back to VM 1 in split-screen updates labels to VM 1 while keeping Fork disabled.
+const splitVm1State = makeState({
+  forkOpen: true,
+  vm2Ready: true,
+  focusedVmId: 1,
+  savedSnapshot: {
+    sourceVmId: 2,
+    bytesLen: 34 * 1024 * 1024,
+    captureMs: 142,
+    filename: "kido-darwin-vm2-20261129-031500.kwsn",
+  },
+});
+const splitVm1 = computeToolbarState(splitVm1State);
+assert.equal(splitVm1.targetVmId, 1);
+assert.equal(splitVm1.fork.disabled, true);
+assert.equal(splitVm1.fork.title, FORK_TOOLTIP_CAP_REACHED);
+assert.equal(splitVm1.snapshot.label, "Snapshot (VM 1)");
+assert.equal(splitVm1.snapshot.disabled, false);
+assert.equal(splitVm1.restore.label, "Restore (VM 1)");
+assert.equal(splitVm1.restore.disabled, false);
+assert.match(splitVm1.restore.title, /VM 2 checkpoint .* into VM 1/);
+assert.equal(splitVm1.panes.primaryShowFocusedBadge, true);
+assert.equal(splitVm1.panes.forkShowFocusedBadge, false);
+assert.equal(splitVm1.snapPill.text, "VM 2 snap 142 ms (34.0 MB)");
+assert.match(splitVm1.download.title, /kido-darwin-vm2-20261129-031500\.kwsn/);
+assert.equal(canStartRestore(splitVm1State), true);
+
+// 5. Cross-restore from VM 1 snapshot into VM 2 is allowed and clearly described.
+const crossVm2State = makeState({
+  forkOpen: true,
+  vm2Ready: true,
+  focusedVmId: 2,
+  savedSnapshot: {
+    sourceVmId: 1,
+    bytesLen: 32 * 1024 * 1024,
+    captureMs: 95,
+    filename: "kido-darwin-vm1-20261129-031600.kwsn",
+  },
+});
+const crossVm2 = computeToolbarState(crossVm2State);
+assert.equal(crossVm2.restore.disabled, false);
+assert.equal(crossVm2.restore.label, "Restore (VM 2)");
+assert.match(crossVm2.restore.title, /VM 1 checkpoint .* into VM 2/);
+assert.equal(canStartRestore(crossVm2State), true);
+
+// 6. When VM 2 is halted or booting in split-screen, VM 2 actions disable while VM 1 remains usable.
+const vm2NotReadyFocused2 = makeState({
+  forkOpen: true,
+  vm2Ready: false,
+  focusedVmId: 2,
+  savedSnapshot: crossVm2State.savedSnapshot,
+});
+assert.equal(canStartSnapshot(vm2NotReadyFocused2), false);
+assert.equal(canStartRestore(vm2NotReadyFocused2), false);
+assert.equal(computeToolbarState(vm2NotReadyFocused2).snapshot.disabled, true);
+assert.equal(computeToolbarState(vm2NotReadyFocused2).restore.disabled, true);
+assert.equal(computeToolbarState(vm2NotReadyFocused2).fork.disabled, true);
+
+const vm2NotReadyFocused1 = makeState({
+  forkOpen: true,
+  vm2Ready: false,
+  focusedVmId: 1,
+  savedSnapshot: crossVm2State.savedSnapshot,
+});
+assert.equal(canStartSnapshot(vm2NotReadyFocused1), true);
+assert.equal(canStartRestore(vm2NotReadyFocused1), true);
+assert.equal(computeToolbarState(vm2NotReadyFocused1).snapshot.disabled, false);
+assert.equal(computeToolbarState(vm2NotReadyFocused1).restore.disabled, false);
+assert.equal(computeToolbarState(vm2NotReadyFocused1).fork.disabled, true);
+
+// 7. Any operation in flight disables Snapshot, Restore, Fork, and Download across both VMs.
+for (const vmOpInFlight of [
+  { op: "snapshot", vmId: 2 },
+  { op: "restore", vmId: 2 },
+  { op: "fork", vmId: 2 },
+]) {
+  const busyState = makeState({
+    forkOpen: true,
+    vm2Ready: true,
+    focusedVmId: 2,
+    savedSnapshot: crossVm2State.savedSnapshot,
+    vmOpInFlight,
+  });
+  const ui = computeToolbarState(busyState);
+  assert.equal(ui.snapshot.disabled, true);
+  assert.equal(ui.restore.disabled, true);
+  assert.equal(ui.fork.disabled, true);
+  assert.equal(ui.download.disabled, true);
+  assert.equal(canStartSnapshot(busyState), false);
+  assert.equal(canStartRestore(busyState), false);
+  assert.equal(canStartFork(busyState), false);
+}
+
+// 8. Closing VM 2 resets focus to VM 1, re-enables Fork with normal tooltip, and restores clean labels.
+const afterClose = computeToolbarState(
+  makeState({
+    forkOpen: false,
+    vm2Ready: false,
+    focusedVmId: 2,
+    savedSnapshot: splitVm1State.savedSnapshot,
+  }),
+);
+assert.equal(afterClose.targetVmId, 1);
+assert.equal(afterClose.fork.disabled, false);
+assert.equal(afterClose.fork.title, FORK_TOOLTIP_DEFAULT);
+assert.equal(afterClose.snapshot.label, "Snapshot");
+assert.equal(afterClose.restore.label, "Restore");
+assert.equal(afterClose.restore.disabled, false);
+assert.equal(afterClose.panes.primaryShowFocusedBadge, false);
+assert.equal(afterClose.panes.forkShowFocusedBadge, false);
+
+// 9. Snapshot filename formatting includes matching VM number and UTC timestamp.
+const fixedDate = new Date("2026-11-29T03:15:42Z");
+assert.equal(formatSnapshotFilename(1, fixedDate), "kido-darwin-vm1-20261129-031542.kwsn");
+assert.equal(formatSnapshotFilename(2, fixedDate), "kido-darwin-vm2-20261129-031542.kwsn");
+
+// 10. Plain ASCII punctuation check on UI strings (no em-dash, en-dash, or middle dot).
+const forbiddenRe = /[\u2013\u2014\u00b7]/;
+for (const sample of [
+  FORK_TOOLTIP_DEFAULT,
+  FORK_TOOLTIP_CAP_REACHED,
+  single.snapshot.title,
+  single.restore.title,
+  splitVm2.snapshot.label,
+  splitVm2.restore.label,
+  splitVm1.restore.title,
+  splitVm1.download.title,
+  splitVm1.snapPill.text,
+]) {
+  assert.equal(forbiddenRe.test(sample), false, `disallowed punctuation in: ${sample}`);
+}
+
+console.log(
+  "web/test/vm-ui-state.test.mjs: all focus tracking, 2-VM cap, split label, cross-restore, and reset tests PASSED",
+);

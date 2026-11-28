@@ -11,7 +11,6 @@ import {
   MAX_WISP_FRAME_BYTES,
   PROD_KL_MIRROR_ORIGIN,
   WISP_CLOSE_NETWORK_ERROR,
-  WISP_CLOSE_REFUSED,
   WISP_CLOSE_THROTTLED,
   WISP_CLOSE_TIMEOUT,
   WISP_CLOSE_UNREACHABLE,
@@ -25,7 +24,6 @@ import {
   encodeWispContinue,
   isLocalKlMirrorConnect,
   isLoopbackHost,
-  isPrimaryKlFastFailConnect,
 } from "./kl-mirror.js";
 
 const HOST_METAL_OP = Object.freeze({
@@ -74,7 +72,17 @@ let chunkPathTemplate = "chunks/{idx}.bin";
 let running = false;
 let pausedForSnapshot = false;
 let stepTimer = null;
+let stepPendingKind = 0;
+let stepGen = 0;
 let statsTimer = null;
+const stepChannel = typeof MessageChannel === "function" ? new MessageChannel() : null;
+if (stepChannel) {
+  stepChannel.port1.onmessage = (ev) => {
+    if (ev.data !== stepGen) return;
+    stepPendingKind = 0;
+    pumpStep();
+  };
+}
 let bootMode = "instant";
 let activeInsnsDelta = 0;
 let activeTimeMs = 0;
@@ -107,6 +115,7 @@ let metalPumping = false;
 let metalIdleWaiters = [];
 let metalLastResetGen = 0n;
 let metalBootGen = 0;
+let pendingForkPrepare = null;
 
 const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
 
@@ -611,11 +620,6 @@ function drainWispTx() {
       case WISP_PKT_CONNECT: {
         if (klMirrorHandler && isLocalKlMirrorConnect(pkt)) {
           klMirrorHandler.openStream(pkt.streamId);
-          break;
-        }
-        if (klMirrorHandler && isPrimaryKlFastFailConnect(pkt)) {
-          pushWispFrameToWasm(encodeWispClose(pkt.streamId, WISP_CLOSE_REFUSED));
-          wakeFromIdle();
           break;
         }
         if (wispSocket && wispSocket.readyState === WebSocket.OPEN && remoteWispHandshakeDone) {
@@ -1217,7 +1221,7 @@ async function processPendingMetalRequests(gen) {
       metalPumping = false;
       notifyMetalIdleWaiters();
       if (running && !pausedForSnapshot) {
-        stepTimer = setTimeout(pumpStep, 0);
+        scheduleNextStep(false);
       }
     }
   }
@@ -1251,6 +1255,34 @@ function waitForMetalPumpIdle(timeoutMs) {
   });
 }
 
+function cancelScheduledStep() {
+  stepGen++;
+  stepPendingKind = 0;
+  if (stepTimer !== null) {
+    clearTimeout(stepTimer);
+    stepTimer = null;
+  }
+}
+
+function scheduleNextStep(idle) {
+  if (!running || pausedForSnapshot || metalPumping) return;
+  if (stepPendingKind !== 0) return;
+  const gen = ++stepGen;
+  if (!idle && stepChannel) {
+    stepPendingKind = 2;
+    stepChannel.port2.postMessage(gen);
+  } else {
+    stepPendingKind = 1;
+    const delay = idle ? 8 : 0;
+    stepTimer = setTimeout(() => {
+      stepTimer = null;
+      if (gen !== stepGen) return;
+      stepPendingKind = 0;
+      pumpStep();
+    }, delay);
+  }
+}
+
 function stopLoop() {
   running = false;
   pausedForSnapshot = false;
@@ -1267,10 +1299,7 @@ function stopLoop() {
   if (wasmExports && wasmExports.vm_net_set_connected) {
     wasmExports.vm_net_set_connected(0);
   }
-  if (stepTimer !== null) {
-    clearTimeout(stepTimer);
-    stepTimer = null;
-  }
+  cancelScheduledStep();
   if (statsTimer !== null) {
     clearInterval(statsTimer);
     statsTimer = null;
@@ -1278,9 +1307,9 @@ function stopLoop() {
 }
 
 function wakeFromIdle() {
-  if (running && !pausedForSnapshot && !metalPumping && lastIdle && stepTimer !== null) {
-    clearTimeout(stepTimer);
-    stepTimer = setTimeout(pumpStep, 0);
+  if (running && !pausedForSnapshot && !metalPumping && lastIdle && stepPendingKind === 1) {
+    cancelScheduledStep();
+    scheduleNextStep(false);
   }
 }
 
@@ -1334,8 +1363,7 @@ function pumpStep() {
     return;
   }
 
-  const delay = lastIdle ? 8 : 0;
-  stepTimer = setTimeout(pumpStep, delay);
+  scheduleNextStep(lastIdle);
 }
 
 function startLoop(targetWispUrl, mirrorBaseUrl) {
@@ -1391,7 +1419,7 @@ function startLoop(targetWispUrl, mirrorBaseUrl) {
     });
   }, STATS_INTERVAL_MS);
 
-  stepTimer = setTimeout(pumpStep, 0);
+  scheduleNextStep(false);
 }
 
 async function bootVm(
@@ -1618,7 +1646,103 @@ async function bootVm(
   startLoop(effectiveWispUrl, mirrorBaseUrl);
 }
 
+async function prepareForkWorker(msg) {
+  stopLoop();
+  const myBootGen = metalBootGen;
+  bootMode = "fork";
+
+  if (!msg.diskManifest || typeof msg.diskManifest !== "object") {
+    throw new Error("Missing disk manifest for forked VM");
+  }
+
+  const baseUrl = assertTrustedAssetsBaseUrl(msg.assetsBase);
+  const mirrorBaseUrl = assertTrustedKlMirrorBaseUrl(
+    msg.klMirrorBase || `${PROD_KL_MIRROR_ORIGIN}/`,
+    self.location,
+  );
+  const effectiveWispUrl =
+    msg.wispUrl && msg.wispUrl !== "off" ? validateWispUrl(msg.wispUrl, true) : null;
+
+  await ensureWasm(msg.wasmUrl, msg.wasmModule);
+  if (myBootGen !== metalBootGen) return null;
+  configureDiskFromManifest(msg.diskManifest, baseUrl);
+  await initWebGpuMetal();
+  if (myBootGen !== metalBootGen) return null;
+  metalLastResetGen = 0n;
+
+  currentAssetsBase = baseUrl.href;
+  currentDiskManifest = msg.diskManifest;
+  currentGuestName = msg.guestName || "Darwin 25.5.0";
+  currentGuestArch = msg.guestArch || "arm64";
+  currentPrompt = msg.prompt || "# ";
+  currentEffectiveWispUrl = effectiveWispUrl;
+  currentMirrorBaseUrl = mirrorBaseUrl.href;
+
+  return {
+    myBootGen,
+    baseUrl,
+    mirrorBaseUrl,
+    effectiveWispUrl,
+    diskManifest: msg.diskManifest,
+  };
+}
+
+async function finishForkWithSnapshot(msg) {
+  const prepPromise = pendingForkPrepare;
+  pendingForkPrepare = null;
+  if (!prepPromise) {
+    throw new Error("Fork worker was not prepared");
+  }
+  const prep = await prepPromise;
+  if (!prep || prep.myBootGen !== metalBootGen) return;
+
+  const snapBytes =
+    msg.snapshotBytes instanceof Uint8Array ? msg.snapshotBytes : new Uint8Array(msg.snapshotBytes);
+  if (!snapBytes || snapBytes.byteLength === 0) {
+    throw new Error("Empty snapshot buffer for fork");
+  }
+
+  const tRestore0 = performance.now();
+  let snapPtr = 0;
+  try {
+    snapPtr = copyIntoWasm(snapBytes);
+    const rc = wasmExports.vm_restore_snapshot(snapPtr, snapBytes.byteLength);
+    if (rc !== 0) {
+      throw new Error(`vm_restore_snapshot failed: ${readLastError()}`);
+    }
+  } finally {
+    if (snapPtr) {
+      wasmExports.wasm_dealloc(snapPtr, snapBytes.byteLength);
+    }
+  }
+  const restoreMs = performance.now() - tRestore0;
+  metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
+  const st = readStats();
+
+  self.postMessage({
+    type: "ready",
+    mode: "fork",
+    guestName: currentGuestName,
+    guestArch: currentGuestArch,
+    prompt: currentPrompt,
+    restoreMs,
+    downloadMs: 0,
+    totalMs: restoreMs,
+    cached: false,
+    snapshotBytes: snapBytes.byteLength,
+    ramMib: st.ramMib,
+    diskPresentChunks: prep.diskManifest.presentCount || 0,
+    diskTotalChunks: prep.diskManifest.totalChunks || 0,
+    diskManifest: prep.diskManifest,
+    assetsBase: prep.baseUrl.href,
+    wispUrl: prep.effectiveWispUrl,
+    klMirrorBase: prep.mirrorBaseUrl.href,
+  });
+  startLoop(prep.effectiveWispUrl, prep.mirrorBaseUrl);
+}
+
 async function bootFromSnapshotBuffer(msg) {
+  pendingForkPrepare = null;
   stopLoop();
   const myBootGen = metalBootGen;
   bootMode = "fork";
@@ -1746,10 +1870,7 @@ async function captureLiveSnapshot(msg) {
 
   const myBootGen = metalBootGen;
   pausedForSnapshot = true;
-  if (stepTimer !== null) {
-    clearTimeout(stepTimer);
-    stepTimer = null;
-  }
+  cancelScheduledStep();
 
   try {
     if (metalPumping) {
@@ -1825,8 +1946,8 @@ async function captureLiveSnapshot(msg) {
   } finally {
     if (myBootGen === metalBootGen) {
       pausedForSnapshot = false;
-      if (running && !metalPumping && stepTimer === null) {
-        stepTimer = setTimeout(pumpStep, 0);
+      if (running && !metalPumping) {
+        scheduleNextStep(false);
       }
     }
   }
@@ -1935,6 +2056,27 @@ self.onmessage = async (event) => {
 
   if (msg.type === "restore-snapshot") {
     await restoreSnapshotInPlace(msg);
+    return;
+  }
+
+  if (msg.type === "prepare-fork") {
+    const prep = prepareForkWorker(msg);
+    // Prevent unhandled rejection if the worker is terminated before finish-fork arrives.
+    prep.catch(() => {});
+    pendingForkPrepare = prep;
+    return;
+  }
+
+  if (msg.type === "finish-fork") {
+    try {
+      await finishForkWithSnapshot(msg);
+    } catch (err) {
+      stopLoop();
+      self.postMessage({
+        type: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
     return;
   }
 

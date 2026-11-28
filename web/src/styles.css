@@ -231,7 +231,7 @@ button:focus-visible {
 
 .btn:disabled {
   opacity: 0.45;
-  cursor: default;
+  cursor: not-allowed;
 }
 
 .btn-subtle {
@@ -256,6 +256,14 @@ button:focus-visible {
   background: var(--bb);
   border-color: var(--bb);
   color: var(--af);
+}
+
+.btn-primary:disabled {
+  background: var(--c);
+  border-color: var(--l);
+  color: var(--m);
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .btn-icon {
@@ -307,7 +315,17 @@ button:focus-visible {
 }
 
 .stage.is-split .term-shell.is-active {
-  border-color: var(--ab);
+  border-color: var(--a);
+  box-shadow: 0 0 0 1px rgba(248, 196, 70, 0.22), 0 18px 44px rgba(0, 0, 0, 0.72);
+}
+
+.stage.is-split .term-shell.is-active .term-bar {
+  background: #13110c;
+  border-bottom-color: var(--ab);
+}
+
+.stage.is-split .term-shell:not(.is-active) .pane-title {
+  color: var(--m);
 }
 
 .term-bar {
@@ -360,7 +378,8 @@ button:focus-visible {
   white-space: nowrap;
 }
 
-.stage:not(.is-split) .pane-title {
+.stage:not(.is-split) .pane-title,
+.stage:not(.is-split) .pane-badge-focus {
   display: none;
 }
 
@@ -377,10 +396,17 @@ button:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
-.pane-badge-amber {
+.pane-badge-amber,
+.pane-badge-focus {
   background: var(--as);
   border: 1px solid var(--ab);
   color: var(--a);
+}
+
+.pane-badge-muted {
+  background: var(--c);
+  border: 1px solid var(--ls);
+  color: var(--m);
 }
 
 .pane-badge-ok {

@@ -1,4 +1,15 @@
-import { Terminal, init as initGhostty } from "ghostty-web";
+import { Ghostty, Terminal, init as initGhostty } from "ghostty-web";
+import {
+  canStartFork,
+  canStartRestore,
+  canStartSnapshot,
+  computeToolbarState,
+  formatMiB,
+  formatMs,
+  formatSnapshotFilename,
+  normalizeFocusedVmId,
+  resolveTargetVmId,
+} from "./vm-ui-state.js";
 
 const KIDO_THEME = {
   background: "#050505",
@@ -27,6 +38,10 @@ const KIDO_THEME = {
 
 const encoder = new TextEncoder();
 const LIVE_SNAPSHOT_COMPRESSION = "lz4";
+const FORK_SNAPSHOT_COMPRESSION = "raw";
+const TERM_FONT_SIZE = 13.5;
+const TERM_FONT_SIZE_SPLIT = 12;
+const TERM_FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
 
 const elApp = document.getElementById("app");
 const elStage = document.getElementById("stage");
@@ -38,6 +53,7 @@ const elSnapPill = document.getElementById("snap-pill");
 const btnDownloadSnap = document.getElementById("btn-download-snap");
 
 const elPanePrimary = document.getElementById("pane-primary");
+const elPanePrimaryFocus = document.getElementById("pane-primary-focus");
 const elPanePrimaryBadge = document.getElementById("pane-primary-badge");
 const elTermMeta = document.getElementById("term-meta");
 const elTerminal = document.getElementById("terminal");
@@ -51,6 +67,8 @@ const elOverlayCache = document.getElementById("overlay-cache");
 const elOverlayError = document.getElementById("overlay-error");
 
 const elPaneFork = document.getElementById("pane-fork");
+const elPaneForkFocus = document.getElementById("pane-fork-focus");
+const elPaneForkBadge = document.getElementById("pane-fork-badge");
 const elForkLatency = document.getElementById("fork-latency");
 const elForkMeta = document.getElementById("fork-meta");
 const btnCloseFork = document.getElementById("btn-close-fork");
@@ -72,6 +90,7 @@ const btnColdBoot = document.getElementById("btn-cold-boot");
 const cmdChips = Array.from(document.querySelectorAll(".chip"));
 
 let wasmModulePromise = null;
+let ghosttyWasmModule = null;
 
 let term = null;
 let resizeObserver = null;
@@ -86,7 +105,8 @@ let savedSnapshot = null;
 let vmOpInFlight = null;
 let snapNoticeTimer = null;
 let nextRequestId = 1;
-const pendingWorkerRequests = new Map();
+const pendingPrimaryRequests = new Map();
+const pendingForkRequests = new Map();
 
 let forkTerm = null;
 let forkResizeObserver = null;
@@ -97,6 +117,7 @@ let forkOpen = false;
 let forkReady = false;
 let forkGeneration = 0;
 let forkTranscript = "";
+let focusedVmId = 1;
 let activePane = "primary";
 
 let latestStats = {
@@ -131,6 +152,8 @@ let forkStats = {
   captureMs: 0,
   restoreMs: 0,
   totalMs: 0,
+  lastSnapshotMs: 0,
+  lastRestoreMs: 0,
   snapshotBytes: 0,
   ramMib: 0,
 };
@@ -140,7 +163,7 @@ function sanitizeTerminalText(str) {
 }
 
 const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
-const PROD_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/r3/`;
+const PROD_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/r4/`;
 const PROD_WISP_URL = "wss://wisp.play.kido.sh/";
 const PROD_KL_MIRROR_BASE = "https://kl.kido.sh/";
 
@@ -293,15 +316,6 @@ function resolveKlMirrorBase() {
   return PROD_KL_MIRROR_BASE;
 }
 
-function formatMiB(bytes) {
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function formatMs(ms) {
-  const rounded = Math.max(1, Math.round(Number(ms) || 0));
-  return `${rounded} ms`;
-}
-
 function fitTerminalInstance(termInst, hostEl) {
   if (!termInst || !hostEl || !termInst.renderer || typeof termInst.renderer.getMetrics !== "function") {
     return;
@@ -335,16 +349,133 @@ function refitAllTerminals() {
   }
 }
 
-function createGhosttyTerminal() {
-  return new Terminal({
+function resolveGhosttyWasmUrl() {
+  return new URL("./ghostty-vt.wasm", window.location.href).href;
+}
+
+async function initGhosttyRuntime() {
+  const url = resolveGhosttyWasmUrl();
+  try {
+    const res = await fetch(url);
+    if (res.ok) {
+      if (typeof WebAssembly.compileStreaming === "function") {
+        try {
+          ghosttyWasmModule = await WebAssembly.compileStreaming(res.clone());
+        } catch {
+          // Fall through to ArrayBuffer compile.
+        }
+      }
+      if (!ghosttyWasmModule) {
+        const buf = await res.arrayBuffer();
+        ghosttyWasmModule = await WebAssembly.compile(buf);
+      }
+      if (ghosttyWasmModule) {
+        return;
+      }
+    }
+  } catch {
+    // Fall back to ghostty-web default singleton initialization.
+  }
+  await initGhostty();
+}
+
+function createFreshGhostty() {
+  if (!ghosttyWasmModule) return undefined;
+  const inst = new WebAssembly.Instance(ghosttyWasmModule, {
+    env: {
+      log: () => {},
+    },
+  });
+  return new Ghostty(inst);
+}
+
+function activeTermFontSize() {
+  return forkOpen ? TERM_FONT_SIZE_SPLIT : TERM_FONT_SIZE;
+}
+
+function measureTerminalGrid(hostEl, fontSize = activeTermFontSize()) {
+  if (!hostEl) return { cols: 80, rows: 24 };
+  const probe = document.createElement("canvas").getContext("2d");
+  if (!probe) return { cols: 80, rows: 24 };
+  probe.font = `${fontSize}px ${TERM_FONT_FAMILY}`;
+  const m = probe.measureText("M");
+  const cellW = Math.ceil(m.width);
+  const ascent = m.actualBoundingBoxAscent || fontSize * 0.8;
+  const descent = m.actualBoundingBoxDescent || fontSize * 0.2;
+  const cellH = Math.ceil(ascent + descent) + 2;
+  if (cellW <= 0 || cellH <= 0) return { cols: 80, rows: 24 };
+
+  const style = window.getComputedStyle(hostEl);
+  const padLeft = Number.parseFloat(style.paddingLeft) || 0;
+  const padRight = Number.parseFloat(style.paddingRight) || 0;
+  const padTop = Number.parseFloat(style.paddingTop) || 0;
+  const padBottom = Number.parseFloat(style.paddingBottom) || 0;
+  const availW = hostEl.clientWidth - padLeft - padRight;
+  const availH = hostEl.clientHeight - padTop - padBottom;
+  if (availW <= 0 || availH <= 0) return { cols: 80, rows: 24 };
+
+  return {
+    cols: Math.max(20, Math.floor(availW / cellW)),
+    rows: Math.max(8, Math.floor(availH / cellH)),
+  };
+}
+
+function createGhosttyTerminal(hostEl) {
+  const fontSize = activeTermFontSize();
+  const { cols, rows } = measureTerminalGrid(hostEl, fontSize);
+  const opts = {
+    cols,
+    rows,
     cursorBlink: true,
     cursorStyle: "block",
-    fontSize: 13.5,
-    fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, monospace',
+    fontSize,
+    fontFamily: TERM_FONT_FAMILY,
     scrollback: 5000,
     convertEol: false,
     theme: KIDO_THEME,
-  });
+  };
+  const freshGhostty = createFreshGhostty();
+  if (freshGhostty) {
+    opts.ghostty = freshGhostty;
+  }
+  return new Terminal(opts);
+}
+
+function serializeTerminalScreen(termInst) {
+  const buf = termInst?.buffer?.active;
+  if (!buf || !termInst) return "";
+  const rows = Math.max(0, termInst.rows || 0);
+  const totalBufLen = Math.max(0, buf.length || 0);
+  const scrollbackLen = Math.max(0, totalBufLen - rows);
+  const cursorRow = Math.max(0, Math.min(rows > 0 ? rows - 1 : 0, buf.cursorY || 0));
+  const lastAbsY = Math.min(totalBufLen - 1, scrollbackLen + cursorRow);
+  if (lastAbsY < 0) return "";
+
+  const logicalLines = [];
+  for (let y = 0; y <= lastAbsY; y++) {
+    const line = buf.getLine(y);
+    if (!line) continue;
+    const isLast = y === lastAbsY;
+    let text;
+    if (isLast) {
+      const cursorX = Math.max(0, buf.cursorX || 0);
+      const trimmed = line.translateToString(true);
+      if (cursorX > trimmed.length) {
+        const rawPrefix = line.translateToString(false, 0, cursorX);
+        text = rawPrefix.length < cursorX ? rawPrefix.padEnd(cursorX, " ") : rawPrefix;
+      } else {
+        text = trimmed;
+      }
+    } else {
+      text = line.translateToString(true);
+    }
+    if (line.isWrapped && logicalLines.length > 0) {
+      logicalLines[logicalLines.length - 1] += text;
+    } else {
+      logicalLines.push(text);
+    }
+  }
+  return logicalLines.join("\r\n");
 }
 
 function recreatePrimaryTerminal() {
@@ -366,7 +497,7 @@ function recreatePrimaryTerminal() {
   }
   elTerminal.replaceChildren();
 
-  term = createGhosttyTerminal();
+  term = createGhosttyTerminal(elTerminal);
   term.open(elTerminal);
   fitTerminalInstance(term, elTerminal);
 
@@ -406,7 +537,7 @@ function disposeForkTerminal() {
 
 function recreateForkTerminal() {
   disposeForkTerminal();
-  forkTerm = createGhosttyTerminal();
+  forkTerm = createGhosttyTerminal(elTerminalFork);
   forkTerm.open(elTerminalFork);
   fitTerminalInstance(forkTerm, elTerminalFork);
 
@@ -424,38 +555,83 @@ function recreateForkTerminal() {
   });
 }
 
-function setActivePane(pane) {
-  const next = pane === "fork" && forkOpen ? "fork" : "primary";
-  activePane = next;
-  elPanePrimary.classList.toggle("is-active", next === "primary");
-  elPaneFork.classList.toggle("is-active", next === "fork");
-  if (next === "fork" && forkTerm) {
+function getUiState() {
+  return {
+    vm1Ready: vmReady,
+    vm2Ready: forkReady,
+    forkOpen,
+    focusedVmId,
+    hasPrimaryBootInfo: Boolean(primaryBootInfo),
+    savedSnapshot,
+    vmOpInFlight,
+  };
+}
+
+function focusActiveTerminal() {
+  const effectiveVmId = normalizeFocusedVmId(focusedVmId, forkOpen);
+  if (effectiveVmId === 2 && forkOpen && forkTerm) {
     forkTerm.focus();
-  } else if (next === "primary" && term) {
+  } else if (term) {
     term.focus();
   }
 }
 
+function setFocusedVm(vmId, { focusTerminal = true } = {}) {
+  const nextVmId = normalizeFocusedVmId(vmId, forkOpen);
+  focusedVmId = nextVmId;
+  activePane = nextVmId === 2 ? "fork" : "primary";
+  updateActionButtons();
+  if (focusTerminal) {
+    focusActiveTerminal();
+  }
+}
+
+function setActivePane(pane, opts) {
+  setFocusedVm(pane === "fork" ? 2 : 1, opts);
+}
+
+function syncSavedSnapshotPill(ui) {
+  elSnapPill.classList.remove("is-error", "is-ok");
+  if (ui.snapPill.hidden) {
+    elSnapStatus.hidden = true;
+    elSnapPill.textContent = "";
+    return;
+  }
+  elSnapStatus.hidden = false;
+  elSnapPill.classList.add("is-ok");
+  elSnapPill.textContent = ui.snapPill.text;
+}
+
 function updateActionButtons() {
-  const busy = vmOpInFlight !== null;
-  const canOperate = vmReady && !busy;
-  btnSnapshot.disabled = !canOperate;
-  btnFork.disabled = !canOperate || !primaryBootInfo;
-  btnRestore.disabled = !canOperate || !savedSnapshot;
+  const ui = computeToolbarState(getUiState());
 
-  btnSnapshot.textContent = vmOpInFlight === "snapshot" ? "Saving..." : "Snapshot";
-  btnRestore.textContent = vmOpInFlight === "restore" ? "Restoring..." : "Restore";
-  btnFork.textContent = vmOpInFlight === "fork" ? "Forking..." : "Fork";
+  elPanePrimary.classList.toggle("is-active", ui.panes.primaryActive);
+  elPaneFork.classList.toggle("is-active", ui.panes.forkActive);
+  elPanePrimaryFocus.hidden = !ui.panes.primaryShowFocusedBadge;
+  elPaneForkFocus.hidden = !ui.panes.forkShowFocusedBadge;
 
-  if (!savedSnapshot) {
-    btnRestore.title = "Take a snapshot first";
-  } else {
-    btnRestore.title = `Roll back VM 1 to saved checkpoint (${formatMiB(savedSnapshot.bytesLen)})`;
+  btnSnapshot.disabled = ui.snapshot.disabled;
+  btnSnapshot.textContent = ui.snapshot.label;
+  btnSnapshot.title = ui.snapshot.title;
+
+  btnRestore.disabled = ui.restore.disabled;
+  btnRestore.textContent = ui.restore.label;
+  btnRestore.title = ui.restore.title;
+
+  btnFork.disabled = ui.fork.disabled;
+  btnFork.textContent = ui.fork.label;
+  btnFork.title = ui.fork.title;
+
+  btnDownloadSnap.hidden = ui.download.hidden;
+  btnDownloadSnap.disabled = ui.download.disabled;
+  btnDownloadSnap.title = ui.download.title;
+  btnDownloadSnap.setAttribute("aria-label", ui.download.ariaLabel);
+
+  if (snapNoticeTimer === null) {
+    syncSavedSnapshotPill(ui);
   }
 
-  btnDownloadSnap.hidden = !savedSnapshot;
-  btnDownloadSnap.disabled = busy || !savedSnapshot;
-  setChipsEnabled(vmReady || forkReady);
+  setChipsEnabled(ui.chipsEnabled);
 }
 
 function renderSavedSnapshotPill() {
@@ -463,15 +639,7 @@ function renderSavedSnapshotPill() {
     clearTimeout(snapNoticeTimer);
     snapNoticeTimer = null;
   }
-  elSnapPill.classList.remove("is-error", "is-ok");
-  if (!savedSnapshot) {
-    elSnapStatus.hidden = true;
-    elSnapPill.textContent = "";
-    return;
-  }
-  elSnapStatus.hidden = false;
-  elSnapPill.classList.add("is-ok");
-  elSnapPill.textContent = `Snap ${formatMs(savedSnapshot.captureMs)} (${formatMiB(savedSnapshot.bytesLen)})`;
+  syncSavedSnapshotPill(computeToolbarState(getUiState()));
 }
 
 function showInlineSnapshotNotice(message, isError) {
@@ -548,24 +716,25 @@ function setForkProgress(pct) {
 
 function showForkError(message) {
   elOverlayForkLabel.textContent = "Failed to fork Darwin VM";
-  elOverlayForkSub.textContent = "Close this pane or retry Fork";
+  elOverlayForkSub.textContent = "Close VM 2 to fork again";
   elOverlayForkError.textContent = message;
   elOverlayForkError.hidden = false;
   elOverlayFork.classList.remove("is-hidden");
 }
 
+function trimTranscriptBuffer(buf) {
+  if (buf.length <= 131072) return buf;
+  const cut = buf.slice(buf.length - 65536);
+  const nl = cut.indexOf("\n");
+  return nl >= 0 && nl + 1 < cut.length ? cut.slice(nl + 1) : cut;
+}
+
 function appendPrimaryTranscript(str) {
-  transcript += str;
-  if (transcript.length > 131072) {
-    transcript = transcript.slice(transcript.length - 65536);
-  }
+  transcript = trimTranscriptBuffer(transcript + str);
 }
 
 function appendForkTranscript(str) {
-  forkTranscript += str;
-  if (forkTranscript.length > 131072) {
-    forkTranscript = forkTranscript.slice(forkTranscript.length - 65536);
-  }
+  forkTranscript = trimTranscriptBuffer(forkTranscript + str);
 }
 
 function sendPrimaryInput(str) {
@@ -580,11 +749,11 @@ function sendForkInput(str) {
   forkWorker.postMessage({ type: "input", data: bytes }, [bytes.buffer]);
 }
 
-function rejectPendingRequests(reason) {
-  for (const [, entry] of pendingWorkerRequests) {
+function rejectPendingMap(map, reason) {
+  for (const [, entry] of map) {
     entry.reject(new Error(reason));
   }
-  pendingWorkerRequests.clear();
+  map.clear();
 }
 
 function requestPrimaryWorker(payload, transfer = []) {
@@ -594,12 +763,31 @@ function requestPrimaryWorker(payload, transfer = []) {
   const requestId = nextRequestId++;
   const gen = bootGeneration;
   return new Promise((resolve, reject) => {
-    pendingWorkerRequests.set(requestId, { resolve, reject, gen });
+    pendingPrimaryRequests.set(requestId, { resolve, reject, gen });
     worker.postMessage({ ...payload, requestId }, transfer);
   });
 }
 
-function teardownForkWorkerOnly() {
+function requestForkWorker(payload, transfer = []) {
+  if (!forkWorker) {
+    return Promise.reject(new Error("VM 2 worker is not active"));
+  }
+  const requestId = nextRequestId++;
+  const gen = forkGeneration;
+  return new Promise((resolve, reject) => {
+    pendingForkRequests.set(requestId, { resolve, reject, gen });
+    forkWorker.postMessage({ ...payload, requestId }, transfer);
+  });
+}
+
+function requestVmWorker(vmId, payload, transfer = []) {
+  return vmId === 2
+    ? requestForkWorker(payload, transfer)
+    : requestPrimaryWorker(payload, transfer);
+}
+
+function teardownForkWorkerOnly(reason = "VM 2 closed") {
+  rejectPendingMap(pendingForkRequests, reason);
   if (forkWorker) {
     forkWorker.onmessage = null;
     forkWorker.onerror = null;
@@ -609,9 +797,12 @@ function teardownForkWorkerOnly() {
   forkReady = false;
 }
 
-function closeFork() {
+function closeFork({ refitPrimary = true } = {}) {
   forkGeneration++;
-  teardownForkWorkerOnly();
+  teardownForkWorkerOnly("VM 2 closed");
+  if (vmOpInFlight && vmOpInFlight.vmId === 2) {
+    vmOpInFlight = null;
+  }
   disposeForkTerminal();
   forkOpen = false;
   forkTranscript = "";
@@ -628,20 +819,28 @@ function closeFork() {
     captureMs: 0,
     restoreMs: 0,
     totalMs: 0,
+    lastSnapshotMs: 0,
+    lastRestoreMs: 0,
     snapshotBytes: 0,
     ramMib: 0,
   };
   elForkLatency.textContent = "";
   elForkMeta.textContent = "";
+  elPaneForkBadge.hidden = true;
+  elPaneForkBadge.textContent = "";
   elPaneFork.hidden = true;
   elStage.classList.remove("is-split");
   elApp.classList.remove("is-split");
-  setActivePane("primary");
-  updateActionButtons();
-  requestAnimationFrame(() => {
-    fitTerminalInstance(term, elTerminal);
-    if (term) term.focus();
-  });
+  if (refitPrimary && term && term.options.fontSize !== TERM_FONT_SIZE) {
+    term.options.fontSize = TERM_FONT_SIZE;
+  }
+  setFocusedVm(1, { focusTerminal: refitPrimary });
+  if (refitPrimary) {
+    requestAnimationFrame(() => {
+      fitTerminalInstance(term, elTerminal);
+      if (term) term.focus();
+    });
+  }
 }
 
 function openSplitPaneUi() {
@@ -650,184 +849,224 @@ function openSplitPaneUi() {
   elPaneFork.hidden = false;
   elStage.classList.add("is-split");
   elApp.classList.add("is-split");
+  if (term && term.options.fontSize !== TERM_FONT_SIZE_SPLIT) {
+    term.options.fontSize = TERM_FONT_SIZE_SPLIT;
+  }
+  fitTerminalInstance(term, elTerminal);
   recreateForkTerminal();
+  updateActionButtons();
   requestAnimationFrame(() => {
     refitAllTerminals();
   });
 }
 
-async function handleSnapshotClick() {
-  if (!vmReady || vmOpInFlight !== null || !worker) return null;
-  const gen = bootGeneration;
-  vmOpInFlight = "snapshot";
+async function handleSnapshotClick(explicitVmId = null) {
+  const uiState = getUiState();
+  const targetVmId = resolveTargetVmId(uiState, explicitVmId);
+  if (targetVmId === null || !canStartSnapshot(uiState, targetVmId)) return null;
+  const targetWorker = targetVmId === 2 ? forkWorker : worker;
+  if (!targetWorker) return null;
+
+  const primaryGen = bootGeneration;
+  const myForkGen = forkGeneration;
+  const myOp = { op: "snapshot", vmId: targetVmId };
+  vmOpInFlight = myOp;
   updateActionButtons();
   try {
-    const res = await requestPrimaryWorker({
+    const res = await requestVmWorker(targetVmId, {
       type: "capture-snapshot",
       purpose: "snapshot",
       compression: LIVE_SNAPSHOT_COMPRESSION,
     });
-    if (gen !== bootGeneration) return null;
+    if (primaryGen !== bootGeneration) return null;
+    if (targetVmId === 2 && myForkGen !== forkGeneration) return null;
+
+    const createdAt = Date.now();
+    const filename = formatSnapshotFilename(targetVmId, new Date(createdAt));
+    const snapTranscript = targetVmId === 2 ? forkTranscript : transcript;
+    const snapScreen = serializeTerminalScreen(targetVmId === 2 ? forkTerm : term);
     savedSnapshot = {
       bytes: res.data instanceof Uint8Array ? res.data : new Uint8Array(res.data),
       captureMs: res.captureMs,
       bytesLen: res.snapshotBytes,
-      createdAt: Date.now(),
+      createdAt,
+      sourceVmId: targetVmId,
+      filename,
+      transcript: snapTranscript,
+      screenText: snapScreen,
     };
-    latestStats.lastSnapshotMs = res.captureMs;
+    if (targetVmId === 2) {
+      forkStats.lastSnapshotMs = res.captureMs;
+    } else {
+      latestStats.lastSnapshotMs = res.captureMs;
+    }
     renderSavedSnapshotPill();
     return {
+      vmId: targetVmId,
       captureMs: res.captureMs,
       snapshotBytes: res.snapshotBytes,
+      filename,
     };
   } catch (err) {
-    if (gen !== bootGeneration) return null;
+    if (primaryGen !== bootGeneration) return null;
+    if (targetVmId === 2 && myForkGen !== forkGeneration) return null;
     const msg = err instanceof Error ? err.message : String(err);
     const shortMsg = msg.includes("VirtIO-Metal")
       ? "GPU busy: wait for Metal task"
-      : `Snapshot failed: ${msg.slice(0, 64)}`;
+      : forkOpen
+        ? `VM ${targetVmId} snapshot failed: ${msg.slice(0, 56)}`
+        : `Snapshot failed: ${msg.slice(0, 64)}`;
     showInlineSnapshotNotice(shortMsg, true);
     return null;
   } finally {
-    if (gen === bootGeneration) {
+    if (vmOpInFlight === myOp) {
       vmOpInFlight = null;
+    }
+    if (primaryGen === bootGeneration) {
       updateActionButtons();
-      if (activePane === "primary" && term) term.focus();
+      focusActiveTerminal();
     }
   }
 }
 
-async function handleRestoreClick() {
-  if (!vmReady || !savedSnapshot || vmOpInFlight !== null || !worker) return null;
-  const gen = bootGeneration;
-  vmOpInFlight = "restore";
-  vmReady = false;
+async function handleRestoreClick(explicitVmId = null) {
+  const uiState = getUiState();
+  const targetVmId = resolveTargetVmId(uiState, explicitVmId);
+  if (targetVmId === null || !canStartRestore(uiState, targetVmId)) return null;
+  const targetWorker = targetVmId === 2 ? forkWorker : worker;
+  if (!targetWorker || !savedSnapshot) return null;
+
+  const primaryGen = bootGeneration;
+  const myForkGen = forkGeneration;
+  const myOp = { op: "restore", vmId: targetVmId };
+  const snapshotToRestore = savedSnapshot;
+  vmOpInFlight = myOp;
+  if (targetVmId === 2) {
+    forkReady = false;
+    forkStats.ready = false;
+  } else {
+    vmReady = false;
+    latestStats.ready = false;
+  }
   updateActionButtons();
   try {
     // Keep savedSnapshot intact so the user can roll back to this checkpoint repeatedly.
-    const snapCopy = savedSnapshot.bytes.slice();
-    const res = await requestPrimaryWorker(
+    const snapCopy = snapshotToRestore.bytes.slice();
+    const res = await requestVmWorker(
+      targetVmId,
       {
         type: "restore-snapshot",
         snapshotBytes: snapCopy,
       },
       [snapCopy.buffer],
     );
-    if (gen !== bootGeneration) return null;
-    vmReady = true;
-    decoder = new TextDecoder("utf-8", { fatal: false });
-    latestStats.ready = true;
-    latestStats.lastRestoreMs = res.restoreMs;
-    latestStats.fetchedChunks = res.fetchedChunks || 0;
-    latestStats.fetchedBytes = res.fetchedBytes || 0;
-    latestStats.dirtyBlocks = res.dirtyBlocks || 0;
+    if (primaryGen !== bootGeneration) return null;
+    if (targetVmId === 2 && myForkGen !== forkGeneration) return null;
 
-    elPanePrimaryBadge.textContent = `Restored ${formatMs(res.restoreMs)}`;
-    elPanePrimaryBadge.hidden = false;
+    const replayText =
+      snapshotToRestore.screenText && snapshotToRestore.screenText.length > 0
+        ? snapshotToRestore.screenText
+        : snapshotToRestore.transcript && snapshotToRestore.transcript.length > 0
+          ? snapshotToRestore.transcript
+          : sanitizeTerminalText(res.prompt || primaryBootInfo?.prompt || "# ");
 
-    const safePrompt = sanitizeTerminalText(res.prompt || primaryBootInfo?.prompt || "# ");
-    const banner =
-      `\r\n\x1b[38;2;248;196;70m[kido]\x1b[0m ` +
-      `\x1b[38;2;163;159;152mrestored snapshot in ${formatMs(res.restoreMs)}\x1b[0m\r\n` +
-      safePrompt;
-    if (term) {
-      term.write(banner);
+    if (targetVmId === 2) {
+      forkReady = true;
+      forkDecoder = new TextDecoder("utf-8", { fatal: false });
+      forkStats.ready = true;
+      forkStats.restoreMs = res.restoreMs;
+      forkStats.lastRestoreMs = res.restoreMs;
+      forkStats.fetchedChunks = res.fetchedChunks || 0;
+      forkStats.fetchedBytes = res.fetchedBytes || 0;
+      forkStats.dirtyBlocks = res.dirtyBlocks || 0;
+
+      elPaneForkBadge.textContent = `Restored ${formatMs(res.restoreMs)}`;
+      elPaneForkBadge.hidden = false;
+
+      recreateForkTerminal();
+      forkTranscript = "";
+      if (forkTerm && replayText) {
+        forkTerm.write(replayText);
+        appendForkTranscript(replayText);
+      }
+      setFocusedVm(2);
+    } else {
+      vmReady = true;
+      decoder = new TextDecoder("utf-8", { fatal: false });
+      latestStats.ready = true;
+      latestStats.lastRestoreMs = res.restoreMs;
+      latestStats.fetchedChunks = res.fetchedChunks || 0;
+      latestStats.fetchedBytes = res.fetchedBytes || 0;
+      latestStats.dirtyBlocks = res.dirtyBlocks || 0;
+
+      elPanePrimaryBadge.textContent = `Restored ${formatMs(res.restoreMs)}`;
+      elPanePrimaryBadge.hidden = false;
+
+      recreatePrimaryTerminal();
+      transcript = "";
+      if (term && replayText) {
+        term.write(replayText);
+        appendPrimaryTranscript(replayText);
+      }
+      setFocusedVm(1);
     }
-    appendPrimaryTranscript(banner);
-    setActivePane("primary");
     return {
+      vmId: targetVmId,
+      sourceVmId: snapshotToRestore.sourceVmId,
       restoreMs: res.restoreMs,
       snapshotBytes: res.snapshotBytes,
     };
   } catch (err) {
-    if (gen !== bootGeneration) return null;
+    if (primaryGen !== bootGeneration) return null;
+    if (targetVmId === 2 && myForkGen !== forkGeneration) return null;
     const msg = err instanceof Error ? err.message : String(err);
-    showError(`Restore failed: ${msg}`);
+    if (targetVmId === 2) {
+      elForkLatency.textContent = "Restore error";
+      showForkError(`Restore failed: ${msg}`);
+    } else {
+      showError(`Restore failed: ${msg}`);
+    }
     return null;
   } finally {
-    if (gen === bootGeneration) {
+    if (vmOpInFlight === myOp) {
       vmOpInFlight = null;
+    }
+    if (primaryGen === bootGeneration) {
       updateActionButtons();
     }
   }
 }
 
 async function handleForkClick() {
-  if (!vmReady || !primaryBootInfo || vmOpInFlight !== null || !worker) return null;
+  if (!canStartFork(getUiState()) || !worker) return null;
   const primaryGen = bootGeneration;
   const myForkGen = ++forkGeneration;
   const tForkStart = performance.now();
+  const myOp = { op: "fork", vmId: 2 };
 
-  vmOpInFlight = "fork";
+  vmOpInFlight = myOp;
   updateActionButtons();
 
-  let captured;
-  try {
-    captured = await requestPrimaryWorker({
-      type: "capture-snapshot",
-      purpose: "fork",
-      compression: LIVE_SNAPSHOT_COMPRESSION,
-    });
-  } catch (err) {
-    if (primaryGen === bootGeneration) {
+  const precompiledWasm = await getPrecompiledWasmModule();
+  if (primaryGen !== bootGeneration || myForkGen !== forkGeneration || !worker || !primaryBootInfo) {
+    if (vmOpInFlight === myOp) {
       vmOpInFlight = null;
-      updateActionButtons();
-      const msg = err instanceof Error ? err.message : String(err);
-      const shortMsg = msg.includes("VirtIO-Metal")
-        ? "GPU busy: wait for Metal task"
-        : `Fork failed: ${msg.slice(0, 64)}`;
-      showInlineSnapshotNotice(shortMsg, true);
+      if (primaryGen === bootGeneration) updateActionButtons();
     }
     return null;
   }
 
-  if (primaryGen !== bootGeneration || myForkGen !== forkGeneration) {
-    return null;
-  }
-
-  const snapBytes =
-    captured.data instanceof Uint8Array ? captured.data : new Uint8Array(captured.data);
-  const captureMs = Number(captured.captureMs || 0);
-  const snapshotBytesLen = snapBytes.byteLength;
-
-  // Cleanly replace any existing VM 2 worker so repeated Fork clicks never leak memory.
-  teardownForkWorkerOnly();
-  forkTranscript = "";
-  forkDecoder = new TextDecoder("utf-8", { fatal: false });
-  forkStats = {
-    ready: false,
-    open: true,
-    mips: 0,
-    maxMips: 0,
-    insnCount: 0,
-    fetchedChunks: 0,
-    fetchedBytes: 0,
-    dirtyBlocks: 0,
-    captureMs,
-    restoreMs: 0,
-    totalMs: 0,
-    snapshotBytes: snapshotBytesLen,
-    ramMib: 0,
-  };
-  elForkLatency.textContent = "Forking...";
-  elForkMeta.textContent = "";
-
-  openSplitPaneUi();
-  showForkOverlay(
-    "Booting forked Darwin VM...",
-    `Captured ${formatMiB(snapshotBytesLen)} live snapshot in ${formatMs(captureMs)}`,
-    55,
-  );
-
-  const precompiledWasm = await getPrecompiledWasmModule();
-  if (primaryGen !== bootGeneration || myForkGen !== forkGeneration) {
-    return null;
-  }
-
+  // Spawn VM 2 worker immediately so Wasm instantiation, disk configuration,
+  // and WebGPU init run concurrently while VM 1 captures its sparse Raw snapshot.
+  teardownForkWorkerOnly("VM 2 replaced");
   const fw = new Worker(new URL("./vm-worker.js", import.meta.url), {
     type: "module",
   });
   forkWorker = fw;
+
+  let captureMs = 0;
+  let snapshotBytesLen = 0;
+  let capturedTranscript = "";
 
   const forkReadyPromise = new Promise((resolve, reject) => {
     fw.onmessage = (event) => {
@@ -862,16 +1101,17 @@ async function handleForkClick() {
           elForkLatency.textContent = `Forked in ${formatMs(totalForkMs)}`;
           elForkMeta.textContent = msg.ramMib ? `${msg.ramMib} MiB` : "";
 
-          const safePrompt = sanitizeTerminalText(msg.prompt || primaryBootInfo?.prompt || "# ");
-          const banner =
-            `\x1b[38;2;248;196;70m[kido]\x1b[0m ` +
-            `\x1b[38;2;163;159;152mforked live VM 1 in ${formatMs(totalForkMs)} (2-VM browser cap, native kido fork scales with OS CoW)\x1b[0m\r\n` +
-            safePrompt;
-          if (forkTerm) {
-            forkTerm.write(banner);
+          // Replay VM 1's exact terminal output buffer up to the fork moment
+          // so VM 2 opens showing identical live state with zero extra banner.
+          const initialOutput =
+            capturedTranscript.length > 0
+              ? capturedTranscript
+              : sanitizeTerminalText(msg.prompt || primaryBootInfo?.prompt || "# ");
+          if (forkTerm && initialOutput) {
+            forkTerm.write(initialOutput);
           }
-          appendForkTranscript(banner);
-          setActivePane("fork");
+          appendForkTranscript(initialOutput);
+          setFocusedVm(2);
           requestAnimationFrame(() => {
             refitAllTerminals();
           });
@@ -907,9 +1147,44 @@ async function handleForkClick() {
           elForkMeta.textContent = ramPart ? `${mipsLabel} / ${ramPart}` : mipsLabel;
           break;
         }
+        case "snapshot-captured": {
+          const pending = pendingForkRequests.get(msg.requestId);
+          if (pending) {
+            pendingForkRequests.delete(msg.requestId);
+            pending.resolve(msg);
+          }
+          break;
+        }
+        case "snapshot-error": {
+          const pending = pendingForkRequests.get(msg.requestId);
+          if (pending) {
+            pendingForkRequests.delete(msg.requestId);
+            const err = new Error(msg.message || "VM 2 snapshot capture failed");
+            err.code = msg.code || "error";
+            pending.reject(err);
+          }
+          break;
+        }
+        case "restored": {
+          const pending = pendingForkRequests.get(msg.requestId);
+          if (pending) {
+            pendingForkRequests.delete(msg.requestId);
+            pending.resolve(msg);
+          }
+          break;
+        }
+        case "restore-error": {
+          const pending = pendingForkRequests.get(msg.requestId);
+          if (pending) {
+            pendingForkRequests.delete(msg.requestId);
+            pending.reject(new Error(msg.message || "VM 2 snapshot restore failed"));
+          }
+          break;
+        }
         case "halted": {
           forkReady = false;
           forkStats.ready = false;
+          rejectPendingMap(pendingForkRequests, "VM 2 halted");
           const note = `\r\n\x1b[38;2;255;123;102m[kido-wasm] VM 2 halted (reason=${msg.exitReason})\x1b[0m\r\n`;
           if (forkTerm) forkTerm.write(note);
           appendForkTranscript(note);
@@ -919,8 +1194,12 @@ async function handleForkClick() {
         case "error": {
           forkReady = false;
           forkStats.ready = false;
-          elForkLatency.textContent = "Fork error";
-          showForkError(msg.message || "Unknown VM 2 worker error");
+          rejectPendingMap(pendingForkRequests, msg.message || "VM 2 worker error");
+          if (forkOpen) {
+            elForkLatency.textContent = "Fork error";
+            showForkError(msg.message || "Unknown VM 2 worker error");
+          }
+          updateActionButtons();
           reject(new Error(msg.message || "Unknown VM 2 worker error"));
           break;
         }
@@ -933,27 +1212,116 @@ async function handleForkClick() {
       if (myForkGen !== forkGeneration) return;
       forkReady = false;
       forkStats.ready = false;
-      elForkLatency.textContent = "Fork error";
-      showForkError(err.message || "VM 2 Web Worker crashed");
+      rejectPendingMap(pendingForkRequests, err.message || "VM 2 Web Worker crashed");
+      if (forkOpen) {
+        elForkLatency.textContent = "Fork error";
+        showForkError(err.message || "VM 2 Web Worker crashed");
+      }
+      updateActionButtons();
       reject(new Error(err.message || "VM 2 Web Worker crashed"));
     };
   });
+  forkReadyPromise.catch(() => {});
 
+  fw.postMessage({
+    type: "prepare-fork",
+    diskManifest: primaryBootInfo.diskManifest,
+    guestName: primaryBootInfo.guestName,
+    guestArch: primaryBootInfo.guestArch,
+    prompt: primaryBootInfo.prompt,
+    assetsBase: primaryBootInfo.assetsBase,
+    wasmUrl: resolveWasmUrl(),
+    wispUrl: primaryBootInfo.wispUrl || "off",
+    klMirrorBase: primaryBootInfo.klMirrorBase,
+    wasmModule: precompiledWasm,
+  });
+
+  let captured;
+  try {
+    captured = await requestPrimaryWorker({
+      type: "capture-snapshot",
+      purpose: "fork",
+      compression: FORK_SNAPSHOT_COMPRESSION,
+    });
+    // Snapshot VM 1's rendered terminal lines right at the fork instant so VM 2
+    // matches VM 1 cleanly without replaying raw 80-column libedit redraw spaces.
+    capturedTranscript = serializeTerminalScreen(term) || transcript;
+  } catch (err) {
+    if (forkWorker === fw) {
+      teardownForkWorkerOnly("Fork capture failed");
+    } else {
+      fw.terminate();
+    }
+    if (vmOpInFlight === myOp) {
+      vmOpInFlight = null;
+    }
+    if (primaryGen === bootGeneration) {
+      updateActionButtons();
+      const msg = err instanceof Error ? err.message : String(err);
+      const shortMsg = msg.includes("VirtIO-Metal")
+        ? "GPU busy: wait for Metal task"
+        : `Fork failed: ${msg.slice(0, 64)}`;
+      showInlineSnapshotNotice(shortMsg, true);
+    }
+    return null;
+  }
+
+  if (primaryGen !== bootGeneration || myForkGen !== forkGeneration || forkWorker !== fw) {
+    if (forkWorker === fw) {
+      teardownForkWorkerOnly("Fork cancelled");
+    } else {
+      fw.terminate();
+    }
+    if (vmOpInFlight === myOp) {
+      vmOpInFlight = null;
+    }
+    return null;
+  }
+
+  const snapBytes =
+    captured.data instanceof Uint8Array ? captured.data : new Uint8Array(captured.data);
+  captureMs = Number(captured.captureMs || 0);
+  snapshotBytesLen = snapBytes.byteLength;
+
+  forkTranscript = "";
+  forkDecoder = new TextDecoder("utf-8", { fatal: false });
+  forkStats = {
+    ready: false,
+    open: true,
+    mips: 0,
+    maxMips: 0,
+    insnCount: 0,
+    fetchedChunks: 0,
+    fetchedBytes: 0,
+    dirtyBlocks: 0,
+    captureMs,
+    restoreMs: 0,
+    totalMs: 0,
+    lastSnapshotMs: 0,
+    lastRestoreMs: 0,
+    snapshotBytes: snapshotBytesLen,
+    ramMib: 0,
+  };
+  elForkLatency.textContent = "Forking...";
+  elForkMeta.textContent = "";
+  elPaneForkBadge.hidden = true;
+  elPaneForkBadge.textContent = "";
+
+  // Hand off the Raw snapshot buffer zero-copy before opening the split pane
+  // so VM 2 restores RAM in parallel with DOM layout and terminal setup.
   fw.postMessage(
     {
-      type: "boot-snapshot",
+      type: "finish-fork",
       snapshotBytes: snapBytes,
-      diskManifest: primaryBootInfo.diskManifest,
-      guestName: primaryBootInfo.guestName,
-      guestArch: primaryBootInfo.guestArch,
-      prompt: primaryBootInfo.prompt,
-      assetsBase: primaryBootInfo.assetsBase,
-      wasmUrl: resolveWasmUrl(),
-      wispUrl: primaryBootInfo.wispUrl || "off",
-      klMirrorBase: primaryBootInfo.klMirrorBase,
-      wasmModule: precompiledWasm,
     },
     [snapBytes.buffer],
+  );
+
+  openSplitPaneUi();
+  showForkOverlay(
+    "Booting forked Darwin VM...",
+    `Captured ${formatMiB(snapshotBytesLen)} live snapshot in ${formatMs(captureMs)}`,
+    55,
   );
 
   try {
@@ -961,29 +1329,34 @@ async function handleForkClick() {
   } catch {
     return null;
   } finally {
-    if (primaryGen === bootGeneration) {
+    if (vmOpInFlight === myOp) {
       vmOpInFlight = null;
+    }
+    if (primaryGen === bootGeneration) {
       updateActionButtons();
     }
   }
 }
 
 function handleDownloadSnapshotClick() {
-  if (!savedSnapshot) return;
+  if (!savedSnapshot || vmOpInFlight !== null) return null;
+  const filename =
+    savedSnapshot.filename || formatSnapshotFilename(savedSnapshot.sourceVmId || 1);
   const blob = new Blob([savedSnapshot.bytes], { type: "application/octet-stream" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = "kido-snapshot.kwsn";
+  link.download = filename;
   document.body.appendChild(link);
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return filename;
 }
 
 async function spawnBoot(mode) {
   const gen = ++bootGeneration;
-  rejectPendingRequests("VM rebooted");
+  rejectPendingMap(pendingPrimaryRequests, "VM rebooted");
   vmReady = false;
   vmOpInFlight = null;
   primaryBootInfo = null;
@@ -1007,7 +1380,7 @@ async function spawnBoot(mode) {
   };
 
   if (forkOpen) {
-    closeFork();
+    closeFork({ refitPrimary: false });
   }
 
   if (worker) {
@@ -1123,17 +1496,17 @@ async function spawnBoot(mode) {
         break;
       }
       case "snapshot-captured": {
-        const pending = pendingWorkerRequests.get(msg.requestId);
+        const pending = pendingPrimaryRequests.get(msg.requestId);
         if (pending) {
-          pendingWorkerRequests.delete(msg.requestId);
+          pendingPrimaryRequests.delete(msg.requestId);
           pending.resolve(msg);
         }
         break;
       }
       case "snapshot-error": {
-        const pending = pendingWorkerRequests.get(msg.requestId);
+        const pending = pendingPrimaryRequests.get(msg.requestId);
         if (pending) {
-          pendingWorkerRequests.delete(msg.requestId);
+          pendingPrimaryRequests.delete(msg.requestId);
           const err = new Error(msg.message || "Snapshot capture failed");
           err.code = msg.code || "error";
           pending.reject(err);
@@ -1141,24 +1514,24 @@ async function spawnBoot(mode) {
         break;
       }
       case "restored": {
-        const pending = pendingWorkerRequests.get(msg.requestId);
+        const pending = pendingPrimaryRequests.get(msg.requestId);
         if (pending) {
-          pendingWorkerRequests.delete(msg.requestId);
+          pendingPrimaryRequests.delete(msg.requestId);
           pending.resolve(msg);
         }
         break;
       }
       case "restore-error": {
-        const pending = pendingWorkerRequests.get(msg.requestId);
+        const pending = pendingPrimaryRequests.get(msg.requestId);
         if (pending) {
-          pendingWorkerRequests.delete(msg.requestId);
+          pendingPrimaryRequests.delete(msg.requestId);
           pending.reject(new Error(msg.message || "Snapshot restore failed"));
         }
         break;
       }
       case "halted": {
         vmReady = false;
-        rejectPendingRequests("VM halted");
+        rejectPendingMap(pendingPrimaryRequests, "VM halted");
         updateActionButtons();
         const note = `\r\n\x1b[38;2;255;123;102m[kido-wasm] guest halted (reason=${msg.exitReason})\x1b[0m\r\n`;
         term.write(note);
@@ -1167,7 +1540,7 @@ async function spawnBoot(mode) {
       }
       case "error": {
         vmReady = false;
-        rejectPendingRequests(msg.message || "Worker error");
+        rejectPendingMap(pendingPrimaryRequests, msg.message || "Worker error");
         showError(msg.message || "Unknown worker error");
         break;
       }
@@ -1179,7 +1552,7 @@ async function spawnBoot(mode) {
   worker.onerror = (err) => {
     if (gen !== bootGeneration) return;
     vmReady = false;
-    rejectPendingRequests(err.message || "Web Worker crashed");
+    rejectPendingMap(pendingPrimaryRequests, err.message || "Web Worker crashed");
     showError(err.message || "Web Worker crashed");
   };
 
@@ -1195,19 +1568,36 @@ async function spawnBoot(mode) {
 
 async function bootUi() {
   try {
-    await initGhostty();
+    await initGhosttyRuntime();
   } catch (err) {
     showError(`Terminal initialization failed: ${err instanceof Error ? err.message : String(err)}`);
     return;
   }
 
-  elPanePrimary.addEventListener("pointerdown", () => {
-    setActivePane("primary");
+  elPanePrimary.addEventListener(
+    "pointerdown",
+    () => {
+      setFocusedVm(1);
+    },
+    { capture: true },
+  );
+
+  elPanePrimary.addEventListener("focusin", () => {
+    setFocusedVm(1, { focusTerminal: false });
   });
 
-  elPaneFork.addEventListener("pointerdown", (ev) => {
-    if (ev.target && ev.target.closest("#btn-close-fork")) return;
-    setActivePane("fork");
+  elPaneFork.addEventListener(
+    "pointerdown",
+    (ev) => {
+      if (ev.target instanceof Element && ev.target.closest("#btn-close-fork")) return;
+      setFocusedVm(2);
+    },
+    { capture: true },
+  );
+
+  elPaneFork.addEventListener("focusin", (ev) => {
+    if (ev.target instanceof Element && ev.target.closest("#btn-close-fork")) return;
+    setFocusedVm(2, { focusTerminal: false });
   });
 
   btnSnapshot.addEventListener("click", () => {
@@ -1242,7 +1632,7 @@ async function bootUi() {
     chip.addEventListener("click", () => {
       const cmd = chip.dataset.cmd;
       if (!cmd) return;
-      if (activePane === "fork" && forkOpen && forkReady) {
+      if (focusedVmId === 2 && forkOpen && forkReady) {
         sendForkInput(`${cmd}\r`);
         if (forkTerm) forkTerm.focus();
       } else {
@@ -1262,17 +1652,23 @@ async function bootUi() {
       ...latestStats,
       hasSnapshot: Boolean(savedSnapshot),
       snapshotBytes: savedSnapshot ? savedSnapshot.bytesLen : 0,
+      snapshotSourceVmId: savedSnapshot ? savedSnapshot.sourceVmId : null,
+      snapshotFilename: savedSnapshot ? savedSnapshot.filename : null,
       forkOpen,
       forkReady,
+      focusedVmId,
       activePane,
-      vmOpInFlight,
+      vmOpInFlight: vmOpInFlight ? vmOpInFlight.op : null,
+      vmOpTargetVmId: vmOpInFlight ? vmOpInFlight.vmId : null,
     }),
     getForkStats: () => ({ ...forkStats }),
+    setFocusedVm: (vmId) => setFocusedVm(vmId),
     reset: () => spawnBoot("instant"),
     coldBoot: () => spawnBoot("cold"),
     instantBoot: () => spawnBoot("instant"),
-    snapshot: () => handleSnapshotClick(),
-    restore: () => handleRestoreClick(),
+    snapshot: (vmId) => handleSnapshotClick(vmId),
+    restore: (vmId) => handleRestoreClick(vmId),
+    downloadSnapshot: () => handleDownloadSnapshotClick(),
     fork: () => handleForkClick(),
     closeFork: () => closeFork(),
   };

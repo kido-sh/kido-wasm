@@ -567,12 +567,266 @@ fn sign_ext_lane(val: u64, bits: u32) -> i64 {
     ((val << sh) as i64) >> sh
 }
 
+const AES_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+];
+
+const AES_INV_SBOX: [u8; 256] = {
+    let mut inv = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        inv[AES_SBOX[i] as usize] = i as u8;
+        i += 1;
+    }
+    inv
+};
+
+const AES_SHIFT_ROWS: [usize; 16] = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11];
+const AES_INV_SHIFT_ROWS: [usize; 16] = [0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3];
+
+#[inline(always)]
+fn gf256_xtime(x: u8) -> u8 {
+    (x << 1) ^ if (x & 0x80) != 0 { 0x1b } else { 0 }
+}
+
+#[inline(always)]
+fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    while b != 0 {
+        if (b & 1) != 0 {
+            p ^= a;
+        }
+        a = gf256_xtime(a);
+        b >>= 1;
+    }
+    p
+}
+
+fn aes_mix_columns(src: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for c in 0..4 {
+        let off = c * 4;
+        let s0 = src[off];
+        let s1 = src[off + 1];
+        let s2 = src[off + 2];
+        let s3 = src[off + 3];
+        let x0 = gf256_xtime(s0);
+        let x1 = gf256_xtime(s1);
+        let x2 = gf256_xtime(s2);
+        let x3 = gf256_xtime(s3);
+        out[off] = x0 ^ (x1 ^ s1) ^ s2 ^ s3;
+        out[off + 1] = s0 ^ x1 ^ (x2 ^ s2) ^ s3;
+        out[off + 2] = s0 ^ s1 ^ x2 ^ (x3 ^ s3);
+        out[off + 3] = (x0 ^ s0) ^ s1 ^ s2 ^ x3;
+    }
+    out
+}
+
+fn aes_inv_mix_columns(src: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for c in 0..4 {
+        let off = c * 4;
+        let s0 = src[off];
+        let s1 = src[off + 1];
+        let s2 = src[off + 2];
+        let s3 = src[off + 3];
+        out[off] = gf256_mul(s0, 0x0e)
+            ^ gf256_mul(s1, 0x0b)
+            ^ gf256_mul(s2, 0x0d)
+            ^ gf256_mul(s3, 0x09);
+        out[off + 1] = gf256_mul(s0, 0x09)
+            ^ gf256_mul(s1, 0x0e)
+            ^ gf256_mul(s2, 0x0b)
+            ^ gf256_mul(s3, 0x0d);
+        out[off + 2] = gf256_mul(s0, 0x0d)
+            ^ gf256_mul(s1, 0x09)
+            ^ gf256_mul(s2, 0x0e)
+            ^ gf256_mul(s3, 0x0b);
+        out[off + 3] = gf256_mul(s0, 0x0b)
+            ^ gf256_mul(s1, 0x0d)
+            ^ gf256_mul(s2, 0x09)
+            ^ gf256_mul(s3, 0x0e);
+    }
+    out
+}
+
+fn poly_mul_u64(a: u64, b: u64) -> u128 {
+    let mut res = 0u128;
+    let a128 = a as u128;
+    for i in 0..64 {
+        if ((b >> i) & 1) != 0 {
+            res ^= a128 << i;
+        }
+    }
+    res
+}
+
+fn poly_mul_u8(a: u8, b: u8) -> u16 {
+    let mut res = 0u16;
+    let a16 = a as u16;
+    for i in 0..8 {
+        if ((b >> i) & 1) != 0 {
+            res ^= a16 << i;
+        }
+    }
+    res
+}
+
+fn sha256_hash_4rounds(abcd: u128, efgh: u128, wk: u128, part1: bool) -> u128 {
+    let mut a = abcd as u32;
+    let mut b = (abcd >> 32) as u32;
+    let mut c = (abcd >> 64) as u32;
+    let mut d = (abcd >> 96) as u32;
+    let mut e = efgh as u32;
+    let mut f = (efgh >> 32) as u32;
+    let mut g = (efgh >> 64) as u32;
+    let mut h = (efgh >> 96) as u32;
+
+    for i in 0..4u32 {
+        let w = (wk >> (i * 32)) as u32;
+        let ch = ((f ^ g) & e) ^ g;
+        let maj = (a & b) | ((a | b) & c);
+        let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let t1 = h.wrapping_add(sum1).wrapping_add(ch).wrapping_add(w);
+        let t2 = sum0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+
+    if part1 {
+        (a as u128) | ((b as u128) << 32) | ((c as u128) << 64) | ((d as u128) << 96)
+    } else {
+        (e as u128) | ((f as u128) << 32) | ((g as u128) << 64) | ((h as u128) << 96)
+    }
+}
+
+fn sha256_su0(vd: u128, vn: u128) -> u128 {
+    let x0 = vd as u32;
+    let x1 = (vd >> 32) as u32;
+    let x2 = (vd >> 64) as u32;
+    let x3 = (vd >> 96) as u32;
+    let y0 = vn as u32;
+    let s0 = |w: u32| w.rotate_right(7) ^ w.rotate_right(18) ^ (w >> 3);
+    let r0 = x0.wrapping_add(s0(x1));
+    let r1 = x1.wrapping_add(s0(x2));
+    let r2 = x2.wrapping_add(s0(x3));
+    let r3 = x3.wrapping_add(s0(y0));
+    (r0 as u128) | ((r1 as u128) << 32) | ((r2 as u128) << 64) | ((r3 as u128) << 96)
+}
+
+fn sha256_su1(vd: u128, vn: u128, vm: u128) -> u128 {
+    let x0 = vd as u32;
+    let x1 = (vd >> 32) as u32;
+    let x2 = (vd >> 64) as u32;
+    let x3 = (vd >> 96) as u32;
+    let y1 = (vn >> 32) as u32;
+    let y2 = (vn >> 64) as u32;
+    let y3 = (vn >> 96) as u32;
+    let z0 = vm as u32;
+    let z2 = (vm >> 64) as u32;
+    let z3 = (vm >> 96) as u32;
+    let s1 = |w: u32| w.rotate_right(17) ^ w.rotate_right(19) ^ (w >> 10);
+    let r0 = x0.wrapping_add(y1).wrapping_add(s1(z2));
+    let r1 = x1.wrapping_add(y2).wrapping_add(s1(z3));
+    let r2 = x2.wrapping_add(y3).wrapping_add(s1(r0));
+    let r3 = x3.wrapping_add(z0).wrapping_add(s1(r1));
+    (r0 as u128) | ((r1 as u128) << 32) | ((r2 as u128) << 64) | ((r3 as u128) << 96)
+}
+
 fn exec_advsimd(cpu: &mut Cpu, insn: u32) {
     let q = ((insn >> 30) & 1) != 0;
     let u = ((insn >> 29) & 1) != 0;
     let rn = ((insn >> 5) & 0x1F) as usize;
     let rd = (insn & 0x1F) as usize;
     let datasize_mask: u128 = if q { u128::MAX } else { u64::MAX as u128 };
+
+    // 0. Cryptographic AES (AESE / AESD / AESMC / AESIMC):
+    // 01001110 00101000 01 op[1:0] 10 Rn Rd (mask 0xFFFF_CC00 == 0x4E28_4800)
+    if (insn & 0xFFFF_CC00) == 0x4E28_4800 {
+        let op = (insn >> 12) & 3;
+        let out = match op {
+            0 => {
+                // AESE Vd.16B, Vn.16B: ShiftRows(SubBytes(Vd ^ Vn))
+                let state = (cpu.v[rd] ^ cpu.v[rn]).to_le_bytes();
+                let mut res = [0u8; 16];
+                for i in 0..16 {
+                    res[i] = AES_SBOX[state[AES_SHIFT_ROWS[i]] as usize];
+                }
+                res
+            }
+            1 => {
+                // AESD Vd.16B, Vn.16B: InvShiftRows(InvSubBytes(Vd ^ Vn))
+                let state = (cpu.v[rd] ^ cpu.v[rn]).to_le_bytes();
+                let mut res = [0u8; 16];
+                for i in 0..16 {
+                    res[i] = AES_INV_SBOX[state[AES_INV_SHIFT_ROWS[i]] as usize];
+                }
+                res
+            }
+            2 => aes_mix_columns(cpu.v[rn].to_le_bytes()),
+            3 => aes_inv_mix_columns(cpu.v[rn].to_le_bytes()),
+            _ => unreachable!(),
+        };
+        cpu.v[rd] = u128::from_le_bytes(out);
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    // 0b. Cryptographic SHA-256 two-register: SHA256SU0 Vd.4S, Vn.4S (0x5E28_2800)
+    if (insn & 0xFFFF_FC00) == 0x5E28_2800 {
+        cpu.v[rd] = sha256_su0(cpu.v[rd], cpu.v[rn]);
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    // 0c. Cryptographic SHA-256 three-register: SHA256H / SHA256H2 / SHA256SU1
+    // 01011110 000 Rm 01 op[1:0] 00 Rn Rd (mask 0xFFE0_CC00 == 0x5E00_4000)
+    if (insn & 0xFFE0_CC00) == 0x5E00_4000 {
+        let rm = ((insn >> 16) & 0x1F) as usize;
+        let op = (insn >> 12) & 3;
+        match op {
+            0 => {
+                // SHA256H Qd, Qn, Vm.4S
+                cpu.v[rd] = sha256_hash_4rounds(cpu.v[rd], cpu.v[rn], cpu.v[rm], true);
+            }
+            1 => {
+                // SHA256H2 Qd, Qn, Vm.4S (Vn = abcd, Vd = efgh)
+                cpu.v[rd] = sha256_hash_4rounds(cpu.v[rn], cpu.v[rd], cpu.v[rm], false);
+            }
+            2 => {
+                // SHA256SU1 Vd.4S, Vn.4S, Vm.4S
+                cpu.v[rd] = sha256_su1(cpu.v[rd], cpu.v[rn], cpu.v[rm]);
+            }
+            _ => {
+                undefined_insn(cpu, insn);
+                return;
+            }
+        }
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
 
     // 1. AdvSIMD modified immediate (MOVI / MVNI / ORR / BIC / FMOV): [31]=0, [28:19]=0111100000
     if (insn & 0x9FF8_0000) == 0x0F00_0000 && ((insn >> 10) & 1) == 1 {
@@ -1196,6 +1450,33 @@ fn exec_advsimd_three_diff(cpu: &mut Cpu, insn: u32) {
     let opcode = (insn >> 12) & 0xF;
     let rn = ((insn >> 5) & 0x1F) as usize;
     let rd = (insn & 0x1F) as usize;
+
+    // PMULL / PMULL2 (U=0, opcode=0b1110): size=00 (8B->8H) or size=11 (1D->1Q)
+    if !u && opcode == 0b1110 {
+        if size == 3 {
+            let a = if q { (cpu.v[rn] >> 64) as u64 } else { cpu.v[rn] as u64 };
+            let b = if q { (cpu.v[rm] >> 64) as u64 } else { cpu.v[rm] as u64 };
+            cpu.v[rd] = poly_mul_u64(a, b);
+            cpu.pc = cpu.pc.wrapping_add(4);
+            return;
+        }
+        if size == 0 {
+            let base = if q { 8 } else { 0 };
+            let vn = cpu.v[rn];
+            let vm = cpu.v[rm];
+            let mut out = 0u128;
+            for i in 0..8 {
+                let a = get_lane(vn, 8, base + i) as u8;
+                let b = get_lane(vm, 8, base + i) as u8;
+                out = set_lane(out, 16, i, poly_mul_u8(a, b) as u64);
+            }
+            cpu.v[rd] = out;
+            cpu.pc = cpu.pc.wrapping_add(4);
+            return;
+        }
+        undefined_insn(cpu, insn);
+        return;
+    }
 
     if size >= 3 {
         undefined_insn(cpu, insn);
