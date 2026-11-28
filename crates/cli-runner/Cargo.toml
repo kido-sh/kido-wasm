@@ -1,0 +1,14 @@
+[package]
+name = "kido-wasm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native CLI runner for kido-wasm AArch64 virtual machines"
+
+[[bin]]
+name = "kido-wasm-run"
+path = "src/main.rs"
+
+[dependencies]
+kido-arm64-core = { path = "../arm64-core" }
+kido-devices = { path = "../devices" }

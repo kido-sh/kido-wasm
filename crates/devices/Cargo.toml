@@ -1,0 +1,10 @@
+[package]
+name = "kido-devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-agnostic virtual devices, FDT builder, PCIe ECAM, and VirtIO-PCI for kido-wasm"
+
+[dependencies]
+kido-arm64-core = { path = "../arm64-core" }
+vm-fdt = "0.3"

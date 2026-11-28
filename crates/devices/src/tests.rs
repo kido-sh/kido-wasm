@@ -1,0 +1,181 @@
+use crate::boot::{
+    build_fdt, ecam_layout_for_pa_bits, load_kernel_and_initrd_bytes, FdtConfig, FDT_GPA,
+    KERNEL_GPA, PCIE_ECAM_HIGH_BASE, PL011_BASE, PL031_BASE,
+};
+use crate::memory::{GuestRam, RAM_BASE};
+use crate::pci::{
+    BAR0_SIZE_MASK, VIRTIO_COMMON_OFF, VIRTIO_DEVICE_OFF, VIRTIO_ISR_OFF, VIRTIO_NOTIFY_OFF,
+};
+use crate::virtio::blk::MemoryDisk;
+use crate::virtio::queue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+use crate::virtio::{
+    VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
+    VIRTIO_STATUS_FEATURES_OK,
+};
+use crate::Machine;
+use kido_arm64_core::{GicVersion, SystemBus};
+
+#[test]
+fn fdt_and_arm64_image_loader() {
+    let mut kernel = vec![0xAAu8; 4096];
+    kernel[0x08..0x10].copy_from_slice(&0u64.to_le_bytes());
+    kernel[0x10..0x18].copy_from_slice(&8192u64.to_le_bytes());
+    kernel[0x38..0x3c].copy_from_slice(&0x644d_5241u32.to_le_bytes());
+    let initrd = vec![0x55u8; 2048];
+
+    let mut ram = GuestRam::allocate(RAM_BASE, 16 * 1024 * 1024).unwrap();
+    let loaded = load_kernel_and_initrd_bytes(&mut ram, &kernel, &initrd).unwrap();
+    assert_eq!(loaded.kernel_gpa, KERNEL_GPA);
+    assert_eq!(loaded.initrd_gpa, KERNEL_GPA + 0x20_0000);
+
+    let dtb = build_fdt(&FdtConfig {
+        ram_base: RAM_BASE,
+        ram_size: 16 * 1024 * 1024,
+        cpu_mpidrs: &[0x8000_0000],
+        gic_version: GicVersion::V3,
+        ecam: ecam_layout_for_pa_bits(40),
+        boot_args: "serial=3",
+        initrd_start: loaded.initrd_gpa,
+        initrd_end: loaded.initrd_end,
+        rng_seed: [0x42; 32],
+    })
+    .unwrap();
+    assert_eq!(u32::from_be_bytes(dtb[0..4].try_into().unwrap()), 0xd00d_feed);
+    assert_eq!(FDT_GPA, RAM_BASE);
+
+    let dtb_v2 = build_fdt(&FdtConfig {
+        ram_base: RAM_BASE,
+        ram_size: 16 * 1024 * 1024,
+        cpu_mpidrs: &[0x8000_0000],
+        gic_version: GicVersion::V2,
+        ecam: ecam_layout_for_pa_bits(40),
+        boot_args: "serial=3",
+        initrd_start: loaded.initrd_gpa,
+        initrd_end: loaded.initrd_end,
+        rng_seed: [0x42; 32],
+    })
+    .unwrap();
+    assert_eq!(u32::from_be_bytes(dtb_v2[0..4].try_into().unwrap()), 0xd00d_feed);
+}
+
+#[test]
+fn machine_pl011_pl031_pci_virtio_blk_e2e() {
+    let mut disk_data = vec![0u8; 8192];
+    disk_data[0..8].copy_from_slice(b"DARWINFS");
+
+    let mut vm = Machine::new(16 * 1024 * 1024, 1_750_000_000).unwrap();
+    let slot = vm.attach_blk(Box::new(MemoryDisk::new(disk_data, false))).unwrap();
+    assert_eq!(slot, 1);
+
+    // 1. PL011 TX & RX
+    vm.bus.mmio_write(PL011_BASE, 4, b'K' as u64);
+    vm.bus.mmio_write(PL011_BASE, 4, b'I' as u64);
+    assert_eq!(vm.take_console_output(), b"KI");
+
+    vm.push_console_input(b"Z");
+    assert_eq!(vm.bus.mmio_read(PL011_BASE, 4), b'Z' as u64);
+
+    // 2. PL031 RTC
+    assert_eq!(vm.bus.mmio_read(PL031_BASE, 4), 1_750_000_000);
+
+    // 3. PCIe ECAM BAR0 probe & VirtIO-Blk sector 0 read
+    let ecam_slot1 = PCIE_ECAM_HIGH_BASE + (1u64 << 15);
+    assert_eq!(vm.bus.mmio_read(ecam_slot1, 4), 0x1042_1af4);
+    vm.bus.mmio_write(ecam_slot1 + 0x10, 4, 0xFFFF_FFFF);
+    assert_eq!(vm.bus.mmio_read(ecam_slot1 + 0x10, 4), BAR0_SIZE_MASK as u64);
+
+    let bar0: u64 = 0x1000_0000;
+    vm.bus.mmio_write(ecam_slot1 + 0x10, 4, bar0);
+    vm.bus.mmio_write(ecam_slot1 + 0x04, 2, 0x0006); // Memory + BusMaster
+
+    let common = bar0 + VIRTIO_COMMON_OFF as u64;
+    vm.bus.mmio_write(common + 0x14, 1, 0);
+    vm.bus.mmio_write(common + 0x14, 1, (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u64);
+    vm.bus.mmio_write(common + 0x08, 4, 1);
+    vm.bus.mmio_write(common + 0x0c, 4, 1); // VIRTIO_F_VERSION_1
+    vm.bus.mmio_write(
+        common + 0x14,
+        1,
+        (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK) as u64,
+    );
+    assert_ne!(vm.bus.mmio_read(common + 0x14, 1) & (VIRTIO_STATUS_FEATURES_OK as u64), 0);
+
+    // Device capacity = 16 sectors (8192 bytes)
+    assert_eq!(vm.bus.mmio_read(bar0 + VIRTIO_DEVICE_OFF as u64, 8), 16);
+
+    let desc = RAM_BASE + 0x1000;
+    let avail = RAM_BASE + 0x2000;
+    let used = RAM_BASE + 0x3000;
+    vm.bus.mmio_write(common + 0x16, 2, 0);
+    vm.bus.mmio_write(common + 0x20, 8, desc);
+    vm.bus.mmio_write(common + 0x28, 8, avail);
+    vm.bus.mmio_write(common + 0x30, 8, used);
+    vm.bus.mmio_write(common + 0x18, 2, 16);
+    vm.bus.mmio_write(common + 0x1c, 2, 1);
+    vm.bus.mmio_write(
+        common + 0x14,
+        1,
+        (VIRTIO_STATUS_ACKNOWLEDGE
+            | VIRTIO_STATUS_DRIVER
+            | VIRTIO_STATUS_FEATURES_OK
+            | VIRTIO_STATUS_DRIVER_OK) as u64,
+    );
+
+    let hdr_gpa = RAM_BASE + 0x5000;
+    let dst_gpa = RAM_BASE + 0x6000;
+    let status_gpa = RAM_BASE + 0x5100;
+    vm.bus.ram.write_slice(hdr_gpa, &[0u8; 16]).unwrap();
+    vm.bus.ram.write_u8(status_gpa, 0xFF).unwrap();
+
+    let mut write_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&addr.to_le_bytes());
+        raw[8..12].copy_from_slice(&len.to_le_bytes());
+        raw[12..14].copy_from_slice(&flags.to_le_bytes());
+        raw[14..16].copy_from_slice(&next.to_le_bytes());
+        vm.bus.ram.write_slice(desc + (idx as u64) * 16, &raw).unwrap();
+    };
+    write_desc(0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+    write_desc(1, dst_gpa, 512, VRING_DESC_F_NEXT | VRING_DESC_F_WRITE, 2);
+    write_desc(2, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+    vm.bus.ram.store_u16_le(avail + 4, 0).unwrap();
+    vm.bus.ram.store_u16_le(avail + 2, 1).unwrap();
+
+    // Notify queue 0
+    vm.bus.mmio_write(bar0 + VIRTIO_NOTIFY_OFF as u64, 2, 0);
+
+    assert_eq!(vm.bus.ram.read_u8(status_gpa).unwrap(), 0);
+    let mut got = [0u8; 8];
+    vm.bus.ram.read_slice(dst_gpa, &mut got).unwrap();
+    assert_eq!(&got, b"DARWINFS");
+    // Reading ISR clears pending IRQ
+    assert_eq!(vm.bus.mmio_read(bar0 + VIRTIO_ISR_OFF as u64, 1), 1);
+    assert_eq!(vm.bus.mmio_read(bar0 + VIRTIO_ISR_OFF as u64, 1), 0);
+}
+
+#[test]
+fn pl011_rx_timeout_irq_and_pl031_virtual_clock() {
+    let mut vm = Machine::new(4 * 1024 * 1024, 1_750_000_000).unwrap();
+
+    // Enable RX (bit 4) and RT (bit 6) interrupts in UARTIMSC (0x038)
+    vm.bus.mmio_write(PL011_BASE + 0x038, 4, (1 << 4) | (1 << 6));
+    assert!(!vm.bus.pl011.irq_asserted());
+
+    vm.push_console_input(b"AB");
+    assert!(vm.bus.pl011.irq_asserted());
+    // UARTMIS (0x040) reports both RX and RT pending
+    assert_eq!(vm.bus.mmio_read(PL011_BASE + 0x040, 4), (1 << 4) | (1 << 6));
+
+    // Clearing via UARTICR (0x044) while FIFO still has bytes keeps RX/RT asserted
+    vm.bus.mmio_write(PL011_BASE + 0x044, 4, (1 << 4) | (1 << 6));
+    assert!(vm.bus.pl011.irq_asserted());
+
+    assert_eq!(vm.bus.mmio_read(PL011_BASE, 4), b'A' as u64);
+    assert!(vm.bus.pl011.irq_asserted());
+    assert_eq!(vm.bus.mmio_read(PL011_BASE, 4), b'B' as u64);
+    assert!(!vm.bus.pl011.irq_asserted());
+
+    // PL031 advances with virtual elapsed_secs
+    vm.bus.elapsed_secs = 42;
+    assert_eq!(vm.bus.mmio_read(PL031_BASE, 4), 1_750_000_042);
+}

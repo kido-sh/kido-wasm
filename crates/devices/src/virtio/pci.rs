@@ -1,0 +1,398 @@
+use crate::memory::GuestRam;
+use crate::pci::{
+    VIRTIO_COMMON_LEN, VIRTIO_COMMON_OFF, VIRTIO_DEVICE_LEN, VIRTIO_DEVICE_OFF, VIRTIO_ISR_LEN,
+    VIRTIO_ISR_OFF, VIRTIO_NOTIFY_LEN, VIRTIO_NOTIFY_MULT, VIRTIO_NOTIFY_OFF,
+};
+use crate::virtio::queue::VirtQueue;
+use crate::virtio::{
+    VirtioDevice, VIRTIO_F_VERSION_1, VIRTIO_STATUS_DEVICE_NEEDS_RESET, VIRTIO_STATUS_DRIVER_OK,
+    VIRTIO_STATUS_FEATURES_OK,
+};
+
+const COMMON_DEVICE_FEATURE_SELECT: u64 = 0x00;
+const COMMON_DEVICE_FEATURE: u64 = 0x04;
+const COMMON_DRIVER_FEATURE_SELECT: u64 = 0x08;
+const COMMON_DRIVER_FEATURE: u64 = 0x0c;
+const COMMON_MSIX_CONFIG: u64 = 0x10;
+const COMMON_NUM_QUEUES: u64 = 0x12;
+const COMMON_DEVICE_STATUS: u64 = 0x14;
+const COMMON_CONFIG_GENERATION: u64 = 0x15;
+const COMMON_QUEUE_SELECT: u64 = 0x16;
+const COMMON_QUEUE_SIZE: u64 = 0x18;
+const COMMON_QUEUE_MSIX_VECTOR: u64 = 0x1a;
+const COMMON_QUEUE_ENABLE: u64 = 0x1c;
+const COMMON_QUEUE_NOTIFY_OFF: u64 = 0x1e;
+const COMMON_QUEUE_DESC: u64 = 0x20;
+const COMMON_QUEUE_DESC_HI: u64 = 0x24;
+const COMMON_QUEUE_DRIVER: u64 = 0x28;
+const COMMON_QUEUE_DRIVER_HI: u64 = 0x2c;
+const COMMON_QUEUE_DEVICE: u64 = 0x30;
+const COMMON_QUEUE_DEVICE_HI: u64 = 0x34;
+
+const MSIX_NO_VECTOR: u16 = 0xffff;
+
+pub struct VirtioPciDevice {
+    device: Box<dyn VirtioDevice>,
+    device_feature_select: u32,
+    driver_feature_select: u32,
+    driver_features: u64,
+    device_status: u8,
+    queue_select: u16,
+    isr_status: u8,
+    intx_disabled: bool,
+    bus_master: bool,
+    queues: Vec<VirtQueue>,
+}
+
+impl VirtioPciDevice {
+    pub fn new(device: Box<dyn VirtioDevice>) -> Self {
+        let queues = device
+            .queue_max_sizes()
+            .iter()
+            .map(|&max| VirtQueue::new(max))
+            .collect();
+        Self {
+            device,
+            device_feature_select: 0,
+            driver_feature_select: 0,
+            driver_features: 0,
+            device_status: 0,
+            queue_select: 0,
+            isr_status: 0,
+            intx_disabled: false,
+            bus_master: true,
+            queues,
+        }
+    }
+
+    pub fn pci_device_id(&self) -> u16 {
+        self.device.pci_device_id()
+    }
+
+    pub fn pci_subsystem_id(&self) -> u16 {
+        self.device.pci_subsystem_id()
+    }
+
+    pub fn pci_class_code(&self) -> u32 {
+        self.device.pci_class_code()
+    }
+
+    pub fn flush(&mut self) {
+        self.device.flush();
+    }
+
+    #[inline]
+    pub fn isr_pending(&self) -> bool {
+        self.isr_status != 0
+    }
+
+    #[inline]
+    pub fn irq_asserted(&self) -> bool {
+        self.isr_status != 0 && !self.intx_disabled
+    }
+
+    pub fn set_intx_disabled(&mut self, disabled: bool) {
+        self.intx_disabled = disabled;
+    }
+
+    pub fn set_bus_master(&mut self, enabled: bool) {
+        self.bus_master = enabled;
+    }
+
+    fn reset(&mut self) {
+        self.device_feature_select = 0;
+        self.driver_feature_select = 0;
+        self.driver_features = 0;
+        self.device_status = 0;
+        self.queue_select = 0;
+        self.isr_status = 0;
+        for q in &mut self.queues {
+            q.reset();
+        }
+        self.device.reset();
+    }
+
+    pub fn bar_read(&mut self, offset: u64, data: &mut [u8]) {
+        let Some(end) = offset.checked_add(data.len() as u64) else {
+            data.fill(0);
+            return;
+        };
+        if offset >= VIRTIO_COMMON_OFF as u64
+            && end <= (VIRTIO_COMMON_OFF + VIRTIO_COMMON_LEN) as u64
+        {
+            self.read_common_cfg(offset - VIRTIO_COMMON_OFF as u64, data);
+        } else if offset >= VIRTIO_ISR_OFF as u64
+            && end <= (VIRTIO_ISR_OFF + VIRTIO_ISR_LEN) as u64
+        {
+            data.fill(0);
+            if offset == VIRTIO_ISR_OFF as u64 && !data.is_empty() {
+                let old = self.isr_status;
+                self.isr_status = 0;
+                data[0] = old;
+            }
+        } else if offset >= VIRTIO_DEVICE_OFF as u64
+            && end <= (VIRTIO_DEVICE_OFF + VIRTIO_DEVICE_LEN) as u64
+        {
+            self.device
+                .read_config(offset - VIRTIO_DEVICE_OFF as u64, data);
+        } else {
+            data.fill(0);
+        }
+    }
+
+    pub fn bar_write(&mut self, offset: u64, data: &[u8], mem: &mut GuestRam) {
+        let Some(end) = offset.checked_add(data.len() as u64) else {
+            return;
+        };
+        if offset >= VIRTIO_COMMON_OFF as u64
+            && end <= (VIRTIO_COMMON_OFF + VIRTIO_COMMON_LEN) as u64
+        {
+            self.write_common_cfg(offset - VIRTIO_COMMON_OFF as u64, data, mem);
+        } else if offset >= VIRTIO_NOTIFY_OFF as u64
+            && end <= (VIRTIO_NOTIFY_OFF + VIRTIO_NOTIFY_LEN) as u64
+        {
+            let rel = offset - VIRTIO_NOTIFY_OFF as u64;
+            let q_idx = (rel / VIRTIO_NOTIFY_MULT as u64) as u16;
+            self.handle_notify(q_idx, mem);
+        }
+    }
+
+    fn read_common_cfg(&self, off: u64, data: &mut [u8]) {
+        let q = self.queues.get(self.queue_select as usize);
+        match (off, data.len()) {
+            (COMMON_DEVICE_FEATURE_SELECT, 4) => {
+                data.copy_from_slice(&self.device_feature_select.to_le_bytes());
+            }
+            (COMMON_DEVICE_FEATURE, 4) => {
+                let feats = self.device.features();
+                let word = match self.device_feature_select {
+                    0 => feats as u32,
+                    1 => (feats >> 32) as u32,
+                    _ => 0,
+                };
+                data.copy_from_slice(&word.to_le_bytes());
+            }
+            (COMMON_DRIVER_FEATURE_SELECT, 4) => {
+                data.copy_from_slice(&self.driver_feature_select.to_le_bytes());
+            }
+            (COMMON_DRIVER_FEATURE, 4) => {
+                let word = match self.driver_feature_select {
+                    0 => self.driver_features as u32,
+                    1 => (self.driver_features >> 32) as u32,
+                    _ => 0,
+                };
+                data.copy_from_slice(&word.to_le_bytes());
+            }
+            (COMMON_MSIX_CONFIG, 2) => {
+                data.copy_from_slice(&MSIX_NO_VECTOR.to_le_bytes());
+            }
+            (COMMON_NUM_QUEUES, 2) => {
+                data.copy_from_slice(&(self.queues.len() as u16).to_le_bytes());
+            }
+            (COMMON_DEVICE_STATUS, 1) => data[0] = self.device_status,
+            (COMMON_CONFIG_GENERATION, 1) => data[0] = 0,
+            (COMMON_QUEUE_SELECT, 2) => {
+                data.copy_from_slice(&self.queue_select.to_le_bytes());
+            }
+            (COMMON_QUEUE_SIZE, 2) => {
+                let sz = q.map_or(0u16, VirtQueue::size);
+                data.copy_from_slice(&sz.to_le_bytes());
+            }
+            (COMMON_QUEUE_MSIX_VECTOR, 2) => {
+                data.copy_from_slice(&MSIX_NO_VECTOR.to_le_bytes());
+            }
+            (COMMON_QUEUE_ENABLE, 2) => {
+                let en = u16::from(q.is_some_and(VirtQueue::enabled));
+                data.copy_from_slice(&en.to_le_bytes());
+            }
+            (COMMON_QUEUE_NOTIFY_OFF, 2) => {
+                let noff = if q.is_some() { self.queue_select } else { 0 };
+                data.copy_from_slice(&noff.to_le_bytes());
+            }
+            (COMMON_QUEUE_DESC, 8) => {
+                data.copy_from_slice(&q.map_or(0u64, VirtQueue::desc_table).to_le_bytes());
+            }
+            (COMMON_QUEUE_DESC, 4) => {
+                data.copy_from_slice(&q.map_or(0u32, |vq| vq.desc_table() as u32).to_le_bytes());
+            }
+            (COMMON_QUEUE_DESC_HI, 4) => {
+                data.copy_from_slice(
+                    &q.map_or(0u32, |vq| (vq.desc_table() >> 32) as u32)
+                        .to_le_bytes(),
+                );
+            }
+            (COMMON_QUEUE_DRIVER, 8) => {
+                data.copy_from_slice(&q.map_or(0u64, VirtQueue::avail_ring).to_le_bytes());
+            }
+            (COMMON_QUEUE_DRIVER, 4) => {
+                data.copy_from_slice(&q.map_or(0u32, |vq| vq.avail_ring() as u32).to_le_bytes());
+            }
+            (COMMON_QUEUE_DRIVER_HI, 4) => {
+                data.copy_from_slice(
+                    &q.map_or(0u32, |vq| (vq.avail_ring() >> 32) as u32)
+                        .to_le_bytes(),
+                );
+            }
+            (COMMON_QUEUE_DEVICE, 8) => {
+                data.copy_from_slice(&q.map_or(0u64, VirtQueue::used_ring).to_le_bytes());
+            }
+            (COMMON_QUEUE_DEVICE, 4) => {
+                data.copy_from_slice(&q.map_or(0u32, |vq| vq.used_ring() as u32).to_le_bytes());
+            }
+            (COMMON_QUEUE_DEVICE_HI, 4) => {
+                data.copy_from_slice(
+                    &q.map_or(0u32, |vq| (vq.used_ring() >> 32) as u32)
+                        .to_le_bytes(),
+                );
+            }
+            _ => data.fill(0),
+        }
+    }
+
+    fn write_common_cfg(&mut self, off: u64, data: &[u8], mem: &GuestRam) {
+        let q_sel = self.queue_select as usize;
+        match (off, data.len()) {
+            (COMMON_DEVICE_FEATURE_SELECT, 4) => {
+                self.device_feature_select = u32::from_le_bytes(data.try_into().unwrap());
+            }
+            (COMMON_DRIVER_FEATURE_SELECT, 4) => {
+                self.driver_feature_select = u32::from_le_bytes(data.try_into().unwrap());
+            }
+            (COMMON_DRIVER_FEATURE, 4) => {
+                if (self.device_status & VIRTIO_STATUS_FEATURES_OK) != 0 {
+                    return;
+                }
+                let val = u32::from_le_bytes(data.try_into().unwrap()) as u64;
+                match self.driver_feature_select {
+                    0 => {
+                        self.driver_features =
+                            (self.driver_features & 0xffff_ffff_0000_0000) | val;
+                    }
+                    1 => {
+                        self.driver_features =
+                            (self.driver_features & 0x0000_0000_ffff_ffff) | (val << 32);
+                    }
+                    _ => {}
+                }
+            }
+            (COMMON_DEVICE_STATUS, 1) => {
+                let mut status = data[0];
+                if status == 0 {
+                    self.reset();
+                    return;
+                }
+                let needs_reset = self.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+                let was_features_ok = (self.device_status & VIRTIO_STATUS_FEATURES_OK) != 0;
+                if (status & VIRTIO_STATUS_FEATURES_OK) != 0 && !was_features_ok {
+                    let offered = self.device.features();
+                    let valid = (self.driver_features & !offered) == 0
+                        && (self.driver_features & VIRTIO_F_VERSION_1) != 0;
+                    if !valid {
+                        status &= !VIRTIO_STATUS_FEATURES_OK;
+                    }
+                }
+                if (status & VIRTIO_STATUS_DRIVER_OK) != 0
+                    && (status & VIRTIO_STATUS_FEATURES_OK) == 0
+                {
+                    status &= !VIRTIO_STATUS_DRIVER_OK;
+                }
+                self.device_status = status | needs_reset;
+            }
+            (COMMON_QUEUE_SELECT, 2) => {
+                self.queue_select = u16::from_le_bytes(data.try_into().unwrap());
+            }
+            (COMMON_QUEUE_SIZE, 2) => {
+                let sz = u16::from_le_bytes(data.try_into().unwrap());
+                if let Some(q) = self.queues.get_mut(q_sel) {
+                    q.set_size(sz);
+                }
+            }
+            (COMMON_QUEUE_ENABLE, 2) => {
+                let val = u16::from_le_bytes(data.try_into().unwrap());
+                if val == 1 {
+                    if let Some(q) = self.queues.get_mut(q_sel) {
+                        q.enable(mem);
+                    }
+                }
+            }
+            (COMMON_QUEUE_DESC, 8) => {
+                let addr = u64::from_le_bytes(data.try_into().unwrap());
+                if let Some(q) = self.queues.get_mut(q_sel) {
+                    q.set_desc_table(addr);
+                }
+            }
+            (COMMON_QUEUE_DESC, 4) => {
+                let lo = u32::from_le_bytes(data.try_into().unwrap());
+                if let Some(q) = self.queues.get_mut(q_sel) {
+                    q.set_desc_table_low(lo);
+                }
+            }
+            (COMMON_QUEUE_DESC_HI, 4) => {
+                let hi = u32::from_le_bytes(data.try_into().unwrap());
+                if let Some(q) = self.queues.get_mut(q_sel) {
+                    q.set_desc_table_high(hi);
+                }
+            }
+            (COMMON_QUEUE_DRIVER, 8) => {
+                let addr = u64::from_le_bytes(data.try_into().unwrap());
+                if let Some(q) = self.queues.get_mut(q_sel) {
+                    q.set_avail_ring(addr);
+                }
+            }
+            (COMMON_QUEUE_DRIVER, 4) => {
+                let lo = u32::from_le_bytes(data.try_into().unwrap());
+                if let Some(q) = self.queues.get_mut(q_sel) {
+                    q.set_avail_ring_low(lo);
+                }
+            }
+            (COMMON_QUEUE_DRIVER_HI, 4) => {
+                let hi = u32::from_le_bytes(data.try_into().unwrap());
+                if let Some(q) = self.queues.get_mut(q_sel) {
+                    q.set_avail_ring_high(hi);
+                }
+            }
+            (COMMON_QUEUE_DEVICE, 8) => {
+                let addr = u64::from_le_bytes(data.try_into().unwrap());
+                if let Some(q) = self.queues.get_mut(q_sel) {
+                    q.set_used_ring(addr);
+                }
+            }
+            (COMMON_QUEUE_DEVICE, 4) => {
+                let lo = u32::from_le_bytes(data.try_into().unwrap());
+                if let Some(q) = self.queues.get_mut(q_sel) {
+                    q.set_used_ring_low(lo);
+                }
+            }
+            (COMMON_QUEUE_DEVICE_HI, 4) => {
+                let hi = u32::from_le_bytes(data.try_into().unwrap());
+                if let Some(q) = self.queues.get_mut(q_sel) {
+                    q.set_used_ring_high(hi);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_notify(&mut self, queue_index: u16, mem: &mut GuestRam) {
+        let ready_mask = VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK;
+        if (self.device_status & ready_mask) != ready_mask
+            || (self.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET) != 0
+            || !self.bus_master
+        {
+            return;
+        }
+        let Some(q) = self.queues.get_mut(queue_index as usize) else {
+            return;
+        };
+        if !q.enabled() {
+            return;
+        }
+        let outcome = self.device.process_queue(queue_index, q, mem);
+        if outcome.needs_reset {
+            self.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+        }
+        if outcome.raise_irq {
+            self.isr_status |= 1;
+        }
+    }
+}
