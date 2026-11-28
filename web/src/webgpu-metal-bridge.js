@@ -1,5 +1,5 @@
 /**
- * Browser WebGPU bridge for `kido-virtio-metal` + `kido-metal-wgsl` (`air2naga`).
+ * Browser WebGPU bridge for `kido-virtio-metal` + `air2-naga`.
  *
  * Executes validated `kmtl_proto` compute/blit operations directly against
  * `self.navigator.gpu` inside the VM Web Worker, reading/writing guest buffers
@@ -189,7 +189,7 @@ export class WebGpuMetalBridge {
    * @param {GPUDevice} device
    * @param {string} adapterName
    * @param {Uint8Array | (() => Uint8Array)} shmSource - Live SHM getter (safe across Wasm memory.grow).
-   * @param {(metallibBytes: Uint8Array, fnName: string, wgSize: [number, number, number], constants: Array<{index: number, dataType: number, bytes: Uint8Array}>) => { entryPoint: string, wgsl: string, bindings: Array<{ group: number, binding: number, readOnly: boolean, atomic: boolean }> }} compileMetallibFn
+   * @param {(metallibBytes: Uint8Array, fnName: string, wgSize: [number, number, number], constants: Array<{index: number, dataType: number, bytes: Uint8Array}>, dynamicTgBytes: number) => { entryPoint: string, wgsl: string, bindings: Array<{ group: number, binding: number, readOnly: boolean, atomic: boolean }> }} compileMetallibFn
    * @param {(metallibBytes: Uint8Array) => Uint8Array} listKernelsFn
    */
   constructor(device, adapterName, shmSource, compileMetallibFn, listKernelsFn) {
@@ -288,7 +288,7 @@ export class WebGpuMetalBridge {
       maxTgX: Math.max(1, Math.min(maxInv, lim.maxComputeWorkgroupSizeX || 256)),
       maxTgY: Math.max(1, Math.min(maxInv, lim.maxComputeWorkgroupSizeY || 256)),
       maxTgZ: Math.max(1, Math.min(64, lim.maxComputeWorkgroupSizeZ || 64)),
-      maxTgMem: Math.max(16384, Math.min(65536, lim.maxComputeWorkgroupStorageSize || 16384)),
+      maxTgMem: Math.max(16384, Math.min(32768, lim.maxComputeWorkgroupStorageSize || 16384)),
       minBufAlign: Math.max(4, lim.minStorageBufferOffsetAlignment || 256),
       maxWorkgroups: Math.max(1, lim.maxComputeWorkgroupsPerDimension || 65535),
     };
@@ -389,8 +389,8 @@ export class WebGpuMetalBridge {
       dataType: c.dataType,
       bytes: new Uint8Array(c.bytes),
     }));
-    // Probe air2naga lowering immediately so missing or invalid kernels fail at CreateFunction.
-    this.compileMetallib(libBytes, name, [64, 1, 1], copiedConsts);
+    // Probe air2-naga lowering immediately so missing or invalid kernels fail at CreateFunction.
+    this.compileMetallib(libBytes, name, [64, 1, 1], copiedConsts, 0);
     this.functions.set(handle, {
       libBytes,
       name,
@@ -446,7 +446,7 @@ export class WebGpuMetalBridge {
     this.pipelines.clear();
   }
 
-  async _getOrCompilePipeline(psoHandle, wgSize, expectedResetGen) {
+  async _getOrCompilePipeline(psoHandle, wgSize, dynamicTgBytes, expectedResetGen) {
     this._assertAlive();
     if (this._resetGen !== expectedResetGen) {
       throw new Error("WebGPU bridge reset while compiling pipeline");
@@ -455,12 +455,18 @@ export class WebGpuMetalBridge {
     if (!pso) {
       throw new Error(`unknown pipeline handle ${psoHandle}`);
     }
-    const key = `${wgSize[0]}x${wgSize[1]}x${wgSize[2]}`;
+    const key = `${wgSize[0]}x${wgSize[1]}x${wgSize[2]}:${dynamicTgBytes}`;
     const cached = pso.cache.get(key);
     if (cached) {
       return cached;
     }
-    const compiled = this.compileMetallib(pso.libBytes, pso.name, wgSize, pso.constants);
+    const compiled = this.compileMetallib(
+      pso.libBytes,
+      pso.name,
+      wgSize,
+      pso.constants,
+      dynamicTgBytes,
+    );
     this.device.pushErrorScope("validation");
     let scopePopped = false;
     let pipeline;
@@ -522,6 +528,7 @@ export class WebGpuMetalBridge {
     const maxGroups = limits.maxComputeWorkgroupsPerDimension ?? 65535;
     const minOffsetAlign = limits.minStorageBufferOffsetAlignment ?? 256;
     const maxBindingSize = limits.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
+    const maxTgMem = Math.max(16384, Math.min(32768, limits.maxComputeWorkgroupStorageSize ?? 16384));
 
     let encoder = null;
     const uploadedInBatch = new Set();
@@ -581,6 +588,7 @@ export class WebGpuMetalBridge {
 
     let curPso = null;
     const slotBindings = new Map();
+    const tgMemLengths = new Map();
 
     this.device.pushErrorScope("validation");
     let scopePopped = false;
@@ -589,15 +597,18 @@ export class WebGpuMetalBridge {
         switch (cmd.op) {
           case KMTL_CMD.BEGIN_COMPUTE:
             slotBindings.clear();
+            tgMemLengths.clear();
             curPso = null;
             break;
           case KMTL_CMD.BEGIN_BLIT:
             await flushGpuBatch();
             slotBindings.clear();
+            tgMemLengths.clear();
             curPso = null;
             break;
           case KMTL_CMD.END_ENCODER:
             slotBindings.clear();
+            tgMemLengths.clear();
             curPso = null;
             break;
           case KMTL_CMD.SET_PIPELINE:
@@ -634,6 +645,19 @@ export class WebGpuMetalBridge {
             slotBindings.set(cmd.slot, { type: "bytes", data });
             break;
           }
+          case KMTL_CMD.SET_TG_MEM: {
+            assertSafeNonNegInt(cmd.slot, "SetTgMem slot");
+            assertSafeNonNegInt(cmd.length, "SetTgMem length");
+            if (cmd.length > maxTgMem) {
+              throw new RangeError(`SetTgMem length exceeds ${maxTgMem}`);
+            }
+            if (cmd.length === 0) {
+              tgMemLengths.delete(cmd.slot);
+            } else {
+              tgMemLengths.set(cmd.slot, cmd.length);
+            }
+            break;
+          }
           case KMTL_CMD.DISPATCH_THREADGROUPS:
           case KMTL_CMD.DISPATCH_THREADS: {
             if (curPso === null) {
@@ -663,7 +687,20 @@ export class WebGpuMetalBridge {
               }
             }
 
-            const compiled = await this._getOrCompilePipeline(curPso, wgSize, rg);
+            let rawTgBytes = 0;
+            for (const len of tgMemLengths.values()) {
+              if (len > rawTgBytes) {
+                rawTgBytes = len;
+              }
+            }
+            const dynamicTgBytes = rawTgBytes > 0 ? alignUp4(rawTgBytes) : 0;
+
+            const compiled = await this._getOrCompilePipeline(
+              curPso,
+              wgSize,
+              dynamicTgBytes,
+              rg,
+            );
             if (this._resetGen !== rg) {
               throw new Error("WebGPU bridge reset while preparing dispatch");
             }

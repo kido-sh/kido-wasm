@@ -2,17 +2,30 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use kido_devices::pci::SharedMemoryRegion;
-use kido_metal_wgsl::{
+use air2_core::{TargetCaps, TargetProfile};
+use air2_naga::{
     compile_metallib_kernel_to_wgsl, list_metallib_compute_kernels, CompileOptions, CompiledWgsl,
     FunctionConstantValue,
 };
+use kido_devices::pci::SharedMemoryRegion;
 use kido_virtio_metal::{
     BackendError, CommitTiming, CompileSourceRequest, DeviceCaps, FunctionConstant, FunctionInfo,
     KmtlCmd, KmtlStatus, MetalBackend, PipelineInfo,
 };
 
 const MAX_PSO_CACHE_ENTRIES: usize = 64;
+const MAX_DYNAMIC_TG_BYTES: u32 = 32 * 1024;
+
+type PsoCacheKey = ([u32; 3], u32);
+
+fn resolve_dynamic_tg_bytes(tg_mem: &BTreeMap<u32, u32>) -> u32 {
+    let raw = tg_mem.values().copied().max().unwrap_or(0);
+    if raw == 0 {
+        0
+    } else {
+        raw.next_multiple_of(4)
+    }
+}
 
 struct WgpuMetalBuffer {
     shm_offset: u64,
@@ -37,10 +50,10 @@ struct WgpuMetalPso {
     lib_bytes: Arc<Vec<u8>>,
     name: String,
     constants: BTreeMap<u32, FunctionConstantValue>,
-    cache: BTreeMap<[u32; 3], WgpuCompiledPso>,
+    cache: BTreeMap<PsoCacheKey, WgpuCompiledPso>,
 }
 
-/// Native `wgpu` GPU backend for `kido-wasm-run --gpu` using `kido-metal-wgsl` (`air2naga`).
+/// Native `wgpu` GPU backend for `kido-wasm-run --gpu` using `air2-naga`.
 pub struct WgpuMetalBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -82,9 +95,11 @@ impl WgpuMetalBackend {
             limits.max_compute_workgroup_size_y.clamp(1, max_inv),
             limits.max_compute_workgroup_size_z.clamp(1, 64),
         ];
+        let base_webgpu_caps = TargetCaps::from_profile(TargetProfile::WebGpu);
+        let min_tg_mem = base_webgpu_caps.max_workgroup_memory.max(16384);
         caps.max_threadgroup_memory_length = limits
             .max_compute_workgroup_storage_size
-            .clamp(16384, 65536);
+            .clamp(min_tg_mem, MAX_DYNAMIC_TG_BYTES);
         caps.min_buffer_offset_alignment =
             (limits.min_storage_buffer_offset_alignment as u64).max(4);
         caps.max_workgroups_per_dimension = limits.max_compute_workgroups_per_dimension.max(1);
@@ -150,13 +165,19 @@ impl WgpuMetalBackend {
         }
     }
 
-    fn ensure_pso(&mut self, pso_handle: u64, wg_size: [u32; 3]) -> Result<(), BackendError> {
+    fn ensure_pso(
+        &mut self,
+        pso_handle: u64,
+        wg_size: [u32; 3],
+        dynamic_threadgroup_bytes: u32,
+    ) -> Result<(), BackendError> {
+        let cache_key: PsoCacheKey = (wg_size, dynamic_threadgroup_bytes);
         let already = self
             .pipelines
             .get(&pso_handle)
             .ok_or_else(|| BackendError::new(KmtlStatus::ErrNoent, "unknown pipeline"))?
             .cache
-            .contains_key(&wg_size);
+            .contains_key(&cache_key);
         if already {
             return Ok(());
         }
@@ -171,6 +192,7 @@ impl WgpuMetalBackend {
         let opts = CompileOptions {
             workgroup_size: wg_size,
             function_constants: constants,
+            dynamic_threadgroup_bytes,
             ..Default::default()
         };
         let compiled = compile_metallib_kernel_to_wgsl(&lib, &name, &opts)
@@ -199,7 +221,7 @@ impl WgpuMetalBackend {
             }
         }
         pso.cache
-            .insert(wg_size, WgpuCompiledPso { pipeline, compiled });
+            .insert(cache_key, WgpuCompiledPso { pipeline, compiled });
         Ok(())
     }
 
@@ -337,20 +359,13 @@ impl MetalBackend for WgpuMetalBackend {
             name,
             &CompileOptions {
                 function_constants: fc_map.clone(),
+                dynamic_threadgroup_bytes: 0,
                 ..Default::default()
             },
         )
         .map_err(|e| BackendError::new(KmtlStatus::ErrCompile, e.to_string()))?;
-        let mut binding_mask = 0u32;
-        let mut readonly_mask = 0u32;
-        for b in &probe.bindings {
-            if b.binding < 32 {
-                binding_mask |= 1u32 << b.binding;
-                if b.read_only {
-                    readonly_mask |= 1u32 << b.binding;
-                }
-            }
-        }
+        let binding_mask = probe.binding_mask();
+        let readonly_mask = probe.readonly_mask();
         self.functions.insert(
             handle,
             WgpuMetalFn {
@@ -423,6 +438,7 @@ impl MetalBackend for WgpuMetalBackend {
         let start_ns = self.epoch.elapsed().as_nanos() as u64;
         let mut cur_pso: Option<u64> = None;
         let mut slots: BTreeMap<u32, SlotBinding> = BTreeMap::new();
+        let mut tg_mem: BTreeMap<u32, u32> = BTreeMap::new();
         let mut encoder: Option<wgpu::CommandEncoder> = None;
         let mut uploaded_in_batch: BTreeSet<u64> = BTreeSet::new();
         let mut writable_touched: BTreeSet<u64> = BTreeSet::new();
@@ -432,6 +448,7 @@ impl MetalBackend for WgpuMetalBackend {
             match cmd {
                 KmtlCmd::BeginCompute => {
                     slots.clear();
+                    tg_mem.clear();
                     cur_pso = None;
                 }
                 KmtlCmd::BeginBlit => {
@@ -442,10 +459,12 @@ impl MetalBackend for WgpuMetalBackend {
                         shm,
                     )?;
                     slots.clear();
+                    tg_mem.clear();
                     cur_pso = None;
                 }
                 KmtlCmd::EndEncoder => {
                     slots.clear();
+                    tg_mem.clear();
                     cur_pso = None;
                 }
                 KmtlCmd::SetPipeline { pso_handle } => {
@@ -476,6 +495,19 @@ impl MetalBackend for WgpuMetalBackend {
                 KmtlCmd::SetBytes { index, bytes } => {
                     slots.insert(*index, SlotBinding::Bytes(bytes.clone()));
                 }
+                KmtlCmd::SetTgMem { index, length } => {
+                    if *length > self.caps.max_threadgroup_memory_length {
+                        return Err(BackendError::new(
+                            KmtlStatus::ErrInval,
+                            "threadgroup memory exceeds device limit",
+                        ));
+                    }
+                    if *length == 0 {
+                        tg_mem.remove(index);
+                    } else {
+                        tg_mem.insert(*index, *length);
+                    }
+                }
                 KmtlCmd::DispatchThreadgroups { grid, threads }
                 | KmtlCmd::DispatchThreads { grid, threads } => {
                     let pso_h = cur_pso.ok_or_else(|| {
@@ -495,9 +527,14 @@ impl MetalBackend for WgpuMetalBackend {
                             (grid[2] as u32).div_ceil(wg[2]),
                         ]
                     };
-                    self.ensure_pso(pso_h, wg)?;
+                    let dyn_tg_bytes = resolve_dynamic_tg_bytes(&tg_mem);
+                    let cache_key: PsoCacheKey = (wg, dyn_tg_bytes);
+                    self.ensure_pso(pso_h, wg, dyn_tg_bytes)?;
 
-                    let bindings_meta = self.pipelines[&pso_h].cache[&wg].compiled.bindings.clone();
+                    let bindings_meta = self.pipelines[&pso_h].cache[&cache_key]
+                        .compiled
+                        .bindings
+                        .clone();
                     let mut bound_refs: Vec<(u32, Option<u64>, u64, usize)> = Vec::new();
                     for binfo in &bindings_meta {
                         let slot = slots.get(&binfo.binding).ok_or_else(|| {
@@ -545,7 +582,7 @@ impl MetalBackend for WgpuMetalBackend {
                                 label: Some("kmtl-commit"),
                             })
                     });
-                    let pso = &self.pipelines[&pso_h].cache[&wg].pipeline;
+                    let pso = &self.pipelines[&pso_h].cache[&cache_key].pipeline;
                     let entries: Vec<wgpu::BindGroupEntry<'_>> = bound_refs
                         .iter()
                         .map(|&(binding, buf_h, off, tidx)| {
@@ -628,7 +665,7 @@ impl MetalBackend for WgpuMetalBackend {
                         "indirect dispatch is not yet supported on WebGPU backend",
                     ));
                 }
-                KmtlCmd::SetTgMem { .. } | KmtlCmd::MemoryBarrier { .. } => {}
+                KmtlCmd::MemoryBarrier { .. } => {}
             }
         }
 
@@ -661,5 +698,28 @@ impl MetalBackend for WgpuMetalBackend {
         self.libraries.clear();
         self.functions.clear();
         self.pipelines.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_dynamic_tg_bytes_handles_empty_single_multi_and_alignment() {
+        let mut tg_mem = BTreeMap::new();
+        assert_eq!(resolve_dynamic_tg_bytes(&tg_mem), 0);
+
+        tg_mem.insert(0, 128);
+        assert_eq!(resolve_dynamic_tg_bytes(&tg_mem), 128);
+
+        tg_mem.insert(1, 512);
+        assert_eq!(resolve_dynamic_tg_bytes(&tg_mem), 512);
+
+        tg_mem.remove(&1);
+        assert_eq!(resolve_dynamic_tg_bytes(&tg_mem), 128);
+
+        tg_mem.insert(0, 130);
+        assert_eq!(resolve_dynamic_tg_bytes(&tg_mem), 132);
     }
 }

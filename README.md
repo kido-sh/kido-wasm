@@ -2,14 +2,13 @@
 
 Live demo: **https://play.kido.sh**
 
-Clean-room, Apache-2.0 full-system ARMv8-A (AArch64) emulator, WebAssembly VMM, and pure-Rust Apple Metal AIR-to-WGSL compiler (`air2naga`), running unmodified arm64 Darwin (XNU) and Apple Metal compute shaders inside Chrome and Safari with WebGPU.
+Clean-room, Apache-2.0 full-system ARMv8-A (AArch64) emulator and WebAssembly VMM consuming the standalone Apache-2.0 Apple Metal AIR-to-WGSL compiler (`kido-sh/air2`: `air2-core` + `air2-naga`), running unmodified arm64 Darwin (XNU) and Apple Metal compute shaders inside Chrome and Safari with WebGPU.
 
 ## Workspace Layout
 
 - `crates/arm64-core` (`kido-arm64-core`): Zero-dependency Rust AArch64 CPU core, A64 decoder/interpreter, Stage-1 MMU (4 KiB, 16 KiB, and 64 KiB granules with software TLB), EL0/EL1 synchronous/IRQ/FIQ exception delivery, exclusives, LSE atomics, ARMv8.3/8.4 RCPC (`LDAPR`/`LDAPUR`/`STLUR`), scalar FP and AdvSIMD (NEON), GICv2 and GICv3, ARM Generic Timer with `WFI` fast-forward, PSCI 1.0 over `HVC`, and full CPU/GIC/Timer state snapshots.
 - `crates/devices` (`kido-devices`): Platform-agnostic machine assembly (`Machine`, `MachineBus`), flat guest RAM, FDT generator (`vm-fdt`), ARM64 Image and initrd loader, PL011 UART, PL031 RTC, PCIe ECAM (40-bit PA layout with 64-bit BAR4 shared memory), Modern VirtIO-PCI (`virtio-blk`, `virtio-net`, `virtio-metal`), and full device state snapshots.
-- `crates/metal-wgsl` (`kido-metal-wgsl`): Zero-LLVM pure-Rust Apple `.metallib` and LLVM bitcode frontend (`air2naga`) lowering Metal compute kernels directly to validated `naga::Module` IR and WebGPU WGSL (with optional SPIR-V output).
-- `crates/virtio-metal` (`kido-virtio-metal`): Guest VirtIO-PCI Metal compute device (`0x1af4:0x1090`) implementing the `kmtl_proto` RPC protocol with zero-Asyncify async host completion for browser `navigator.gpu` WebGPU and native `wgpu`.
+- `crates/virtio-metal` (`kido-virtio-metal`): Guest VirtIO-PCI Metal compute device (`0x1af4:0x1090`) implementing the `kmtl_proto` RPC protocol with zero-Asyncify async host completion for browser `navigator.gpu` WebGPU and native `wgpu`, paired with `kido-sh/air2` (`air2-core` + `air2-naga`) for pure-Rust Apple `.metallib` to WGSL lowering.
 - `crates/virtio-net` (`kido-virtio-net`): Guest VirtIO-PCI Ethernet device backed by pure-Rust `smoltcp` (DHCP, ARP, ICMP, synthetic DNS) and a bounded Wisp v1 TCP mux over WebSocket.
 - `crates/snapshot` (`kido-snapshot`): Versioned, dual-CRC32-checksummed binary warm-boot snapshot format (`KWSN`) with sparse 4 KiB RAM page bitmap, idle `VirtioMetal` BAR4 preservation, streaming pure-Rust compression (`deflate`, `lz4`, `raw`), and sparse 256 KiB chunked disk packing with 4 KiB copy-on-write dirty overlay.
 - `crates/cli-runner` (`kido-wasm-cli` / `kido-wasm-run`): Native CLI runner supporting cold boot, `--save-snapshot` / `--snapshot-wait`, sub-200ms `--restore-snapshot`, `--pack-disk`, and native `wgpu` Metal execution (`--gpu`).

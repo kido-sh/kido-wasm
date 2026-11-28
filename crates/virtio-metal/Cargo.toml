@@ -13,6 +13,7 @@ kido-devices = { path = "../devices" }
 kido-arm64-core = { path = "../arm64-core" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-kido-metal-wgsl = { path = "../metal-wgsl" }
+air2-core = { workspace = true }
+air2-naga = { workspace = true }
 wgpu = "30.0.2"
 pollster = "1.0"

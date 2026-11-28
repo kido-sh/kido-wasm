@@ -11,9 +11,10 @@ name = "kido-wasm-run"
 path = "src/main.rs"
 
 [dependencies]
+air2-core = { workspace = true }
+air2-naga = { workspace = true }
 kido-arm64-core = { path = "../arm64-core" }
 kido-devices = { path = "../devices" }
-kido-metal-wgsl = { path = "../metal-wgsl" }
 kido-snapshot = { path = "../snapshot" }
 kido-virtio-metal = { path = "../virtio-metal" }
 kido-virtio-net = { path = "../virtio-net" }

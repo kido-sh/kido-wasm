@@ -1,8 +1,8 @@
 /**
- * Browser WebGPU bridge prototype for `kido-virtio-metal` + `kido-metal-wgsl`.
+ * Browser WebGPU bridge prototype for `kido-virtio-metal` + `air2-naga`.
  *
  * Connects the Wasm-hosted `VirtioMetal` device (`kmtl_proto`) and pure-Rust
- * `air2naga` Apple `.metallib` -> WGSL translator directly to `navigator.gpu`
+ * `air2-naga` Apple `.metallib` -> WGSL translator directly to `navigator.gpu`
  * inside a browser Worker with zero server-side GPU proxy.
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -42,7 +42,7 @@ export class WebGpuMetalBridge {
   /**
    * @param {GPUDevice} device - WebGPU device from `navigator.gpu.requestAdapter()`.
    * @param {Uint8Array} shmView - Guest-visible 64-bit SHM BAR4 backing memory view.
-   * @param {(metallibBytes: Uint8Array, fnName: string, wgSize: [number, number, number], constants: Array<{index: number, dataType: number, bytes: Uint8Array}>) => { entryPoint: string, wgsl: string, bindings: Array<{ group: number, binding: number, readOnly: boolean, atomic: boolean }> }} compileMetallibFn - Exported Wasm `kido-metal-wgsl` (`air2naga`) translator.
+   * @param {(metallibBytes: Uint8Array, fnName: string, wgSize: [number, number, number], constants: Array<{index: number, dataType: number, bytes: Uint8Array}>, dynamicTgBytes: number) => { entryPoint: string, wgsl: string, bindings: Array<{ group: number, binding: number, readOnly: boolean, atomic: boolean }> }} compileMetallibFn - Exported Wasm `air2-naga` translator.
    */
   constructor(device, shmView, compileMetallibFn) {
     if (!(shmView instanceof Uint8Array)) {
@@ -172,17 +172,23 @@ export class WebGpuMetalBridge {
     this.pipelines.clear();
   }
 
-  _getOrCompilePipeline(psoHandle, wgSize) {
+  _getOrCompilePipeline(psoHandle, wgSize, dynamicTgBytes) {
     const pso = this.pipelines.get(psoHandle);
     if (!pso) {
       throw new Error(`unknown pipeline handle ${psoHandle}`);
     }
-    const key = `${wgSize[0]}x${wgSize[1]}x${wgSize[2]}`;
+    const key = `${wgSize[0]}x${wgSize[1]}x${wgSize[2]}:${dynamicTgBytes}`;
     const cached = pso.cache.get(key);
     if (cached) {
       return cached;
     }
-    const compiled = this.compileMetallib(pso.libBytes, pso.name, wgSize, pso.constants);
+    const compiled = this.compileMetallib(
+      pso.libBytes,
+      pso.name,
+      wgSize,
+      pso.constants,
+      dynamicTgBytes
+    );
     const module = this.device.createShaderModule({
       label: pso.name,
       code: compiled.wgsl,
@@ -225,6 +231,7 @@ export class WebGpuMetalBridge {
     const maxGroups = limits.maxComputeWorkgroupsPerDimension ?? 65535;
     const minOffsetAlign = limits.minStorageBufferOffsetAlignment ?? 256;
     const maxBindingSize = limits.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
+    const maxTgMem = Math.max(16384, Math.min(32768, limits.maxComputeWorkgroupStorageSize ?? 16384));
 
     let encoder = null;
     const uploadedInBatch = new Set();
@@ -274,22 +281,27 @@ export class WebGpuMetalBridge {
     let curPso = null;
     /** @type {Map<number, { type: "buf", handle: bigint, offset: number } | { type: "bytes", data: Uint8Array }>} */
     const slotBindings = new Map();
+    /** @type {Map<number, number>} */
+    const tgMemLengths = new Map();
 
     try {
       for (const cmd of commands) {
         switch (cmd.op) {
           case KMTL_CMD.BEGIN_COMPUTE:
             slotBindings.clear();
+            tgMemLengths.clear();
             curPso = null;
             break;
           case KMTL_CMD.BEGIN_BLIT:
             // Flush prior compute dispatches so CPU SHM blits observe latest GPU writes.
             await flushGpuBatch();
             slotBindings.clear();
+            tgMemLengths.clear();
             curPso = null;
             break;
           case KMTL_CMD.END_ENCODER:
             slotBindings.clear();
+            tgMemLengths.clear();
             curPso = null;
             break;
           case KMTL_CMD.SET_PIPELINE:
@@ -326,6 +338,19 @@ export class WebGpuMetalBridge {
             slotBindings.set(cmd.slot, { type: "bytes", data });
             break;
           }
+          case KMTL_CMD.SET_TG_MEM: {
+            assertSafeNonNegInt(cmd.slot, "SetTgMem slot");
+            assertSafeNonNegInt(cmd.length, "SetTgMem length");
+            if (cmd.length > maxTgMem) {
+              throw new RangeError(`SetTgMem length exceeds ${maxTgMem}`);
+            }
+            if (cmd.length === 0) {
+              tgMemLengths.delete(cmd.slot);
+            } else {
+              tgMemLengths.set(cmd.slot, cmd.length);
+            }
+            break;
+          }
           case KMTL_CMD.DISPATCH_THREADGROUPS:
           case KMTL_CMD.DISPATCH_THREADS: {
             if (curPso === null) {
@@ -355,10 +380,18 @@ export class WebGpuMetalBridge {
               }
             }
 
+            let rawTgBytes = 0;
+            for (const len of tgMemLengths.values()) {
+              if (len > rawTgBytes) {
+                rawTgBytes = len;
+              }
+            }
+            const dynamicTgBytes = rawTgBytes > 0 ? alignUp4(rawTgBytes) : 0;
+
             if (!encoder) {
               encoder = this.device.createCommandEncoder({ label: "kmtl-commit" });
             }
-            const compiled = this._getOrCompilePipeline(curPso, wgSize);
+            const compiled = this._getOrCompilePipeline(curPso, wgSize, dynamicTgBytes);
             const bgEntries = [];
 
             for (const binfo of compiled.bindings) {

@@ -865,7 +865,13 @@ function encodeFunctionConstants(constants) {
   return buf;
 }
 
-function compileMetallibViaWasm(metallibBytes, fnName, wgSize, constants) {
+function compileMetallibViaWasm(
+  metallibBytes,
+  fnName,
+  wgSize,
+  constants,
+  dynamicTgBytes = 0,
+) {
   const nameBytes = textEncoder.encode(fnName);
   const constBytes = encodeFunctionConstants(constants);
   let dataPtr = 0;
@@ -887,6 +893,7 @@ function compileMetallibViaWasm(metallibBytes, fnName, wgSize, constants) {
       wgSize[2] >>> 0,
       constPtr,
       constBytes.byteLength,
+      dynamicTgBytes >>> 0,
     );
     if (outLen < 0) {
       throw new Error(readLastError());

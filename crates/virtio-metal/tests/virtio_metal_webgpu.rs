@@ -1,12 +1,20 @@
 //! Full-stack end-to-end integration test:
 //! Guest VirtIO-PCI VQ0 + 64-bit SHM BAR4 -> `kido-virtio-metal` (`kmtl_proto`)
-//! -> `kido-metal-wgsl` (`air2naga`: real Apple `.metallib` -> `naga::Module` -> WGSL)
+//! -> `air2-naga` (real Apple `.metallib` -> `naga::Module` -> WGSL)
 //! -> real WebGPU GPU execution (`wgpu`) -> verified results read back from guest SHM BAR4!
 
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use air2_core::air_ir::{
+    AirBasicBlock, AirConst, AirFunction, AirInst, AirMd, AirModule, AirType, AirValue,
+    AirValueKind,
+};
+use air2_naga::{
+    compile_metallib_kernel_to_wgsl, list_metallib_compute_kernels, lower_kernel, to_wgsl,
+    CompileOptions, CompiledWgsl, FunctionConstantValue,
+};
 use kido_arm64_core::SystemBus;
 use kido_devices::boot::{PCIE_ECAM_HIGH_BASE, PCIE_MMIO64_BASE};
 use kido_devices::memory::RAM_BASE;
@@ -18,10 +26,6 @@ use kido_devices::virtio::{
     VIRTIO_STATUS_FEATURES_OK,
 };
 use kido_devices::Machine;
-use kido_metal_wgsl::{
-    compile_metallib_kernel_to_wgsl, list_metallib_compute_kernels, CompileOptions, CompiledWgsl,
-    FunctionConstantValue,
-};
 use kido_virtio_metal::proto::align_up_usize;
 use kido_virtio_metal::{
     BackendError, CommitTiming, CompileSourceRequest, DeviceCaps, FunctionConstant, FunctionInfo,
@@ -29,7 +33,18 @@ use kido_virtio_metal::{
     MetalBackend, PipelineInfo, VirtioMetal, KMTL_COMMIT_WAIT_COMPLETED, KMTL_RESP_HDR_LEN,
 };
 
-const REAL_METALLIB: &[u8] = include_bytes!("../../metal-wgsl/tests/fixtures/real_apple_kernels.metallib");
+const REAL_METALLIB: &[u8] = include_bytes!("fixtures/real_apple_kernels.metallib");
+
+type PsoCacheKey = ([u32; 3], u32);
+
+fn resolve_dynamic_tg_bytes(tg_mem: &BTreeMap<u32, u32>) -> u32 {
+    let raw = tg_mem.values().copied().max().unwrap_or(0);
+    if raw == 0 {
+        0
+    } else {
+        raw.next_multiple_of(4)
+    }
+}
 
 struct WgpuMetalBuffer {
     shm_offset: u64,
@@ -54,7 +69,7 @@ struct WgpuMetalBackend {
     buffers: BTreeMap<u64, WgpuMetalBuffer>,
     libraries: BTreeMap<u64, Vec<u8>>,
     functions: BTreeMap<u64, WgpuMetalFn>,
-    pipelines: BTreeMap<u64, (u64, BTreeMap<[u32; 3], WgpuCompiledPso>)>,
+    pipelines: BTreeMap<u64, (u64, BTreeMap<PsoCacheKey, WgpuCompiledPso>)>,
     clock_ns: u64,
 }
 
@@ -129,13 +144,19 @@ impl WgpuMetalBackend {
         }
     }
 
-    fn ensure_pso(&mut self, pso_handle: u64, wg_size: [u32; 3]) -> Result<(), BackendError> {
+    fn ensure_pso(
+        &mut self,
+        pso_handle: u64,
+        wg_size: [u32; 3],
+        dynamic_threadgroup_bytes: u32,
+    ) -> Result<(), BackendError> {
+        let cache_key: PsoCacheKey = (wg_size, dynamic_threadgroup_bytes);
         let (fn_handle, already) = {
             let entry = self
                 .pipelines
                 .get(&pso_handle)
                 .ok_or_else(|| BackendError::new(KmtlStatus::ErrNoent, "unknown pipeline"))?;
-            (entry.0, entry.1.contains_key(&wg_size))
+            (entry.0, entry.1.contains_key(&cache_key))
         };
         if already {
             return Ok(());
@@ -151,6 +172,7 @@ impl WgpuMetalBackend {
         let opts = CompileOptions {
             workgroup_size: wg_size,
             function_constants: f.constants.clone(),
+            dynamic_threadgroup_bytes,
             ..Default::default()
         };
         let compiled = compile_metallib_kernel_to_wgsl(lib, &f.name, &opts)
@@ -176,7 +198,7 @@ impl WgpuMetalBackend {
             .get_mut(&pso_handle)
             .unwrap()
             .1
-            .insert(wg_size, WgpuCompiledPso { pipeline, compiled });
+            .insert(cache_key, WgpuCompiledPso { pipeline, compiled });
         Ok(())
     }
 }
@@ -260,26 +282,19 @@ impl MetalBackend for WgpuMetalBackend {
                 fc_map.insert(fc.index, v);
             }
         }
-        // Probe compilation with default workgroup size to extract exact binding masks!
+        // Probe compilation with default workgroup size to extract exact binding masks.
         let probe = compile_metallib_kernel_to_wgsl(
             lib,
             name,
             &CompileOptions {
                 function_constants: fc_map.clone(),
+                dynamic_threadgroup_bytes: 0,
                 ..Default::default()
             },
         )
         .map_err(|e| BackendError::new(KmtlStatus::ErrCompile, e.to_string()))?;
-        let mut binding_mask = 0u32;
-        let mut readonly_mask = 0u32;
-        for b in &probe.bindings {
-            if b.binding < 32 {
-                binding_mask |= 1u32 << b.binding;
-                if b.read_only {
-                    readonly_mask |= 1u32 << b.binding;
-                }
-            }
-        }
+        let binding_mask = probe.binding_mask();
+        let readonly_mask = probe.readonly_mask();
         self.functions.insert(
             handle,
             WgpuMetalFn {
@@ -334,6 +349,7 @@ impl MetalBackend for WgpuMetalBackend {
 
         let mut cur_pso: Option<u64> = None;
         let mut slots: BTreeMap<u32, SlotBinding> = BTreeMap::new();
+        let mut tg_mem: BTreeMap<u32, u32> = BTreeMap::new();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -345,8 +361,9 @@ impl MetalBackend for WgpuMetalBackend {
 
         for cmd in commands {
             match cmd {
-                KmtlCmd::BeginCompute => {
+                KmtlCmd::BeginCompute | KmtlCmd::BeginBlit | KmtlCmd::EndEncoder => {
                     slots.clear();
+                    tg_mem.clear();
                     cur_pso = None;
                 }
                 KmtlCmd::SetPipeline { pso_handle } => {
@@ -373,6 +390,13 @@ impl MetalBackend for WgpuMetalBackend {
                 KmtlCmd::SetBytes { index, bytes } => {
                     slots.insert(*index, SlotBinding::Bytes(bytes.clone()));
                 }
+                KmtlCmd::SetTgMem { index, length } => {
+                    if *length == 0 {
+                        tg_mem.remove(index);
+                    } else {
+                        tg_mem.insert(*index, *length);
+                    }
+                }
                 KmtlCmd::DispatchThreadgroups { grid, threads }
                 | KmtlCmd::DispatchThreads { grid, threads } => {
                     let pso_h = cur_pso.ok_or_else(|| {
@@ -392,9 +416,14 @@ impl MetalBackend for WgpuMetalBackend {
                             (grid[2] as u32).div_ceil(wg[2]),
                         ]
                     };
-                    self.ensure_pso(pso_h, wg)?;
+                    let dyn_tg_bytes = resolve_dynamic_tg_bytes(&tg_mem);
+                    let cache_key: PsoCacheKey = (wg, dyn_tg_bytes);
+                    self.ensure_pso(pso_h, wg, dyn_tg_bytes)?;
 
-                    let bindings_meta = self.pipelines[&pso_h].1[&wg].compiled.bindings.clone();
+                    let bindings_meta = self.pipelines[&pso_h].1[&cache_key]
+                        .compiled
+                        .bindings
+                        .clone();
                     // Create temporary buffers for SetBytes and upload latest guest SHM data.
                     let mut bound_refs: Vec<(u32, Option<u64>, u64, usize)> = Vec::new();
                     for binfo in &bindings_meta {
@@ -435,7 +464,7 @@ impl MetalBackend for WgpuMetalBackend {
                         }
                     }
 
-                    let pso = &self.pipelines[&pso_h].1[&wg].pipeline;
+                    let pso = &self.pipelines[&pso_h].1[&cache_key].pipeline;
                     let entries: Vec<wgpu::BindGroupEntry<'_>> = bound_refs
                         .iter()
                         .map(|&(binding, buf_h, off, tidx)| {
@@ -839,6 +868,328 @@ fn virtio_pci_metal_end_to_end_real_metallib_on_webgpu() {
         );
     }
     println!(
-        "[FULL STACK PASS] VirtIO-PCI VQ0 + 64-bit SHM BAR4 -> kido-virtio-metal -> air2naga (real Apple .metallib) -> WebGPU (wgpu): {n}/{n} floats verified exact!"
+        "[FULL STACK PASS] VirtIO-PCI VQ0 + 64-bit SHM BAR4 -> kido-virtio-metal -> air2-naga (real Apple .metallib) -> WebGPU (wgpu): {n}/{n} floats verified exact!"
     );
+}
+
+#[test]
+fn air2_naga_sizes_dynamic_threadgroup_workgroup_array_exactly() {
+    // Construct a minimal Apple AIR kernel with a dynamic `[[threadgroup(0)]]` pointer parameter:
+    //   kernel void dyn_tg_copy(
+    //       device float *out [[buffer(0)]],
+    //       threadgroup float *shared [[threadgroup(0)]],
+    //       uint tid [[thread_index_in_threadgroup]]
+    //   ) { shared[tid] = 42.0f; out[tid] = shared[tid]; }
+    let mut named_metadata = BTreeMap::new();
+    named_metadata.insert("air.kernel".to_string(), vec![15]);
+
+    let air = AirModule {
+        types: vec![
+            AirType::Void,                                       // 0
+            AirType::Int(32),                                    // 1
+            AirType::Float,                                      // 2
+            AirType::Pointer {
+                pointee: Some(2),
+                addr_space: 1,
+            },                                                   // 3: device float*
+            AirType::Pointer {
+                pointee: Some(2),
+                addr_space: 3,
+            },                                                   // 4: threadgroup float*
+            AirType::Function {
+                ret: 0,
+                params: vec![3, 4, 1],
+                vararg: false,
+            },                                                   // 5
+        ],
+        globals: Vec::new(),
+        functions: vec![AirFunction {
+            name: "dyn_tg_copy".to_string(),
+            value_id: 0,
+            func_ty: 5,
+            ret_ty: 0,
+            param_tys: vec![3, 4, 1],
+            is_proto: false,
+            section: String::new(),
+            blocks: vec![AirBasicBlock {
+                insts: vec![
+                    AirInst::Gep {
+                        result: 9,
+                        ty: 4,
+                        source_elem_ty: Some(2),
+                        base: 7,
+                        indices: vec![8],
+                    },
+                    AirInst::Store {
+                        ptr: 9,
+                        val: 5,
+                        align: 4,
+                    },
+                    AirInst::Load {
+                        result: 10,
+                        ty: 2,
+                        ptr: 9,
+                        align: 4,
+                    },
+                    AirInst::Gep {
+                        result: 11,
+                        ty: 3,
+                        source_elem_ty: Some(2),
+                        base: 6,
+                        indices: vec![8],
+                    },
+                    AirInst::Store {
+                        ptr: 11,
+                        val: 10,
+                        align: 4,
+                    },
+                    AirInst::Ret { val: None },
+                ],
+            }],
+            local_values: vec![
+                AirValue {
+                    ty: 3,
+                    kind: AirValueKind::Arg(0),
+                }, // 6: out
+                AirValue {
+                    ty: 4,
+                    kind: AirValueKind::Arg(1),
+                }, // 7: shared
+                AirValue {
+                    ty: 1,
+                    kind: AirValueKind::Arg(2),
+                }, // 8: tid
+                AirValue {
+                    ty: 4,
+                    kind: AirValueKind::Inst,
+                }, // 9: &shared[tid]
+                AirValue {
+                    ty: 2,
+                    kind: AirValueKind::Inst,
+                }, // 10: shared[tid]
+                AirValue {
+                    ty: 3,
+                    kind: AirValueKind::Inst,
+                }, // 11: &out[tid]
+            ],
+            arg_value_base: 6,
+            strtab_range: None,
+        }],
+        module_values: vec![
+            AirValue {
+                ty: 5,
+                kind: AirValueKind::Function(0),
+            }, // 0
+            AirValue {
+                ty: 1,
+                kind: AirValueKind::Const(AirConst::Int(0)),
+            }, // 1
+            AirValue {
+                ty: 1,
+                kind: AirValueKind::Const(AirConst::Int(1)),
+            }, // 2
+            AirValue {
+                ty: 1,
+                kind: AirValueKind::Const(AirConst::Int(2)),
+            }, // 3
+            AirValue {
+                ty: 1,
+                kind: AirValueKind::Const(AirConst::Int(3)),
+            }, // 4
+            AirValue {
+                ty: 2,
+                kind: AirValueKind::Const(AirConst::Float32(42.0)),
+            }, // 5
+        ],
+        metadata: vec![
+            AirMd::Value { ty: 5, val: 0 },                      // 0: fn
+            AirMd::Node(Vec::new()),                             // 1: outputs
+            AirMd::Value { ty: 1, val: 1 },                      // 2: 0
+            AirMd::Value { ty: 1, val: 2 },                      // 3: 1
+            AirMd::Value { ty: 1, val: 3 },                      // 4: 2
+            AirMd::Value { ty: 1, val: 4 },                      // 5: 3
+            AirMd::String("air.buffer".to_string()),             // 6
+            AirMd::String("air.location_index".to_string()),     // 7
+            AirMd::String("air.address_space".to_string()),      // 8
+            AirMd::String("air.read_write".to_string()),         // 9
+            AirMd::String("air.thread_index_in_threadgroup".to_string()), // 10
+            AirMd::Node(vec![
+                Some(2),
+                Some(6),
+                Some(7),
+                Some(2),
+                Some(8),
+                Some(3),
+                Some(9),
+            ]),                                                  // 11: arg 0
+            AirMd::Node(vec![
+                Some(3),
+                Some(6),
+                Some(7),
+                Some(2),
+                Some(8),
+                Some(5),
+            ]),                                                  // 12: arg 1 (threadgroup)
+            AirMd::Node(vec![Some(4), Some(10)]),                // 13: arg 2 (tid)
+            AirMd::Node(vec![Some(11), Some(12), Some(13)]),     // 14: inputs
+            AirMd::Node(vec![Some(0), Some(1), Some(14)]),       // 15: kernel
+        ],
+        named_metadata,
+        sections: Vec::new(),
+        target_triple: "air64-apple-macosx15.0.0".to_string(),
+        data_layout: String::new(),
+    };
+
+    for (req_bytes, expected_words) in [(0u32, 1u32), (128u32, 32u32), (512u32, 128u32)] {
+        let opts = CompileOptions {
+            workgroup_size: [32, 1, 1],
+            dynamic_threadgroup_bytes: req_bytes,
+            ..Default::default()
+        };
+        let lowered = lower_kernel(&air, "dyn_tg_copy", &opts)
+            .expect("dynamic threadgroup kernel should lower cleanly");
+        let wgsl = to_wgsl(&lowered).expect("wgsl emit should succeed");
+        let expected_decl = format!("array<u32, {expected_words}>");
+        assert!(
+            wgsl.contains(&expected_decl),
+            "expected `{expected_decl}` for dynamic_threadgroup_bytes={req_bytes}, got:\n{wgsl}"
+        );
+        assert!(
+            !wgsl.contains("array<u32, 4096>"),
+            "unexpected 16 KiB default workgroup allocation for {req_bytes} bytes:\n{wgsl}"
+        );
+    }
+}
+
+#[test]
+fn virtio_metal_static_threadgroup_and_set_tg_mem_cache_keys() {
+    let shm = SharedMemoryRegion::new(4 * 1024 * 1024).unwrap();
+    let mut backend = WgpuMetalBackend::new();
+    let names = backend.create_library_data(1, REAL_METALLIB).unwrap();
+    assert!(names.iter().any(|n| n == "matmul_tiled"));
+    assert!(names.iter().any(|n| n == "vec_add"));
+
+    backend.create_function(10, 1, "matmul_tiled", &[]).unwrap();
+    backend.create_compute_pipeline(20, 10, 256).unwrap();
+
+    // 16x16 matmul_tiled uses static threadgroup arrays and no SetTgMem (dynamic_threadgroup_bytes = 0).
+    let n: u32 = 16;
+    let elems = (n * n) as usize;
+    let bytes = (elems * 4) as u64;
+    backend.create_buffer(100, 0, bytes, bytes).unwrap();
+    backend.create_buffer(101, 4096, bytes, bytes).unwrap();
+    backend.create_buffer(102, 8192, bytes, bytes).unwrap();
+
+    let mut a_raw = Vec::with_capacity(bytes as usize);
+    let mut b_raw = Vec::with_capacity(bytes as usize);
+    let mut a_vals = Vec::with_capacity(elems);
+    let mut b_vals = Vec::with_capacity(elems);
+    for i in 0..elems {
+        let av = ((i % 7) as f32) * 0.5 - 1.0;
+        let bv = ((i % 5) as f32) * 0.25 + 0.5;
+        a_vals.push(av);
+        b_vals.push(bv);
+        a_raw.extend_from_slice(&av.to_le_bytes());
+        b_raw.extend_from_slice(&bv.to_le_bytes());
+    }
+    shm.write_bytes(0, &a_raw).unwrap();
+    shm.write_bytes(4096, &b_raw).unwrap();
+    shm.write_bytes(8192, &vec![0u8; bytes as usize]).unwrap();
+
+    let cmds = vec![
+        KmtlCmd::BeginCompute,
+        KmtlCmd::SetPipeline { pso_handle: 20 },
+        KmtlCmd::SetBuffer {
+            index: 0,
+            buf_handle: 100,
+            offset: 0,
+        },
+        KmtlCmd::SetBuffer {
+            index: 1,
+            buf_handle: 101,
+            offset: 0,
+        },
+        KmtlCmd::SetBuffer {
+            index: 2,
+            buf_handle: 102,
+            offset: 0,
+        },
+        KmtlCmd::SetBytes {
+            index: 3,
+            bytes: n.to_le_bytes().to_vec(),
+        },
+        KmtlCmd::DispatchThreadgroups {
+            grid: [1, 1, 1],
+            threads: [16, 16, 1],
+        },
+        KmtlCmd::EndEncoder,
+    ];
+    backend.commit(1, &cmds, &shm, true).unwrap();
+
+    let mut c_raw = vec![0u8; bytes as usize];
+    shm.read_bytes(8192, &mut c_raw).unwrap();
+    for row in 0..n as usize {
+        for col in 0..n as usize {
+            let idx = row * (n as usize) + col;
+            let got = f32::from_le_bytes(c_raw[idx * 4..idx * 4 + 4].try_into().unwrap());
+            let mut expected = 0.0f32;
+            for k in 0..n as usize {
+                expected = a_vals[row * (n as usize) + k]
+                    .mul_add(b_vals[k * (n as usize) + col], expected);
+            }
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "matmul_tiled mismatch at ({row},{col}): got {got} expected {expected}"
+            );
+        }
+    }
+    assert!(backend.pipelines[&20].1.contains_key(&([16, 16, 1], 0)));
+
+    // Verify SetTgMem creates distinct cache keys per dynamic threadgroup size and reuses them.
+    let cmds_tg = vec![
+        KmtlCmd::BeginCompute,
+        KmtlCmd::SetPipeline { pso_handle: 20 },
+        KmtlCmd::SetBuffer {
+            index: 0,
+            buf_handle: 100,
+            offset: 0,
+        },
+        KmtlCmd::SetBuffer {
+            index: 1,
+            buf_handle: 101,
+            offset: 0,
+        },
+        KmtlCmd::SetBuffer {
+            index: 2,
+            buf_handle: 102,
+            offset: 0,
+        },
+        KmtlCmd::SetBytes {
+            index: 3,
+            bytes: n.to_le_bytes().to_vec(),
+        },
+        KmtlCmd::SetTgMem {
+            index: 0,
+            length: 128,
+        },
+        KmtlCmd::DispatchThreadgroups {
+            grid: [1, 1, 1],
+            threads: [16, 16, 1],
+        },
+        KmtlCmd::SetTgMem {
+            index: 0,
+            length: 512,
+        },
+        KmtlCmd::DispatchThreadgroups {
+            grid: [1, 1, 1],
+            threads: [16, 16, 1],
+        },
+        KmtlCmd::EndEncoder,
+    ];
+    backend.commit(1, &cmds_tg, &shm, true).unwrap();
+    let cache = &backend.pipelines[&20].1;
+    assert_eq!(cache.len(), 3);
+    assert!(cache.contains_key(&([16, 16, 1], 0)));
+    assert!(cache.contains_key(&([16, 16, 1], 128)));
+    assert!(cache.contains_key(&([16, 16, 1], 512)));
 }

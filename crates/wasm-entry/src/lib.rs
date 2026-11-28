@@ -6,15 +6,16 @@ use std::slice;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use air2_core::{TargetCaps, TargetProfile};
+use air2_naga::{
+    compile_metallib_kernel_to_wgsl, list_metallib_compute_kernels, CompileOptions,
+    FunctionConstantValue,
+};
 use kido_arm64_core::ExitReason;
 use kido_devices::memory::PLATFORM_MAX_RAM_SIZE;
 use kido_devices::pci::{NullShmBarBackend, SharedMemoryRegion, ShmBarConfig};
 use kido_devices::virtio::blk::{BlockBackend, BlockError};
 use kido_devices::Machine;
-use kido_metal_wgsl::{
-    compile_metallib_kernel_to_wgsl, list_metallib_compute_kernels, CompileOptions,
-    FunctionConstantValue,
-};
 use kido_snapshot::disk_pack::{
     validate_chunked_disk_params, ChunkCompression, ChunkFetcher, ChunkedDisk, ChunkedDiskCounters,
 };
@@ -31,6 +32,7 @@ const MAX_FFI_SLICE_LEN: usize = 512 * 1024 * 1024;
 const MAX_WISP_FFI_FRAME_BYTES: usize = 65_536;
 const MAX_METALLIB_FFI_BYTES: usize = 32 * 1024 * 1024;
 const MAX_METAL_CONSTS_FFI_BYTES: usize = 64 * 1024;
+const MAX_DYNAMIC_TG_BYTES: u32 = 32 * 1024;
 const MAX_METAL_SHM_MIB: usize = 256;
 const MIN_METAL_SHM_MIB: usize = 16;
 
@@ -337,7 +339,10 @@ pub unsafe extern "C" fn vm_configure_metal(
             caps.max_threads_per_threadgroup[2] = max_tg_z.clamp(1, 64);
         }
         if max_tg_mem > 0 {
-            caps.max_threadgroup_memory_length = max_tg_mem.clamp(16384, 65536);
+            let min_tg_mem = TargetCaps::from_profile(TargetProfile::WebGpu)
+                .max_workgroup_memory
+                .max(16384);
+            caps.max_threadgroup_memory_length = max_tg_mem.clamp(min_tg_mem, MAX_DYNAMIC_TG_BYTES);
         }
         if min_buf_align > 0 {
             caps.min_buffer_offset_alignment = (min_buf_align as u64).clamp(4, 4096);
@@ -956,7 +961,7 @@ pub unsafe extern "C" fn vm_metal_list_metallib_kernels(
     })
 }
 
-/// Translate an Apple `.metallib` compute kernel to validated WebGPU WGSL + JSON metadata via `air2naga`.
+/// Translate an Apple `.metallib` compute kernel to validated WebGPU WGSL + JSON metadata via `air2-naga`.
 /// Returns JSON byte length (`>= 0`) stored in `vm_metal_compile_out_ptr()`, or `-1` on error.
 ///
 /// # Safety
@@ -973,6 +978,7 @@ pub unsafe extern "C" fn vm_metal_compile_metallib(
     wg_z: u32,
     consts_ptr: *const u8,
     consts_len: usize,
+    dynamic_threadgroup_bytes: u32,
 ) -> i32 {
     try_with_state(-1, |st| {
         st.last_error.clear();
@@ -993,6 +999,16 @@ pub unsafe extern "C" fn vm_metal_compile_metallib(
         {
             return st.set_error("workgroup size dimensions out of valid range".to_string());
         }
+        if dynamic_threadgroup_bytes > MAX_DYNAMIC_TG_BYTES {
+            return st.set_error(format!(
+                "dynamic threadgroup memory {dynamic_threadgroup_bytes} exceeds {MAX_DYNAMIC_TG_BYTES} bytes"
+            ));
+        }
+        let normalized_tg_bytes = if dynamic_threadgroup_bytes == 0 {
+            0
+        } else {
+            dynamic_threadgroup_bytes.next_multiple_of(4)
+        };
         let data = match unsafe { checked_slice(data_ptr, data_len, MAX_METALLIB_FFI_BYTES) } {
             Ok(s) => s,
             Err(e) => return st.set_error(e.to_string()),
@@ -1016,6 +1032,7 @@ pub unsafe extern "C" fn vm_metal_compile_metallib(
         let opts = CompileOptions {
             workgroup_size: [wg_x, wg_y, wg_z],
             function_constants,
+            dynamic_threadgroup_bytes: normalized_tg_bytes,
             ..Default::default()
         };
         let compiled = match compile_metallib_kernel_to_wgsl(data, name, &opts) {
@@ -1140,7 +1157,7 @@ mod tests {
     use super::*;
 
     const FIXTURE_METALLIB: &[u8] =
-        include_bytes!("../../metal-wgsl/tests/fixtures/real_apple_kernels.metallib");
+        include_bytes!("../../virtio-metal/tests/fixtures/real_apple_kernels.metallib");
 
     #[test]
     fn wasm_entry_lists_and_compiles_real_metallib() {
@@ -1169,6 +1186,7 @@ mod tests {
                 1,
                 std::ptr::null(),
                 0,
+                0,
             )
         };
         assert!(json_len > 0, "expected compiled WGSL JSON");
@@ -1178,6 +1196,29 @@ mod tests {
         assert!(json.contains("\"entryPoint\":"));
         assert!(json.contains("\"wgsl\":"));
         assert!(json.contains("@compute"));
+
+        // Static threadgroup kernel compiles cleanly with dynamic_threadgroup_bytes = 0.
+        let matmul = b"matmul_tiled";
+        let matmul_len = unsafe {
+            vm_metal_compile_metallib(
+                FIXTURE_METALLIB.as_ptr(),
+                FIXTURE_METALLIB.len(),
+                matmul.as_ptr(),
+                matmul.len(),
+                16,
+                16,
+                1,
+                std::ptr::null(),
+                0,
+                0,
+            )
+        };
+        assert!(matmul_len > 0, "expected static-TG matmul_tiled WGSL JSON");
+        let matmul_ptr = vm_metal_compile_out_ptr();
+        let matmul_json =
+            std::str::from_utf8(unsafe { slice::from_raw_parts(matmul_ptr, matmul_len as usize) })
+                .unwrap();
+        assert!(matmul_json.contains("var<workgroup>"));
     }
 
     #[test]
@@ -1198,6 +1239,25 @@ mod tests {
                 1,
                 std::ptr::null(),
                 0,
+                0,
+            )
+        };
+        assert_eq!(rc, -1);
+
+        // Reject dynamic_threadgroup_bytes above MAX_DYNAMIC_TG_BYTES (32768).
+        let vec_add = b"vec_add";
+        let rc = unsafe {
+            vm_metal_compile_metallib(
+                FIXTURE_METALLIB.as_ptr(),
+                FIXTURE_METALLIB.len(),
+                vec_add.as_ptr(),
+                vec_add.len(),
+                64,
+                1,
+                1,
+                std::ptr::null(),
+                0,
+                MAX_DYNAMIC_TG_BYTES + 16,
             )
         };
         assert_eq!(rc, -1);

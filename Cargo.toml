@@ -5,11 +5,14 @@ members = [
     "crates/devices",
     "crates/virtio-net",
     "crates/virtio-metal",
-    "crates/metal-wgsl",
     "crates/snapshot",
     "crates/cli-runner",
     "crates/wasm-entry",
 ]
+
+[workspace.dependencies]
+air2-core = { git = "https://github.com/kido-sh/air2", rev = "7d9a775216bd4272806682864ea97f4bf00502de" }
+air2-naga = { git = "https://github.com/kido-sh/air2", rev = "7d9a775216bd4272806682864ea97f4bf00502de" }
 
 [workspace.package]
 version = "0.1.0"

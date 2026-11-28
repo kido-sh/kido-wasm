@@ -43,10 +43,11 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
 
-      - name: Verify Wisp worker and kl mirror tests
+      - name: Verify Wisp worker, kl mirror, and WebGPU bridge tests
         run: |
           node worker/test.mjs
           node web/test/kl-mirror.test.mjs
+          node web/test/webgpu-metal-bridge.test.mjs
 
       - name: Build release Wasm and web bundle
         run: |

@@ -29,13 +29,14 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Cargo tests (including air2naga and WebGPU E2E)
+      - name: Cargo tests (including air2-naga and WebGPU E2E)
         run: cargo test --workspace --locked
 
-      - name: Worker Wisp and kl mirror tests
+      - name: Worker Wisp, kl mirror, and WebGPU bridge tests
         run: |
           node worker/test.mjs
           node web/test/kl-mirror.test.mjs
+          node web/test/webgpu-metal-bridge.test.mjs
 
       - name: Build release Wasm binary
         run: |
