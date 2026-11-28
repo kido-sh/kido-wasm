@@ -105,6 +105,38 @@ function resolveWasmUrl() {
   return new URL("./kido_wasm_entry.wasm", window.location.href).href;
 }
 
+function isLoopbackHost(hostname) {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+}
+
+function resolveWispUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const raw = params.get("wisp");
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    const pageLoopback = isLoopbackHost(window.location.hostname);
+    if (window.location.protocol === "https:") {
+      // Never allow insecure ws:// overrides (including localhost mixed-content probing) on HTTPS pages.
+      if (parsed.protocol !== "wss:") return null;
+    } else if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+      return null;
+    }
+    if (!pageLoopback) {
+      // On non-loopback origins, restrict ?wisp= overrides to same host or kido.sh subdomains.
+      const host = parsed.hostname.toLowerCase();
+      const pageHost = window.location.hostname.toLowerCase();
+      const sameOrTrusted =
+        host === pageHost || host === "kido.sh" || host.endsWith(".kido.sh");
+      if (!sameOrTrusted) return null;
+    }
+    return parsed.href;
+  } catch {
+    // Ignore malformed wisp parameter.
+  }
+  return null;
+}
+
 function formatMiB(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
@@ -373,6 +405,7 @@ function spawnBoot(mode) {
     type: mode === "instant" ? "boot-instant" : "boot-cold",
     assetsBase: resolveAssetsBase(),
     wasmUrl: resolveWasmUrl(),
+    wispUrl: resolveWispUrl(),
   });
 }
 

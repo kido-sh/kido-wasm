@@ -12,3 +12,4 @@ crate-type = ["cdylib", "rlib"]
 kido-arm64-core = { path = "../arm64-core" }
 kido-devices = { path = "../devices" }
 kido-snapshot = { path = "../snapshot" }
+kido-virtio-net = { path = "../virtio-net" }

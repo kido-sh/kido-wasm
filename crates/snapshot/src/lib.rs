@@ -21,7 +21,9 @@ use kido_devices::pl031::Pl031Snapshot;
 use kido_devices::virtio::blk::{BlockBackend, VirtioBlkSnapshot, COW_BLOCK_SIZE};
 use kido_devices::virtio::pci::VirtioPciSnapshot;
 use kido_devices::virtio::queue::VirtQueueSnapshot;
+use kido_devices::virtio::{VirtioDeviceSnapshot, VirtioNetSnapshot};
 use kido_devices::{Machine, MachineStateSnapshot};
+use kido_virtio_net::VirtioNet;
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"KWSN";
 pub const SNAPSHOT_VERSION: u32 = 1;
@@ -512,7 +514,11 @@ fn write_payload<W: Write>(
         w.write_u64(slot.active_bar0)?;
 
         let vp = &slot.virtio;
-        w.write_u8(1)?; // device_kind = VirtioBlk
+        let device_kind: u8 = match vp.device {
+            VirtioDeviceSnapshot::Blk(_) => 1,
+            VirtioDeviceSnapshot::Net(_) => 2,
+        };
+        w.write_u8(device_kind)?;
         w.write_u32(vp.device_feature_select)?;
         w.write_u32(vp.driver_feature_select)?;
         w.write_u64(vp.driver_features)?;
@@ -534,18 +540,24 @@ fn write_payload<W: Write>(
             w.write_u16(q.next_used)?;
         }
 
-        let blk = &vp.blk;
-        w.write_u64(blk.disk_bytes)?;
-        w.write_bool(blk.read_only)?;
-        w.write_bytes(&blk.disk_id)?;
-        let dirty_count = u32::try_from(blk.dirty_blocks.len())
-            .map_err(|_| "dirty block count overflow".to_string())?;
-        w.write_u32(dirty_count)?;
-        for &(blk_idx, ref page) in &blk.dirty_blocks {
-            w.write_u64(blk_idx)?;
-            w.write_bytes(page)?;
+        match vp.device {
+            VirtioDeviceSnapshot::Blk(ref blk) => {
+                w.write_u64(blk.disk_bytes)?;
+                w.write_bool(blk.read_only)?;
+                w.write_bytes(&blk.disk_id)?;
+                let dirty_count = u32::try_from(blk.dirty_blocks.len())
+                    .map_err(|_| "dirty block count overflow".to_string())?;
+                w.write_u32(dirty_count)?;
+                for &(blk_idx, ref page) in &blk.dirty_blocks {
+                    w.write_u64(blk_idx)?;
+                    w.write_bytes(page)?;
+                }
+                dirty_blocks_total = dirty_blocks_total.saturating_add(blk.dirty_blocks.len());
+            }
+            VirtioDeviceSnapshot::Net(ref net) => {
+                w.write_bytes(&net.mac)?;
+            }
         }
-        dirty_blocks_total = dirty_blocks_total.saturating_add(blk.dirty_blocks.len());
     }
 
     // Section 5: Sparse 4 KiB Guest RAM
@@ -805,13 +817,14 @@ fn read_payload<R: Read>(
     }
     let mut slots = Vec::with_capacity(slot_count);
     let mut total_dirty_blocks = 0usize;
+    let mut net_slot_count = 0usize;
     for _ in 0..slot_count {
         let dev_num = r.read_u8()?;
         let mut config = [0u8; 256];
         r.read_exact_checked(&mut config)?;
         let active_bar0 = r.read_u64()?;
         let device_kind = r.read_u8()?;
-        if device_kind != 1 {
+        if !matches!(device_kind, 1 | 2) {
             return Err(format!("unsupported VirtIO device kind {device_kind}"));
         }
         let device_feature_select = r.read_u32()?;
@@ -843,52 +856,75 @@ fn read_payload<R: Read>(
             });
         }
 
-        let disk_bytes = r.read_u64()?;
-        let read_only = r.read_bool()?;
-        let mut disk_id = [0u8; 20];
-        r.read_exact_checked(&mut disk_id)?;
-        let dirty_count = r.read_u32()? as usize;
-        let max_blk_idx = disk_bytes.div_ceil(COW_BLOCK_SIZE as u64);
-        total_dirty_blocks = total_dirty_blocks
-            .checked_add(dirty_count)
-            .ok_or_else(|| "snapshot total dirty block count overflow".to_string())?;
-        if total_dirty_blocks > MAX_TOTAL_DIRTY_BLOCKS {
-            return Err(format!(
-                "snapshot dirty block count {total_dirty_blocks} exceeds global limit {MAX_TOTAL_DIRTY_BLOCKS}"
-            ));
-        }
-        if (dirty_count as u64) > max_blk_idx {
-            return Err(format!(
-                "snapshot dirty block count {dirty_count} exceeds disk blocks ({max_blk_idx})"
-            ));
-        }
-        let needed_bytes = (dirty_count as u64)
-            .checked_mul(8 + COW_BLOCK_SIZE as u64)
-            .ok_or_else(|| "snapshot dirty block byte count overflow".to_string())?;
-        if needed_bytes > r.remaining() {
-            return Err("snapshot dirty blocks exceed remaining payload bytes".to_string());
-        }
-        let mut dirty_blocks = Vec::with_capacity(dirty_count.min(1024));
-        let mut prev_blk_idx: Option<u64> = None;
-        for _ in 0..dirty_count {
-            let blk_idx = r.read_u64()?;
-            if blk_idx >= max_blk_idx {
-                return Err(format!(
-                    "snapshot dirty block index {blk_idx} out of disk bounds ({max_blk_idx})"
-                ));
-            }
-            if let Some(prev) = prev_blk_idx {
-                if blk_idx <= prev {
+        let device = match device_kind {
+            1 => {
+                let disk_bytes = r.read_u64()?;
+                let read_only = r.read_bool()?;
+                let mut disk_id = [0u8; 20];
+                r.read_exact_checked(&mut disk_id)?;
+                let dirty_count = r.read_u32()? as usize;
+                let max_blk_idx = disk_bytes.div_ceil(COW_BLOCK_SIZE as u64);
+                total_dirty_blocks = total_dirty_blocks
+                    .checked_add(dirty_count)
+                    .ok_or_else(|| "snapshot total dirty block count overflow".to_string())?;
+                if total_dirty_blocks > MAX_TOTAL_DIRTY_BLOCKS {
                     return Err(format!(
-                        "snapshot dirty block index {blk_idx} is duplicate or out of order after {prev}"
+                        "snapshot dirty block count {total_dirty_blocks} exceeds global limit {MAX_TOTAL_DIRTY_BLOCKS}"
                     ));
                 }
+                if (dirty_count as u64) > max_blk_idx {
+                    return Err(format!(
+                        "snapshot dirty block count {dirty_count} exceeds disk blocks ({max_blk_idx})"
+                    ));
+                }
+                let needed_bytes = (dirty_count as u64)
+                    .checked_mul(8 + COW_BLOCK_SIZE as u64)
+                    .ok_or_else(|| "snapshot dirty block byte count overflow".to_string())?;
+                if needed_bytes > r.remaining() {
+                    return Err("snapshot dirty blocks exceed remaining payload bytes".to_string());
+                }
+                let mut dirty_blocks = Vec::with_capacity(dirty_count.min(1024));
+                let mut prev_blk_idx: Option<u64> = None;
+                for _ in 0..dirty_count {
+                    let blk_idx = r.read_u64()?;
+                    if blk_idx >= max_blk_idx {
+                        return Err(format!(
+                            "snapshot dirty block index {blk_idx} out of disk bounds ({max_blk_idx})"
+                        ));
+                    }
+                    if let Some(prev) = prev_blk_idx {
+                        if blk_idx <= prev {
+                            return Err(format!(
+                                "snapshot dirty block index {blk_idx} is duplicate or out of order after {prev}"
+                            ));
+                        }
+                    }
+                    prev_blk_idx = Some(blk_idx);
+                    let mut page = [0u8; COW_BLOCK_SIZE];
+                    r.read_exact_checked(&mut page)?;
+                    dirty_blocks.push((blk_idx, page));
+                }
+                VirtioDeviceSnapshot::Blk(VirtioBlkSnapshot {
+                    disk_bytes,
+                    read_only,
+                    disk_id,
+                    dirty_blocks,
+                })
             }
-            prev_blk_idx = Some(blk_idx);
-            let mut page = [0u8; COW_BLOCK_SIZE];
-            r.read_exact_checked(&mut page)?;
-            dirty_blocks.push((blk_idx, page));
-        }
+            2 => {
+                net_slot_count += 1;
+                if net_slot_count > 1 {
+                    return Err("snapshot contains more than one VirtIO-Net device".to_string());
+                }
+                let mut mac = [0u8; 6];
+                r.read_exact_checked(&mut mac)?;
+                if mac == [0; 6] || (mac[0] & 1) != 0 {
+                    return Err("invalid VirtIO-Net MAC address in snapshot".to_string());
+                }
+                VirtioDeviceSnapshot::Net(VirtioNetSnapshot { mac })
+            }
+            _ => unreachable!(),
+        };
 
         slots.push(PciSlotSnapshot {
             dev_num,
@@ -904,12 +940,7 @@ fn read_payload<R: Read>(
                 intx_disabled,
                 bus_master,
                 queues,
-                blk: VirtioBlkSnapshot {
-                    disk_bytes,
-                    read_only,
-                    disk_id,
-                    dirty_blocks,
-                },
+                device,
             },
         });
     }
@@ -1175,6 +1206,8 @@ pub fn restore_snapshot(
         }
     };
 
-    let machine = Machine::from_snapshot(ram, state, block_backends)?;
+    let machine = Machine::from_snapshot_with_net(ram, state, block_backends, |net| {
+        Ok(Box::new(VirtioNet::from_snapshot(net)?))
+    })?;
     Ok((machine, hdr))
 }

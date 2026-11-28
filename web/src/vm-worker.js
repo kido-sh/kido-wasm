@@ -10,6 +10,9 @@ const EXIT_WFI_IDLE = 1;
 const BATCH_INSNS_ACTIVE = 250_000;
 const STATS_INTERVAL_MS = 250;
 const MAX_TOTAL_CHUNKS = 16_777_216;
+const MAX_WISP_FRAME_BYTES = 65_536;
+const WISP_BACKOFF_INITIAL_MS = 500;
+const WISP_BACKOFF_MAX_MS = 15_000;
 const CHUNK_TEMPLATE_RE = /^[a-zA-Z0-9._/-]*\{idx\}[a-zA-Z0-9._/-]*$/;
 
 const textDecoder = new TextDecoder();
@@ -30,6 +33,12 @@ let activeInsnsDelta = 0;
 let activeTimeMs = 0;
 let lastMips = 0;
 let lastIdle = false;
+
+let wispUrl = null;
+let wispSocket = null;
+let wispReconnectTimer = null;
+let wispBackoffMs = WISP_BACKOFF_INITIAL_MS;
+let wispGen = 0;
 
 function assertSameOriginHttpUrl(rawUrl, requireDir) {
   const parsed = new URL(String(rawUrl), self.location.href);
@@ -363,8 +372,177 @@ function configureDiskFromManifest(diskManifest, baseUrl) {
   }
 }
 
+function isLoopbackHost(hostname) {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+}
+
+function validateWispUrl(rawUrl, allowUntrustedHost) {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    const pageProto = self.location.protocol;
+    const pageHost = self.location.hostname.toLowerCase();
+    const pageLoopback = isLoopbackHost(pageHost);
+    if (pageProto === "https:") {
+      if (parsed.protocol !== "wss:") return null;
+    } else if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+      return null;
+    }
+    if (!allowUntrustedHost && !pageLoopback) {
+      const host = parsed.hostname.toLowerCase();
+      const sameOrTrusted =
+        host === pageHost || host === "kido.sh" || host.endsWith(".kido.sh");
+      if (!sameOrTrusted) return null;
+    }
+    return parsed.href;
+  } catch {
+    // Ignore invalid Wisp relay URL.
+  }
+  return null;
+}
+
+function drainWispTx() {
+  if (!wasmExports || !wasmMemory || !wasmExports.vm_net_drain_wisp) return;
+  if (!wispSocket || wispSocket.readyState !== WebSocket.OPEN) return;
+  for (let i = 0; i < 64; i++) {
+    if (!wispSocket || wispSocket.readyState !== WebSocket.OPEN) break;
+    const len = wasmExports.vm_net_drain_wisp() >>> 0;
+    if (len === 0) break;
+    const ptr = wasmExports.vm_net_wisp_ptr() >>> 0;
+    if (!ptr) break;
+    const copy = new Uint8Array(len);
+    copy.set(new Uint8Array(wasmMemory.buffer, ptr, len));
+    try {
+      wispSocket.send(copy);
+    } catch {
+      break;
+    }
+  }
+}
+
+function disconnectWisp() {
+  wispGen++;
+  wispUrl = null;
+  if (wispReconnectTimer !== null) {
+    clearTimeout(wispReconnectTimer);
+    wispReconnectTimer = null;
+  }
+  if (wispSocket) {
+    const old = wispSocket;
+    wispSocket = null;
+    old.onopen = null;
+    old.onmessage = null;
+    old.onclose = null;
+    old.onerror = null;
+    try {
+      old.close();
+    } catch {
+      // Ignore close errors during teardown.
+    }
+  }
+  if (wasmExports && wasmExports.vm_net_set_connected) {
+    wasmExports.vm_net_set_connected(0);
+  }
+}
+
+function scheduleWispReconnect(url, gen) {
+  if (!running || gen !== wispGen || wispUrl !== url) return;
+  if (wispReconnectTimer !== null) return;
+  const jitter = Math.floor(Math.random() * 250);
+  const delay = Math.min(wispBackoffMs, WISP_BACKOFF_MAX_MS) + jitter;
+  wispBackoffMs = Math.min(wispBackoffMs * 2, WISP_BACKOFF_MAX_MS);
+  wispReconnectTimer = setTimeout(() => {
+    wispReconnectTimer = null;
+    if (running && gen === wispGen && wispUrl === url) {
+      openWispSocket(url, gen);
+    }
+  }, delay);
+}
+
+function openWispSocket(url, gen) {
+  if (!running || gen !== wispGen || wispUrl !== url) return;
+  let ws;
+  try {
+    ws = new WebSocket(url);
+  } catch {
+    scheduleWispReconnect(url, gen);
+    return;
+  }
+  ws.binaryType = "arraybuffer";
+  wispSocket = ws;
+
+  ws.onopen = () => {
+    if (gen !== wispGen || wispSocket !== ws) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore stale socket close.
+      }
+      return;
+    }
+    wispBackoffMs = WISP_BACKOFF_INITIAL_MS;
+    if (wasmExports && wasmExports.vm_net_set_connected) {
+      wasmExports.vm_net_set_connected(1);
+      wasmExports.vm_net_poll(performance.now());
+      drainWispTx();
+    }
+  };
+
+  ws.onmessage = (event) => {
+    if (gen !== wispGen || wispSocket !== ws || !wasmExports) return;
+    if (!(event.data instanceof ArrayBuffer)) return;
+    const bytes = new Uint8Array(event.data);
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_WISP_FRAME_BYTES) return;
+    let ptr = 0;
+    try {
+      ptr = copyIntoWasm(bytes);
+      wasmExports.vm_net_push_wisp(ptr, bytes.byteLength);
+    } catch {
+      return;
+    } finally {
+      if (ptr) {
+        wasmExports.wasm_dealloc(ptr, bytes.byteLength);
+      }
+    }
+    wasmExports.vm_net_poll(performance.now());
+    drainWispTx();
+    wakeFromIdle();
+  };
+
+  const handleDrop = () => {
+    if (gen !== wispGen) return;
+    if (wispSocket === ws) {
+      wispSocket = null;
+    }
+    if (wasmExports && wasmExports.vm_net_set_connected) {
+      wasmExports.vm_net_set_connected(0);
+      wasmExports.vm_net_poll(performance.now());
+    }
+    scheduleWispReconnect(url, gen);
+  };
+
+  ws.onclose = handleDrop;
+  ws.onerror = () => {
+    try {
+      ws.close();
+    } catch {
+      handleDrop();
+    }
+  };
+}
+
+function connectWisp(validUrl) {
+  disconnectWisp();
+  if (!validUrl) return;
+  wispUrl = validUrl;
+  wispBackoffMs = WISP_BACKOFF_INITIAL_MS;
+  const gen = ++wispGen;
+  openWispSocket(validUrl, gen);
+}
+
 function stopLoop() {
   running = false;
+  disconnectWisp();
   if (stepTimer !== null) {
     clearTimeout(stepTimer);
     stepTimer = null;
@@ -375,41 +553,60 @@ function stopLoop() {
   }
 }
 
-function startLoop() {
+function wakeFromIdle() {
+  if (running && lastIdle && stepTimer !== null) {
+    clearTimeout(stepTimer);
+    stepTimer = setTimeout(pumpStep, 0);
+  }
+}
+
+function pumpStep() {
+  if (!running || !wasmExports) return;
+  const t0 = performance.now();
+  if (wasmExports.vm_net_poll) {
+    wasmExports.vm_net_poll(t0);
+  }
+  const executed = wasmExports.vm_step_batch(BATCH_INSNS_ACTIVE) >>> 0;
+  const t1 = performance.now();
+  const dt = t1 - t0;
+
+  if (wasmExports.vm_net_poll) {
+    wasmExports.vm_net_poll(t1);
+    drainWispTx();
+  }
+  drainConsole();
+  const st = readStats();
+  if (executed > 0 && dt > 0.05) {
+    activeInsnsDelta += executed;
+    activeTimeMs += dt;
+  }
+  lastIdle = st.exitReason === EXIT_WFI_IDLE;
+
+  if (st.halted) {
+    stopLoop();
+    self.postMessage({
+      type: "halted",
+      exitReason: st.exitReason,
+      pc: st.pc,
+      insnCount: st.insnCount,
+    });
+    return;
+  }
+
+  const delay = lastIdle ? 8 : 0;
+  stepTimer = setTimeout(pumpStep, delay);
+}
+
+function startLoop(targetWispUrl) {
   running = true;
   activeInsnsDelta = 0;
   activeTimeMs = 0;
   lastMips = 0;
   lastIdle = false;
 
-  const pump = () => {
-    if (!running || !wasmExports) return;
-    const t0 = performance.now();
-    const executed = wasmExports.vm_step_batch(BATCH_INSNS_ACTIVE) >>> 0;
-    const dt = performance.now() - t0;
-
-    drainConsole();
-    const st = readStats();
-    if (executed > 0 && dt > 0.05) {
-      activeInsnsDelta += executed;
-      activeTimeMs += dt;
-    }
-    lastIdle = st.exitReason === EXIT_WFI_IDLE;
-
-    if (st.halted) {
-      stopLoop();
-      self.postMessage({
-        type: "halted",
-        exitReason: st.exitReason,
-        pc: st.pc,
-        insnCount: st.insnCount,
-      });
-      return;
-    }
-
-    const delay = lastIdle ? 8 : 0;
-    stepTimer = setTimeout(pump, delay);
-  };
+  if (targetWispUrl) {
+    connectWisp(targetWispUrl);
+  }
 
   statsTimer = setInterval(() => {
     if (!running || !wasmExports) return;
@@ -428,10 +625,10 @@ function startLoop() {
     });
   }, STATS_INTERVAL_MS);
 
-  stepTimer = setTimeout(pump, 0);
+  stepTimer = setTimeout(pumpStep, 0);
 }
 
-async function bootVm(mode, rawAssetsBase, rawWasmUrl) {
+async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
   stopLoop();
   bootMode = mode;
 
@@ -463,6 +660,9 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl) {
   await ensureWasm(rawWasmUrl);
   configureDiskFromManifest(diskManifest, baseUrl);
   const baseTag = sanitizeCacheTag(baseUrl.pathname);
+  const manifestWisp = validateWispUrl(manifest.wispUrl, true);
+  const queryWisp = validateWispUrl(explicitWispUrl, false);
+  const effectiveWispUrl = queryWisp || manifestWisp || null;
 
   if (mode === "instant") {
     const snap = manifest.snapshot;
@@ -519,7 +719,7 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl) {
       diskPresentChunks: diskManifest.presentCount || 0,
       diskTotalChunks: diskManifest.totalChunks || 0,
     });
-    startLoop();
+    startLoop(effectiveWispUrl);
     return;
   }
 
@@ -604,7 +804,7 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl) {
     diskPresentChunks: diskManifest.presentCount || 0,
     diskTotalChunks: diskManifest.totalChunks || 0,
   });
-  startLoop();
+  startLoop(effectiveWispUrl);
 }
 
 self.onmessage = async (event) => {
@@ -624,40 +824,14 @@ self.onmessage = async (event) => {
         wasmExports.wasm_dealloc(ptr, bytes.byteLength);
       }
     }
-    // Wake immediately if sleeping in WFI idle.
-    if (running && lastIdle && stepTimer !== null) {
-      clearTimeout(stepTimer);
-      stepTimer = setTimeout(() => {
-        if (!running || !wasmExports) return;
-        wasmExports.vm_step_batch(BATCH_INSNS_ACTIVE);
-        drainConsole();
-        const st = readStats();
-        lastIdle = st.exitReason === EXIT_WFI_IDLE;
-        if (!st.halted) {
-          stepTimer = setTimeout(() => {
-            if (running) {
-              stopLoop();
-              startLoop();
-            }
-          }, lastIdle ? 8 : 0);
-        } else {
-          stopLoop();
-          self.postMessage({
-            type: "halted",
-            exitReason: st.exitReason,
-            pc: st.pc,
-            insnCount: st.insnCount,
-          });
-        }
-      }, 0);
-    }
+    wakeFromIdle();
     return;
   }
 
   if (msg.type === "boot-instant" || msg.type === "boot-cold") {
     const mode = msg.type === "boot-instant" ? "instant" : "cold";
     try {
-      await bootVm(mode, msg.assetsBase, msg.wasmUrl);
+      await bootVm(mode, msg.assetsBase, msg.wasmUrl, msg.wispUrl);
     } catch (err) {
       stopLoop();
       self.postMessage({

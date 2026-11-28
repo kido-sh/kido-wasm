@@ -24,6 +24,7 @@ use crate::pl011::{Pl011, Pl011Snapshot};
 use crate::pl031::{Pl031, Pl031Snapshot};
 use crate::virtio::blk::{BlockBackend, VirtioBlk};
 use crate::virtio::pci::VirtioPciDevice;
+use crate::virtio::{VirtioDevice, VirtioNetSnapshot};
 
 /// Complete serializable machine state (excluding Guest RAM, which is stored sparsely).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +181,7 @@ pub struct Machine {
     pub cpu: Cpu,
     pub bus: MachineBus,
     next_pci_slot: u8,
+    net_now_ms: u64,
 }
 
 impl Machine {
@@ -197,17 +199,60 @@ impl Machine {
             cpu: Cpu::new(),
             bus,
             next_pci_slot: 1,
+            net_now_ms: 0,
         })
     }
 
     pub fn attach_blk(&mut self, backend: Box<dyn BlockBackend>) -> Result<u8, String> {
+        while self.bus.pci.has_slot(self.next_pci_slot) {
+            self.next_pci_slot = self
+                .next_pci_slot
+                .checked_add(1)
+                .filter(|&s| s <= 31)
+                .ok_or_else(|| "no free PCI slots available".to_string())?;
+        }
         let slot = self.next_pci_slot;
         let idx = (slot - 1) as usize;
         let blk = VirtioBlk::new(backend, idx)?;
         let vpci = VirtioPciDevice::new(Box::new(blk));
         self.bus.pci.add_virtio_device(slot, vpci)?;
-        self.next_pci_slot += 1;
+        self.next_pci_slot = self.next_pci_slot.saturating_add(1);
         Ok(slot)
+    }
+
+    pub fn attach_virtio_device(
+        &mut self,
+        slot: u8,
+        device: Box<dyn VirtioDevice>,
+    ) -> Result<u8, String> {
+        let vpci = VirtioPciDevice::new(device);
+        self.bus.pci.add_virtio_device(slot, vpci)?;
+        if slot >= self.next_pci_slot {
+            self.next_pci_slot = slot.saturating_add(1);
+        }
+        Ok(slot)
+    }
+
+    pub fn poll_network(&mut self, now_ms: u64) {
+        self.net_now_ms = self.net_now_ms.max(now_ms);
+        self.bus.pci.poll_devices(self.net_now_ms, &mut self.bus.ram);
+        self.bus.sync_device_irqs();
+    }
+
+    pub fn drain_wisp_tx_frame(&mut self) -> Option<Vec<u8>> {
+        self.bus.pci.drain_wisp_tx_frame()
+    }
+
+    pub fn push_wisp_rx_frame(&mut self, frame: &[u8]) {
+        self.bus.pci.push_wisp_rx_frame(frame);
+        self.bus.pci.poll_devices(self.net_now_ms, &mut self.bus.ram);
+        self.bus.sync_device_irqs();
+    }
+
+    pub fn set_wisp_connected(&mut self, connected: bool) {
+        self.bus.pci.set_wisp_connected(connected);
+        self.bus.pci.poll_devices(self.net_now_ms, &mut self.bus.ram);
+        self.bus.sync_device_irqs();
     }
 
     pub fn load_images(
@@ -237,8 +282,12 @@ impl Machine {
 
     pub fn step_batch(&mut self, max_steps: u64) -> StepOutcome {
         self.bus.elapsed_secs = self.cpu.timer.counter(self.cpu.insn_count) / TIMER_FREQ_HZ;
+        self.bus.pci.poll_devices(self.net_now_ms, &mut self.bus.ram);
         self.bus.sync_device_irqs();
-        self.cpu.step_batch(&mut self.bus, max_steps)
+        let outcome = self.cpu.step_batch(&mut self.bus, max_steps);
+        self.bus.pci.poll_devices(self.net_now_ms, &mut self.bus.ram);
+        self.bus.sync_device_irqs();
+        outcome
     }
 
     pub fn take_console_output(&mut self) -> Vec<u8> {
@@ -268,6 +317,23 @@ impl Machine {
         state: MachineStateSnapshot,
         block_backends: Vec<Box<dyn BlockBackend>>,
     ) -> Result<Self, String> {
+        Self::from_snapshot_with_net(
+            ram,
+            state,
+            block_backends,
+            |_net| Err("snapshot contains VirtIO-Net device but no net factory was provided".to_string()),
+        )
+    }
+
+    pub fn from_snapshot_with_net<F>(
+        ram: GuestRam,
+        state: MachineStateSnapshot,
+        block_backends: Vec<Box<dyn BlockBackend>>,
+        net_factory: F,
+    ) -> Result<Self, String>
+    where
+        F: FnMut(&VirtioNetSnapshot) -> Result<Box<dyn VirtioDevice>, String>,
+    {
         if state.next_pci_slot == 0 || state.next_pci_slot > 32 {
             return Err(format!(
                 "invalid next_pci_slot {} in snapshot",
@@ -301,7 +367,7 @@ impl Machine {
         let mut pl031 = Pl031::new(state.pl031.base_epoch_secs);
         pl031.restore(state.pl031);
 
-        let pci = PciBus::from_snapshot(&state.pci, block_backends, &ram)?;
+        let pci = PciBus::from_snapshot_with_net(&state.pci, block_backends, net_factory, &ram)?;
 
         let mut bus = MachineBus {
             ram,
@@ -318,6 +384,7 @@ impl Machine {
             cpu,
             bus,
             next_pci_slot: state.next_pci_slot,
+            net_now_ms: 0,
         })
     }
 }

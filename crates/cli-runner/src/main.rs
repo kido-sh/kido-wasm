@@ -1,9 +1,11 @@
 mod cow_file;
+mod wisp_client;
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cow_file::CowFileDisk;
 use kido_arm64_core::{ExitReason, GicVersion};
@@ -12,6 +14,8 @@ use kido_devices::Machine;
 use kido_snapshot::disk_pack::native::{open_packed_disk_dir, pack_disk_file};
 use kido_snapshot::disk_pack::{ChunkCompression, DEFAULT_CHUNK_SIZE};
 use kido_snapshot::{restore_snapshot, save_snapshot, SnapshotCompression};
+use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
+use wisp_client::WispWsClient;
 
 struct CliArgs {
     kernel: Option<PathBuf>,
@@ -23,10 +27,15 @@ struct CliArgs {
     boot_args: String,
     max_steps: u64,
     batch_size: u64,
+    batch_explicit: bool,
     stop_on_undef: bool,
     quiet_stats: bool,
+    no_net: bool,
+    wisp_url: Option<String>,
+    wisp_origin: Option<String>,
     input_wait: Option<String>,
     input_send: Option<String>,
+    exit_wait: Option<String>,
     save_snapshot: Option<PathBuf>,
     snapshot_wait: Option<String>,
     snapshot_settle: u64,
@@ -42,10 +51,12 @@ fn usage() -> ! {
         "usage:\n  \
          kido-wasm-run --kernel PATH [--initrd PATH] [--disk PATH | --packed-disk DIR]\n    \
            [--memory MIB] [--gic v2|v3] [--boot-args STR] [--max-steps N] [--batch N]\n    \
-           [--input-wait SUBSTR --input-send TEXT] [--stop-on-undef] [--quiet-stats]\n    \
+           [--wisp ws://HOST:PORT/PATH [--wisp-origin ORIGIN]] [--no-net]\n    \
+           [--input-wait SUBSTR --input-send TEXT] [--exit-wait SUBSTR] [--stop-on-undef] [--quiet-stats]\n    \
            [--save-snapshot PATH [--snapshot-wait SUBSTR] [--snapshot-settle N] [--snapshot-compression deflate|lz4|raw]]\n  \
          kido-wasm-run --restore-snapshot PATH [--disk PATH | --packed-disk DIR]\n    \
-           [--max-steps N] [--batch N] [--input-wait SUBSTR] [--input-send TEXT] [--quiet-stats]\n  \
+           [--wisp ws://HOST:PORT/PATH [--wisp-origin ORIGIN]]\n    \
+           [--max-steps N] [--batch N] [--input-wait SUBSTR] [--input-send TEXT] [--exit-wait SUBSTR] [--quiet-stats]\n  \
          kido-wasm-run --pack-disk OUT_DIR --disk PATH [--chunk-size BYTES] [--chunk-compression deflate|lz4|raw]"
     );
     std::process::exit(2);
@@ -62,10 +73,15 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut boot_args = String::from("serial=3");
     let mut max_steps: u64 = 2_000_000_000;
     let mut batch_size: u64 = 1_000_000;
+    let mut batch_explicit = false;
     let mut stop_on_undef = false;
     let mut quiet_stats = false;
+    let mut no_net = false;
+    let mut wisp_url: Option<String> = None;
+    let mut wisp_origin: Option<String> = None;
     let mut input_wait: Option<String> = None;
     let mut input_send: Option<String> = None;
+    let mut exit_wait: Option<String> = None;
     let mut save_snapshot_path: Option<PathBuf> = None;
     let mut snapshot_wait: Option<String> = None;
     let mut snapshot_settle: u64 = 10_000_000;
@@ -84,6 +100,10 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--quiet-stats" => {
                 quiet_stats = true;
+                continue;
+            }
+            "--no-net" => {
+                no_net = true;
                 continue;
             }
             _ => {}
@@ -118,9 +138,13 @@ fn parse_args() -> Result<CliArgs, String> {
                 batch_size = val
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --batch '{val}'"))?;
+                batch_explicit = true;
             }
+            "--wisp" => wisp_url = Some(val),
+            "--wisp-origin" => wisp_origin = Some(val),
             "--input-wait" => input_wait = Some(val),
             "--input-send" => input_send = Some(val),
+            "--exit-wait" => exit_wait = Some(val),
             "--save-snapshot" => save_snapshot_path = Some(PathBuf::from(val)),
             "--snapshot-wait" => snapshot_wait = Some(val),
             "--snapshot-settle" => {
@@ -169,6 +193,10 @@ fn parse_args() -> Result<CliArgs, String> {
         snapshot_wait = Some("# ".to_string());
     }
 
+    if wisp_url.is_some() && !batch_explicit {
+        batch_size = 250_000;
+    }
+
     Ok(CliArgs {
         kernel,
         initrd,
@@ -179,10 +207,15 @@ fn parse_args() -> Result<CliArgs, String> {
         boot_args,
         max_steps,
         batch_size: batch_size.max(1),
+        batch_explicit,
         stop_on_undef,
         quiet_stats,
+        no_net,
+        wisp_url,
+        wisp_origin,
         input_wait,
         input_send,
+        exit_wait,
         save_snapshot: save_snapshot_path,
         snapshot_wait,
         snapshot_settle,
@@ -313,6 +346,12 @@ fn run(cfg: CliArgs) -> Result<(), String> {
         if let Some(backend) = open_disk_backend(&cfg)? {
             vm.attach_blk(backend)?;
         }
+        if !cfg.no_net {
+            vm.attach_virtio_device(
+                DEFAULT_NET_PCI_SLOT,
+                Box::new(VirtioNet::new(DEFAULT_GUEST_MAC)),
+            )?;
+        }
 
         let loaded = vm.load_images(
             &kernel_bytes,
@@ -334,6 +373,19 @@ fn run(cfg: CliArgs) -> Result<(), String> {
         vm
     };
 
+    let _ = cfg.batch_explicit;
+    let mut wisp_client: Option<WispWsClient> = match &cfg.wisp_url {
+        Some(url) => {
+            let client = WispWsClient::connect(url, cfg.wisp_origin.as_deref())?;
+            vm.set_wisp_connected(true);
+            if !cfg.quiet_stats {
+                eprintln!("[kido-wasm] connected to Wisp relay '{url}'");
+            }
+            Some(client)
+        }
+        None => None,
+    };
+
     let start = Instant::now();
     let mut total_steps = 0u64;
     let mut final_reason = ExitReason::StepLimit;
@@ -342,6 +394,7 @@ fn run(cfg: CliArgs) -> Result<(), String> {
     let mut input_matched_at: Option<u64> = None;
     let mut input_sent = false;
     let mut snap_matched_at: Option<u64> = None;
+    let mut exit_matched = false;
     let pending_input = cfg
         .input_send
         .as_ref()
@@ -362,9 +415,39 @@ fn run(cfg: CliArgs) -> Result<(), String> {
     }
 
     while total_steps < cfg.max_steps {
+        vm.poll_network(start.elapsed().as_millis() as u64);
+        if let Some(ref mut ws) = wisp_client {
+            for frame in ws.poll_rx() {
+                vm.push_wisp_rx_frame(&frame);
+            }
+            while let Some(frame) = vm.drain_wisp_tx_frame() {
+                ws.send_binary(&frame);
+            }
+            ws.flush();
+            if ws.is_closed() {
+                vm.set_wisp_connected(false);
+                wisp_client = None;
+            }
+        }
+
         let step_budget = cfg.batch_size.min(cfg.max_steps - total_steps);
         let outcome = vm.step_batch(step_budget);
         total_steps += outcome.executed;
+
+        vm.poll_network(start.elapsed().as_millis() as u64);
+        if let Some(ref mut ws) = wisp_client {
+            while let Some(frame) = vm.drain_wisp_tx_frame() {
+                ws.send_binary(&frame);
+            }
+            for frame in ws.poll_rx() {
+                vm.push_wisp_rx_frame(&frame);
+            }
+            ws.flush();
+            if ws.is_closed() {
+                vm.set_wisp_connected(false);
+                wisp_client = None;
+            }
+        }
 
         let out = vm.take_console_output();
         if !out.is_empty() {
@@ -372,10 +455,11 @@ fn run(cfg: CliArgs) -> Result<(), String> {
             let _ = stdout.flush();
             if (input_matched_at.is_none() && cfg.input_wait.is_some())
                 || (snap_matched_at.is_none() && cfg.save_snapshot.is_some())
+                || cfg.exit_wait.is_some()
             {
                 recent_console.push_str(&String::from_utf8_lossy(&out));
-                if recent_console.len() > 4096 {
-                    let target = recent_console.len() - 2048;
+                if recent_console.len() > 8192 {
+                    let target = recent_console.len() - 4096;
                     let mut trim = target;
                     while trim < recent_console.len() && !recent_console.is_char_boundary(trim) {
                         trim += 1;
@@ -404,7 +488,17 @@ fn run(cfg: CliArgs) -> Result<(), String> {
                         }
                     }
                 }
+                if let Some(wait) = &cfg.exit_wait {
+                    if recent_console.contains(wait.as_str()) {
+                        exit_matched = true;
+                    }
+                }
             }
+        }
+
+        if exit_matched {
+            final_reason = ExitReason::StepLimit;
+            break;
         }
 
         if let (Some(snap_path), Some(matched_at)) = (&cfg.save_snapshot, snap_matched_at) {
@@ -461,6 +555,11 @@ fn run(cfg: CliArgs) -> Result<(), String> {
                     }
                 }
             }
+        }
+
+        if outcome.reason == ExitReason::WfiIdle && (wisp_client.is_some() || cfg.exit_wait.is_some()) {
+            thread::sleep(Duration::from_millis(2));
+            continue;
         }
 
         if outcome.reason != ExitReason::StepLimit {

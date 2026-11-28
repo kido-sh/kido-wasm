@@ -21,6 +21,17 @@ pub struct QueueOutcome {
     pub needs_reset: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioNetSnapshot {
+    pub mac: [u8; 6],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtioDeviceSnapshot {
+    Blk(VirtioBlkSnapshot),
+    Net(VirtioNetSnapshot),
+}
+
 pub trait VirtioDevice {
     fn pci_device_id(&self) -> u16;
     fn pci_subsystem_id(&self) -> u16;
@@ -39,4 +50,16 @@ pub trait VirtioDevice {
     fn snapshot_blk_state(&self) -> Option<VirtioBlkSnapshot> {
         None
     }
+    fn snapshot_device_state(&self) -> Option<VirtioDeviceSnapshot> {
+        self.snapshot_blk_state().map(VirtioDeviceSnapshot::Blk)
+    }
+    fn poll_device(&mut self, _now_ms: u64) {}
+    fn has_pending_rx(&self) -> bool {
+        false
+    }
+    fn drain_wisp_tx_frame(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+    fn push_wisp_rx_frame(&mut self, _frame: &[u8]) {}
+    fn set_wisp_connected(&mut self, _connected: bool) {}
 }

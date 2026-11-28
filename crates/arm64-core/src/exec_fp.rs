@@ -1314,6 +1314,31 @@ fn exec_advsimd_two_reg_misc(cpu: &mut Cpu, insn: u32) {
             cpu.pc = cpu.pc.wrapping_add(4);
             return;
         }
+        // SADDLP / UADDLP (opcode=0b00010) and SADALP / UADALP (opcode=0b00110)
+        (_, _, 0b00010 | 0b00110) if size < 3 => {
+            let esize = 8u32 << size;
+            let dst_esize = esize * 2;
+            let pairs = if q { 128 / dst_esize } else { 64 / dst_esize };
+            let accumulate = opcode == 0b00110;
+            let vd = cpu.v[rd] & mask;
+            let mut out = 0u128;
+            for i in 0..pairs {
+                let a = get_lane(vn, esize, i * 2);
+                let b = get_lane(vn, esize, i * 2 + 1);
+                let mut sum = if u {
+                    a.wrapping_add(b)
+                } else {
+                    sign_ext_lane(a, esize).wrapping_add(sign_ext_lane(b, esize)) as u64
+                };
+                if accumulate {
+                    sum = sum.wrapping_add(get_lane(vd, dst_esize, i));
+                }
+                out = set_lane(out, dst_esize, i, sum);
+            }
+            cpu.v[rd] = out & mask;
+            cpu.pc = cpu.pc.wrapping_add(4);
+            return;
+        }
         // XTN / XTN2 (U=0, opcode=0b10010): narrow 2*esize lanes into esize lanes
         (false, _, 0b10010) if size < 3 => {
             let dst_esize = 8u32 << size;

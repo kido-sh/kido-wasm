@@ -479,3 +479,52 @@ fn gicv3_group0_timer_fiq_and_group1_spi_irq() {
     assert_eq!(cpu.x[19], TIMER_PPI_VIRT as u64);
     assert!(cpu.timer.counter(cpu.insn_count) >= 50_000);
 }
+
+#[test]
+fn advsimd_pairwise_add_long_and_accumulate() {
+    let mut bus = TestBus::new(1024 * 1024);
+    let mut cpu = Cpu::new();
+    let entry = TEST_RAM_BASE + 0x1000;
+    cpu.reset_boot(entry, 0);
+    cpu.sys.cpacr_el1 = 3 << 20;
+
+    // V4 = [0x0000_0001, 0xFFFF_FFFF, 0x8000_0000, 0x8000_0001] (4x u32)
+    cpu.v[4] = 0x0000_0001u128
+        | (0xFFFF_FFFFu128 << 32)
+        | (0x8000_0000u128 << 64)
+        | (0x8000_0001u128 << 96);
+    // V0 initial accumulator = [10, 20] (2x u64)
+    cpu.v[0] = 10u128 | (20u128 << 64);
+
+    // 0x6ea06880: uadalp v0.2d, v4.4s
+    // 0x6ea02881: uaddlp v1.2d, v4.4s
+    // 0x4ea02882: saddlp v2.2d, v4.4s
+    // 0x4ea06883: sadalp v3.2d, v4.4s
+    cpu.v[3] = 5u128 | (7u128 << 64);
+    bus.write_insns(
+        entry,
+        &[
+            0x6ea0_6880,
+            0x6ea0_2881,
+            0x4ea0_2882,
+            0x4ea0_6883,
+            0xD280_0100,
+            0xF2B0_8000,
+            0xD400_0002,
+        ],
+    );
+    let out = cpu.step_batch(&mut bus, 32);
+    assert_eq!(out.reason, ExitReason::SystemOff);
+
+    // Unsigned pairs: (1 + 0xFFFF_FFFF = 0x1_0000_0000), (0x8000_0000 + 0x8000_0001 = 0x1_0000_0001)
+    assert_eq!(cpu.v[1] as u64, 0x1_0000_0000);
+    assert_eq!((cpu.v[1] >> 64) as u64, 0x1_0000_0001);
+    assert_eq!(cpu.v[0] as u64, 0x1_0000_0000 + 10);
+    assert_eq!((cpu.v[0] >> 64) as u64, 0x1_0000_0001 + 20);
+
+    // Signed pairs: (1 + (-1) = 0), ((-2147483648) + (-2147483647) = -4294967295)
+    assert_eq!(cpu.v[2] as u64, 0);
+    assert_eq!((cpu.v[2] >> 64) as u64, (-4_294_967_295i64) as u64);
+    assert_eq!(cpu.v[3] as u64, 5);
+    assert_eq!((cpu.v[3] >> 64) as u64, (-4_294_967_295i64 + 7) as u64);
+}

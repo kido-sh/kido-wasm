@@ -12,9 +12,11 @@ use kido_snapshot::disk_pack::{
     validate_chunked_disk_params, ChunkCompression, ChunkFetcher, ChunkedDisk, ChunkedDiskCounters,
 };
 use kido_snapshot::{decompress_gzip_bounded, restore_snapshot};
+use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
 
 const MAX_COLD_INITRD_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FFI_SLICE_LEN: usize = 512 * 1024 * 1024;
+const MAX_WISP_FFI_FRAME_BYTES: usize = 65_536;
 
 #[cfg(target_arch = "wasm32")]
 extern "C" {
@@ -83,6 +85,7 @@ struct RuntimeState {
     last_exit_code: u64,
     halted: bool,
     console_staging: Vec<u8>,
+    wisp_tx_staging: Vec<u8>,
     last_error: String,
 }
 
@@ -95,6 +98,7 @@ impl RuntimeState {
             last_exit_code: 0,
             halted: false,
             console_staging: Vec::new(),
+            wisp_tx_staging: Vec::new(),
             last_error: String::new(),
         }
     }
@@ -238,6 +242,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
         st.last_error.clear();
         st.machine = None;
         st.console_staging.clear();
+        st.wisp_tx_staging.clear();
         st.halted = false;
         st.last_exit_code = 0;
 
@@ -289,6 +294,7 @@ pub unsafe extern "C" fn vm_cold_boot(
         st.last_error.clear();
         st.machine = None;
         st.console_staging.clear();
+        st.wisp_tx_staging.clear();
         st.halted = false;
         st.last_exit_code = 0;
 
@@ -358,6 +364,12 @@ pub unsafe extern "C" fn vm_cold_boot(
             Ok(None) => {}
             Err(e) => return st.set_error(e),
         }
+        if let Err(e) = machine.attach_virtio_device(
+            DEFAULT_NET_PCI_SLOT,
+            Box::new(VirtioNet::new(DEFAULT_GUEST_MAC)),
+        ) {
+            return st.set_error(e);
+        }
         if let Err(e) = machine.load_images(kernel, initrd, boot_args, seed) {
             return st.set_error(e);
         }
@@ -426,7 +438,7 @@ pub unsafe extern "C" fn vm_push_console_input(ptr: *const u8, len: usize) {
 /// `out_ptr` must be valid for 8 writable `u64` elements (64 bytes).
 #[no_mangle]
 pub unsafe extern "C" fn vm_stats(out_ptr: *mut u64) {
-    if out_ptr.is_null() {
+    if out_ptr.is_null() || (out_ptr as usize).checked_add(64).is_none() {
         return;
     }
     let vals = try_with_state([0u64; 8], |st| {
@@ -458,6 +470,77 @@ pub unsafe extern "C" fn vm_stats(out_ptr: *mut u64) {
     }
 }
 
+/// Notify the VirtIO-Net Wisp bridge that the host WebSocket is connected (`1`) or disconnected (`0`).
+#[no_mangle]
+pub extern "C" fn vm_net_set_connected(connected: u32) {
+    try_with_state((), |st| {
+        if let Some(ref mut machine) = st.machine {
+            machine.set_wisp_connected(connected != 0);
+        }
+    });
+}
+
+/// Advance VirtIO-Net timers and pump pending RX frames into guest memory.
+#[no_mangle]
+pub extern "C" fn vm_net_poll(now_ms: f64) {
+    let clamped = if now_ms.is_finite() && now_ms > 0.0 {
+        now_ms.min(u64::MAX as f64) as u64
+    } else {
+        0
+    };
+    try_with_state((), |st| {
+        if let Some(ref mut machine) = st.machine {
+            machine.poll_network(clamped);
+        }
+    });
+}
+
+/// Drain the next outbound Wisp v1 binary frame into the staging buffer and return its byte length.
+#[no_mangle]
+pub extern "C" fn vm_net_drain_wisp() -> usize {
+    try_with_state(0, |st| {
+        let Some(ref mut machine) = st.machine else {
+            st.wisp_tx_staging.clear();
+            return 0;
+        };
+        match machine.drain_wisp_tx_frame() {
+            Some(frame) => {
+                st.wisp_tx_staging = frame;
+                st.wisp_tx_staging.len()
+            }
+            None => {
+                st.wisp_tx_staging.clear();
+                0
+            }
+        }
+    })
+}
+
+/// Pointer to the most recently drained Wisp TX frame (valid until the next `vm_net_drain_wisp`).
+#[no_mangle]
+pub extern "C" fn vm_net_wisp_ptr() -> *const u8 {
+    try_with_state(std::ptr::null(), |st| st.wisp_tx_staging.as_ptr())
+}
+
+/// Push an inbound Wisp v1 binary frame from the host WebSocket into VirtIO-Net.
+///
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes when `len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vm_net_push_wisp(ptr: *const u8, len: usize) {
+    let Ok(bytes) = (unsafe { checked_slice(ptr, len, MAX_WISP_FFI_FRAME_BYTES) }) else {
+        return;
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    try_with_state((), |st| {
+        if let Some(ref mut machine) = st.machine {
+            machine.push_wisp_rx_frame(bytes);
+        }
+    });
+}
+
 /// Destroy the current VM instance and release guest RAM.
 #[no_mangle]
 pub extern "C" fn vm_destroy() {
@@ -465,6 +548,7 @@ pub extern "C" fn vm_destroy() {
         st.machine = None;
         st.counters = None;
         st.console_staging.clear();
+        st.wisp_tx_staging.clear();
         st.halted = false;
         st.last_exit_code = 0;
     });

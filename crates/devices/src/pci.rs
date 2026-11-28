@@ -2,6 +2,7 @@ use crate::boot::{PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE};
 use crate::memory::GuestRam;
 use crate::virtio::blk::BlockBackend;
 use crate::virtio::pci::{VirtioPciDevice, VirtioPciSnapshot};
+use crate::virtio::{VirtioDevice, VirtioDeviceSnapshot, VirtioNetSnapshot};
 
 pub const PCI_VENDOR_VIRTIO: u16 = 0x1af4;
 pub const PCI_DEVICE_VIRTIO_NET: u16 = 0x1041;
@@ -311,6 +312,10 @@ impl PciBus {
         }
     }
 
+    pub fn has_slot(&self, dev_num: u8) -> bool {
+        self.slots.iter().any(|s| s.dev_num == dev_num)
+    }
+
     pub fn add_virtio_device(&mut self, dev_num: u8, virtio: VirtioPciDevice) -> Result<(), String> {
         if dev_num == 0 || dev_num > 31 {
             return Err(format!("invalid PCI slot {dev_num} (must be 1..=31)"));
@@ -325,6 +330,38 @@ impl PciBus {
     pub fn flush_all(&mut self) {
         for slot in &mut self.slots {
             slot.virtio.flush();
+        }
+    }
+
+    pub fn poll_devices(&mut self, now_ms: u64, mem: &mut GuestRam) {
+        for slot in &mut self.slots {
+            slot.virtio.poll_rx(now_ms, mem);
+        }
+    }
+
+    pub fn drain_wisp_tx_frame(&mut self) -> Option<Vec<u8>> {
+        for slot in &mut self.slots {
+            if let Some(frame) = slot.virtio.drain_wisp_tx_frame() {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
+    pub fn push_wisp_rx_frame(&mut self, frame: &[u8]) {
+        for slot in &mut self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_NET {
+                slot.virtio.push_wisp_rx_frame(frame);
+                return;
+            }
+        }
+    }
+
+    pub fn set_wisp_connected(&mut self, connected: bool) {
+        for slot in &mut self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_NET {
+                slot.virtio.set_wisp_connected(connected);
+            }
         }
     }
 
@@ -430,18 +467,50 @@ impl PciBus {
         backends: Vec<Box<dyn BlockBackend>>,
         mem: &GuestRam,
     ) -> Result<Self, String> {
-        if snap.slots.len() != backends.len() {
+        Self::from_snapshot_with_net(
+            snap,
+            backends,
+            |_net| Err("snapshot contains VirtIO-Net device but no net factory was provided".to_string()),
+            mem,
+        )
+    }
+
+    pub fn from_snapshot_with_net<F>(
+        snap: &PciBusSnapshot,
+        backends: Vec<Box<dyn BlockBackend>>,
+        mut net_factory: F,
+        mem: &GuestRam,
+    ) -> Result<Self, String>
+    where
+        F: FnMut(&VirtioNetSnapshot) -> Result<Box<dyn VirtioDevice>, String>,
+    {
+        let blk_slots = snap
+            .slots
+            .iter()
+            .filter(|s| matches!(s.virtio.device, VirtioDeviceSnapshot::Blk(_)))
+            .count();
+        let net_slots = snap
+            .slots
+            .iter()
+            .filter(|s| matches!(s.virtio.device, VirtioDeviceSnapshot::Net(_)))
+            .count();
+        if net_slots > 1 {
             return Err(format!(
-                "snapshot requires {} block device(s), got {}",
-                snap.slots.len(),
+                "snapshot contains {net_slots} VirtIO-Net devices (maximum 1 supported)"
+            ));
+        }
+        if blk_slots != backends.len() {
+            return Err(format!(
+                "snapshot requires {blk_slots} block device(s), got {}",
                 backends.len()
             ));
         }
         let mut host_bridge = HostBridge::new();
         host_bridge.config = snap.host_bridge_config;
 
+        let mut backend_iter = backends.into_iter();
         let mut slots = Vec::with_capacity(snap.slots.len());
-        for (slot_snap, backend) in snap.slots.iter().zip(backends.into_iter()) {
+        for slot_snap in &snap.slots {
             if slot_snap.dev_num == 0 || slot_snap.dev_num > 31 {
                 return Err(format!(
                     "invalid PCI slot {} in snapshot",
@@ -454,7 +523,27 @@ impl PciBus {
                     slot_snap.dev_num
                 ));
             }
-            let virtio = VirtioPciDevice::from_snapshot(&slot_snap.virtio, backend, mem)?;
+            let virtio = match slot_snap.virtio.device {
+                VirtioDeviceSnapshot::Blk(_) => {
+                    let backend = backend_iter
+                        .next()
+                        .ok_or_else(|| "missing block backend for snapshot slot".to_string())?;
+                    VirtioPciDevice::from_snapshot(&slot_snap.virtio, backend, mem)?
+                }
+                VirtioDeviceSnapshot::Net(ref net_snap) => {
+                    let net_dev = net_factory(net_snap)?;
+                    VirtioPciDevice::from_snapshot_device(&slot_snap.virtio, net_dev, mem)?
+                }
+            };
+            let vendor = read_le16(&slot_snap.config, 0x00);
+            let dev_id = read_le16(&slot_snap.config, 0x02);
+            if vendor != PCI_VENDOR_VIRTIO || dev_id != virtio.pci_device_id() {
+                return Err(format!(
+                    "snapshot PCI slot {} device ID {vendor:#06x}:{dev_id:#06x} does not match VirtIO device {:#06x}",
+                    slot_snap.dev_num,
+                    virtio.pci_device_id()
+                ));
+            }
             let mut slot = PciSlot {
                 dev_num: slot_snap.dev_num,
                 config: slot_snap.config,

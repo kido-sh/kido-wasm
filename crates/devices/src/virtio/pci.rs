@@ -3,11 +3,11 @@ use crate::pci::{
     VIRTIO_COMMON_LEN, VIRTIO_COMMON_OFF, VIRTIO_DEVICE_LEN, VIRTIO_DEVICE_OFF, VIRTIO_ISR_LEN,
     VIRTIO_ISR_OFF, VIRTIO_NOTIFY_LEN, VIRTIO_NOTIFY_MULT, VIRTIO_NOTIFY_OFF,
 };
-use crate::virtio::blk::{BlockBackend, VirtioBlk, VirtioBlkSnapshot};
+use crate::virtio::blk::{BlockBackend, VirtioBlk};
 use crate::virtio::queue::{VirtQueue, VirtQueueSnapshot};
 use crate::virtio::{
-    VirtioDevice, VIRTIO_F_VERSION_1, VIRTIO_STATUS_DEVICE_NEEDS_RESET, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_STATUS_FEATURES_OK,
+    VirtioDevice, VirtioDeviceSnapshot, VIRTIO_F_VERSION_1, VIRTIO_STATUS_DEVICE_NEEDS_RESET,
+    VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_FEATURES_OK,
 };
 
 const COMMON_DEVICE_FEATURE_SELECT: u64 = 0x00;
@@ -43,7 +43,7 @@ pub struct VirtioPciSnapshot {
     pub intx_disabled: bool,
     pub bus_master: bool,
     pub queues: Vec<VirtQueueSnapshot>,
-    pub blk: VirtioBlkSnapshot,
+    pub device: VirtioDeviceSnapshot,
 }
 
 pub struct VirtioPciDevice {
@@ -388,12 +388,15 @@ impl VirtioPciDevice {
         }
     }
 
-    fn handle_notify(&mut self, queue_index: u16, mem: &mut GuestRam) {
+    fn is_ready(&self) -> bool {
         let ready_mask = VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK;
-        if (self.device_status & ready_mask) != ready_mask
-            || (self.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET) != 0
-            || !self.bus_master
-        {
+        (self.device_status & ready_mask) == ready_mask
+            && (self.device_status & VIRTIO_STATUS_DEVICE_NEEDS_RESET) == 0
+            && self.bus_master
+    }
+
+    fn handle_notify(&mut self, queue_index: u16, mem: &mut GuestRam) {
+        if !self.is_ready() {
             return;
         }
         let Some(q) = self.queues.get_mut(queue_index as usize) else {
@@ -409,12 +412,55 @@ impl VirtioPciDevice {
         if outcome.raise_irq {
             self.isr_status |= 1;
         }
+        if queue_index == 1 && !outcome.needs_reset && self.device.has_pending_rx() {
+            if let Some(rxq) = self.queues.get_mut(0) {
+                if rxq.enabled() {
+                    let rx_out = self.device.process_queue(0, rxq, mem);
+                    if rx_out.needs_reset {
+                        self.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+                    }
+                    if rx_out.raise_irq {
+                        self.isr_status |= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn poll_rx(&mut self, now_ms: u64, mem: &mut GuestRam) {
+        self.device.poll_device(now_ms);
+        if !self.is_ready() || !self.device.has_pending_rx() {
+            return;
+        }
+        if let Some(rxq) = self.queues.get_mut(0) {
+            if rxq.enabled() {
+                let rx_out = self.device.process_queue(0, rxq, mem);
+                if rx_out.needs_reset {
+                    self.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+                }
+                if rx_out.raise_irq {
+                    self.isr_status |= 1;
+                }
+            }
+        }
+    }
+
+    pub fn drain_wisp_tx_frame(&mut self) -> Option<Vec<u8>> {
+        self.device.drain_wisp_tx_frame()
+    }
+
+    pub fn push_wisp_rx_frame(&mut self, frame: &[u8]) {
+        self.device.push_wisp_rx_frame(frame);
+    }
+
+    pub fn set_wisp_connected(&mut self, connected: bool) {
+        self.device.set_wisp_connected(connected);
     }
 
     pub fn snapshot(&self) -> Result<VirtioPciSnapshot, String> {
-        let blk = self
+        let device = self
             .device
-            .snapshot_blk_state()
+            .snapshot_device_state()
             .ok_or_else(|| "unsupported VirtIO device for snapshot".to_string())?;
         Ok(VirtioPciSnapshot {
             device_feature_select: self.device_feature_select,
@@ -426,7 +472,7 @@ impl VirtioPciDevice {
             intx_disabled: self.intx_disabled,
             bus_master: self.bus_master,
             queues: self.queues.iter().map(VirtQueue::snapshot).collect(),
-            blk,
+            device,
         })
     }
 
@@ -435,8 +481,27 @@ impl VirtioPciDevice {
         backend: Box<dyn BlockBackend>,
         mem: &GuestRam,
     ) -> Result<Self, String> {
-        let blk = VirtioBlk::from_snapshot(backend, &snap.blk)?;
-        let expected_queues = blk.queue_max_sizes();
+        let VirtioDeviceSnapshot::Blk(ref blk_snap) = snap.device else {
+            return Err("snapshot slot is not a VirtIO block device".to_string());
+        };
+        let blk = VirtioBlk::from_snapshot(backend, blk_snap)?;
+        Self::from_snapshot_device(snap, Box::new(blk), mem)
+    }
+
+    pub fn from_snapshot_device(
+        snap: &VirtioPciSnapshot,
+        device: Box<dyn VirtioDevice>,
+        mem: &GuestRam,
+    ) -> Result<Self, String> {
+        if (snap.device_status & VIRTIO_STATUS_FEATURES_OK) != 0 {
+            let offered = device.features();
+            if (snap.driver_features & !offered) != 0
+                || (snap.driver_features & VIRTIO_F_VERSION_1) == 0
+            {
+                return Err("snapshot VirtIO driver_features invalid for device".to_string());
+            }
+        }
+        let expected_queues = device.queue_max_sizes();
         if snap.queues.len() != expected_queues.len() {
             return Err(format!(
                 "virtio queue count mismatch: snapshot has {}, expected {}",
@@ -455,7 +520,7 @@ impl VirtioPciDevice {
             queues.push(VirtQueue::from_snapshot(qsnap, mem)?);
         }
         Ok(Self {
-            device: Box::new(blk),
+            device,
             device_feature_select: snap.device_feature_select,
             driver_feature_select: snap.driver_feature_select,
             driver_features: snap.driver_features,

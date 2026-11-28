@@ -347,3 +347,67 @@ fn chunked_disk_skips_zero_chunks_and_caches_and_restores_dirty_blocks() {
     assert_eq!(counters.fetched_chunks.load(Ordering::Relaxed), 1);
     assert_eq!(counters.dirty_blocks.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn snapshot_roundtrip_with_virtio_net_slot2() {
+    use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
+
+    let (mut vm, base_disk) = build_populated_vm();
+    let net_slot = vm
+        .attach_virtio_device(DEFAULT_NET_PCI_SLOT, Box::new(VirtioNet::new(DEFAULT_GUEST_MAC)))
+        .unwrap();
+    assert_eq!(net_slot, 2);
+
+    // Configure VirtIO-Net PCI BAR0 & RX/TX virtqueues at slot 2.
+    let ecam_slot2 = PCIE_ECAM_HIGH_BASE + (2u64 << 15);
+    assert_eq!(vm.bus.mmio_read(ecam_slot2, 4), 0x1041_1af4);
+    let bar0: u64 = 0x1000_4000;
+    vm.bus.mmio_write(ecam_slot2 + 0x10, 4, bar0);
+    vm.bus.mmio_write(ecam_slot2 + 0x04, 2, 0x0006);
+    let common = bar0 + VIRTIO_COMMON_OFF as u64;
+    vm.bus.mmio_write(
+        common + 0x14,
+        1,
+        (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER) as u64,
+    );
+    vm.bus.mmio_write(common + 0x08, 4, 1);
+    vm.bus.mmio_write(common + 0x0c, 4, 1);
+    vm.bus.mmio_write(
+        common + 0x14,
+        1,
+        (VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK) as u64,
+    );
+    for q in 0u64..2 {
+        let base = RAM_BASE + 0x2_0000 + q * 0x4000;
+        vm.bus.mmio_write(common + 0x16, 2, q);
+        vm.bus.mmio_write(common + 0x20, 8, base);
+        vm.bus.mmio_write(common + 0x28, 8, base + 0x1000);
+        vm.bus.mmio_write(common + 0x30, 8, base + 0x2000);
+        vm.bus.mmio_write(common + 0x18, 2, 16);
+        vm.bus.mmio_write(common + 0x1c, 2, 1);
+    }
+    vm.bus.mmio_write(
+        common + 0x14,
+        1,
+        (VIRTIO_STATUS_ACKNOWLEDGE
+            | VIRTIO_STATUS_DRIVER
+            | VIRTIO_STATUS_FEATURES_OK
+            | VIRTIO_STATUS_DRIVER_OK) as u64,
+    );
+
+    let expected_state = vm.snapshot_state().unwrap();
+    let (bytes, _) = save_snapshot(&vm, SnapshotCompression::Deflate).unwrap();
+    let fresh_disk = MemoryDisk::new(base_disk, false);
+    let (mut restored, _) = restore_snapshot(&bytes, vec![Box::new(fresh_disk)]).unwrap();
+    let restored_pci = restored.snapshot_state().unwrap().pci;
+    assert_eq!(restored_pci.slots.len(), 2);
+    assert_eq!(restored_pci.slots[1], expected_state.pci.slots[1]);
+    // Verify PCI device ID 0x1041 is live at slot 2 and MAC config reads back intact.
+    assert_eq!(restored.bus.mmio_read(ecam_slot2, 4), 0x1041_1af4);
+    let mac_lo = restored.bus.mmio_read(bar0 + 0x2000, 4) as u32;
+    let mac_hi = restored.bus.mmio_read(bar0 + 0x2004, 2) as u16;
+    let mut got_mac = [0u8; 6];
+    got_mac[0..4].copy_from_slice(&mac_lo.to_le_bytes());
+    got_mac[4..6].copy_from_slice(&mac_hi.to_le_bytes());
+    assert_eq!(got_mac, DEFAULT_GUEST_MAC);
+}
