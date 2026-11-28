@@ -45,7 +45,7 @@ struct CliArgs {
     input_send: Option<String>,
     exit_wait: Option<String>,
     save_snapshot: Option<PathBuf>,
-    snapshot_wait: Option<String>,
+    snapshot_waits: Vec<String>,
     snapshot_settle: u64,
     snapshot_compression: SnapshotCompression,
     restore_snapshot: Option<PathBuf>,
@@ -61,7 +61,7 @@ fn usage() -> ! {
            [--memory MIB] [--gic v2|v3] [--boot-args STR] [--max-steps N] [--batch N]\n    \
            [--wisp ws://HOST:PORT/PATH [--wisp-origin ORIGIN]] [--no-net] [--gpu [--gpu-shm-mib N] | --no-gpu]\n    \
            [--input-wait SUBSTR --input-send TEXT] [--exit-wait SUBSTR] [--stop-on-undef] [--quiet-stats]\n    \
-           [--save-snapshot PATH [--snapshot-wait SUBSTR] [--snapshot-settle N] [--snapshot-compression deflate|lz4|raw]]\n  \
+           [--save-snapshot PATH [--snapshot-wait SUBSTR]... [--snapshot-settle N] [--snapshot-compression deflate|lz4|raw]]\n  \
          kido-wasm-run --restore-snapshot PATH [--disk PATH | --packed-disk DIR]\n    \
            [--wisp ws://HOST:PORT/PATH [--wisp-origin ORIGIN]]\n    \
            [--max-steps N] [--batch N] [--input-wait SUBSTR] [--input-send TEXT] [--exit-wait SUBSTR] [--quiet-stats]\n  \
@@ -94,7 +94,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut input_send: Option<String> = None;
     let mut exit_wait: Option<String> = None;
     let mut save_snapshot_path: Option<PathBuf> = None;
-    let mut snapshot_wait: Option<String> = None;
+    let mut snapshot_waits: Vec<String> = Vec::new();
     let mut snapshot_settle: u64 = 10_000_000;
     let mut snapshot_compression = SnapshotCompression::Deflate;
     let mut restore_snapshot_path: Option<PathBuf> = None;
@@ -170,7 +170,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--input-send" => input_send = Some(val),
             "--exit-wait" => exit_wait = Some(val),
             "--save-snapshot" => save_snapshot_path = Some(PathBuf::from(val)),
-            "--snapshot-wait" => snapshot_wait = Some(val),
+            "--snapshot-wait" => snapshot_waits.push(val),
             "--snapshot-settle" => {
                 snapshot_settle = val
                     .parse::<u64>()
@@ -216,8 +216,8 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err(format!("--gpu-shm-mib {gpu_shm_mib} MiB out of range 16..=256"));
     }
 
-    if save_snapshot_path.is_some() && snapshot_wait.is_none() {
-        snapshot_wait = Some("# ".to_string());
+    if save_snapshot_path.is_some() && snapshot_waits.is_empty() {
+        snapshot_waits.push("# ".to_string());
     }
 
     if wisp_url.is_some() && !batch_explicit {
@@ -247,7 +247,7 @@ fn parse_args() -> Result<CliArgs, String> {
         input_send,
         exit_wait,
         save_snapshot: save_snapshot_path,
-        snapshot_wait,
+        snapshot_waits,
         snapshot_settle,
         snapshot_compression,
         restore_snapshot: restore_snapshot_path,
@@ -469,6 +469,7 @@ fn run(cfg: CliArgs) -> Result<(), String> {
     let mut recent_console = String::new();
     let mut input_matched_at: Option<u64> = None;
     let mut input_sent = false;
+    let mut snap_wait_stage: usize = 0;
     let mut snap_matched_at: Option<u64> = None;
     let mut exit_matched = false;
     let pending_input = cfg
@@ -552,21 +553,33 @@ fn run(cfg: CliArgs) -> Result<(), String> {
                         }
                     }
                 }
-                if snap_matched_at.is_none() {
-                    if let Some(wait) = &cfg.snapshot_wait {
-                        if recent_console.contains(wait.as_str()) {
-                            snap_matched_at = Some(total_steps);
-                            if !cfg.quiet_stats {
-                                eprintln!(
-                                    "\n[kido-wasm] snapshot-wait '{wait}' matched at insns={total_steps}"
-                                );
-                            }
-                        }
-                    }
-                }
                 if let Some(wait) = &cfg.exit_wait {
                     if recent_console.contains(wait.as_str()) {
                         exit_matched = true;
+                    }
+                }
+                if snap_matched_at.is_none()
+                    && cfg.save_snapshot.is_some()
+                    && (pending_input.is_none() || input_sent)
+                {
+                    while let Some(wait) = cfg.snapshot_waits.get(snap_wait_stage) {
+                        if let Some(pos) = recent_console.find(wait.as_str()) {
+                            let end = pos + wait.len();
+                            recent_console.drain(..end);
+                            snap_wait_stage += 1;
+                            if !cfg.quiet_stats {
+                                eprintln!(
+                                    "\n[kido-wasm] snapshot-wait[{snap_wait_stage}/{}] '{wait}' matched at insns={total_steps}",
+                                    cfg.snapshot_waits.len()
+                                );
+                            }
+                            if snap_wait_stage == cfg.snapshot_waits.len() {
+                                snap_matched_at = Some(total_steps);
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
@@ -625,6 +638,7 @@ fn run(cfg: CliArgs) -> Result<(), String> {
                 {
                     vm.push_console_input(send.as_bytes());
                     input_sent = true;
+                    recent_console.clear();
                     if !cfg.quiet_stats {
                         eprintln!(
                             "\n[kido-wasm] injected {} console input bytes at insns={total_steps}",
@@ -651,9 +665,16 @@ fn run(cfg: CliArgs) -> Result<(), String> {
     }
 
     if cfg.save_snapshot.is_some() && snap_matched_at.is_none() {
+        let pending = cfg
+            .snapshot_waits
+            .get(snap_wait_stage)
+            .map(String::as_str)
+            .unwrap_or("");
         return Err(format!(
-            "snapshot-wait {:?} was not observed before reaching max-steps {}",
-            cfg.snapshot_wait, cfg.max_steps
+            "snapshot-wait[{}/{}] {pending:?} was not observed before reaching max-steps {}",
+            snap_wait_stage + 1,
+            cfg.snapshot_waits.len(),
+            cfg.max_steps
         ));
     }
 

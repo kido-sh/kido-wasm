@@ -15,6 +15,7 @@ GPU_SHM_MIB=64
 SNAPSHOT_WAIT="# "
 INPUT_WAIT=""
 INPUT_SEND=""
+CLEAN_HISTORY=1
 WISP_URL=""
 
 while [[ $# -gt 0 ]]; do
@@ -30,9 +31,11 @@ while [[ $# -gt 0 ]]; do
     --snapshot-wait) SNAPSHOT_WAIT="$2"; shift 2 ;;
     --input-wait) INPUT_WAIT="$2"; shift 2 ;;
     --input-send) INPUT_SEND="$2"; shift 2 ;;
+    --clean-history) CLEAN_HISTORY=1; shift ;;
+    --no-clean-history) CLEAN_HISTORY=0; shift ;;
     --wisp-url) WISP_URL="$2"; shift 2 ;;
     -h|--help)
-      echo "usage: $0 [--image-dir PATH] [--out-dir PATH] [--memory MIB] [--chunk-size BYTES] [--compression deflate|lz4] [--boot-args STR] [--gpu] [--gpu-shm-mib MIB] [--input-wait STR] [--input-send STR] [--snapshot-wait STR] [--wisp-url URL]"
+      echo "usage: $0 [--image-dir PATH] [--out-dir PATH] [--memory MIB] [--chunk-size BYTES] [--compression deflate|lz4] [--boot-args STR] [--gpu] [--gpu-shm-mib MIB] [--input-wait STR] [--input-send STR] [--clean-history|--no-clean-history] [--snapshot-wait STR] [--wisp-url URL]"
       exit 0
       ;;
     *)
@@ -68,11 +71,29 @@ if [[ "${ENABLE_GPU}" -eq 1 ]]; then
   GPU_ARGS=(--gpu --gpu-shm-mib "${GPU_SHM_MIB}")
 fi
 INPUT_ARGS=()
+SNAPSHOT_WAIT_ARGS=(--snapshot-wait "${SNAPSHOT_WAIT}")
 if [[ -n "${INPUT_WAIT}" ]]; then
   INPUT_ARGS+=(--input-wait "${INPUT_WAIT}")
 fi
 if [[ -n "${INPUT_SEND}" ]]; then
-  INPUT_ARGS+=(--input-send "${INPUT_SEND}")
+  EFFECTIVE_INPUT_SEND="${INPUT_SEND}"
+  if [[ "${CLEAN_HISTORY}" -eq 1 ]]; then
+    # Replace the setup shell with a fresh /bin/sh after --input-send so
+    # internal setup commands never leak into the frozen shell's history.
+    CLEAN_CMD="${INPUT_SEND}"
+    while [[ "${CLEAN_CMD}" == *'\r' || "${CLEAN_CMD}" == *'\n' || "${CLEAN_CMD}" == *$'\r' || "${CLEAN_CMD}" == *$'\n' ]]; do
+      CLEAN_CMD="${CLEAN_CMD%\\r}"
+      CLEAN_CMD="${CLEAN_CMD%\\n}"
+      CLEAN_CMD="${CLEAN_CMD%$'\r'}"
+      CLEAN_CMD="${CLEAN_CMD%$'\n'}"
+    done
+    CLEAN_CMD="${CLEAN_CMD%;}"
+    EFFECTIVE_INPUT_SEND="${CLEAN_CMD} ; unset HISTFILE SHLVL; SAVEHIST=0; rm -f /var/root/.sh_history /var/root/.zsh_history /.sh_history /.zsh_history; exec /bin/sh\r"
+    if [[ "${SNAPSHOT_WAIT}" != "# " ]]; then
+      SNAPSHOT_WAIT_ARGS+=(--snapshot-wait "# ")
+    fi
+  fi
+  INPUT_ARGS+=(--input-send "${EFFECTIVE_INPUT_SEND}")
 fi
 "${CLI}" \
   --kernel "${IMAGE_DIR}/kernel" \
@@ -84,12 +105,13 @@ fi
   "${INPUT_ARGS[@]}" \
   --max-steps 5000000000 \
   --save-snapshot "${OUT_DIR}/snapshot.kwsn" \
-  --snapshot-wait "${SNAPSHOT_WAIT}" \
+  "${SNAPSHOT_WAIT_ARGS[@]}" \
   --snapshot-compression "${COMPRESSION}" \
   > /dev/null
 
 echo "[build-demo-assets] exporting cold-boot kernel and compressed initrd..."
 cp "${IMAGE_DIR}/kernel" "${OUT_DIR}/kernel"
+chmod 0644 "${OUT_DIR}/kernel"
 gzip -c -6 "${IMAGE_DIR}/initrd.cpio" > "${OUT_DIR}/initrd.cpio.gz"
 
 SNAP_BYTES=$(wc -c < "${OUT_DIR}/snapshot.kwsn" | tr -d ' ')
