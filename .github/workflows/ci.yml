@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan software ICD for headless WebGPU tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Add wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Cargo tests (including air2naga and WebGPU E2E)
+        run: cargo test --workspace --locked
+
+      - name: Worker Wisp tests
+        run: node worker/test.mjs
+
+      - name: Build release Wasm binary
+        run: |
+          cargo build --target wasm32-unknown-unknown --release --locked -p kido-wasm-entry
+          cp target/wasm32-unknown-unknown/release/kido_wasm_entry.wasm web/public/kido_wasm_entry.wasm
+
+      - name: Build web frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          test -s dist/index.html
+          test -s dist/kido_wasm_entry.wasm
+          test -s dist/og-image.png
+          test -s dist/_headers
