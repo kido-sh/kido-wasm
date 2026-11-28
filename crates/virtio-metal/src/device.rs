@@ -1,16 +1,18 @@
 //! Modern VirtIO-PCI Metal device implementing `kido_devices::virtio::VirtioDevice`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kido_devices::memory::GuestRam;
-use kido_devices::pci::SharedMemoryRegion;
+use kido_devices::pci::{SharedMemoryRegion, SHM_PAGE_ALIGN};
 use kido_devices::virtio::queue::{QueueError, VirtQueue};
 use kido_devices::virtio::{
-    QueueOutcome, VirtioDevice, VIRTIO_F_VERSION_1, VIRTIO_RING_F_INDIRECT_DESC,
+    QueueOutcome, VirtioDevice, VirtioDeviceSnapshot, VirtioMetalSnapshot, VIRTIO_F_VERSION_1,
+    VIRTIO_RING_F_INDIRECT_DESC,
 };
 
 use crate::backend::{
     CommitTiming, CompileSourceRequest, DeviceCaps, FunctionConstant, MetalBackend,
+    UnavailableMetalBackend,
 };
 use crate::proto::{
     align_up_u64, align_up_usize, KmtlCmd, KmtlCompileOpts, KmtlDeviceConfig, KmtlDeviceInfo,
@@ -26,6 +28,7 @@ use crate::proto::{
 use crate::shm_alloc::ShmAllocator;
 
 const QUEUE_MAX_SIZE: u16 = 128;
+const MAX_ASYNC_INFLIGHT: usize = 64;
 const MAX_TOTAL_LIB_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LIB_BYTES_PER_CLIENT: usize = 32 * 1024 * 1024;
 const MAX_MACRO_KEY_LEN: usize = 128;
@@ -33,6 +36,23 @@ const MAX_MACRO_VAL_LEN: usize = 4096;
 const MAX_FUNC_NAME_LEN: usize = 127;
 const MAX_CREATE_FUNC_PAYLOAD: usize = 64 * 1024;
 const MAX_CREATE_LIB_SRC_PAYLOAD: usize = KMTL_MAX_LIB_SOURCE_BYTES + 4 * 1024 * 1024;
+
+/// Binary host-delegated operation opcodes sent from Wasm `VirtioMetal` to browser WebGPU worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HostMetalOp {
+    CreateBuffer = 1,
+    DestroyBuffer = 2,
+    CreateLibraryData = 3,
+    DestroyLibrary = 4,
+    CreateFunction = 5,
+    DestroyFunction = 6,
+    CreateComputePipeline = 7,
+    DestroyPipeline = 8,
+    Commit = 9,
+    WaitQueue = 10,
+    ClientClose = 11,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct BufferMeta {
@@ -66,16 +86,190 @@ struct QueueMeta {
     last_timing: CommitTiming,
 }
 
-/// Platform-agnostic VirtIO-PCI Metal device backed by a 64-bit SHM region and a `MetalBackend`.
+enum PendingMetalAction {
+    CreateBuffer {
+        client_id: u32,
+        session_gen: u64,
+        handle: u64,
+        shm_offset: u64,
+        aligned_len: u64,
+    },
+    DestroyBuffer {
+        client_id: u32,
+        shm_offset: u64,
+        aligned_len: u64,
+    },
+    CreateLibraryData {
+        client_id: u32,
+        session_gen: u64,
+        handle: u64,
+        byte_len: usize,
+    },
+    DestroyLibrary {
+        client_id: u32,
+    },
+    CreateFunction {
+        client_id: u32,
+        session_gen: u64,
+        handle: u64,
+    },
+    DestroyFunction {
+        client_id: u32,
+    },
+    CreateComputePipeline {
+        client_id: u32,
+        session_gen: u64,
+        handle: u64,
+    },
+    DestroyPipeline {
+        client_id: u32,
+    },
+    Commit {
+        client_id: u32,
+        session_gen: u64,
+        queue_handle: u64,
+        seq: u64,
+        wait_completed: bool,
+    },
+    WaitQueue {
+        client_id: u32,
+        session_gen: u64,
+        queue_handle: u64,
+        target_seq: u64,
+    },
+    DestroyQueue {
+        client_id: u32,
+    },
+    ClientClose {
+        client_id: u32,
+        shm_spans: Vec<(u64, u64)>,
+        reopen_client_id: Option<u32>,
+    },
+}
+
+impl PendingMetalAction {
+    fn client_id(&self) -> u32 {
+        match *self {
+            Self::CreateBuffer { client_id, .. }
+            | Self::DestroyBuffer { client_id, .. }
+            | Self::CreateLibraryData { client_id, .. }
+            | Self::DestroyLibrary { client_id }
+            | Self::CreateFunction { client_id, .. }
+            | Self::DestroyFunction { client_id }
+            | Self::CreateComputePipeline { client_id, .. }
+            | Self::DestroyPipeline { client_id }
+            | Self::Commit { client_id, .. }
+            | Self::WaitQueue { client_id, .. }
+            | Self::DestroyQueue { client_id }
+            | Self::ClientClose { client_id, .. } => client_id,
+        }
+    }
+}
+
+struct InFlightMetalJob {
+    reset_gen: u64,
+    head_index: u16,
+    out_segs: Vec<(u64, u32)>,
+    out_cap: usize,
+    action: PendingMetalAction,
+}
+
+struct CompletedMetalResp {
+    head_index: u16,
+    out_segs: Vec<(u64, u32)>,
+    bytes: Vec<u8>,
+}
+
+struct AsyncHostState {
+    next_req_id: u64,
+    reset_gen: u64,
+    pending_to_host: VecDeque<Vec<u8>>,
+    in_flight: BTreeMap<u64, InFlightMetalJob>,
+    completed: VecDeque<CompletedMetalResp>,
+}
+
+impl AsyncHostState {
+    fn new() -> Self {
+        Self {
+            next_req_id: 1,
+            reset_gen: 1,
+            pending_to_host: VecDeque::new(),
+            in_flight: BTreeMap::new(),
+            completed: VecDeque::new(),
+        }
+    }
+
+    fn alloc_req_id(&mut self) -> u64 {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
+        id
+    }
+}
+
+enum MetalMode {
+    Sync(Box<dyn MetalBackend>),
+    AsyncHost(AsyncHostState),
+}
+
+enum AsyncDispatchOutcome {
+    Immediate(KmtlRespHdr, Vec<u8>),
+    Deferred,
+}
+
+fn encode_host_hdr(req_id: u64, op: HostMetalOp, handle: u64) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(&req_id.to_le_bytes());
+    buf.extend_from_slice(&(op as u32).to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&handle.to_le_bytes());
+    buf
+}
+
+fn normalize_caps(mut caps: DeviceCaps, shm_size: u64) -> (DeviceCaps, [u8; KMTL_DEV_CFG_LEN]) {
+    caps.host_page_size = caps.host_page_size.max(16384);
+    caps.max_buffer_length = caps
+        .max_buffer_length
+        .min(shm_size)
+        .max(16384)
+        .min(shm_size);
+    caps.recommended_max_working_set_size = caps.recommended_max_working_set_size.min(shm_size);
+    caps.min_buffer_offset_alignment = caps.min_buffer_offset_alignment.max(4);
+    caps.max_threads_per_threadgroup[0] = caps.max_threads_per_threadgroup[0].max(1);
+    caps.max_threads_per_threadgroup[1] = caps.max_threads_per_threadgroup[1].max(1);
+    caps.max_threads_per_threadgroup[2] = caps.max_threads_per_threadgroup[2].max(1);
+    caps.subgroup_size = caps.subgroup_size.clamp(1, 128);
+    caps.max_workgroups_per_dimension = caps.max_workgroups_per_dimension.max(1);
+
+    let cfg = KmtlDeviceConfig {
+        magic: KMTL_MAGIC,
+        version: KMTL_PROTO_VERSION,
+        host_page_size: caps.host_page_size,
+        flags: caps.flags,
+        max_buffer_length: caps.max_buffer_length,
+        recommended_max_working_set_size: caps.recommended_max_working_set_size,
+        shm_aperture_bytes: shm_size,
+        max_threads_per_threadgroup: caps.max_threads_per_threadgroup,
+        max_threadgroup_memory_length: caps.max_threadgroup_memory_length,
+        registry_id: caps.registry_id,
+    };
+    (caps, cfg.encode())
+}
+
+/// Platform-agnostic VirtIO-PCI Metal device backed by a 64-bit SHM region and a
+/// synchronous `MetalBackend` or async host-delegated WebGPU queue.
 pub struct VirtioMetal {
     dev_config: [u8; KMTL_DEV_CFG_LEN],
     caps: DeviceCaps,
-    shm: SharedMemoryRegion,
+    shm: Option<SharedMemoryRegion>,
+    shm_size: u64,
     shm_alloc: ShmAllocator,
-    backend: Box<dyn MetalBackend>,
+    mode: MetalMode,
     next_handle: u64,
+    next_client_gen: u64,
     total_lib_bytes: usize,
-    clients: BTreeSet<u32>,
+    pending_lib_bytes: usize,
+    clients: BTreeMap<u32, u64>,
+    closing_clients: BTreeSet<u32>,
     buffers: BTreeMap<u64, BufferMeta>,
     libraries: BTreeMap<u64, LibraryMeta>,
     functions: BTreeMap<u64, FunctionMeta>,
@@ -85,36 +279,21 @@ pub struct VirtioMetal {
 
 impl VirtioMetal {
     pub fn new(shm: SharedMemoryRegion, backend: Box<dyn MetalBackend>) -> Self {
-        let mut caps = backend.caps();
         let shm_size = shm.size();
-        caps.host_page_size = caps.host_page_size.max(16384);
-        caps.max_buffer_length = caps.max_buffer_length.min(shm_size).max(16384).min(shm_size);
-        caps.recommended_max_working_set_size =
-            caps.recommended_max_working_set_size.min(shm_size);
-        caps.min_buffer_offset_alignment = caps.min_buffer_offset_alignment.max(4);
-
-        let cfg = KmtlDeviceConfig {
-            magic: KMTL_MAGIC,
-            version: KMTL_PROTO_VERSION,
-            host_page_size: caps.host_page_size,
-            flags: caps.flags,
-            max_buffer_length: caps.max_buffer_length,
-            recommended_max_working_set_size: caps.recommended_max_working_set_size,
-            shm_aperture_bytes: shm_size,
-            max_threads_per_threadgroup: caps.max_threads_per_threadgroup,
-            max_threadgroup_memory_length: caps.max_threadgroup_memory_length,
-            registry_id: caps.registry_id,
-        };
-
+        let (caps, dev_config) = normalize_caps(backend.caps(), shm_size);
         Self {
-            dev_config: cfg.encode(),
+            dev_config,
             caps,
             shm_alloc: ShmAllocator::new(shm_size),
-            shm,
-            backend,
+            shm: Some(shm),
+            shm_size,
+            mode: MetalMode::Sync(backend),
             next_handle: 1,
+            next_client_gen: 1,
             total_lib_bytes: 0,
-            clients: BTreeSet::new(),
+            pending_lib_bytes: 0,
+            clients: BTreeMap::new(),
+            closing_clients: BTreeSet::new(),
             buffers: BTreeMap::new(),
             libraries: BTreeMap::new(),
             functions: BTreeMap::new(),
@@ -123,16 +302,135 @@ impl VirtioMetal {
         }
     }
 
+    /// Create a VirtIO-Metal device using the async host-delegated completion queue
+    /// (designed for browser WebGPU `navigator.gpu` without Asyncify).
+    pub fn new_async(shm: SharedMemoryRegion, caps: DeviceCaps) -> Self {
+        let shm_size = shm.size();
+        let (caps, dev_config) = normalize_caps(caps, shm_size);
+        Self {
+            dev_config,
+            caps,
+            shm_alloc: ShmAllocator::new(shm_size),
+            shm: Some(shm),
+            shm_size,
+            mode: MetalMode::AsyncHost(AsyncHostState::new()),
+            next_handle: 1,
+            next_client_gen: 1,
+            total_lib_bytes: 0,
+            pending_lib_bytes: 0,
+            clients: BTreeMap::new(),
+            closing_clients: BTreeSet::new(),
+            buffers: BTreeMap::new(),
+            libraries: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            pipelines: BTreeMap::new(),
+            queues: BTreeMap::new(),
+        }
+    }
+
+    /// Create a zero-SHM-allocation unavailable VirtIO-Metal stub for restoring
+    /// Metal snapshots in environments without WebGPU.
+    pub fn new_unavailable(shm_size: u64, reason: impl Into<String>) -> Result<Self, String> {
+        if shm_size == 0 || (shm_size & (SHM_PAGE_ALIGN - 1)) != 0 {
+            return Err(format!(
+                "SHM size {shm_size:#x} must be non-zero and 16 KiB aligned"
+            ));
+        }
+        let backend = UnavailableMetalBackend::new(reason);
+        let (caps, dev_config) = normalize_caps(backend.caps(), shm_size);
+        Ok(Self {
+            dev_config,
+            caps,
+            shm_alloc: ShmAllocator::new(shm_size),
+            shm: None,
+            shm_size,
+            mode: MetalMode::Sync(Box::new(backend)),
+            next_handle: 1,
+            next_client_gen: 1,
+            total_lib_bytes: 0,
+            pending_lib_bytes: 0,
+            clients: BTreeMap::new(),
+            closing_clients: BTreeSet::new(),
+            buffers: BTreeMap::new(),
+            libraries: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            pipelines: BTreeMap::new(),
+            queues: BTreeMap::new(),
+        })
+    }
+
+    fn alloc_client_gen(&mut self) -> u64 {
+        let gen = self.next_client_gen;
+        self.next_client_gen = self.next_client_gen.wrapping_add(1).max(1);
+        gen
+    }
+
     pub fn shm(&self) -> &SharedMemoryRegion {
-        &self.shm
+        self.shm
+            .as_ref()
+            .expect("unavailable VirtioMetal has no backing SHM region")
     }
 
-    pub fn backend(&self) -> &dyn MetalBackend {
-        &*self.backend
+    pub fn shm_opt(&self) -> Option<&SharedMemoryRegion> {
+        self.shm.as_ref()
     }
 
-    pub fn backend_mut(&mut self) -> &mut dyn MetalBackend {
-        &mut *self.backend
+    pub fn shm_size(&self) -> u64 {
+        self.shm_size
+    }
+
+    pub fn backend(&self) -> Option<&dyn MetalBackend> {
+        match self.mode {
+            MetalMode::Sync(ref b) => Some(&**b),
+            MetalMode::AsyncHost(_) => None,
+        }
+    }
+
+    pub fn backend_mut(&mut self) -> Option<&mut dyn MetalBackend> {
+        match self.mode {
+            MetalMode::Sync(ref mut b) => Some(&mut **b),
+            MetalMode::AsyncHost(_) => None,
+        }
+    }
+
+    /// Check whether this VirtIO-Metal device is completely idle and safe to snapshot.
+    pub fn check_idle_for_snapshot(&self) -> Result<(), String> {
+        if !self.clients.is_empty() || !self.closing_clients.is_empty() {
+            return Err(format!(
+                "cannot snapshot VirtIO-Metal with {} active client(s)",
+                self.clients.len().saturating_add(self.closing_clients.len())
+            ));
+        }
+        if !self.buffers.is_empty()
+            || !self.libraries.is_empty()
+            || !self.functions.is_empty()
+            || !self.pipelines.is_empty()
+            || !self.queues.is_empty()
+            || self.shm_alloc.used_bytes() != 0
+            || self.total_lib_bytes != 0
+            || self.pending_lib_bytes != 0
+        {
+            return Err("cannot snapshot VirtIO-Metal with live GPU resources".to_string());
+        }
+        if let MetalMode::AsyncHost(ref a) = self.mode {
+            if !a.pending_to_host.is_empty()
+                || !a.in_flight.is_empty()
+                || !a.completed.is_empty()
+            {
+                return Err(
+                    "cannot snapshot VirtIO-Metal with pending async GPU requests".to_string(),
+                );
+            }
+        }
+        if let Some(ref shm) = self.shm {
+            if !shm.is_all_zero() {
+                return Err(
+                    "cannot snapshot VirtIO-Metal while SHM aperture contains non-zero data"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
     }
 
     fn peek_handle(&self) -> Result<u64, (KmtlStatus, &'static str)> {
@@ -147,6 +445,12 @@ impl VirtioMetal {
     }
 
     fn drain_client_queues(&mut self, client_id: u32) {
+        let Some(ref shm) = self.shm else {
+            return;
+        };
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return;
+        };
         let pending: Vec<(u64, u64)> = self
             .queues
             .iter()
@@ -154,7 +458,7 @@ impl VirtioMetal {
             .map(|(&h, m)| (h, m.submitted_seq))
             .collect();
         for (qh, seq) in pending {
-            if let Ok(t) = self.backend.wait_queue(qh, seq, &self.shm) {
+            if let Ok(t) = backend.wait_queue(qh, seq, shm) {
                 if let Some(q) = self.queues.get_mut(&qh) {
                     q.completed_seq = seq;
                     q.last_timing = t;
@@ -164,8 +468,10 @@ impl VirtioMetal {
     }
 
     fn zero_shm_span(&self, offset: u64, aligned_len: u64) {
-        if let Ok(len) = usize::try_from(aligned_len) {
-            let _ = self.shm.fill_bytes(offset, len, 0);
+        if let Some(ref shm) = self.shm {
+            if let Ok(len) = usize::try_from(aligned_len) {
+                let _ = shm.fill_bytes(offset, len, 0);
+            }
         }
     }
 
@@ -191,7 +497,9 @@ impl VirtioMetal {
             .collect();
         for h in p_handles {
             self.pipelines.remove(&h);
-            self.backend.destroy_pipeline(h);
+            if let MetalMode::Sync(ref mut backend) = self.mode {
+                backend.destroy_pipeline(h);
+            }
         }
 
         let f_handles: Vec<u64> = self
@@ -202,7 +510,9 @@ impl VirtioMetal {
             .collect();
         for h in f_handles {
             self.functions.remove(&h);
-            self.backend.destroy_function(h);
+            if let MetalMode::Sync(ref mut backend) = self.mode {
+                backend.destroy_function(h);
+            }
         }
 
         let l_handles: Vec<u64> = self
@@ -214,7 +524,9 @@ impl VirtioMetal {
         for h in l_handles {
             if let Some(meta) = self.libraries.remove(&h) {
                 self.total_lib_bytes = self.total_lib_bytes.saturating_sub(meta.byte_len);
-                self.backend.destroy_library(h);
+                if let MetalMode::Sync(ref mut backend) = self.mode {
+                    backend.destroy_library(h);
+                }
             }
         }
 
@@ -228,7 +540,9 @@ impl VirtioMetal {
             if let Some(meta) = self.buffers.remove(&h) {
                 self.zero_shm_span(meta.shm_offset, meta.aligned_len);
                 self.shm_alloc.free(meta.shm_offset, meta.aligned_len);
-                self.backend.destroy_buffer(h);
+                if let MetalMode::Sync(ref mut backend) = self.mode {
+                    backend.destroy_buffer(h);
+                }
             }
         }
     }
@@ -271,13 +585,20 @@ impl VirtioMetal {
         )
     }
 
-    /// Dispatch a single decoded `kmtl_proto` RPC request.
+    /// Dispatch a single decoded `kmtl_proto` RPC request (synchronous mode only).
     pub fn handle_rpc(
         &mut self,
         req: &KmtlReqHdr,
         in_payload: &[u8],
         out_cap: usize,
     ) -> (KmtlRespHdr, Vec<u8>) {
+        if matches!(self.mode, MetalMode::AsyncHost(_)) {
+            return Self::err_response(
+                KmtlStatus::ErrIo,
+                "async host mode must dispatch via VQ0",
+                out_cap,
+            );
+        }
         if req.magic != KMTL_MAGIC || req.version != KMTL_PROTO_VERSION {
             return Self::err_response(
                 KmtlStatus::ErrInval,
@@ -296,7 +617,7 @@ impl VirtioMetal {
                     registry_id: self.caps.registry_id,
                     max_buffer_length: self.caps.max_buffer_length,
                     recommended_max_working_set_size: self.caps.recommended_max_working_set_size,
-                    shm_aperture_bytes: self.shm.size(),
+                    shm_aperture_bytes: self.shm_size,
                     gpu_family_mask: self.caps.gpu_family_mask,
                     max_threads_per_threadgroup: self.caps.max_threads_per_threadgroup,
                     max_threadgroup_memory_length: self.caps.max_threadgroup_memory_length,
@@ -314,7 +635,12 @@ impl VirtioMetal {
                         out_cap,
                     );
                 }
-                if self.clients.contains(&req.client_id) {
+                if let MetalMode::Sync(ref mut backend) = self.mode {
+                    if let Err(e) = backend.client_open(req.client_id) {
+                        return Self::err_response(e.status, &e.message, out_cap);
+                    }
+                }
+                if self.clients.contains_key(&req.client_id) {
                     self.close_client(req.client_id);
                 }
                 if self.clients.len() >= KMTL_MAX_CLIENTS {
@@ -324,7 +650,8 @@ impl VirtioMetal {
                         out_cap,
                     );
                 }
-                self.clients.insert(req.client_id);
+                let gen = self.alloc_client_gen();
+                self.clients.insert(req.client_id, gen);
                 Self::ok_response(0, 0, 0, Vec::new(), out_cap)
             }
 
@@ -360,7 +687,7 @@ impl VirtioMetal {
         req: &KmtlReqHdr,
         out_cap: usize,
     ) -> (KmtlRespHdr, Vec<u8>) {
-        if !self.clients.contains(&req.client_id) {
+        if !self.clients.contains_key(&req.client_id) {
             return Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
         }
         let client_bufs = self
@@ -376,7 +703,7 @@ impl VirtioMetal {
             return Self::err_response(KmtlStatus::ErrNomem, "buffer size overflow", out_cap);
         };
         if aligned_len == 0
-            || aligned_len > self.shm.size()
+            || aligned_len > self.shm_size
             || aligned_len > self.caps.max_buffer_length
         {
             return Self::err_response(
@@ -385,6 +712,13 @@ impl VirtioMetal {
                 out_cap,
             );
         }
+        let Some(ref shm) = self.shm else {
+            return Self::err_response(
+                KmtlStatus::ErrUnsupp,
+                "GPU SHM unavailable",
+                out_cap,
+            );
+        };
         let Some(shm_off) = self.shm_alloc.alloc(aligned_len) else {
             return Self::err_response(
                 KmtlStatus::ErrNospc,
@@ -396,7 +730,7 @@ impl VirtioMetal {
             self.shm_alloc.free(shm_off, aligned_len);
             return Self::err_response(KmtlStatus::ErrNomem, "buffer size overflow", out_cap);
         };
-        if self.shm.fill_bytes(shm_off, zero_len, 0).is_err() {
+        if shm.fill_bytes(shm_off, zero_len, 0).is_err() {
             self.shm_alloc.free(shm_off, aligned_len);
             return Self::err_response(KmtlStatus::ErrIo, "SHM zeroing failed", out_cap);
         }
@@ -407,10 +741,11 @@ impl VirtioMetal {
                 return Self::err_response(st, msg, out_cap);
             }
         };
-        if let Err(e) = self
-            .backend
-            .create_buffer(handle, shm_off, aligned_len, req_len)
-        {
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            self.shm_alloc.free(shm_off, aligned_len);
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        if let Err(e) = backend.create_buffer(handle, shm_off, aligned_len, req_len) {
             self.shm_alloc.free(shm_off, aligned_len);
             return Self::err_response(e.status, &e.message, out_cap);
         }
@@ -442,7 +777,9 @@ impl VirtioMetal {
         self.buffers.remove(&req.handle);
         self.zero_shm_span(meta.shm_offset, meta.aligned_len);
         self.shm_alloc.free(meta.shm_offset, meta.aligned_len);
-        self.backend.destroy_buffer(req.handle);
+        if let MetalMode::Sync(ref mut backend) = self.mode {
+            backend.destroy_buffer(req.handle);
+        }
         Self::ok_response(0, 0, 0, Vec::new(), out_cap)
     }
 
@@ -452,7 +789,7 @@ impl VirtioMetal {
         in_payload: &[u8],
         out_cap: usize,
     ) -> (KmtlRespHdr, Vec<u8>) {
-        if !self.clients.contains(&req.client_id) {
+        if !self.clients.contains_key(&req.client_id) {
             return Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
         }
         let client_libs = self
@@ -568,7 +905,14 @@ impl VirtioMetal {
             source: source.to_string(),
             macros,
         };
-        let names = match self.backend.create_library_source(handle, &compile_req) {
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(
+                KmtlStatus::ErrUnsupp,
+                "runtime MSL source compilation not supported; use .metallib",
+                out_cap,
+            );
+        };
+        let names = match backend.create_library_source(handle, &compile_req) {
             Ok(n) => n,
             Err(e) => return Self::err_response(e.status, &e.message, out_cap),
         };
@@ -591,7 +935,7 @@ impl VirtioMetal {
         in_payload: &[u8],
         out_cap: usize,
     ) -> (KmtlRespHdr, Vec<u8>) {
-        if !self.clients.contains(&req.client_id) {
+        if !self.clients.contains_key(&req.client_id) {
             return Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
         }
         let client_libs = self
@@ -628,7 +972,10 @@ impl VirtioMetal {
             Ok(h) => h,
             Err((st, msg)) => return Self::err_response(st, msg, out_cap),
         };
-        let names = match self.backend.create_library_data(handle, in_payload) {
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        let names = match backend.create_library_data(handle, in_payload) {
             Ok(n) => n,
             Err(e) => return Self::err_response(e.status, &e.message, out_cap),
         };
@@ -658,7 +1005,9 @@ impl VirtioMetal {
         }
         self.libraries.remove(&req.handle);
         self.total_lib_bytes = self.total_lib_bytes.saturating_sub(meta.byte_len);
-        self.backend.destroy_library(req.handle);
+        if let MetalMode::Sync(ref mut backend) = self.mode {
+            backend.destroy_library(req.handle);
+        }
         Self::ok_response(0, 0, 0, Vec::new(), out_cap)
     }
 
@@ -668,7 +1017,7 @@ impl VirtioMetal {
         in_payload: &[u8],
         out_cap: usize,
     ) -> (KmtlRespHdr, Vec<u8>) {
-        if !self.clients.contains(&req.client_id) {
+        if !self.clients.contains_key(&req.client_id) {
             return Self::err_response(KmtlStatus::ErrNoent, "unknown library handle", out_cap);
         }
         let Some(&lib_meta) = self.libraries.get(&req.handle) else {
@@ -770,10 +1119,10 @@ impl VirtioMetal {
             Ok(h) => h,
             Err((st, msg)) => return Self::err_response(st, msg, out_cap),
         };
-        if let Err(e) = self
-            .backend
-            .create_function(handle, req.handle, name, &constants)
-        {
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        if let Err(e) = backend.create_function(handle, req.handle, name, &constants) {
             return Self::err_response(e.status, &e.message, out_cap);
         }
         self.commit_handle();
@@ -798,7 +1147,9 @@ impl VirtioMetal {
             return Self::err_response(KmtlStatus::ErrNoent, "unknown function handle", out_cap);
         }
         self.functions.remove(&req.handle);
-        self.backend.destroy_function(req.handle);
+        if let MetalMode::Sync(ref mut backend) = self.mode {
+            backend.destroy_function(req.handle);
+        }
         Self::ok_response(0, 0, 0, Vec::new(), out_cap)
     }
 
@@ -807,7 +1158,7 @@ impl VirtioMetal {
         req: &KmtlReqHdr,
         out_cap: usize,
     ) -> (KmtlRespHdr, Vec<u8>) {
-        if !self.clients.contains(&req.client_id) {
+        if !self.clients.contains_key(&req.client_id) {
             return Self::err_response(KmtlStatus::ErrNoent, "unknown function handle", out_cap);
         }
         let Some(&fn_meta) = self.functions.get(&req.handle) else {
@@ -841,10 +1192,10 @@ impl VirtioMetal {
             Ok(h) => h,
             Err((st, msg)) => return Self::err_response(st, msg, out_cap),
         };
-        let info = match self
-            .backend
-            .create_compute_pipeline(handle, req.handle, req_max_tg)
-        {
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        let info = match backend.create_compute_pipeline(handle, req.handle, req_max_tg) {
             Ok(i) => i,
             Err(e) => return Self::err_response(e.status, &e.message, out_cap),
         };
@@ -873,7 +1224,9 @@ impl VirtioMetal {
             return Self::err_response(KmtlStatus::ErrNoent, "unknown pipeline handle", out_cap);
         }
         self.pipelines.remove(&req.handle);
-        self.backend.destroy_pipeline(req.handle);
+        if let MetalMode::Sync(ref mut backend) = self.mode {
+            backend.destroy_pipeline(req.handle);
+        }
         Self::ok_response(0, 0, 0, Vec::new(), out_cap)
     }
 
@@ -882,7 +1235,7 @@ impl VirtioMetal {
         req: &KmtlReqHdr,
         out_cap: usize,
     ) -> (KmtlRespHdr, Vec<u8>) {
-        if !self.clients.contains(&req.client_id) {
+        if !self.clients.contains_key(&req.client_id) {
             return Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
         }
         let client_qs = self
@@ -922,9 +1275,9 @@ impl VirtioMetal {
             return Self::err_response(KmtlStatus::ErrNoent, "unknown queue handle", out_cap);
         }
         if meta.completed_seq < meta.submitted_seq {
-            let _ = self
-                .backend
-                .wait_queue(req.handle, meta.submitted_seq, &self.shm);
+            if let (Some(ref shm), MetalMode::Sync(ref mut backend)) = (&self.shm, &mut self.mode) {
+                let _ = backend.wait_queue(req.handle, meta.submitted_seq, shm);
+            }
         }
         self.queues.remove(&req.handle);
         Self::ok_response(0, 0, 0, Vec::new(), out_cap)
@@ -1185,7 +1538,7 @@ impl VirtioMetal {
         in_payload: &[u8],
         out_cap: usize,
     ) -> (KmtlRespHdr, Vec<u8>) {
-        if !self.clients.contains(&req.client_id) {
+        if !self.clients.contains_key(&req.client_id) {
             return Self::err_response(KmtlStatus::ErrNoent, "unknown queue handle", out_cap);
         }
         let Some(&qmeta) = self.queues.get(&req.handle) else {
@@ -1212,10 +1565,10 @@ impl VirtioMetal {
             return Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
         }
         let wait_completed = (req.arg0 & KMTL_COMMIT_WAIT_COMPLETED) != 0;
-        let timing = match self
-            .backend
-            .commit(req.handle, &cmds, &self.shm, wait_completed)
-        {
+        let (Some(ref shm), MetalMode::Sync(ref mut backend)) = (&self.shm, &mut self.mode) else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        let timing = match backend.commit(req.handle, &cmds, shm, wait_completed) {
             Ok(t) => t,
             Err(e) => return Self::err_response(e.status, &e.message, out_cap),
         };
@@ -1237,7 +1590,7 @@ impl VirtioMetal {
         req: &KmtlReqHdr,
         out_cap: usize,
     ) -> (KmtlRespHdr, Vec<u8>) {
-        if !self.clients.contains(&req.client_id) {
+        if !self.clients.contains_key(&req.client_id) {
             return Self::err_response(KmtlStatus::ErrNoent, "unknown queue handle", out_cap);
         }
         let Some(&qmeta) = self.queues.get(&req.handle) else {
@@ -1259,7 +1612,11 @@ impl VirtioMetal {
             );
         }
         let timing = if target > qmeta.completed_seq {
-            match self.backend.wait_queue(req.handle, target, &self.shm) {
+            let (Some(ref shm), MetalMode::Sync(ref mut backend)) = (&self.shm, &mut self.mode)
+            else {
+                return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+            };
+            match backend.wait_queue(req.handle, target, shm) {
                 Ok(t) => {
                     if let Some(q) = self.queues.get_mut(&req.handle) {
                         q.completed_seq = target;
@@ -1273,6 +1630,989 @@ impl VirtioMetal {
             qmeta.last_timing
         };
         Self::ok_response(0, timing.gpu_start_ns, timing.gpu_end_ns, Vec::new(), out_cap)
+    }
+
+    fn parse_function_req(in_payload: &[u8]) -> Result<(String, Vec<FunctionConstant>), &'static str> {
+        let fr = KmtlFunctionReq::decode(in_payload).ok_or("truncated function request")?;
+        let name_len = fr.name_len as usize;
+        let mut pos = KmtlFunctionReq::WIRE_LEN;
+        if name_len == 0
+            || name_len > MAX_FUNC_NAME_LEN
+            || name_len > in_payload.len().saturating_sub(pos)
+            || fr.num_constants > KMTL_MAX_FUNC_CONSTANTS
+        {
+            return Err("malformed function request");
+        }
+        let name_bytes = &in_payload[pos..pos + name_len];
+        if name_bytes.contains(&0) {
+            return Err("embedded NUL in function name");
+        }
+        let name = std::str::from_utf8(name_bytes).map_err(|_| "function name not UTF-8")?;
+        pos = align_up_usize(pos + name_len, 8).ok_or("function request overflow")?;
+        if pos > in_payload.len() {
+            return Err("truncated function request");
+        }
+
+        let mut constants = Vec::with_capacity(fr.num_constants as usize);
+        let mut seen_idx = BTreeSet::new();
+        for _ in 0..fr.num_constants {
+            let fc = KmtlFuncConst::decode(&in_payload[pos..]).ok_or("truncated function constant")?;
+            pos += KmtlFuncConst::WIRE_LEN;
+            let exp_len = KmtlFuncConst::expected_type_size(fc.data_type)
+                .ok_or("unsupported function constant type")?;
+            let pad_len =
+                align_up_usize(fc.value_len as usize, 8).ok_or("function constant length overflow")?;
+            if (fc.value_len as usize) != exp_len
+                || pad_len > in_payload.len().saturating_sub(pos)
+                || fc.index > 65535
+            {
+                return Err("invalid function constant");
+            }
+            if !seen_idx.insert(fc.index) {
+                return Err("duplicate function constant index");
+            }
+            constants.push(FunctionConstant {
+                index: fc.index,
+                data_type: fc.data_type,
+                value: in_payload[pos..pos + exp_len].to_vec(),
+            });
+            pos += pad_len;
+        }
+        Ok((name.to_string(), constants))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_async_job(
+        &mut self,
+        head_index: u16,
+        out_segs: Vec<(u64, u32)>,
+        out_cap: usize,
+        op: HostMetalOp,
+        handle: u64,
+        write_body: impl FnOnce(&mut Vec<u8>),
+        action: PendingMetalAction,
+    ) {
+        let MetalMode::AsyncHost(ref mut a) = self.mode else {
+            return;
+        };
+        let req_id = a.alloc_req_id();
+        let reset_gen = a.reset_gen;
+        let mut frame = encode_host_hdr(req_id, op, handle);
+        write_body(&mut frame);
+        a.pending_to_host.push_back(frame);
+        a.in_flight.insert(
+            req_id,
+            InFlightMetalJob {
+                reset_gen,
+                head_index,
+                out_segs,
+                out_cap,
+                action,
+            },
+        );
+    }
+
+    fn has_inflight_for_client(&self, client_id: u32) -> bool {
+        match self.mode {
+            MetalMode::AsyncHost(ref a) => a
+                .in_flight
+                .values()
+                .any(|j| j.action.client_id() == client_id),
+            MetalMode::Sync(_) => false,
+        }
+    }
+
+    fn inflight_client_quotas(&self, client_id: u32) -> (usize, usize, usize, usize, usize) {
+        let MetalMode::AsyncHost(ref a) = self.mode else {
+            return (0, 0, 0, 0, 0);
+        };
+        let (mut bufs, mut libs, mut lib_bytes, mut fns, mut psos) = (0, 0, 0usize, 0, 0);
+        for j in a.in_flight.values() {
+            match j.action {
+                PendingMetalAction::CreateBuffer { client_id: c, .. } if c == client_id => {
+                    bufs += 1;
+                }
+                PendingMetalAction::CreateLibraryData {
+                    client_id: c,
+                    byte_len,
+                    ..
+                } if c == client_id => {
+                    libs += 1;
+                    lib_bytes = lib_bytes.saturating_add(byte_len);
+                }
+                PendingMetalAction::CreateFunction { client_id: c, .. } if c == client_id => {
+                    fns += 1;
+                }
+                PendingMetalAction::CreateComputePipeline { client_id: c, .. }
+                    if c == client_id =>
+                {
+                    psos += 1;
+                }
+                _ => {}
+            }
+        }
+        (bufs, libs, lib_bytes, fns, psos)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn collect_client_close_for_async(
+        &mut self,
+        client_id: u32,
+    ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<(u64, u64)>) {
+        self.clients.remove(&client_id);
+
+        let q_handles: Vec<u64> = self
+            .queues
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in q_handles {
+            self.queues.remove(&h);
+        }
+
+        let p_handles: Vec<u64> = self
+            .pipelines
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in &p_handles {
+            self.pipelines.remove(h);
+        }
+
+        let f_handles: Vec<u64> = self
+            .functions
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in &f_handles {
+            self.functions.remove(h);
+        }
+
+        let l_handles: Vec<u64> = self
+            .libraries
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in &l_handles {
+            if let Some(meta) = self.libraries.remove(h) {
+                self.total_lib_bytes = self.total_lib_bytes.saturating_sub(meta.byte_len);
+            }
+        }
+
+        let b_handles: Vec<u64> = self
+            .buffers
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        let mut shm_spans = Vec::with_capacity(b_handles.len());
+        for h in &b_handles {
+            if let Some(meta) = self.buffers.remove(h) {
+                shm_spans.push((meta.shm_offset, meta.aligned_len));
+            }
+        }
+        (p_handles, f_handles, l_handles, b_handles, shm_spans)
+    }
+
+    fn dispatch_async_rpc(
+        &mut self,
+        req: &KmtlReqHdr,
+        in_payload: &[u8],
+        head_index: u16,
+        out_segs: Vec<(u64, u32)>,
+        out_cap: usize,
+    ) -> AsyncDispatchOutcome {
+        if req.magic != KMTL_MAGIC || req.version != KMTL_PROTO_VERSION {
+            let (h, e) = Self::err_response(
+                KmtlStatus::ErrInval,
+                "bad magic or protocol version",
+                out_cap,
+            );
+            return AsyncDispatchOutcome::Immediate(h, e);
+        }
+        let Some(op) = KmtlOpcode::from_u32(req.opcode) else {
+            let (h, e) = Self::err_response(KmtlStatus::ErrUnsupp, "unsupported opcode", out_cap);
+            return AsyncDispatchOutcome::Immediate(h, e);
+        };
+
+        match op {
+            KmtlOpcode::GetDeviceInfo => {
+                let info = KmtlDeviceInfo {
+                    name: self.caps.name.clone(),
+                    registry_id: self.caps.registry_id,
+                    max_buffer_length: self.caps.max_buffer_length,
+                    recommended_max_working_set_size: self.caps.recommended_max_working_set_size,
+                    shm_aperture_bytes: self.shm_size,
+                    gpu_family_mask: self.caps.gpu_family_mask,
+                    max_threads_per_threadgroup: self.caps.max_threads_per_threadgroup,
+                    max_threadgroup_memory_length: self.caps.max_threadgroup_memory_length,
+                    host_page_size: self.caps.host_page_size,
+                    flags: self.caps.flags,
+                };
+                let (h, e) = Self::ok_response(0, 0, 0, info.encode().to_vec(), out_cap);
+                AsyncDispatchOutcome::Immediate(h, e)
+            }
+
+            KmtlOpcode::ClientOpen => {
+                if req.client_id == 0 {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrInval,
+                        "client_id must be non-zero",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                if self.closing_clients.contains(&req.client_id) {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrIo,
+                        "client teardown already in progress",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                if self.clients.contains_key(&req.client_id) {
+                    let (ps, fs, ls, bs, spans) =
+                        self.collect_client_close_for_async(req.client_id);
+                    let has_inflight = self.has_inflight_for_client(req.client_id);
+                    if ps.is_empty()
+                        && fs.is_empty()
+                        && ls.is_empty()
+                        && bs.is_empty()
+                        && !has_inflight
+                    {
+                        let gen = self.alloc_client_gen();
+                        self.clients.insert(req.client_id, gen);
+                        let (h, e) = Self::ok_response(0, 0, 0, Vec::new(), out_cap);
+                        return AsyncDispatchOutcome::Immediate(h, e);
+                    }
+                    // Reserve the client slot until async teardown finishes so another client cannot steal it.
+                    self.closing_clients.insert(req.client_id);
+                    self.enqueue_async_job(
+                        head_index,
+                        out_segs,
+                        out_cap,
+                        HostMetalOp::ClientClose,
+                        req.client_id as u64,
+                        |buf| {
+                            for list in [&ps, &fs, &ls, &bs] {
+                                buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                                for &h in list {
+                                    buf.extend_from_slice(&h.to_le_bytes());
+                                }
+                            }
+                        },
+                        PendingMetalAction::ClientClose {
+                            client_id: req.client_id,
+                            shm_spans: spans,
+                            reopen_client_id: Some(req.client_id),
+                        },
+                    );
+                    return AsyncDispatchOutcome::Deferred;
+                }
+                if self.clients.len().saturating_add(self.closing_clients.len())
+                    >= KMTL_MAX_CLIENTS
+                {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNomem, "client limit reached", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let gen = self.alloc_client_gen();
+                self.clients.insert(req.client_id, gen);
+                let (h, e) = Self::ok_response(0, 0, 0, Vec::new(), out_cap);
+                AsyncDispatchOutcome::Immediate(h, e)
+            }
+
+            KmtlOpcode::ClientClose => {
+                let (ps, fs, ls, bs, spans) = self.collect_client_close_for_async(req.client_id);
+                let has_inflight = self.has_inflight_for_client(req.client_id);
+                if ps.is_empty()
+                    && fs.is_empty()
+                    && ls.is_empty()
+                    && bs.is_empty()
+                    && !has_inflight
+                {
+                    let (h, e) = Self::ok_response(0, 0, 0, Vec::new(), out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                self.closing_clients.insert(req.client_id);
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::ClientClose,
+                    req.client_id as u64,
+                    |buf| {
+                        for list in [&ps, &fs, &ls, &bs] {
+                            buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                            for &h in list {
+                                buf.extend_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                    },
+                    PendingMetalAction::ClientClose {
+                        client_id: req.client_id,
+                        shm_spans: spans,
+                        reopen_client_id: None,
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+
+            KmtlOpcode::CreateBuffer => {
+                let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                let (inflight_bufs, _, _, _, _) = self.inflight_client_quotas(req.client_id);
+                let client_bufs = self
+                    .buffers
+                    .values()
+                    .filter(|b| b.client_id == req.client_id)
+                    .count()
+                    .saturating_add(inflight_bufs);
+                if client_bufs >= KMTL_MAX_BUFFERS_PER_CLIENT {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNomem, "buffer limit reached", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let req_len = if req.arg0 == 0 { 1 } else { req.arg0 };
+                let Some(aligned_len) = align_up_u64(req_len, self.caps.host_page_size as u64)
+                else {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNomem, "buffer size overflow", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                if aligned_len == 0
+                    || aligned_len > self.shm_size
+                    || aligned_len > self.caps.max_buffer_length
+                {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNomem,
+                        "buffer exceeds GPU memory limit",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let Some(ref shm) = self.shm else {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrUnsupp, "GPU SHM unavailable", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                let Some(shm_off) = self.shm_alloc.alloc(aligned_len) else {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNospc,
+                        "GPU SHM aperture full or fragmented",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                let Ok(zero_len) = usize::try_from(aligned_len) else {
+                    self.shm_alloc.free(shm_off, aligned_len);
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNomem, "buffer size overflow", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                if shm.fill_bytes(shm_off, zero_len, 0).is_err() {
+                    self.shm_alloc.free(shm_off, aligned_len);
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrIo, "SHM zeroing failed", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let handle = match self.peek_handle() {
+                    Ok(h) => h,
+                    Err((st, msg)) => {
+                        self.shm_alloc.free(shm_off, aligned_len);
+                        let (h, e) = Self::err_response(st, msg, out_cap);
+                        return AsyncDispatchOutcome::Immediate(h, e);
+                    }
+                };
+                self.commit_handle();
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::CreateBuffer,
+                    handle,
+                    |buf| {
+                        buf.extend_from_slice(&shm_off.to_le_bytes());
+                        buf.extend_from_slice(&aligned_len.to_le_bytes());
+                        buf.extend_from_slice(&req_len.to_le_bytes());
+                    },
+                    PendingMetalAction::CreateBuffer {
+                        client_id: req.client_id,
+                        session_gen,
+                        handle,
+                        shm_offset: shm_off,
+                        aligned_len,
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+
+            KmtlOpcode::DestroyBuffer => {
+                let Some(&meta) = self.buffers.get(&req.handle) else {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown buffer handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                if meta.client_id != req.client_id {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown buffer handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                self.buffers.remove(&req.handle);
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::DestroyBuffer,
+                    req.handle,
+                    |_| {},
+                    PendingMetalAction::DestroyBuffer {
+                        client_id: req.client_id,
+                        shm_offset: meta.shm_offset,
+                        aligned_len: meta.aligned_len,
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+
+            KmtlOpcode::CreateLibrarySource => {
+                let (h, e) = Self::err_response(
+                    KmtlStatus::ErrUnsupp,
+                    "runtime MSL source compilation not supported; use .metallib",
+                    out_cap,
+                );
+                AsyncDispatchOutcome::Immediate(h, e)
+            }
+
+            KmtlOpcode::CreateLibraryData => {
+                let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                let (_, inflight_libs, inflight_lib_bytes, _, _) =
+                    self.inflight_client_quotas(req.client_id);
+                let client_libs = self
+                    .libraries
+                    .values()
+                    .filter(|l| l.client_id == req.client_id)
+                    .count()
+                    .saturating_add(inflight_libs);
+                if client_libs >= KMTL_MAX_LIBS_PER_CLIENT {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNomem, "library limit reached", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                if in_payload.is_empty() || in_payload.len() > KMTL_MAX_LIB_BINARY_BYTES {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrInval,
+                        "metallib payload empty or oversized",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let client_lib_bytes: usize = self
+                    .libraries
+                    .values()
+                    .filter(|l| l.client_id == req.client_id)
+                    .map(|l| l.byte_len)
+                    .sum::<usize>()
+                    .saturating_add(inflight_lib_bytes);
+                let used_global = self.total_lib_bytes.saturating_add(self.pending_lib_bytes);
+                if used_global > MAX_TOTAL_LIB_BYTES.saturating_sub(in_payload.len())
+                    || client_lib_bytes > MAX_LIB_BYTES_PER_CLIENT.saturating_sub(in_payload.len())
+                {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNomem,
+                        "binary library quota exhausted",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let handle = match self.peek_handle() {
+                    Ok(h) => h,
+                    Err((st, msg)) => {
+                        let (h, e) = Self::err_response(st, msg, out_cap);
+                        return AsyncDispatchOutcome::Immediate(h, e);
+                    }
+                };
+                self.commit_handle();
+                self.pending_lib_bytes = self.pending_lib_bytes.saturating_add(in_payload.len());
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::CreateLibraryData,
+                    handle,
+                    |buf| {
+                        buf.extend_from_slice(&(in_payload.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(in_payload);
+                    },
+                    PendingMetalAction::CreateLibraryData {
+                        client_id: req.client_id,
+                        session_gen,
+                        handle,
+                        byte_len: in_payload.len(),
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+
+            KmtlOpcode::DestroyLibrary => {
+                let Some(&meta) = self.libraries.get(&req.handle) else {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown library handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                if meta.client_id != req.client_id {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown library handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                self.libraries.remove(&req.handle);
+                self.total_lib_bytes = self.total_lib_bytes.saturating_sub(meta.byte_len);
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::DestroyLibrary,
+                    req.handle,
+                    |_| {},
+                    PendingMetalAction::DestroyLibrary {
+                        client_id: req.client_id,
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+
+            KmtlOpcode::CreateFunction => {
+                let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown library handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                let Some(&lib_meta) = self.libraries.get(&req.handle) else {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown library handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                if lib_meta.client_id != req.client_id {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown library handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let (_, _, _, inflight_fns, _) = self.inflight_client_quotas(req.client_id);
+                let client_fns = self
+                    .functions
+                    .values()
+                    .filter(|f| f.client_id == req.client_id)
+                    .count()
+                    .saturating_add(inflight_fns);
+                if client_fns >= KMTL_MAX_FNS_PER_CLIENT {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNomem, "function limit reached", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let (name, constants) = match Self::parse_function_req(in_payload) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let (h, e) = Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
+                        return AsyncDispatchOutcome::Immediate(h, e);
+                    }
+                };
+                let handle = match self.peek_handle() {
+                    Ok(h) => h,
+                    Err((st, msg)) => {
+                        let (h, e) = Self::err_response(st, msg, out_cap);
+                        return AsyncDispatchOutcome::Immediate(h, e);
+                    }
+                };
+                self.commit_handle();
+                let lib_handle = req.handle;
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::CreateFunction,
+                    handle,
+                    |buf| {
+                        buf.extend_from_slice(&lib_handle.to_le_bytes());
+                        buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(&(constants.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(name.as_bytes());
+                        for c in &constants {
+                            buf.extend_from_slice(&c.index.to_le_bytes());
+                            buf.extend_from_slice(&c.data_type.to_le_bytes());
+                            buf.extend_from_slice(&(c.value.len() as u32).to_le_bytes());
+                            buf.extend_from_slice(&c.value);
+                        }
+                    },
+                    PendingMetalAction::CreateFunction {
+                        client_id: req.client_id,
+                        session_gen,
+                        handle,
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+
+            KmtlOpcode::DestroyFunction => {
+                let Some(&meta) = self.functions.get(&req.handle) else {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown function handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                if meta.client_id != req.client_id {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown function handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                self.functions.remove(&req.handle);
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::DestroyFunction,
+                    req.handle,
+                    |_| {},
+                    PendingMetalAction::DestroyFunction {
+                        client_id: req.client_id,
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+
+            KmtlOpcode::CreateComputePipeline => {
+                let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown function handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                let Some(&fn_meta) = self.functions.get(&req.handle) else {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown function handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                if fn_meta.client_id != req.client_id {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown function handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let (_, _, _, _, inflight_psos) = self.inflight_client_quotas(req.client_id);
+                let client_psos = self
+                    .pipelines
+                    .values()
+                    .filter(|p| p.client_id == req.client_id)
+                    .count()
+                    .saturating_add(inflight_psos);
+                if client_psos >= KMTL_MAX_PSOS_PER_CLIENT {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNomem,
+                        "pipeline limit reached",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let dev_max_tg = self.caps.max_threads_per_threadgroup[0];
+                if req.arg0 > dev_max_tg as u64 {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrInval,
+                        "maxTotalThreadsPerThreadgroup exceeds device limit",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let req_max_tg = if req.arg0 == 0 {
+                    dev_max_tg
+                } else {
+                    req.arg0 as u32
+                };
+                let handle = match self.peek_handle() {
+                    Ok(h) => h,
+                    Err((st, msg)) => {
+                        let (h, e) = Self::err_response(st, msg, out_cap);
+                        return AsyncDispatchOutcome::Immediate(h, e);
+                    }
+                };
+                self.commit_handle();
+                let fn_handle = req.handle;
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::CreateComputePipeline,
+                    handle,
+                    |buf| {
+                        buf.extend_from_slice(&fn_handle.to_le_bytes());
+                        buf.extend_from_slice(&req_max_tg.to_le_bytes());
+                    },
+                    PendingMetalAction::CreateComputePipeline {
+                        client_id: req.client_id,
+                        session_gen,
+                        handle,
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+
+            KmtlOpcode::DestroyPipeline => {
+                let Some(&meta) = self.pipelines.get(&req.handle) else {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown pipeline handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                if meta.client_id != req.client_id {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNoent,
+                        "unknown pipeline handle",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                self.pipelines.remove(&req.handle);
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::DestroyPipeline,
+                    req.handle,
+                    |_| {},
+                    PendingMetalAction::DestroyPipeline {
+                        client_id: req.client_id,
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+
+            KmtlOpcode::CreateQueue => {
+                let (h, e) = self.handle_create_queue(req, out_cap);
+                AsyncDispatchOutcome::Immediate(h, e)
+            }
+
+            KmtlOpcode::DestroyQueue => {
+                let Some(&meta) = self.queues.get(&req.handle) else {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNoent, "unknown queue handle", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                if meta.client_id != req.client_id {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNoent, "unknown queue handle", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                self.queues.remove(&req.handle);
+                if meta.completed_seq >= meta.submitted_seq {
+                    let (h, e) = Self::ok_response(0, 0, 0, Vec::new(), out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::WaitQueue,
+                    req.handle,
+                    |buf| {
+                        buf.extend_from_slice(&meta.submitted_seq.to_le_bytes());
+                    },
+                    PendingMetalAction::DestroyQueue {
+                        client_id: req.client_id,
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+
+            KmtlOpcode::CommitCommandBuffer => {
+                let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNoent, "unknown queue handle", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                let Some(&qmeta) = self.queues.get(&req.handle) else {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNoent, "unknown queue handle", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                if qmeta.client_id != req.client_id {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNoent, "unknown queue handle", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                if (req.arg0 & !(KMTL_COMMIT_WAIT_COMPLETED | KMTL_COMMIT_WAIT_SCHEDULED)) != 0 {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrInval,
+                        "unsupported commit flags",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                if in_payload.len() > KMTL_MAX_CMD_PAYLOAD {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrInval,
+                        "command stream exceeds limit",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let cmds = match KmtlCmd::decode_stream(in_payload) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        let (h, e) = Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
+                        return AsyncDispatchOutcome::Immediate(h, e);
+                    }
+                };
+                if let Err(msg) = self.validate_command_stream(req.client_id, &cmds) {
+                    let (h, e) = Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                // Advance submitted_seq immediately at dispatch so pipelined WaitQueue / DestroyQueue
+                // always observe the in-flight commit and defer behind it.
+                let seq = {
+                    let q = self.queues.get_mut(&req.handle).unwrap();
+                    q.submitted_seq = q.submitted_seq.saturating_add(1);
+                    q.submitted_seq
+                };
+                let wait_completed = (req.arg0 & KMTL_COMMIT_WAIT_COMPLETED) != 0;
+                let flags = req.arg0;
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::Commit,
+                    req.handle,
+                    |buf| {
+                        buf.extend_from_slice(&flags.to_le_bytes());
+                        buf.extend_from_slice(&(in_payload.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(in_payload);
+                    },
+                    PendingMetalAction::Commit {
+                        client_id: req.client_id,
+                        session_gen,
+                        queue_handle: req.handle,
+                        seq,
+                        wait_completed,
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+
+            KmtlOpcode::WaitQueue => {
+                let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNoent, "unknown queue handle", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                let Some(&qmeta) = self.queues.get(&req.handle) else {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNoent, "unknown queue handle", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                if qmeta.client_id != req.client_id {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNoent, "unknown queue handle", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let target = if req.arg0 == 0 {
+                    qmeta.submitted_seq
+                } else {
+                    req.arg0
+                };
+                if target > qmeta.submitted_seq {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrInval,
+                        "wait sequence exceeds submitted command buffers",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                if target <= qmeta.completed_seq {
+                    let (h, e) = Self::ok_response(
+                        0,
+                        qmeta.last_timing.gpu_start_ns,
+                        qmeta.last_timing.gpu_end_ns,
+                        Vec::new(),
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
+                    out_cap,
+                    HostMetalOp::WaitQueue,
+                    req.handle,
+                    |buf| {
+                        buf.extend_from_slice(&target.to_le_bytes());
+                    },
+                    PendingMetalAction::WaitQueue {
+                        client_id: req.client_id,
+                        session_gen,
+                        queue_handle: req.handle,
+                        target_seq: target,
+                    },
+                );
+                AsyncDispatchOutcome::Deferred
+            }
+        }
+    }
+
+    fn flush_completed_inner(&mut self, queue: &mut VirtQueue, mem: &mut GuestRam) -> bool {
+        let MetalMode::AsyncHost(ref mut a) = self.mode else {
+            return false;
+        };
+        let mut raise_irq = false;
+        while let Some(resp) = a.completed.pop_front() {
+            let written = scatter_write(mem, &resp.out_segs, &resp.bytes);
+            if queue.push_used(mem, resp.head_index, written) {
+                raise_irq = true;
+            }
+        }
+        raise_irq
     }
 }
 
@@ -1408,8 +2748,15 @@ impl VirtioDevice for VirtioMetal {
             };
         }
 
-        let mut raise_irq = false;
+        let mut raise_irq = self.flush_completed_inner(queue, mem);
+        let is_async = matches!(self.mode, MetalMode::AsyncHost(_));
+
         for _ in 0..budget {
+            if let MetalMode::AsyncHost(ref a) = self.mode {
+                if a.in_flight.len() >= MAX_ASYNC_INFLIGHT {
+                    break;
+                }
+            }
             let chain = match queue.pop_avail(mem) {
                 Ok(Some(c)) => c,
                 Ok(None) | Err(QueueError::NotReady) => break,
@@ -1457,28 +2804,28 @@ impl VirtioDevice for VirtioMetal {
             let out_cap = (total_write - KMTL_RESP_HDR_LEN).min(KMTL_MAX_OUT_PAYLOAD);
             // Read and validate ONLY the 40-byte request header BEFORE allocating payload memory!
             let mut req_hdr_bytes = [0u8; KMTL_REQ_HDR_LEN];
-            let (resp_hdr, extra) = if !gather_read_range(mem, &read_segs, 0, &mut req_hdr_bytes) {
-                Self::err_response(
+            let parsed_req = if !gather_read_range(mem, &read_segs, 0, &mut req_hdr_bytes) {
+                Err(Self::err_response(
                     KmtlStatus::ErrInval,
                     "failed reading request header",
                     out_cap,
-                )
+                ))
             } else if let Some(req) = KmtlReqHdr::decode(&req_hdr_bytes) {
                 if req.magic != KMTL_MAGIC || req.version != KMTL_PROTO_VERSION {
-                    Self::err_response(
+                    Err(Self::err_response(
                         KmtlStatus::ErrInval,
                         "bad magic or protocol version",
                         out_cap,
-                    )
+                    ))
                 } else if let Some(op) = KmtlOpcode::from_u32(req.opcode) {
                     let payload_len = total_read - KMTL_REQ_HDR_LEN;
                     let max_for_op = max_payload_for_opcode(op);
                     if payload_len > max_for_op {
-                        Self::err_response(
+                        Err(Self::err_response(
                             KmtlStatus::ErrInval,
                             "request payload exceeds opcode limit",
                             out_cap,
-                        )
+                        ))
                     } else {
                         let mut in_payload = vec![0u8; payload_len];
                         if !gather_read_range(
@@ -1487,20 +2834,48 @@ impl VirtioDevice for VirtioMetal {
                             KMTL_REQ_HDR_LEN,
                             &mut in_payload,
                         ) {
-                            Self::err_response(
+                            Err(Self::err_response(
                                 KmtlStatus::ErrInval,
                                 "failed reading guest payload",
                                 out_cap,
-                            )
+                            ))
                         } else {
-                            self.handle_rpc(&req, &in_payload, out_cap)
+                            Ok((req, in_payload))
                         }
                     }
                 } else {
-                    Self::err_response(KmtlStatus::ErrUnsupp, "unsupported opcode", out_cap)
+                    Err(Self::err_response(
+                        KmtlStatus::ErrUnsupp,
+                        "unsupported opcode",
+                        out_cap,
+                    ))
                 }
             } else {
-                Self::err_response(KmtlStatus::ErrInval, "malformed request header", out_cap)
+                Err(Self::err_response(
+                    KmtlStatus::ErrInval,
+                    "malformed request header",
+                    out_cap,
+                ))
+            };
+
+            let (resp_hdr, extra) = match parsed_req {
+                Err(err_pair) => err_pair,
+                Ok((req, in_payload)) => {
+                    if is_async {
+                        match self.dispatch_async_rpc(
+                            &req,
+                            &in_payload,
+                            chain.head_index,
+                            out_segs.clone(),
+                            out_cap,
+                        ) {
+                            AsyncDispatchOutcome::Immediate(h, e) => (h, e),
+                            AsyncDispatchOutcome::Deferred => continue,
+                        }
+                    } else {
+                        self.handle_rpc(&req, &in_payload, out_cap)
+                    }
+                }
             };
 
             let mut combined = Vec::with_capacity(KMTL_RESP_HDR_LEN + extra.len());
@@ -1520,6 +2895,7 @@ impl VirtioDevice for VirtioMetal {
 
     fn reset(&mut self) {
         self.clients.clear();
+        self.closing_clients.clear();
         self.buffers.clear();
         self.libraries.clear();
         self.functions.clear();
@@ -1527,8 +2903,379 @@ impl VirtioDevice for VirtioMetal {
         self.queues.clear();
         self.next_handle = 1;
         self.total_lib_bytes = 0;
+        self.pending_lib_bytes = 0;
         self.shm_alloc.reset();
-        self.zero_shm_span(0, self.shm.size());
-        self.backend.reset();
+        self.zero_shm_span(0, self.shm_size);
+        match self.mode {
+            MetalMode::Sync(ref mut backend) => backend.reset(),
+            MetalMode::AsyncHost(ref mut a) => {
+                a.reset_gen = a.reset_gen.wrapping_add(1).max(1);
+                a.pending_to_host.clear();
+                a.in_flight.clear();
+                a.completed.clear();
+            }
+        }
+    }
+
+    fn snapshot_device_state_checked(&self) -> Result<VirtioDeviceSnapshot, String> {
+        self.check_idle_for_snapshot()?;
+        Ok(VirtioDeviceSnapshot::Metal(VirtioMetalSnapshot {
+            shm_size: self.shm_size,
+        }))
+    }
+
+    fn has_pending_metal_req(&self) -> bool {
+        match self.mode {
+            MetalMode::AsyncHost(ref a) => !a.pending_to_host.is_empty(),
+            MetalMode::Sync(_) => false,
+        }
+    }
+
+    fn has_pending_metal_completions(&self) -> bool {
+        match self.mode {
+            MetalMode::AsyncHost(ref a) => !a.completed.is_empty(),
+            MetalMode::Sync(_) => false,
+        }
+    }
+
+    fn take_metal_req(&mut self) -> Option<Vec<u8>> {
+        match self.mode {
+            MetalMode::AsyncHost(ref mut a) => a.pending_to_host.pop_front(),
+            MetalMode::Sync(_) => None,
+        }
+    }
+
+    fn metal_reset_gen(&self) -> u64 {
+        match self.mode {
+            MetalMode::AsyncHost(ref a) => a.reset_gen,
+            MetalMode::Sync(_) => 0,
+        }
+    }
+
+    fn complete_metal_req(
+        &mut self,
+        req_id: u64,
+        status: i32,
+        arg0: u64,
+        arg1: u64,
+        extra: &[u8],
+    ) -> Result<(), String> {
+        if req_id == 0 {
+            return Ok(());
+        }
+        let job = {
+            let MetalMode::AsyncHost(ref mut a) = self.mode else {
+                return Err("VirtioMetal is not in async host mode".to_string());
+            };
+            match a.in_flight.remove(&req_id) {
+                Some(j) if j.reset_gen == a.reset_gen => j,
+                _ => return Ok(()), // Stale completion after reset; safely ignore.
+            }
+        };
+
+        let cap = job.out_cap.min(KMTL_MAX_OUT_PAYLOAD);
+        let extra_clamped = &extra[..extra.len().min(cap)];
+        let is_ok = status == KmtlStatus::Ok as i32;
+        let mut orphan_cleanup: Option<(HostMetalOp, u64)> = None;
+
+        let (resp_hdr, resp_extra) = match job.action {
+            PendingMetalAction::CreateBuffer {
+                client_id,
+                session_gen,
+                handle,
+                shm_offset,
+                aligned_len,
+            } => {
+                if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
+                    self.buffers.insert(
+                        handle,
+                        BufferMeta {
+                            client_id,
+                            shm_offset,
+                            aligned_len,
+                        },
+                    );
+                    Self::ok_response(handle, shm_offset, aligned_len, Vec::new(), cap)
+                } else {
+                    self.zero_shm_span(shm_offset, aligned_len);
+                    self.shm_alloc.free(shm_offset, aligned_len);
+                    if is_ok {
+                        orphan_cleanup = Some((HostMetalOp::DestroyBuffer, handle));
+                        Self::err_response(KmtlStatus::ErrPerm, "client closed", cap)
+                    } else {
+                        (
+                            KmtlRespHdr {
+                                status,
+                                extra_len: extra_clamped.len() as u32,
+                                handle: 0,
+                                arg0: 0,
+                                arg1: 0,
+                            },
+                            extra_clamped.to_vec(),
+                        )
+                    }
+                }
+            }
+
+            PendingMetalAction::DestroyBuffer {
+                client_id: _,
+                shm_offset,
+                aligned_len,
+            } => {
+                self.zero_shm_span(shm_offset, aligned_len);
+                self.shm_alloc.free(shm_offset, aligned_len);
+                Self::ok_response(0, 0, 0, Vec::new(), cap)
+            }
+
+            PendingMetalAction::CreateLibraryData {
+                client_id,
+                session_gen,
+                handle,
+                byte_len,
+            } => {
+                self.pending_lib_bytes = self.pending_lib_bytes.saturating_sub(byte_len);
+                if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
+                    self.libraries.insert(handle, LibraryMeta { client_id, byte_len });
+                    self.total_lib_bytes = self.total_lib_bytes.saturating_add(byte_len);
+                    // Preserve whole NUL-terminated kernel names if host output exceeded guest out_cap.
+                    let clean_names = if extra.len() > cap || extra_clamped.last().is_some_and(|&b| b != 0) {
+                        let cut = extra_clamped
+                            .iter()
+                            .rposition(|&b| b == 0)
+                            .map_or(0, |i| i + 1);
+                        &extra_clamped[..cut]
+                    } else {
+                        extra_clamped
+                    };
+                    Self::ok_response(handle, 0, 0, clean_names.to_vec(), cap)
+                } else if is_ok {
+                    orphan_cleanup = Some((HostMetalOp::DestroyLibrary, handle));
+                    Self::err_response(KmtlStatus::ErrPerm, "client closed", cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::DestroyLibrary { .. }
+            | PendingMetalAction::DestroyFunction { .. }
+            | PendingMetalAction::DestroyPipeline { .. }
+            | PendingMetalAction::DestroyQueue { .. } => {
+                Self::ok_response(0, 0, 0, Vec::new(), cap)
+            }
+
+            PendingMetalAction::CreateFunction {
+                client_id,
+                session_gen,
+                handle,
+            } => {
+                if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
+                    self.functions.insert(handle, FunctionMeta { client_id });
+                    Self::ok_response(handle, 0, 0, Vec::new(), cap)
+                } else if is_ok {
+                    orphan_cleanup = Some((HostMetalOp::DestroyFunction, handle));
+                    Self::err_response(KmtlStatus::ErrPerm, "client closed", cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::CreateComputePipeline {
+                client_id,
+                session_gen,
+                handle,
+            } => {
+                if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
+                    let dev_max_tg = self.caps.max_threads_per_threadgroup[0];
+                    let raw_max_tg = (arg0 & 0xFFFF_FFFF) as u32;
+                    let raw_exec_w = (arg0 >> 32) as u32;
+                    let max_tg = if raw_max_tg == 0 {
+                        dev_max_tg
+                    } else {
+                        raw_max_tg.min(dev_max_tg).max(1)
+                    };
+                    let exec_w = if raw_exec_w == 0 {
+                        self.caps.subgroup_size
+                    } else {
+                        raw_exec_w.clamp(1, 128)
+                    };
+                    self.pipelines.insert(
+                        handle,
+                        PipelineMeta {
+                            client_id,
+                            max_total_threads: max_tg,
+                        },
+                    );
+                    let packed = (max_tg as u64) | ((exec_w as u64) << 32);
+                    Self::ok_response(handle, packed, 0, Vec::new(), cap)
+                } else if is_ok {
+                    orphan_cleanup = Some((HostMetalOp::DestroyPipeline, handle));
+                    Self::err_response(KmtlStatus::ErrPerm, "client closed", cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::Commit {
+                client_id,
+                session_gen,
+                queue_handle,
+                seq,
+                wait_completed,
+            } => {
+                let timing = CommitTiming {
+                    gpu_start_ns: arg0,
+                    gpu_end_ns: arg1,
+                };
+                if self.clients.get(&client_id) == Some(&session_gen) {
+                    if let Some(q) = self
+                        .queues
+                        .get_mut(&queue_handle)
+                        .filter(|q| q.client_id == client_id)
+                    {
+                        q.completed_seq = q.completed_seq.max(seq);
+                        if is_ok {
+                            q.last_timing = timing;
+                        }
+                    }
+                }
+                if is_ok {
+                    if wait_completed {
+                        Self::ok_response(
+                            0,
+                            timing.gpu_start_ns,
+                            timing.gpu_end_ns,
+                            Vec::new(),
+                            cap,
+                        )
+                    } else {
+                        Self::ok_response(0, seq, 0, Vec::new(), cap)
+                    }
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::WaitQueue {
+                client_id,
+                session_gen,
+                queue_handle,
+                target_seq,
+            } => {
+                if is_ok {
+                    let timing = CommitTiming {
+                        gpu_start_ns: arg0,
+                        gpu_end_ns: arg1,
+                    };
+                    if self.clients.get(&client_id) == Some(&session_gen) {
+                        if let Some(q) = self
+                            .queues
+                            .get_mut(&queue_handle)
+                            .filter(|q| q.client_id == client_id)
+                        {
+                            q.completed_seq = q.completed_seq.max(target_seq);
+                            q.last_timing = timing;
+                        }
+                    }
+                    Self::ok_response(0, timing.gpu_start_ns, timing.gpu_end_ns, Vec::new(), cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::ClientClose {
+                client_id,
+                shm_spans,
+                reopen_client_id,
+            } => {
+                self.closing_clients.remove(&client_id);
+                for (off, len) in shm_spans {
+                    self.zero_shm_span(off, len);
+                    self.shm_alloc.free(off, len);
+                }
+                if let Some(cid) = reopen_client_id {
+                    let gen = self.alloc_client_gen();
+                    self.clients.insert(cid, gen);
+                    Self::ok_response(0, 0, 0, Vec::new(), cap)
+                } else {
+                    Self::ok_response(0, 0, 0, Vec::new(), cap)
+                }
+            }
+        };
+
+        let mut combined = Vec::with_capacity(KMTL_RESP_HDR_LEN + resp_extra.len());
+        combined.extend_from_slice(&resp_hdr.encode());
+        combined.extend_from_slice(&resp_extra);
+
+        if let MetalMode::AsyncHost(ref mut a) = self.mode {
+            if let Some((clean_op, clean_h)) = orphan_cleanup {
+                a.pending_to_host
+                    .push_back(encode_host_hdr(0, clean_op, clean_h));
+            }
+            a.completed.push_back(CompletedMetalResp {
+                head_index: job.head_index,
+                out_segs: job.out_segs,
+                bytes: combined,
+            });
+        }
+        Ok(())
+    }
+
+    fn flush_metal_completions(
+        &mut self,
+        queue: &mut VirtQueue,
+        mem: &mut GuestRam,
+    ) -> QueueOutcome {
+        let mut raise_irq = self.flush_completed_inner(queue, mem);
+        let more = self.process_queue(0, queue, mem);
+        raise_irq |= more.raise_irq;
+        QueueOutcome {
+            raise_irq,
+            needs_reset: more.needs_reset,
+        }
     }
 }

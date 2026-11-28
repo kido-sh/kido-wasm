@@ -528,3 +528,77 @@ fn advsimd_pairwise_add_long_and_accumulate() {
     assert_eq!(cpu.v[3] as u64, 5);
     assert_eq!((cpu.v[3] >> 64) as u64, (-4_294_967_295i64 + 7) as u64);
 }
+
+#[test]
+fn advsimd_scalar_and_vector_fabd() {
+    let mut bus = TestBus::new(1024 * 1024);
+    let mut cpu = Cpu::new();
+    let entry = TEST_RAM_BASE + 0x1000;
+    cpu.reset_boot(entry, 0);
+    cpu.sys.cpacr_el1 = 3 << 20;
+
+    // Scalar f32: s3 = 1.5, s2 = 4.25 -> fabd s2, s3, s2 (0x7ea2d462) = 2.75
+    cpu.v[3] = 1.5f32.to_bits() as u128;
+    cpu.v[2] = 4.25f32.to_bits() as u128;
+    // Scalar f64: d5 = -3.0, d4 = 2.5 -> fabd d4, d5, d4 (0x7ee4d4a4) = 5.5
+    cpu.v[5] = (-3.0f64).to_bits() as u128;
+    cpu.v[4] = 2.5f64.to_bits() as u128;
+    // Vector 4S: v7 = [1.0, -2.0, 5.0, 0.0], v8 = [3.5, 4.0, 2.0, 0.0] -> fabd v6.4s, v7.4s, v8.4s (0x6ea8d4e6)
+    cpu.v[7] = (1.0f32.to_bits() as u128)
+        | ((f32::to_bits(-2.0) as u128) << 32)
+        | ((f32::to_bits(5.0) as u128) << 64)
+        | ((f32::to_bits(0.0) as u128) << 96);
+    cpu.v[8] = (3.5f32.to_bits() as u128)
+        | ((f32::to_bits(4.0) as u128) << 32)
+        | ((f32::to_bits(2.0) as u128) << 64)
+        | ((f32::to_bits(0.0) as u128) << 96);
+
+    bus.write_insns(
+        entry,
+        &[
+            0x7ea2_d462, // fabd s2, s3, s2
+            0x7ee4_d4a4, // fabd d4, d5, d4
+            0x6ea8_d4e6, // fabd v6.4s, v7.4s, v8.4s
+            0xD280_0100,
+            0xF2B0_8000,
+            0xD400_0002,
+        ],
+    );
+    let out = cpu.step_batch(&mut bus, 32);
+    assert_eq!(out.reason, ExitReason::SystemOff);
+
+    assert_eq!(f32::from_bits(cpu.v[2] as u32), 2.75);
+    assert_eq!(f64::from_bits(cpu.v[4] as u64), 5.5);
+    assert_eq!(f32::from_bits(cpu.v[6] as u32), 2.5);
+    assert_eq!(f32::from_bits((cpu.v[6] >> 32) as u32), 6.0);
+    assert_eq!(f32::from_bits((cpu.v[6] >> 64) as u32), 3.0);
+    assert_eq!(f32::from_bits((cpu.v[6] >> 96) as u32), 0.0);
+
+    // Additional edge cases: FABD Vd.2S, Vd.2D, -0.0, +/-inf, negative NaN, and Q=0 sz=1 (UNDEF).
+    let mut cpu2 = Cpu::new();
+    cpu2.reset_boot(entry, 0);
+    cpu2.sys.cpacr_el1 = 3 << 20;
+    cpu2.stop_on_undef = true;
+    // v1 = [-0.0f32, -inf], v2 = [0.0f32, +inf] -> fabd v0.2s, v1.2s, v2.2s (0x2ea2d420)
+    cpu2.v[1] = ((-0.0f32).to_bits() as u128) | ((f32::NEG_INFINITY.to_bits() as u128) << 32);
+    cpu2.v[2] = (0.0f32.to_bits() as u128) | ((f32::INFINITY.to_bits() as u128) << 32);
+    // v4 = [-NaN f64, -1.25f64], v5 = [0.0f64, 2.75f64] -> fabd v3.2d, v4.2d, v5.2d (0x6ee5d483)
+    cpu2.v[4] = (0xFFF8_0000_0000_0001u64 as u128) | (((-1.25f64).to_bits() as u128) << 64);
+    cpu2.v[5] = (0.0f64.to_bits() as u128) | ((2.75f64.to_bits() as u128) << 64);
+    bus.write_insns(
+        entry,
+        &[
+            0x2ea2_d420, // fabd v0.2s, v1.2s, v2.2s
+            0x6ee5_d483, // fabd v3.2d, v4.2d, v5.2d
+            0x2ee5_d483, // Q=0, sz=1 -> UNDEFINED
+        ],
+    );
+    let out2 = cpu2.step_batch(&mut bus, 16);
+    assert!(matches!(out2.reason, ExitReason::UndefinedInstruction { insn: 0x2ee5_d483, .. }));
+    assert_eq!(cpu2.v[0] as u32, 0.0f32.to_bits(), "-0.0 - +0.0 abs must be +0.0");
+    assert_eq!(f32::from_bits((cpu2.v[0] >> 32) as u32), f32::INFINITY);
+    assert_eq!(cpu2.v[0] >> 64, 0, "upper 64 bits of 2S result must be zero");
+    assert!(f64::from_bits(cpu2.v[3] as u64).is_nan());
+    assert_eq!((cpu2.v[3] as u64) >> 63, 0, "FABD clears sign bit on negative NaN");
+    assert_eq!(f64::from_bits((cpu2.v[3] >> 64) as u64), 4.0);
+}

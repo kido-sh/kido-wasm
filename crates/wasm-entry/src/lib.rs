@@ -1,22 +1,36 @@
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::slice;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use kido_arm64_core::ExitReason;
 use kido_devices::memory::PLATFORM_MAX_RAM_SIZE;
+use kido_devices::pci::{NullShmBarBackend, SharedMemoryRegion, ShmBarConfig};
 use kido_devices::virtio::blk::{BlockBackend, BlockError};
 use kido_devices::Machine;
+use kido_metal_wgsl::{
+    compile_metallib_kernel_to_wgsl, list_metallib_compute_kernels, CompileOptions,
+    FunctionConstantValue,
+};
 use kido_snapshot::disk_pack::{
     validate_chunked_disk_params, ChunkCompression, ChunkFetcher, ChunkedDisk, ChunkedDiskCounters,
 };
-use kido_snapshot::{decompress_gzip_bounded, restore_snapshot};
+use kido_snapshot::{decompress_gzip_bounded, restore_snapshot_with_metal};
+use kido_virtio_metal::{
+    DeviceCaps, VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB, KMTL_MAX_OUT_PAYLOAD,
+};
 use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
 
 const MAX_COLD_INITRD_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FFI_SLICE_LEN: usize = 512 * 1024 * 1024;
 const MAX_WISP_FFI_FRAME_BYTES: usize = 65_536;
+const MAX_METALLIB_FFI_BYTES: usize = 32 * 1024 * 1024;
+const MAX_METAL_CONSTS_FFI_BYTES: usize = 64 * 1024;
+const MAX_METAL_SHM_MIB: usize = 256;
+const MIN_METAL_SHM_MIB: usize = 16;
 
 #[cfg(target_arch = "wasm32")]
 extern "C" {
@@ -78,14 +92,24 @@ struct DiskConfig {
     present_bitmap: Vec<u8>,
 }
 
+struct MetalConfig {
+    enabled: bool,
+    caps: DeviceCaps,
+    shm_bytes: usize,
+}
+
 struct RuntimeState {
     disk_cfg: Option<DiskConfig>,
+    metal_cfg: Option<MetalConfig>,
     counters: Option<Arc<ChunkedDiskCounters>>,
     machine: Option<Machine>,
+    metal_shm: Option<SharedMemoryRegion>,
     last_exit_code: u64,
     halted: bool,
     console_staging: Vec<u8>,
     wisp_tx_staging: Vec<u8>,
+    metal_req_staging: Vec<u8>,
+    metal_compile_out: Vec<u8>,
     last_error: String,
 }
 
@@ -93,12 +117,16 @@ impl RuntimeState {
     fn new() -> Self {
         Self {
             disk_cfg: None,
+            metal_cfg: None,
             counters: None,
             machine: None,
+            metal_shm: None,
             last_exit_code: 0,
             halted: false,
             console_staging: Vec::new(),
             wisp_tx_staging: Vec::new(),
+            metal_req_staging: Vec::new(),
+            metal_compile_out: Vec::new(),
             last_error: String::new(),
         }
     }
@@ -229,6 +257,93 @@ pub unsafe extern "C" fn vm_configure_disk(
     })
 }
 
+/// Configure browser WebGPU VirtIO-Metal capabilities before `vm_restore_snapshot` or `vm_cold_boot`.
+///
+/// # Safety
+/// `name_ptr` must be valid for `name_len` readable bytes when `name_len > 0`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vm_configure_metal(
+    enabled: u32,
+    name_ptr: *const u8,
+    name_len: usize,
+    shm_mib: u32,
+    max_buffer_bytes: u64,
+    max_tg_x: u32,
+    max_tg_y: u32,
+    max_tg_z: u32,
+    max_tg_mem: u32,
+    min_buf_align: u32,
+    max_workgroups: u32,
+) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        if enabled == 0 {
+            st.metal_cfg = Some(MetalConfig {
+                enabled: false,
+                caps: DeviceCaps::default(),
+                shm_bytes: DEFAULT_METAL_SHM_MIB * 1024 * 1024,
+            });
+            return 0;
+        }
+        let name_bytes = match unsafe { checked_slice(name_ptr, name_len, 256) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let mut caps = DeviceCaps::default();
+        if !name_bytes.is_empty() {
+            let Ok(name_str) = std::str::from_utf8(name_bytes) else {
+                return st.set_error("metal device name is not valid UTF-8".to_string());
+            };
+            let cleaned: String = name_str
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(127)
+                .collect();
+            if !cleaned.is_empty() {
+                caps.name = cleaned;
+            }
+        }
+        let clamped_mib = if shm_mib == 0 {
+            DEFAULT_METAL_SHM_MIB
+        } else {
+            (shm_mib as usize).clamp(MIN_METAL_SHM_MIB, MAX_METAL_SHM_MIB)
+        };
+        let shm_bytes = clamped_mib * 1024 * 1024;
+        if max_buffer_bytes > 0 {
+            caps.max_buffer_length = max_buffer_bytes;
+            caps.recommended_max_working_set_size = max_buffer_bytes;
+        } else {
+            caps.max_buffer_length = (MAX_METAL_SHM_MIB * 1024 * 1024) as u64;
+            caps.recommended_max_working_set_size = caps.max_buffer_length;
+        }
+        if max_tg_x > 0 {
+            caps.max_threads_per_threadgroup[0] = max_tg_x.clamp(1, 1024);
+        }
+        if max_tg_y > 0 {
+            caps.max_threads_per_threadgroup[1] = max_tg_y.clamp(1, 1024);
+        }
+        if max_tg_z > 0 {
+            caps.max_threads_per_threadgroup[2] = max_tg_z.clamp(1, 64);
+        }
+        if max_tg_mem > 0 {
+            caps.max_threadgroup_memory_length = max_tg_mem.clamp(16384, 65536);
+        }
+        if min_buf_align > 0 {
+            caps.min_buffer_offset_alignment = (min_buf_align as u64).clamp(4, 4096);
+        }
+        if max_workgroups > 0 {
+            caps.max_workgroups_per_dimension = max_workgroups;
+        }
+        st.metal_cfg = Some(MetalConfig {
+            enabled: true,
+            caps,
+            shm_bytes,
+        });
+        0
+    })
+}
+
 /// Restore a complete VM from a `KWSN` warm snapshot buffer in linear memory.
 ///
 /// # Safety
@@ -241,8 +356,11 @@ pub unsafe extern "C" fn vm_restore_snapshot(
     try_with_state(-1, |st| {
         st.last_error.clear();
         st.machine = None;
+        st.metal_shm = None;
         st.console_staging.clear();
         st.wisp_tx_staging.clear();
+        st.metal_req_staging.clear();
+        st.metal_compile_out.clear();
         st.halted = false;
         st.last_exit_code = 0;
 
@@ -261,9 +379,36 @@ pub unsafe extern "C" fn vm_restore_snapshot(
             Err(e) => return st.set_error(e),
         }
 
-        match restore_snapshot(bytes, backends) {
+        let metal_enabled = st.metal_cfg.as_ref().is_some_and(|c| c.enabled);
+        let metal_caps = st
+            .metal_cfg
+            .as_ref()
+            .map(|c| c.caps.clone())
+            .unwrap_or_default();
+        let mut restored_shm: Option<SharedMemoryRegion> = None;
+
+        match restore_snapshot_with_metal(bytes, backends, |metal_snap| {
+            if metal_enabled {
+                let shm_len = usize::try_from(metal_snap.shm_size)
+                    .map_err(|_| "snapshot Metal SHM size overflows usize".to_string())?;
+                let shm = SharedMemoryRegion::new(shm_len)?;
+                let shm_cfg = ShmBarConfig::from_region(&shm)?;
+                let dev = VirtioMetal::new_async(shm.clone(), metal_caps.clone());
+                restored_shm = Some(shm);
+                Ok((Box::new(dev), shm_cfg))
+            } else {
+                let dev = VirtioMetal::new_unavailable(
+                    metal_snap.shm_size,
+                    "WebGPU (navigator.gpu) is unavailable in this browser context",
+                )?;
+                let shm_cfg =
+                    ShmBarConfig::new(metal_snap.shm_size, Arc::new(NullShmBarBackend))?;
+                Ok((Box::new(dev), shm_cfg))
+            }
+        }) {
             Ok((machine, _hdr)) => {
                 st.machine = Some(machine);
+                st.metal_shm = restored_shm;
                 0
             }
             Err(e) => st.set_error(e),
@@ -293,8 +438,11 @@ pub unsafe extern "C" fn vm_cold_boot(
     try_with_state(-1, |st| {
         st.last_error.clear();
         st.machine = None;
+        st.metal_shm = None;
         st.console_staging.clear();
         st.wisp_tx_staging.clear();
+        st.metal_req_staging.clear();
+        st.metal_compile_out.clear();
         st.halted = false;
         st.last_exit_code = 0;
 
@@ -370,10 +518,33 @@ pub unsafe extern "C" fn vm_cold_boot(
         ) {
             return st.set_error(e);
         }
+        let mut attached_shm: Option<SharedMemoryRegion> = None;
+        if let Some(ref mcfg) = st.metal_cfg {
+            if mcfg.enabled {
+                let shm = match SharedMemoryRegion::new(mcfg.shm_bytes) {
+                    Ok(s) => s,
+                    Err(e) => return st.set_error(e),
+                };
+                let shm_cfg = match ShmBarConfig::from_region(&shm) {
+                    Ok(c) => c,
+                    Err(e) => return st.set_error(e),
+                };
+                let metal = VirtioMetal::new_async(shm.clone(), mcfg.caps.clone());
+                if let Err(e) = machine.attach_virtio_device_at_with_shm(
+                    DEFAULT_METAL_PCI_SLOT,
+                    Box::new(metal),
+                    Some(shm_cfg),
+                ) {
+                    return st.set_error(e);
+                }
+                attached_shm = Some(shm);
+            }
+        }
         if let Err(e) = machine.load_images(kernel, initrd, boot_args, seed) {
             return st.set_error(e);
         }
         st.machine = Some(machine);
+        st.metal_shm = attached_shm;
         0
     })
 }
@@ -541,15 +712,448 @@ pub unsafe extern "C" fn vm_net_push_wisp(ptr: *const u8, len: usize) {
     });
 }
 
+/// Return pointer to the VirtIO-Metal 64-bit SHM BAR4 backing memory in Wasm linear memory.
+/// Returns null if VirtIO-Metal WebGPU SHM is not active.
+#[no_mangle]
+pub extern "C" fn vm_metal_shm_ptr() -> *mut u8 {
+    try_with_state(std::ptr::null_mut(), |st| {
+        st.metal_shm
+            .as_ref()
+            // SAFETY: Wasm linear memory is single-threaded; JS reads/writes the SHM view
+            // strictly between Wasm exports and re-fetches it before/after every `await`.
+            .map_or(std::ptr::null_mut(), |s| unsafe { s.raw_ptr() })
+    })
+}
+
+/// Return byte length of the VirtIO-Metal 64-bit SHM BAR4 backing memory.
+#[no_mangle]
+pub extern "C" fn vm_metal_shm_len() -> usize {
+    try_with_state(0, |st| {
+        st.metal_shm
+            .as_ref()
+            .map_or(0, |s| usize::try_from(s.size()).unwrap_or(0))
+    })
+}
+
+/// Return the current VirtIO-Metal reset generation counter so JS can reset its WebGPU bridge.
+#[no_mangle]
+pub extern "C" fn vm_metal_reset_gen() -> u64 {
+    try_with_state(0, |st| {
+        st.machine.as_ref().map_or(0, Machine::metal_reset_gen)
+    })
+}
+
+/// Return `1` if VirtIO-Metal has a pending async host-delegated request waiting for JS WebGPU.
+#[no_mangle]
+pub extern "C" fn vm_metal_has_pending_req() -> u32 {
+    try_with_state(0, |st| {
+        u32::from(st.machine.as_ref().is_some_and(Machine::has_pending_metal_req))
+    })
+}
+
+/// Pop the next pending async VirtIO-Metal host request into the staging buffer and return its byte length.
+#[no_mangle]
+pub extern "C" fn vm_metal_take_req() -> usize {
+    try_with_state(0, |st| {
+        let Some(ref mut machine) = st.machine else {
+            st.metal_req_staging.clear();
+            return 0;
+        };
+        match machine.take_metal_req() {
+            Some(req) => {
+                st.metal_req_staging = req;
+                st.metal_req_staging.len()
+            }
+            None => {
+                st.metal_req_staging.clear();
+                0
+            }
+        }
+    })
+}
+
+/// Pointer to the most recently popped VirtIO-Metal host request (valid until next `vm_metal_take_req`).
+#[no_mangle]
+pub extern "C" fn vm_metal_req_ptr() -> *const u8 {
+    try_with_state(std::ptr::null(), |st| st.metal_req_staging.as_ptr())
+}
+
+/// Complete an async VirtIO-Metal host request, writing the VQ0 used descriptor and asserting PCI INTx IRQ.
+///
+/// # Safety
+/// `extra_ptr` must be valid for `extra_len` readable bytes when `extra_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vm_metal_complete_req(
+    req_id: u64,
+    status: i32,
+    arg0: u64,
+    arg1: u64,
+    extra_ptr: *const u8,
+    extra_len: usize,
+) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        let extra = match unsafe { checked_slice(extra_ptr, extra_len, KMTL_MAX_OUT_PAYLOAD) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let Some(ref mut machine) = st.machine else {
+            return st.set_error("no active VM instance".to_string());
+        };
+        match machine.complete_metal_req(req_id, status, arg0, arg1, extra) {
+            Ok(()) => 0,
+            Err(e) => st.set_error(e),
+        }
+    })
+}
+
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn parse_wasm_function_constants(
+    raw: &[u8],
+) -> Result<BTreeMap<u32, FunctionConstantValue>, String> {
+    let mut map = BTreeMap::new();
+    if raw.is_empty() {
+        return Ok(map);
+    }
+    if raw.len() < 4 {
+        return Err("truncated function constants header".to_string());
+    }
+    let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    if count > 256 {
+        return Err("too many function constants".to_string());
+    }
+    let mut pos = 4usize;
+    for _ in 0..count {
+        if raw.len().saturating_sub(pos) < 12 {
+            return Err("truncated function constant entry".to_string());
+        }
+        let index = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+        let data_type = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap());
+        let val_len = u32::from_le_bytes(raw[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        pos += 12;
+        if val_len > raw.len().saturating_sub(pos) {
+            return Err("truncated function constant value".to_string());
+        }
+        let val = &raw[pos..pos + val_len];
+        pos += val_len;
+        let parsed = match data_type {
+            // MTLDataTypeBool (53)
+            53 if val.len() == 1 => FunctionConstantValue::Bool(val[0] != 0),
+            // MTLDataTypeFloat (3)
+            3 if val.len() == 4 => FunctionConstantValue::F32(f32::from_le_bytes([
+                val[0], val[1], val[2], val[3],
+            ])),
+            // MTLDataTypeInt (29)
+            29 if val.len() == 4 => FunctionConstantValue::I32(i32::from_le_bytes([
+                val[0], val[1], val[2], val[3],
+            ])),
+            // MTLDataTypeUInt (33)
+            33 if val.len() == 4 => FunctionConstantValue::U32(u32::from_le_bytes([
+                val[0], val[1], val[2], val[3],
+            ])),
+            // MTLDataTypeShort (37)
+            37 if val.len() == 2 => {
+                FunctionConstantValue::I32(i16::from_le_bytes([val[0], val[1]]) as i32)
+            }
+            // MTLDataTypeUShort (41)
+            41 if val.len() == 2 => {
+                FunctionConstantValue::U32(u16::from_le_bytes([val[0], val[1]]) as u32)
+            }
+            // MTLDataTypeChar (45)
+            45 if val.len() == 1 => FunctionConstantValue::I32((val[0] as i8) as i32),
+            // MTLDataTypeUChar (49)
+            49 if val.len() == 1 => FunctionConstantValue::U32(val[0] as u32),
+            _ => {
+                return Err(format!(
+                    "unsupported function constant data_type={data_type} len={}",
+                    val.len()
+                ));
+            }
+        };
+        map.insert(index, parsed);
+    }
+    Ok(map)
+}
+
+/// List all compute kernel names inside an Apple `.metallib` as NUL-separated UTF-8 bytes.
+/// Returns byte length (`>= 0`) stored in `vm_metal_compile_out_ptr()`, or `-1` on error.
+///
+/// # Safety
+/// `data_ptr` must be valid for `data_len` readable bytes when `data_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vm_metal_list_metallib_kernels(
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        st.metal_compile_out.clear();
+        if data_len == 0 {
+            return st.set_error("empty metallib payload".to_string());
+        }
+        let data = match unsafe { checked_slice(data_ptr, data_len, MAX_METALLIB_FFI_BYTES) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let names = match list_metallib_compute_kernels(data) {
+            Ok(n) => n,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let mut out = Vec::new();
+        for name in names {
+            if name.is_empty() || out.len().saturating_add(name.len() + 1) > KMTL_MAX_OUT_PAYLOAD {
+                break;
+            }
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+        }
+        let Ok(len_i32) = i32::try_from(out.len()) else {
+            return st.set_error("kernel name list exceeds i32".to_string());
+        };
+        st.metal_compile_out = out;
+        len_i32
+    })
+}
+
+/// Translate an Apple `.metallib` compute kernel to validated WebGPU WGSL + JSON metadata via `air2naga`.
+/// Returns JSON byte length (`>= 0`) stored in `vm_metal_compile_out_ptr()`, or `-1` on error.
+///
+/// # Safety
+/// All non-zero-length pointer/length pairs must point to valid readable linear memory.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vm_metal_compile_metallib(
+    data_ptr: *const u8,
+    data_len: usize,
+    name_ptr: *const u8,
+    name_len: usize,
+    wg_x: u32,
+    wg_y: u32,
+    wg_z: u32,
+    consts_ptr: *const u8,
+    consts_len: usize,
+) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        st.metal_compile_out.clear();
+        if data_len == 0 || name_len == 0 {
+            return st.set_error("empty metallib or kernel name".to_string());
+        }
+        if wg_x == 0
+            || wg_y == 0
+            || wg_z == 0
+            || wg_x > 1024
+            || wg_y > 1024
+            || wg_z > 64
+            || (wg_x as u64)
+                .saturating_mul(wg_y as u64)
+                .saturating_mul(wg_z as u64)
+                > 1024
+        {
+            return st.set_error("workgroup size dimensions out of valid range".to_string());
+        }
+        let data = match unsafe { checked_slice(data_ptr, data_len, MAX_METALLIB_FFI_BYTES) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let name_bytes = match unsafe { checked_slice(name_ptr, name_len, 256) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let Ok(name) = std::str::from_utf8(name_bytes) else {
+            return st.set_error("kernel name is not valid UTF-8".to_string());
+        };
+        let consts_raw =
+            match unsafe { checked_slice(consts_ptr, consts_len, MAX_METAL_CONSTS_FFI_BYTES) } {
+                Ok(s) => s,
+                Err(e) => return st.set_error(e.to_string()),
+            };
+        let function_constants = match parse_wasm_function_constants(consts_raw) {
+            Ok(m) => m,
+            Err(e) => return st.set_error(e),
+        };
+        let opts = CompileOptions {
+            workgroup_size: [wg_x, wg_y, wg_z],
+            function_constants,
+            ..Default::default()
+        };
+        let compiled = match compile_metallib_kernel_to_wgsl(data, name, &opts) {
+            Ok(c) => c,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+
+        let mut json = String::with_capacity(compiled.wgsl.len() + 256);
+        json.push_str("{\"entryPoint\":");
+        push_json_escaped(&mut json, &compiled.entry_point);
+        let _ = write!(
+            json,
+            ",\"workgroupSize\":[{},{},{}],\"bindings\":[",
+            compiled.workgroup_size[0], compiled.workgroup_size[1], compiled.workgroup_size[2]
+        );
+        for (i, b) in compiled.bindings.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            let _ = write!(
+                json,
+                "{{\"group\":{},\"binding\":{},\"readOnly\":{},\"atomic\":{}}}",
+                b.group, b.binding, b.read_only, b.atomic
+            );
+        }
+        json.push_str("],\"wgsl\":");
+        push_json_escaped(&mut json, &compiled.wgsl);
+        json.push('}');
+
+        let bytes = json.into_bytes();
+        let Ok(len_i32) = i32::try_from(bytes.len()) else {
+            return st.set_error("compiled JSON exceeds i32".to_string());
+        };
+        st.metal_compile_out = bytes;
+        len_i32
+    })
+}
+
+/// Pointer to output from `vm_metal_list_metallib_kernels` or `vm_metal_compile_metallib`.
+#[no_mangle]
+pub extern "C" fn vm_metal_compile_out_ptr() -> *const u8 {
+    try_with_state(std::ptr::null(), |st| st.metal_compile_out.as_ptr())
+}
+
 /// Destroy the current VM instance and release guest RAM.
 #[no_mangle]
 pub extern "C" fn vm_destroy() {
     try_with_state((), |st| {
         st.machine = None;
+        st.metal_shm = None;
         st.counters = None;
         st.console_staging.clear();
         st.wisp_tx_staging.clear();
+        st.metal_req_staging.clear();
+        st.metal_compile_out.clear();
         st.halted = false;
         st.last_exit_code = 0;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE_METALLIB: &[u8] =
+        include_bytes!("../../metal-wgsl/tests/fixtures/real_apple_kernels.metallib");
+
+    #[test]
+    fn wasm_entry_lists_and_compiles_real_metallib() {
+        let len = unsafe {
+            vm_metal_list_metallib_kernels(FIXTURE_METALLIB.as_ptr(), FIXTURE_METALLIB.len())
+        };
+        assert!(len > 0, "expected kernel list bytes");
+        let ptr = vm_metal_compile_out_ptr();
+        let raw = unsafe { slice::from_raw_parts(ptr, len as usize) };
+        let names: Vec<&str> = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| std::str::from_utf8(s).unwrap())
+            .collect();
+        assert!(!names.is_empty(), "expected at least one compute kernel");
+
+        let first = names[0];
+        let json_len = unsafe {
+            vm_metal_compile_metallib(
+                FIXTURE_METALLIB.as_ptr(),
+                FIXTURE_METALLIB.len(),
+                first.as_ptr(),
+                first.len(),
+                16,
+                1,
+                1,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert!(json_len > 0, "expected compiled WGSL JSON");
+        let json_ptr = vm_metal_compile_out_ptr();
+        let json = std::str::from_utf8(unsafe { slice::from_raw_parts(json_ptr, json_len as usize) })
+            .unwrap();
+        assert!(json.contains("\"entryPoint\":"));
+        assert!(json.contains("\"wgsl\":"));
+        assert!(json.contains("@compute"));
+    }
+
+    #[test]
+    fn wasm_entry_rejects_malformed_metallib_and_invalid_config() {
+        let bad = b"not-a-metallib";
+        let rc = unsafe { vm_metal_list_metallib_kernels(bad.as_ptr(), bad.len()) };
+        assert_eq!(rc, -1);
+
+        let name = b"foo";
+        let rc = unsafe {
+            vm_metal_compile_metallib(
+                FIXTURE_METALLIB.as_ptr(),
+                FIXTURE_METALLIB.len(),
+                name.as_ptr(),
+                name.len(),
+                0,
+                1,
+                1,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(rc, -1);
+
+        // Configure Metal rejects invalid UTF-8 device name.
+        let bad_utf8: [u8; 2] = [0xff, 0xfe];
+        let rc = unsafe {
+            vm_configure_metal(
+                1,
+                bad_utf8.as_ptr(),
+                bad_utf8.len(),
+                64,
+                64 * 1024 * 1024,
+                256,
+                256,
+                64,
+                32768,
+                32,
+                65535,
+            )
+        };
+        assert_eq!(rc, -1);
+
+        let adapter = b"Test Adapter";
+        let rc = unsafe {
+            vm_configure_metal(
+                1,
+                adapter.as_ptr(),
+                adapter.len(),
+                64,
+                64 * 1024 * 1024,
+                256,
+                256,
+                64,
+                32768,
+                32,
+                65535,
+            )
+        };
+        assert_eq!(rc, 0);
+    }
 }

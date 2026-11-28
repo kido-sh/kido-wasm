@@ -15,13 +15,17 @@ use kido_arm64_core::{
 };
 use kido_devices::boot::EcamLayout;
 use kido_devices::memory::{GuestRam, PLATFORM_MAX_RAM_SIZE, RAM_BASE};
-use kido_devices::pci::{PciBusSnapshot, PciSlotSnapshot};
+use kido_devices::pci::{
+    PciBusSnapshot, PciSlotSnapshot, ShmBarConfig, MAX_SNAPSHOT_METAL_SHM_BYTES, SHM_PAGE_ALIGN,
+};
 use kido_devices::pl011::Pl011Snapshot;
 use kido_devices::pl031::Pl031Snapshot;
 use kido_devices::virtio::blk::{BlockBackend, VirtioBlkSnapshot, COW_BLOCK_SIZE};
 use kido_devices::virtio::pci::VirtioPciSnapshot;
 use kido_devices::virtio::queue::VirtQueueSnapshot;
-use kido_devices::virtio::{VirtioDeviceSnapshot, VirtioNetSnapshot};
+use kido_devices::virtio::{
+    VirtioDevice, VirtioDeviceSnapshot, VirtioMetalSnapshot, VirtioNetSnapshot,
+};
 use kido_devices::{Machine, MachineStateSnapshot};
 use kido_virtio_net::VirtioNet;
 
@@ -517,6 +521,7 @@ fn write_payload<W: Write>(
         let device_kind: u8 = match vp.device {
             VirtioDeviceSnapshot::Blk(_) => 1,
             VirtioDeviceSnapshot::Net(_) => 2,
+            VirtioDeviceSnapshot::Metal(_) => 3,
         };
         w.write_u8(device_kind)?;
         w.write_u32(vp.device_feature_select)?;
@@ -556,6 +561,10 @@ fn write_payload<W: Write>(
             }
             VirtioDeviceSnapshot::Net(ref net) => {
                 w.write_bytes(&net.mac)?;
+            }
+            VirtioDeviceSnapshot::Metal(ref metal) => {
+                w.write_u64(metal.shm_size)?;
+                w.write_u64(slot.active_bar4)?;
             }
         }
     }
@@ -818,13 +827,15 @@ fn read_payload<R: Read>(
     let mut slots = Vec::with_capacity(slot_count);
     let mut total_dirty_blocks = 0usize;
     let mut net_slot_count = 0usize;
+    let mut metal_slot_count = 0usize;
     for _ in 0..slot_count {
         let dev_num = r.read_u8()?;
         let mut config = [0u8; 256];
         r.read_exact_checked(&mut config)?;
         let active_bar0 = r.read_u64()?;
+        let mut active_bar4 = 0u64;
         let device_kind = r.read_u8()?;
-        if !matches!(device_kind, 1 | 2) {
+        if !matches!(device_kind, 1..=3) {
             return Err(format!("unsupported VirtIO device kind {device_kind}"));
         }
         let device_feature_select = r.read_u32()?;
@@ -923,6 +934,23 @@ fn read_payload<R: Read>(
                 }
                 VirtioDeviceSnapshot::Net(VirtioNetSnapshot { mac })
             }
+            3 => {
+                metal_slot_count += 1;
+                if metal_slot_count > 1 {
+                    return Err("snapshot contains more than one VirtIO-Metal device".to_string());
+                }
+                let shm_size = r.read_u64()?;
+                active_bar4 = r.read_u64()?;
+                if shm_size == 0
+                    || (shm_size & (SHM_PAGE_ALIGN - 1)) != 0
+                    || shm_size > MAX_SNAPSHOT_METAL_SHM_BYTES
+                {
+                    return Err(format!(
+                        "invalid VirtIO-Metal SHM size {shm_size:#x} in snapshot"
+                    ));
+                }
+                VirtioDeviceSnapshot::Metal(VirtioMetalSnapshot { shm_size })
+            }
             _ => unreachable!(),
         };
 
@@ -930,6 +958,7 @@ fn read_payload<R: Read>(
             dev_num,
             config,
             active_bar0,
+            active_bar4,
             virtio: VirtioPciSnapshot {
                 device_feature_select,
                 driver_feature_select,
@@ -1160,6 +1189,19 @@ pub fn restore_snapshot(
     bytes: &[u8],
     block_backends: Vec<Box<dyn BlockBackend>>,
 ) -> Result<(Machine, SnapshotHeader), String> {
+    restore_snapshot_with_metal(bytes, block_backends, |_metal| {
+        Err("snapshot contains VirtIO-Metal device but no metal factory was provided".to_string())
+    })
+}
+
+pub fn restore_snapshot_with_metal<FM>(
+    bytes: &[u8],
+    block_backends: Vec<Box<dyn BlockBackend>>,
+    metal_factory: FM,
+) -> Result<(Machine, SnapshotHeader), String>
+where
+    FM: FnMut(&VirtioMetalSnapshot) -> Result<(Box<dyn VirtioDevice>, ShmBarConfig), String>,
+{
     let hdr = inspect_snapshot_header(bytes)?;
     let compressed_payload = &bytes[HEADER_LEN..];
 
@@ -1206,8 +1248,12 @@ pub fn restore_snapshot(
         }
     };
 
-    let machine = Machine::from_snapshot_with_net(ram, state, block_backends, |net| {
-        Ok(Box::new(VirtioNet::from_snapshot(net)?))
-    })?;
+    let machine = Machine::from_snapshot_with_devices(
+        ram,
+        state,
+        block_backends,
+        |net| Ok(Box::new(VirtioNet::from_snapshot(net)?)),
+        metal_factory,
+    )?;
     Ok((machine, hdr))
 }

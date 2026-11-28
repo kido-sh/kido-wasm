@@ -290,6 +290,8 @@ button:focus-visible {
   padding: 10px 2px 10px 12px;
   overflow: hidden;
   cursor: text;
+  caret-color: transparent !important;
+  outline: none;
 }
 
 .terminal-host canvas {

@@ -26,10 +26,16 @@ pub struct VirtioNetSnapshot {
     pub mac: [u8; 6],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioMetalSnapshot {
+    pub shm_size: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VirtioDeviceSnapshot {
     Blk(VirtioBlkSnapshot),
     Net(VirtioNetSnapshot),
+    Metal(VirtioMetalSnapshot),
 }
 
 pub trait VirtioDevice {
@@ -53,6 +59,10 @@ pub trait VirtioDevice {
     fn snapshot_device_state(&self) -> Option<VirtioDeviceSnapshot> {
         self.snapshot_blk_state().map(VirtioDeviceSnapshot::Blk)
     }
+    fn snapshot_device_state_checked(&self) -> Result<VirtioDeviceSnapshot, String> {
+        self.snapshot_device_state()
+            .ok_or_else(|| "unsupported VirtIO device for snapshot".to_string())
+    }
     fn poll_device(&mut self, _now_ms: u64) {}
     fn has_pending_rx(&self) -> bool {
         false
@@ -62,4 +72,33 @@ pub trait VirtioDevice {
     }
     fn push_wisp_rx_frame(&mut self, _frame: &[u8]) {}
     fn set_wisp_connected(&mut self, _connected: bool) {}
+    fn has_pending_metal_req(&self) -> bool {
+        false
+    }
+    fn take_metal_req(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+    fn complete_metal_req(
+        &mut self,
+        _req_id: u64,
+        _status: i32,
+        _arg0: u64,
+        _arg1: u64,
+        _extra: &[u8],
+    ) -> Result<(), String> {
+        Err("device does not support async Metal completion".to_string())
+    }
+    fn flush_metal_completions(
+        &mut self,
+        _queue: &mut VirtQueue,
+        _mem: &mut GuestRam,
+    ) -> QueueOutcome {
+        QueueOutcome::default()
+    }
+    fn has_pending_metal_completions(&self) -> bool {
+        false
+    }
+    fn metal_reset_gen(&self) -> u64 {
+        0
+    }
 }

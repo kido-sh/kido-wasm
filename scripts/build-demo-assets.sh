@@ -10,6 +10,9 @@ MEMORY_MIB=512
 CHUNK_SIZE=262144
 COMPRESSION="deflate"
 BOOT_ARGS="serial=3 rd=disk0s2 -s"
+ENABLE_GPU=0
+GPU_SHM_MIB=64
+SNAPSHOT_WAIT="# "
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -19,8 +22,11 @@ while [[ $# -gt 0 ]]; do
     --chunk-size) CHUNK_SIZE="$2"; shift 2 ;;
     --compression) COMPRESSION="$2"; shift 2 ;;
     --boot-args) BOOT_ARGS="$2"; shift 2 ;;
+    --gpu) ENABLE_GPU=1; shift ;;
+    --gpu-shm-mib) GPU_SHM_MIB="$2"; shift 2 ;;
+    --snapshot-wait) SNAPSHOT_WAIT="$2"; shift 2 ;;
     -h|--help)
-      echo "usage: $0 [--image-dir PATH] [--out-dir PATH] [--memory MIB] [--chunk-size BYTES] [--compression deflate|lz4] [--boot-args STR]"
+      echo "usage: $0 [--image-dir PATH] [--out-dir PATH] [--memory MIB] [--chunk-size BYTES] [--compression deflate|lz4] [--boot-args STR] [--gpu] [--gpu-shm-mib MIB]"
       exit 0
       ;;
     *)
@@ -51,15 +57,20 @@ echo "[build-demo-assets] packing sparse disk chunks -> ${OUT_DIR}..."
   --chunk-compression "${COMPRESSION}"
 
 echo "[build-demo-assets] capturing warm snapshot -> ${OUT_DIR}/snapshot.kwsn..."
+GPU_ARGS=()
+if [[ "${ENABLE_GPU}" -eq 1 ]]; then
+  GPU_ARGS=(--gpu --gpu-shm-mib "${GPU_SHM_MIB}")
+fi
 "${CLI}" \
   --kernel "${IMAGE_DIR}/kernel" \
   --initrd "${IMAGE_DIR}/initrd.cpio" \
   --disk "${IMAGE_DIR}/disk.img" \
   --memory "${MEMORY_MIB}" \
   --boot-args "${BOOT_ARGS}" \
+  "${GPU_ARGS[@]}" \
   --max-steps 5000000000 \
   --save-snapshot "${OUT_DIR}/snapshot.kwsn" \
-  --snapshot-wait "# " \
+  --snapshot-wait "${SNAPSHOT_WAIT}" \
   --snapshot-compression "${COMPRESSION}" \
   > /dev/null
 

@@ -374,6 +374,12 @@ impl Cpu {
             if check_countdown == 0 {
                 check_countdown = 64;
                 self.timer.sync_to_gic(self.insn_count, bus.gic_mut());
+                if bus.should_yield_batch() {
+                    return StepOutcome {
+                        executed: self.insn_count - start_count,
+                        reason: ExitReason::StepLimit,
+                    };
+                }
                 if self.wfi_waiting {
                     if bus.gic().has_pending_any()
                         || self.timer.fast_forward_wfi(self.insn_count, bus.gic_mut())

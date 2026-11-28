@@ -101,6 +101,10 @@ pub struct CommitTiming {
 pub trait MetalBackend: Send {
     fn caps(&self) -> DeviceCaps;
 
+    fn client_open(&mut self, _client_id: u32) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     fn create_buffer(
         &mut self,
         handle: u64,
@@ -419,4 +423,112 @@ impl MetalBackend for MockMetalBackend {
         self.pipelines.clear();
         self.committed_batches.clear();
     }
+}
+
+/// Fallback backend attached when restoring a VirtIO-Metal snapshot without WebGPU.
+#[derive(Debug, Clone)]
+pub struct UnavailableMetalBackend {
+    caps: DeviceCaps,
+    reason: String,
+}
+
+impl UnavailableMetalBackend {
+    pub fn new(reason: impl Into<String>) -> Self {
+        let caps = DeviceCaps {
+            name: "WebGPU Unavailable".to_string(),
+            ..DeviceCaps::default()
+        };
+        Self {
+            caps,
+            reason: reason.into(),
+        }
+    }
+
+    fn err(&self) -> BackendError {
+        BackendError::new(KmtlStatus::ErrUnsupp, self.reason.clone())
+    }
+}
+
+impl MetalBackend for UnavailableMetalBackend {
+    fn caps(&self) -> DeviceCaps {
+        self.caps.clone()
+    }
+
+    fn client_open(&mut self, _client_id: u32) -> Result<(), BackendError> {
+        Err(self.err())
+    }
+
+    fn create_buffer(
+        &mut self,
+        _handle: u64,
+        _shm_offset: u64,
+        _aligned_len: u64,
+        _requested_len: u64,
+    ) -> Result<(), BackendError> {
+        Err(self.err())
+    }
+
+    fn destroy_buffer(&mut self, _handle: u64) {}
+
+    fn create_library_source(
+        &mut self,
+        _handle: u64,
+        _req: &CompileSourceRequest,
+    ) -> Result<Vec<String>, BackendError> {
+        Err(self.err())
+    }
+
+    fn create_library_data(
+        &mut self,
+        _handle: u64,
+        _data: &[u8],
+    ) -> Result<Vec<String>, BackendError> {
+        Err(self.err())
+    }
+
+    fn destroy_library(&mut self, _handle: u64) {}
+
+    fn create_function(
+        &mut self,
+        _handle: u64,
+        _lib_handle: u64,
+        _name: &str,
+        _constants: &[FunctionConstant],
+    ) -> Result<FunctionInfo, BackendError> {
+        Err(self.err())
+    }
+
+    fn destroy_function(&mut self, _handle: u64) {}
+
+    fn create_compute_pipeline(
+        &mut self,
+        _handle: u64,
+        _fn_handle: u64,
+        _max_total_threads: u32,
+    ) -> Result<PipelineInfo, BackendError> {
+        Err(self.err())
+    }
+
+    fn destroy_pipeline(&mut self, _handle: u64) {}
+
+    fn commit(
+        &mut self,
+        _queue_handle: u64,
+        _commands: &[KmtlCmd],
+        _shm: &SharedMemoryRegion,
+        _wait_completed: bool,
+    ) -> Result<CommitTiming, BackendError> {
+        Err(self.err())
+    }
+
+    fn wait_queue(
+        &mut self,
+        _queue_handle: u64,
+        _target_seq: u64,
+        _shm: &SharedMemoryRegion,
+    ) -> Result<CommitTiming, BackendError> {
+        Err(self.err())
+    }
+
+    fn reset(&mut self) {}
 }

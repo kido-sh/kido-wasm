@@ -1,5 +1,25 @@
 /* Dedicated Web Worker driving the kido-wasm AArch64 Wasm runtime. */
 
+import {
+  KMTL_STATUS,
+  WebGpuMetalBridge,
+  decodeKmtlCmdStream,
+} from "./webgpu-metal-bridge.js";
+
+const HOST_METAL_OP = Object.freeze({
+  CREATE_BUFFER: 1,
+  DESTROY_BUFFER: 2,
+  CREATE_LIBRARY_DATA: 3,
+  DESTROY_LIBRARY: 4,
+  CREATE_FUNCTION: 5,
+  DESTROY_FUNCTION: 6,
+  CREATE_COMPUTE_PIPELINE: 7,
+  DESTROY_PIPELINE: 8,
+  COMMIT: 9,
+  WAIT_QUEUE: 10,
+  CLIENT_CLOSE: 11,
+});
+
 const COMPRESSION_ID = {
   raw: 0,
   lz4: 1,
@@ -39,6 +59,11 @@ let wispSocket = null;
 let wispReconnectTimer = null;
 let wispBackoffMs = WISP_BACKOFF_INITIAL_MS;
 let wispGen = 0;
+
+let metalBridge = null;
+let metalPumping = false;
+let metalLastResetGen = 0n;
+let metalBootGen = 0;
 
 function assertSameOriginHttpUrl(rawUrl, requireDir) {
   const parsed = new URL(String(rawUrl), self.location.href);
@@ -540,8 +565,419 @@ function connectWisp(validUrl) {
   openWispSocket(validUrl, gen);
 }
 
+function getMetalShmView() {
+  if (!wasmExports || !wasmMemory || !wasmExports.vm_metal_shm_ptr) {
+    throw new Error("VirtIO-Metal SHM is not active");
+  }
+  const ptr = wasmExports.vm_metal_shm_ptr() >>> 0;
+  const len = wasmExports.vm_metal_shm_len() >>> 0;
+  if (!ptr || !len) {
+    throw new Error("VirtIO-Metal SHM pointer is null");
+  }
+  return new Uint8Array(wasmMemory.buffer, ptr, len);
+}
+
+function listMetallibKernelsViaWasm(metallibBytes) {
+  const dataPtr = copyIntoWasm(metallibBytes);
+  try {
+    const outLen = wasmExports.vm_metal_list_metallib_kernels(
+      dataPtr,
+      metallibBytes.byteLength,
+    );
+    if (outLen < 0) {
+      throw new Error(readLastError());
+    }
+    if (outLen === 0) {
+      return new Uint8Array(0);
+    }
+    const outPtr = wasmExports.vm_metal_compile_out_ptr() >>> 0;
+    const copy = new Uint8Array(outLen);
+    copy.set(new Uint8Array(wasmMemory.buffer, outPtr, outLen));
+    return copy;
+  } finally {
+    wasmExports.wasm_dealloc(dataPtr, metallibBytes.byteLength);
+  }
+}
+
+function encodeFunctionConstants(constants) {
+  if (!constants || constants.length === 0) {
+    return new Uint8Array(0);
+  }
+  let total = 4;
+  for (const c of constants) {
+    total += 12 + c.bytes.byteLength;
+  }
+  const buf = new Uint8Array(total);
+  const view = new DataView(buf.buffer);
+  view.setUint32(0, constants.length, true);
+  let pos = 4;
+  for (const c of constants) {
+    view.setUint32(pos, c.index >>> 0, true);
+    view.setUint32(pos + 4, c.dataType >>> 0, true);
+    view.setUint32(pos + 8, c.bytes.byteLength >>> 0, true);
+    pos += 12;
+    buf.set(c.bytes, pos);
+    pos += c.bytes.byteLength;
+  }
+  return buf;
+}
+
+function compileMetallibViaWasm(metallibBytes, fnName, wgSize, constants) {
+  const nameBytes = textEncoder.encode(fnName);
+  const constBytes = encodeFunctionConstants(constants);
+  let dataPtr = 0;
+  let namePtr = 0;
+  let constPtr = 0;
+  try {
+    dataPtr = copyIntoWasm(metallibBytes);
+    namePtr = copyIntoWasm(nameBytes);
+    if (constBytes.byteLength > 0) {
+      constPtr = copyIntoWasm(constBytes);
+    }
+    const outLen = wasmExports.vm_metal_compile_metallib(
+      dataPtr,
+      metallibBytes.byteLength,
+      namePtr,
+      nameBytes.byteLength,
+      wgSize[0] >>> 0,
+      wgSize[1] >>> 0,
+      wgSize[2] >>> 0,
+      constPtr,
+      constBytes.byteLength,
+    );
+    if (outLen < 0) {
+      throw new Error(readLastError());
+    }
+    const outPtr = wasmExports.vm_metal_compile_out_ptr() >>> 0;
+    const jsonBytes = new Uint8Array(outLen);
+    jsonBytes.set(new Uint8Array(wasmMemory.buffer, outPtr, outLen));
+    return JSON.parse(textDecoder.decode(jsonBytes));
+  } finally {
+    if (constPtr) wasmExports.wasm_dealloc(constPtr, constBytes.byteLength);
+    if (namePtr) wasmExports.wasm_dealloc(namePtr, nameBytes.byteLength);
+    if (dataPtr) wasmExports.wasm_dealloc(dataPtr, metallibBytes.byteLength);
+  }
+}
+
+async function initWebGpuMetal() {
+  if (!wasmExports || !wasmExports.vm_configure_metal) {
+    metalBridge = null;
+    return null;
+  }
+  if (metalBridge && !metalBridge.isLost()) {
+    await metalBridge.waitQueue().catch(() => {});
+    metalBridge.reset();
+  } else {
+    metalBridge = null;
+    try {
+      metalBridge = await WebGpuMetalBridge.create(
+        getMetalShmView,
+        compileMetallibViaWasm,
+        listMetallibKernelsViaWasm,
+      );
+    } catch {
+      metalBridge = null;
+    }
+  }
+  if (!metalBridge) {
+    wasmExports.vm_configure_metal(0, 0, 0, 64, 0n, 0, 0, 0, 0, 0, 0);
+    return null;
+  }
+  const lim = metalBridge.getDeviceLimits();
+  const nameBytes = textEncoder.encode(lim.name);
+  const namePtr = nameBytes.byteLength > 0 ? copyIntoWasm(nameBytes) : 0;
+  try {
+    const rc = wasmExports.vm_configure_metal(
+      1,
+      namePtr,
+      nameBytes.byteLength,
+      64,
+      BigInt(lim.maxBufferBytes),
+      lim.maxTgX >>> 0,
+      lim.maxTgY >>> 0,
+      lim.maxTgZ >>> 0,
+      lim.maxTgMem >>> 0,
+      lim.minBufAlign >>> 0,
+      lim.maxWorkgroups >>> 0,
+    );
+    if (rc !== 0) {
+      metalBridge = null;
+      wasmExports.vm_configure_metal(0, 0, 0, 64, 0n, 0, 0, 0, 0, 0, 0);
+      return null;
+    }
+  } finally {
+    if (namePtr) wasmExports.wasm_dealloc(namePtr, nameBytes.byteLength);
+  }
+  return lim.name;
+}
+
+function completeMetalReqInWasm(reqId, status, arg0, arg1, extraBytes) {
+  let extraPtr = 0;
+  const extraLen = extraBytes ? extraBytes.byteLength : 0;
+  try {
+    if (extraLen > 0) {
+      extraPtr = copyIntoWasm(extraBytes);
+    }
+    const rc = wasmExports.vm_metal_complete_req(
+      reqId,
+      status | 0,
+      arg0,
+      arg1,
+      extraPtr,
+      extraLen,
+    );
+    if (rc !== 0) {
+      throw new Error(`vm_metal_complete_req failed: ${readLastError()}`);
+    }
+  } finally {
+    if (extraPtr) {
+      wasmExports.wasm_dealloc(extraPtr, extraLen);
+    }
+  }
+}
+
+function assertReqBytes(reqBuf, needed, label) {
+  if (needed < 0 || needed > reqBuf.byteLength) {
+    throw new RangeError(`truncated host metal request (${label})`);
+  }
+}
+
+function readU64List(view, pos) {
+  if (pos + 4 > view.byteLength) {
+    throw new RangeError("truncated u64 list length");
+  }
+  const count = view.getUint32(pos, true);
+  pos += 4;
+  if (pos + count * 8 > view.byteLength) {
+    throw new RangeError("truncated u64 list entries");
+  }
+  const list = [];
+  for (let i = 0; i < count; i++) {
+    list.push(view.getBigUint64(pos, true));
+    pos += 8;
+  }
+  return { list, nextPos: pos };
+}
+
+async function executeOneHostMetalReq(reqBuf) {
+  assertReqBytes(reqBuf, 24, "header");
+  const view = new DataView(reqBuf.buffer, reqBuf.byteOffset, reqBuf.byteLength);
+  const reqId = view.getBigUint64(0, true);
+  const op = view.getUint32(8, true);
+  const handle = view.getBigUint64(16, true);
+
+  let status = KMTL_STATUS.OK;
+  let arg0 = 0n;
+  let arg1 = 0n;
+  let extra = null;
+
+  try {
+    if (!metalBridge) {
+      status = KMTL_STATUS.ERR_UNSUPP;
+      extra = textEncoder.encode("WebGPU is unavailable");
+    } else {
+      switch (op) {
+        case HOST_METAL_OP.CREATE_BUFFER: {
+          assertReqBytes(reqBuf, 48, "CREATE_BUFFER");
+          const shmOff = Number(view.getBigUint64(24, true));
+          const alignedLen = Number(view.getBigUint64(32, true));
+          await metalBridge.createBuffer(handle, shmOff, alignedLen);
+          break;
+        }
+        case HOST_METAL_OP.DESTROY_BUFFER:
+          metalBridge.destroyBuffer(handle);
+          break;
+        case HOST_METAL_OP.CREATE_LIBRARY_DATA: {
+          assertReqBytes(reqBuf, 28, "CREATE_LIBRARY_DATA header");
+          const dataLen = view.getUint32(24, true);
+          assertReqBytes(reqBuf, 28 + dataLen, "CREATE_LIBRARY_DATA payload");
+          const data = reqBuf.subarray(28, 28 + dataLen);
+          extra = metalBridge.createLibraryData(handle, data);
+          break;
+        }
+        case HOST_METAL_OP.DESTROY_LIBRARY:
+          metalBridge.destroyLibrary(handle);
+          break;
+        case HOST_METAL_OP.CREATE_FUNCTION: {
+          assertReqBytes(reqBuf, 40, "CREATE_FUNCTION header");
+          const libHandle = view.getBigUint64(24, true);
+          const nameLen = view.getUint32(32, true);
+          const numConsts = view.getUint32(36, true);
+          if (numConsts > 256) {
+            throw new RangeError("too many function constants");
+          }
+          let pos = 40;
+          assertReqBytes(reqBuf, pos + nameLen, "CREATE_FUNCTION name");
+          const name = textDecoder.decode(reqBuf.subarray(pos, pos + nameLen));
+          pos += nameLen;
+          const constants = [];
+          for (let i = 0; i < numConsts; i++) {
+            assertReqBytes(reqBuf, pos + 12, "CREATE_FUNCTION constant header");
+            const index = view.getUint32(pos, true);
+            const dataType = view.getUint32(pos + 4, true);
+            const valLen = view.getUint32(pos + 8, true);
+            pos += 12;
+            assertReqBytes(reqBuf, pos + valLen, "CREATE_FUNCTION constant value");
+            constants.push({
+              index,
+              dataType,
+              bytes: reqBuf.slice(pos, pos + valLen),
+            });
+            pos += valLen;
+          }
+          metalBridge.createFunction(handle, libHandle, name, constants);
+          break;
+        }
+        case HOST_METAL_OP.DESTROY_FUNCTION:
+          metalBridge.destroyFunction(handle);
+          break;
+        case HOST_METAL_OP.CREATE_COMPUTE_PIPELINE: {
+          assertReqBytes(reqBuf, 36, "CREATE_COMPUTE_PIPELINE");
+          const fnHandle = view.getBigUint64(24, true);
+          const reqMaxTg = view.getUint32(32, true);
+          const info = metalBridge.createComputePipeline(handle, fnHandle, reqMaxTg);
+          arg0 = BigInt(info.maxTotalThreads >>> 0) | (BigInt(info.execWidth >>> 0) << 32n);
+          break;
+        }
+        case HOST_METAL_OP.DESTROY_PIPELINE:
+          metalBridge.destroyPipeline(handle);
+          break;
+        case HOST_METAL_OP.COMMIT: {
+          assertReqBytes(reqBuf, 36, "COMMIT header");
+          const streamLen = view.getUint32(32, true);
+          assertReqBytes(reqBuf, 36 + streamLen, "COMMIT stream");
+          const rawStream = reqBuf.subarray(36, 36 + streamLen);
+          const cmds = decodeKmtlCmdStream(rawStream);
+          const timing = await metalBridge.commit(cmds);
+          arg0 = timing.startNs;
+          arg1 = timing.endNs;
+          break;
+        }
+        case HOST_METAL_OP.WAIT_QUEUE: {
+          const timing = await metalBridge.waitQueue();
+          arg0 = timing.startNs;
+          arg1 = timing.endNs;
+          break;
+        }
+        case HOST_METAL_OP.CLIENT_CLOSE: {
+          let pos = 24;
+          const ps = readU64List(view, pos);
+          pos = ps.nextPos;
+          const fs = readU64List(view, pos);
+          pos = fs.nextPos;
+          const ls = readU64List(view, pos);
+          pos = ls.nextPos;
+          const bs = readU64List(view, pos);
+          metalBridge.closeClient(ps.list, fs.list, ls.list, bs.list);
+          break;
+        }
+        default:
+          status = KMTL_STATUS.ERR_UNSUPP;
+          extra = textEncoder.encode(`unsupported host metal op ${op}`);
+          break;
+      }
+    }
+  } catch (err) {
+    if (typeof err?.kmtlStatus === "number") {
+      status = err.kmtlStatus;
+    } else {
+      status =
+        op === HOST_METAL_OP.CREATE_LIBRARY_DATA ||
+        op === HOST_METAL_OP.CREATE_FUNCTION ||
+        op === HOST_METAL_OP.CREATE_COMPUTE_PIPELINE
+          ? KMTL_STATUS.ERR_COMPILE
+          : KMTL_STATUS.ERR_GPU;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    extra = textEncoder.encode(msg.slice(0, 4096));
+  }
+
+  return { reqId, status, arg0, arg1, extra };
+}
+
+async function syncMetalResetGen() {
+  if (!wasmExports || !wasmExports.vm_metal_reset_gen) return;
+  const curResetGen = wasmExports.vm_metal_reset_gen();
+  if (curResetGen !== metalLastResetGen) {
+    metalLastResetGen = curResetGen;
+    if (metalBridge?.isLost()) {
+      metalBridge = null;
+      try {
+        metalBridge = await WebGpuMetalBridge.create(
+          getMetalShmView,
+          compileMetallibViaWasm,
+          listMetallibKernelsViaWasm,
+        );
+      } catch {
+        metalBridge = null;
+      }
+    } else {
+      metalBridge?.reset();
+    }
+  }
+}
+
+async function processPendingMetalRequests(gen) {
+  try {
+    while (
+      running &&
+      gen === metalBootGen &&
+      wasmExports &&
+      wasmExports.vm_metal_has_pending_req &&
+      wasmExports.vm_metal_has_pending_req() !== 0
+    ) {
+      await syncMetalResetGen();
+      if (!running || gen !== metalBootGen || !wasmExports) {
+        return;
+      }
+      const len = wasmExports.vm_metal_take_req() >>> 0;
+      if (len === 0) break;
+      const ptr = wasmExports.vm_metal_req_ptr() >>> 0;
+      if (!ptr) break;
+      const reqBuf = new Uint8Array(len);
+      reqBuf.set(new Uint8Array(wasmMemory.buffer, ptr, len));
+
+      let reqIdForFallback = 0n;
+      if (reqBuf.byteLength >= 8) {
+        reqIdForFallback = new DataView(reqBuf.buffer).getBigUint64(0, true);
+      }
+      try {
+        const res = await executeOneHostMetalReq(reqBuf);
+        if (!running || gen !== metalBootGen || !wasmExports) {
+          return;
+        }
+        if (res.reqId !== 0n) {
+          completeMetalReqInWasm(res.reqId, res.status, res.arg0, res.arg1, res.extra);
+        }
+      } catch (err) {
+        if (running && gen === metalBootGen && wasmExports && reqIdForFallback !== 0n) {
+          try {
+            const msg = textEncoder.encode(
+              (err instanceof Error ? err.message : String(err)).slice(0, 256),
+            );
+            completeMetalReqInWasm(reqIdForFallback, KMTL_STATUS.ERR_GPU, 0n, 0n, msg);
+          } catch {
+            // Last resort: ignore if Wasm state was already torn down.
+          }
+        }
+      }
+    }
+  } finally {
+    if (gen === metalBootGen) {
+      metalPumping = false;
+      if (running) {
+        stepTimer = setTimeout(pumpStep, 0);
+      }
+    }
+  }
+}
+
 function stopLoop() {
   running = false;
+  metalBootGen++;
+  metalPumping = false;
+  metalLastResetGen = 0n;
+  metalBridge?.reset();
   disconnectWisp();
   if (stepTimer !== null) {
     clearTimeout(stepTimer);
@@ -554,14 +990,14 @@ function stopLoop() {
 }
 
 function wakeFromIdle() {
-  if (running && lastIdle && stepTimer !== null) {
+  if (running && !metalPumping && lastIdle && stepTimer !== null) {
     clearTimeout(stepTimer);
     stepTimer = setTimeout(pumpStep, 0);
   }
 }
 
 function pumpStep() {
-  if (!running || !wasmExports) return;
+  if (!running || !wasmExports || metalPumping) return;
   const t0 = performance.now();
   if (wasmExports.vm_net_poll) {
     wasmExports.vm_net_poll(t0);
@@ -590,6 +1026,20 @@ function pumpStep() {
       pc: st.pc,
       insnCount: st.insnCount,
     });
+    return;
+  }
+
+  if (wasmExports.vm_metal_reset_gen && metalLastResetGen !== 0n) {
+    const curResetGen = wasmExports.vm_metal_reset_gen();
+    if (curResetGen !== metalLastResetGen) {
+      metalLastResetGen = curResetGen;
+      metalBridge?.reset();
+    }
+  }
+
+  if (wasmExports.vm_metal_has_pending_req && wasmExports.vm_metal_has_pending_req() !== 0) {
+    metalPumping = true;
+    void processPendingMetalRequests(metalBootGen);
     return;
   }
 
@@ -630,6 +1080,7 @@ function startLoop(targetWispUrl) {
 
 async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
   stopLoop();
+  const myBootGen = metalBootGen;
   bootMode = mode;
 
   const baseUrl = assertSameOriginHttpUrl(rawAssetsBase, true);
@@ -644,6 +1095,7 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
     fetch(safeJoinUrl(baseUrl, "manifest.json")),
     fetch(safeJoinUrl(baseUrl, "disk.manifest.json")),
   ]);
+  if (myBootGen !== metalBootGen) return;
   if (!manifestRes.ok) {
     throw new Error(
       `Missing ${safeJoinUrl(baseUrl, "manifest.json")} (HTTP ${manifestRes.status}). Generate demo assets with scripts/build-demo-assets.sh.`,
@@ -656,9 +1108,14 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
     manifestRes.json(),
     diskRes.json(),
   ]);
+  if (myBootGen !== metalBootGen) return;
 
   await ensureWasm(rawWasmUrl);
+  if (myBootGen !== metalBootGen) return;
   configureDiskFromManifest(diskManifest, baseUrl);
+  await initWebGpuMetal();
+  if (myBootGen !== metalBootGen) return;
+  metalLastResetGen = 0n;
   const baseTag = sanitizeCacheTag(baseUrl.pathname);
   const manifestWisp = validateWispUrl(manifest.wispUrl, true);
   const queryWisp = validateWispUrl(explicitWispUrl, false);
@@ -679,6 +1136,7 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
       Number(snap.bytes || 0),
       "Loading Darwin snapshot",
     );
+    if (myBootGen !== metalBootGen) return;
     const downloadMs = performance.now() - tDl0;
 
     self.postMessage({
@@ -702,6 +1160,7 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
     }
     const restoreMs = performance.now() - tRestore0;
     const totalMs = performance.now() - tTotal0;
+    metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
     const st = readStats();
 
     self.postMessage({
@@ -738,10 +1197,12 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
       "Loading XNU kernel & initrd",
     ),
   ]);
+  if (myBootGen !== metalBootGen) return;
   if (!kernelRes.ok) {
     throw new Error(`HTTP ${kernelRes.status} fetching kernel`);
   }
   const kernelBytes = new Uint8Array(await kernelRes.arrayBuffer());
+  if (myBootGen !== metalBootGen) return;
   const initrdBytes = initrdResult.bytes;
   const downloadMs = performance.now() - tDl0;
 
@@ -789,6 +1250,7 @@ async function bootVm(mode, rawAssetsBase, rawWasmUrl, explicitWispUrl) {
   }
   const restoreMs = performance.now() - tInit0;
   const totalMs = performance.now() - tTotal0;
+  metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
   const st = readStats();
 
   self.postMessage({

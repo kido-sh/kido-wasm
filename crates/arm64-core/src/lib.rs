@@ -35,6 +35,13 @@ pub trait SystemBus {
     fn gic(&self) -> &GicV2;
     fn gic_mut(&mut self) -> &mut GicV2;
 
+    /// Optional hint allowing devices with async host-delegated work (e.g. browser
+    /// WebGPU VirtIO-Metal) to yield `step_batch` early without blocking.
+    #[inline(always)]
+    fn should_yield_batch(&self) -> bool {
+        false
+    }
+
     #[inline]
     fn ram_end(&self) -> u64 {
         self.ram_base().saturating_add(self.ram().len() as u64)

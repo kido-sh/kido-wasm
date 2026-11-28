@@ -1,10 +1,12 @@
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use crate::boot::{PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE};
 use crate::memory::GuestRam;
 use crate::virtio::blk::BlockBackend;
 use crate::virtio::pci::{VirtioPciDevice, VirtioPciSnapshot};
-use crate::virtio::{VirtioDevice, VirtioDeviceSnapshot, VirtioNetSnapshot};
+use crate::virtio::{VirtioDevice, VirtioDeviceSnapshot, VirtioMetalSnapshot, VirtioNetSnapshot};
 
 pub const PCI_VENDOR_VIRTIO: u16 = 0x1af4;
 pub const PCI_DEVICE_VIRTIO_NET: u16 = 0x1041;
@@ -19,6 +21,7 @@ pub const BAR0_SIZE: u64 = 0x4000;
 pub const BAR0_SIZE_MASK: u32 = !(BAR0_SIZE as u32 - 1);
 pub const SHM_MIN_BAR_SIZE: u64 = 64 * 1024 * 1024;
 pub const SHM_PAGE_ALIGN: u64 = 0x4000;
+pub const MAX_SNAPSHOT_METAL_SHM_BYTES: u64 = 256 * 1024 * 1024;
 
 const PCI_COMMAND_IO: u16 = 1 << 0;
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
@@ -47,23 +50,67 @@ pub trait ShmBarBackend: Send + Sync {
     fn on_unmap(&self) {}
 }
 
+/// Zero-memory SHM BAR backend used when VirtIO-Metal is restored in a non-WebGPU environment.
+pub struct NullShmBarBackend;
+
+impl ShmBarBackend for NullShmBarBackend {
+    fn read(&self, _offset: u64, data: &mut [u8]) {
+        data.fill(0);
+    }
+
+    fn write(&self, _offset: u64, _data: &[u8]) {}
+}
+
+struct ShmBacking {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+// SAFETY: ShmBacking owns a heap allocation exclusively accessed through the Mutex
+// (or via `SharedMemoryRegion::raw_ptr` under its documented single-threaded safety contract).
+unsafe impl Send for ShmBacking {}
+
+impl Drop for ShmBacking {
+    fn drop(&mut self) {
+        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+impl ShmBacking {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size()) }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
+    }
+}
+
 /// Platform-agnostic in-memory shared memory aperture for VirtIO SHM BAR4.
 #[derive(Clone)]
 pub struct SharedMemoryRegion {
-    data: Arc<Mutex<Vec<u8>>>,
+    data: Arc<Mutex<ShmBacking>>,
     size: u64,
 }
 
 impl SharedMemoryRegion {
     pub fn new(size: usize) -> Result<Self, String> {
         let size_u64 = size as u64;
-        if size == 0 || (size_u64 & (SHM_PAGE_ALIGN - 1)) != 0 {
+        if size == 0 || (size_u64 & (SHM_PAGE_ALIGN - 1)) != 0 || size > isize::MAX as usize {
             return Err(format!(
-                "SHM size {size:#x} must be non-zero and 16 KiB aligned"
+                "SHM size {size:#x} must be non-zero, <= isize::MAX, and 16 KiB aligned"
             ));
         }
+        let layout = Layout::from_size_align(size, 4096)
+            .map_err(|e| format!("invalid SHM layout for {size:#x}: {e}"))?;
+        let raw = unsafe { alloc_zeroed(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            return Err(format!("failed to allocate {size:#x} bytes for VirtIO SHM"));
+        };
         Ok(Self {
-            data: Arc::new(Mutex::new(vec![0u8; size])),
+            data: Arc::new(Mutex::new(ShmBacking { ptr, layout })),
             size: size_u64,
         })
     }
@@ -72,20 +119,45 @@ impl SharedMemoryRegion {
         self.size
     }
 
+    /// Return a stable raw pointer to the fixed-size backing allocation.
+    ///
+    /// # Safety
+    /// The caller must ensure no Rust code concurrently reads or writes this
+    /// `SharedMemoryRegion` while dereferencing the returned pointer, and must
+    /// not dereference it after the last `SharedMemoryRegion` clone is dropped.
+    pub unsafe fn raw_ptr(&self) -> *mut u8 {
+        let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        guard.ptr.as_ptr()
+    }
+
+    /// Return `true` iff every byte in the SHM aperture is zero.
+    pub fn is_all_zero(&self) -> bool {
+        let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = guard.as_slice();
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            if u64::from_ne_bytes(c.try_into().unwrap()) != 0 {
+                return false;
+            }
+        }
+        chunks.remainder().iter().all(|&b| b == 0)
+    }
+
     pub fn read_bytes(&self, offset: u64, dst: &mut [u8]) -> Result<(), String> {
         let off = usize::try_from(offset).map_err(|_| "SHM offset overflow".to_string())?;
         let end = off
             .checked_add(dst.len())
             .ok_or_else(|| "SHM range overflow".to_string())?;
         let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        if end > guard.len() {
+        let slice = guard.as_slice();
+        if end > slice.len() {
             return Err(format!(
                 "SHM read out of bounds: off={off:#x} len={:#x} size={:#x}",
                 dst.len(),
-                guard.len()
+                slice.len()
             ));
         }
-        dst.copy_from_slice(&guard[off..end]);
+        dst.copy_from_slice(&slice[off..end]);
         Ok(())
     }
 
@@ -95,14 +167,15 @@ impl SharedMemoryRegion {
             .checked_add(src.len())
             .ok_or_else(|| "SHM range overflow".to_string())?;
         let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        if end > guard.len() {
+        let slice = guard.as_mut_slice();
+        if end > slice.len() {
             return Err(format!(
                 "SHM write out of bounds: off={off:#x} len={:#x} size={:#x}",
                 src.len(),
-                guard.len()
+                slice.len()
             ));
         }
-        guard[off..end].copy_from_slice(src);
+        slice[off..end].copy_from_slice(src);
         Ok(())
     }
 
@@ -112,13 +185,14 @@ impl SharedMemoryRegion {
             .checked_add(len)
             .ok_or_else(|| "SHM range overflow".to_string())?;
         let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        if end > guard.len() {
+        let slice = guard.as_mut_slice();
+        if end > slice.len() {
             return Err(format!(
                 "SHM fill out of bounds: off={off:#x} len={len:#x} size={:#x}",
-                guard.len()
+                slice.len()
             ));
         }
-        guard[off..end].fill(value);
+        slice[off..end].fill(value);
         Ok(())
     }
 
@@ -132,21 +206,22 @@ impl SharedMemoryRegion {
             .checked_add(len)
             .ok_or_else(|| "SHM dst range overflow".to_string())?;
         let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        if s_end > guard.len() || d_end > guard.len() {
+        let slice = guard.as_mut_slice();
+        if s_end > slice.len() || d_end > slice.len() {
             return Err("SHM copy out of bounds".to_string());
         }
-        guard.copy_within(s..s_end, d);
+        slice.copy_within(s..s_end, d);
         Ok(())
     }
 
     pub fn with_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        f(&guard)
+        f(guard.as_slice())
     }
 
     pub fn with_mut_slice<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
         let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
+        f(guard.as_mut_slice())
     }
 }
 
@@ -157,11 +232,12 @@ impl ShmBarBackend for SharedMemoryRegion {
             return;
         };
         let guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        if off >= guard.len() {
+        let slice = guard.as_slice();
+        if off >= slice.len() {
             return;
         }
-        let avail = (guard.len() - off).min(data.len());
-        data[..avail].copy_from_slice(&guard[off..off + avail]);
+        let avail = (slice.len() - off).min(data.len());
+        data[..avail].copy_from_slice(&slice[off..off + avail]);
     }
 
     fn write(&self, offset: u64, data: &[u8]) {
@@ -169,11 +245,12 @@ impl ShmBarBackend for SharedMemoryRegion {
             return;
         };
         let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        if off >= guard.len() {
+        let slice = guard.as_mut_slice();
+        if off >= slice.len() {
             return;
         }
-        let avail = (guard.len() - off).min(data.len());
-        guard[off..off + avail].copy_from_slice(&data[..avail]);
+        let avail = (slice.len() - off).min(data.len());
+        slice[off..off + avail].copy_from_slice(&data[..avail]);
     }
 }
 
@@ -585,6 +662,7 @@ pub struct PciSlotSnapshot {
     pub dev_num: u8,
     pub config: [u8; 256],
     pub active_bar0: u64,
+    pub active_bar4: u64,
     pub virtio: VirtioPciSnapshot,
 }
 
@@ -673,6 +751,59 @@ impl PciBus {
                 slot.virtio.set_wisp_connected(connected);
             }
         }
+    }
+
+    pub fn has_pending_metal_req(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL && s.virtio.has_pending_metal_req())
+    }
+
+    pub fn take_metal_req(&mut self) -> Option<Vec<u8>> {
+        for slot in &mut self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL {
+                if let Some(req) = slot.virtio.take_metal_req() {
+                    return Some(req);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn metal_reset_gen(&self) -> u64 {
+        for slot in &self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL {
+                return slot.virtio.metal_reset_gen();
+            }
+        }
+        0
+    }
+
+    pub fn flush_pending_metal_completions(&mut self, mem: &mut GuestRam) {
+        for slot in &mut self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL {
+                slot.virtio.flush_pending_metal_completions(mem);
+            }
+        }
+    }
+
+    pub fn complete_metal_req(
+        &mut self,
+        req_id: u64,
+        status: i32,
+        arg0: u64,
+        arg1: u64,
+        extra: &[u8],
+        mem: &mut GuestRam,
+    ) -> Result<(), String> {
+        for slot in &mut self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL {
+                return slot
+                    .virtio
+                    .complete_metal_req(req_id, status, arg0, arg1, extra, mem);
+            }
+        }
+        Err("no VirtIO-Metal PCI device attached".to_string())
     }
 
     /// Return bitmask of asserted PCI INTx SPIs (bits 0..4 correspond to SPIs 3..7).
@@ -823,9 +954,26 @@ impl PciBus {
     pub fn snapshot(&self) -> Result<PciBusSnapshot, String> {
         let mut slots = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
-            if slot.shm.is_some() {
+            let virtio = slot.virtio.snapshot()?;
+            if let Some(ref sc) = slot.shm {
+                if slot.bar4_probing {
+                    return Err(format!(
+                        "cannot snapshot PCI slot {} while BAR4 probe is in progress",
+                        slot.dev_num
+                    ));
+                }
+                match virtio.device {
+                    VirtioDeviceSnapshot::Metal(metal) if metal.shm_size == sc.size => {}
+                    _ => {
+                        return Err(format!(
+                            "cannot snapshot PCI slot {} with active shared memory BAR4",
+                            slot.dev_num
+                        ));
+                    }
+                }
+            } else if matches!(virtio.device, VirtioDeviceSnapshot::Metal(_)) {
                 return Err(format!(
-                    "cannot snapshot PCI slot {} with active shared memory BAR4",
+                    "cannot snapshot VirtIO-Metal on PCI slot {} without SHM BAR4",
                     slot.dev_num
                 ));
             }
@@ -833,7 +981,8 @@ impl PciBus {
                 dev_num: slot.dev_num,
                 config: slot.config,
                 active_bar0: slot.active_bar0,
-                virtio: slot.virtio.snapshot()?,
+                active_bar4: slot.active_bar4,
+                virtio,
             });
         }
         Ok(PciBusSnapshot {
@@ -858,11 +1007,34 @@ impl PciBus {
     pub fn from_snapshot_with_net<F>(
         snap: &PciBusSnapshot,
         backends: Vec<Box<dyn BlockBackend>>,
-        mut net_factory: F,
+        net_factory: F,
         mem: &GuestRam,
     ) -> Result<Self, String>
     where
         F: FnMut(&VirtioNetSnapshot) -> Result<Box<dyn VirtioDevice>, String>,
+    {
+        Self::from_snapshot_with_devices(
+            snap,
+            backends,
+            net_factory,
+            |_metal| {
+                Err("snapshot contains VirtIO-Metal device but no metal factory was provided"
+                    .to_string())
+            },
+            mem,
+        )
+    }
+
+    pub fn from_snapshot_with_devices<FN, FM>(
+        snap: &PciBusSnapshot,
+        backends: Vec<Box<dyn BlockBackend>>,
+        mut net_factory: FN,
+        mut metal_factory: FM,
+        mem: &GuestRam,
+    ) -> Result<Self, String>
+    where
+        FN: FnMut(&VirtioNetSnapshot) -> Result<Box<dyn VirtioDevice>, String>,
+        FM: FnMut(&VirtioMetalSnapshot) -> Result<(Box<dyn VirtioDevice>, ShmBarConfig), String>,
     {
         let blk_slots = snap
             .slots
@@ -874,9 +1046,19 @@ impl PciBus {
             .iter()
             .filter(|s| matches!(s.virtio.device, VirtioDeviceSnapshot::Net(_)))
             .count();
+        let metal_slots = snap
+            .slots
+            .iter()
+            .filter(|s| matches!(s.virtio.device, VirtioDeviceSnapshot::Metal(_)))
+            .count();
         if net_slots > 1 {
             return Err(format!(
                 "snapshot contains {net_slots} VirtIO-Net devices (maximum 1 supported)"
+            ));
+        }
+        if metal_slots > 1 {
+            return Err(format!(
+                "snapshot contains {metal_slots} VirtIO-Metal devices (maximum 1 supported)"
             ));
         }
         if blk_slots != backends.len() {
@@ -903,16 +1085,51 @@ impl PciBus {
                     slot_snap.dev_num
                 ));
             }
-            let virtio = match slot_snap.virtio.device {
+            let (virtio, shm) = match slot_snap.virtio.device {
                 VirtioDeviceSnapshot::Blk(_) => {
                     let backend = backend_iter
                         .next()
                         .ok_or_else(|| "missing block backend for snapshot slot".to_string())?;
-                    VirtioPciDevice::from_snapshot(&slot_snap.virtio, backend, mem)?
+                    (
+                        VirtioPciDevice::from_snapshot(&slot_snap.virtio, backend, mem)?,
+                        None,
+                    )
                 }
                 VirtioDeviceSnapshot::Net(ref net_snap) => {
                     let net_dev = net_factory(net_snap)?;
-                    VirtioPciDevice::from_snapshot_device(&slot_snap.virtio, net_dev, mem)?
+                    (
+                        VirtioPciDevice::from_snapshot_device(&slot_snap.virtio, net_dev, mem)?,
+                        None,
+                    )
+                }
+                VirtioDeviceSnapshot::Metal(ref metal_snap) => {
+                    if metal_snap.shm_size == 0
+                        || (metal_snap.shm_size & (SHM_PAGE_ALIGN - 1)) != 0
+                        || metal_snap.shm_size > MAX_SNAPSHOT_METAL_SHM_BYTES
+                    {
+                        return Err(format!(
+                            "invalid VirtIO-Metal SHM size {:#x} in snapshot",
+                            metal_snap.shm_size
+                        ));
+                    }
+                    for (q_idx, q) in slot_snap.virtio.queues.iter().enumerate() {
+                        if q.next_avail != q.next_used {
+                            return Err(format!(
+                                "snapshot VirtIO-Metal VQ{q_idx} has unconsumed descriptors"
+                            ));
+                        }
+                    }
+                    let (metal_dev, shm_cfg) = metal_factory(metal_snap)?;
+                    if shm_cfg.size != metal_snap.shm_size {
+                        return Err(format!(
+                            "metal factory SHM size {:#x} does not match snapshot {:#x}",
+                            shm_cfg.size, metal_snap.shm_size
+                        ));
+                    }
+                    (
+                        VirtioPciDevice::from_snapshot_device(&slot_snap.virtio, metal_dev, mem)?,
+                        Some(shm_cfg),
+                    )
                 }
             };
             let vendor = read_le16(&slot_snap.config, 0x00);
@@ -924,19 +1141,21 @@ impl PciBus {
                     virtio.pci_device_id()
                 ));
             }
-            let mut slot = PciSlot {
-                dev_num: slot_snap.dev_num,
-                config: slot_snap.config,
-                active_bar0: 0,
-                active_bar4: 0,
-                bar4_probing: false,
-                shm: None,
-                virtio,
-            };
-            // Re-derive active_bar0 and PCI command flags from config space to guarantee invariants.
-            let cmd = read_le16(&slot.config, 0x04) & PCI_COMMAND_WRITABLE;
+            // Build canonical read-only PCI config space (caps, class, header, SHM cap) so
+            // tampered capability lists or immutable registers cannot slip in via snapshots.
+            let mut slot = PciSlot::new(slot_snap.dev_num, virtio, shm);
+            if slot_snap.config[0x40..] != slot.config[0x40..] {
+                return Err(format!(
+                    "snapshot PCI slot {} capability list disagrees with device configuration",
+                    slot_snap.dev_num
+                ));
+            }
+            // Restore only guest-writable PCI config registers and re-derive BAR/command invariants.
+            let cmd = read_le16(&slot_snap.config, 0x04) & PCI_COMMAND_WRITABLE;
             write_le16(&mut slot.config, 0x04, cmd);
-            let bar0 = read_le32(&slot.config, 0x10) & BAR0_SIZE_MASK;
+            slot.config[0x0c] = slot_snap.config[0x0c];
+            slot.config[0x3c] = slot_snap.config[0x3c];
+            let bar0 = read_le32(&slot_snap.config, 0x10) & BAR0_SIZE_MASK;
             write_le32(&mut slot.config, 0x10, bar0);
             slot.virtio
                 .set_intx_disabled((cmd & PCI_COMMAND_INTX_DISABLE) != 0);
@@ -952,6 +1171,41 @@ impl PciBus {
                 return Err(format!(
                     "overlapping PCI BAR0 {:#x} in snapshot",
                     slot.active_bar0
+                ));
+            }
+            if let Some(ref sc) = slot.shm {
+                let bar_size = sc.bar_size;
+                let mask = !(bar_size - 1);
+                let lo = ((read_le32(&slot_snap.config, 0x20) & (mask as u32)) & !0x0f)
+                    | PCI_BAR_MEM64_PREFETCH;
+                let hi = read_le32(&slot_snap.config, 0x24) & ((mask >> 32) as u32);
+                write_le32(&mut slot.config, 0x20, lo);
+                write_le32(&mut slot.config, 0x24, hi);
+                let desired4 = slot.desired_bar4().unwrap_or(0);
+                if desired4 != slot_snap.active_bar4 {
+                    return Err(format!(
+                        "snapshot PCI slot {} active_bar4 {:#x} disagrees with config space {desired4:#x}",
+                        slot.dev_num, slot_snap.active_bar4
+                    ));
+                }
+                if desired4 != 0
+                    && slots.iter().any(|s: &PciSlot| {
+                        if s.active_bar4 == 0 {
+                            return false;
+                        }
+                        let other_sz = s.shm.as_ref().map(|c| c.bar_size).unwrap_or(0);
+                        ranges_overlap(desired4, bar_size, s.active_bar4, other_sz)
+                    })
+                {
+                    return Err(format!(
+                        "overlapping PCI BAR4 {desired4:#x} in snapshot"
+                    ));
+                }
+                slot.apply_active_bar4(desired4);
+            } else if slot_snap.active_bar4 != 0 {
+                return Err(format!(
+                    "snapshot PCI slot {} has non-zero active_bar4 without SHM device",
+                    slot.dev_num
                 ));
             }
             slots.push(slot);

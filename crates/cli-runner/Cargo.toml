@@ -12,5 +12,9 @@ path = "src/main.rs"
 [dependencies]
 kido-arm64-core = { path = "../arm64-core" }
 kido-devices = { path = "../devices" }
+kido-metal-wgsl = { path = "../metal-wgsl" }
 kido-snapshot = { path = "../snapshot" }
+kido-virtio-metal = { path = "../virtio-metal" }
 kido-virtio-net = { path = "../virtio-net" }
+pollster = "1.0"
+wgpu = "30.0.2"

@@ -913,6 +913,21 @@ fn exec_advsimd(cpu: &mut Cpu, insn: u32) {
         let size = (insn >> 22) & 3;
         let rm = ((insn >> 16) & 0x1F) as usize;
         let opcode = (insn >> 11) & 0x1F;
+        // Scalar FABD: U=1, size=0b10 (S) or 0b11 (D), opcode=0b11010
+        if u && opcode == 0b11010 && (size == 2 || size == 3) {
+            let res: u64 = if size == 2 {
+                let a = f32::from_bits(cpu.v[rn] as u32);
+                let b = f32::from_bits(cpu.v[rm] as u32);
+                (a - b).abs().to_bits() as u64
+            } else {
+                let a = f64::from_bits(cpu.v[rn] as u64);
+                let b = f64::from_bits(cpu.v[rm] as u64);
+                (a - b).abs().to_bits()
+            };
+            cpu.v[rd] = res as u128;
+            cpu.pc = cpu.pc.wrapping_add(4);
+            return;
+        }
         if size == 3 {
             let a = cpu.v[rn] as u64;
             let b = cpu.v[rm] as u64;
@@ -1041,6 +1056,7 @@ fn exec_advsimd_three_same(cpu: &mut Cpu, insn: u32) {
                 let bits = match (u, is_sub_variant, opcode) {
                     (false, false, 0b11010) => (a + b).to_bits(), // FADD
                     (false, true, 0b11010) => (a - b).to_bits(),  // FSUB
+                    (true, true, 0b11010) => (a - b).abs().to_bits(), // FABD
                     (true, false, 0b11011) => (a * b).to_bits(),  // FMUL
                     (true, false, 0b11111) => (a / b).to_bits(),  // FDIV
                     (false, false, 0b11001) => a.mul_add(b, d).to_bits(),    // FMLA
@@ -1065,6 +1081,7 @@ fn exec_advsimd_three_same(cpu: &mut Cpu, insn: u32) {
                 let bits = match (u, is_sub_variant, opcode) {
                     (false, false, 0b11010) => (a + b).to_bits(),
                     (false, true, 0b11010) => (a - b).to_bits(),
+                    (true, true, 0b11010) => (a - b).abs().to_bits(),
                     (true, false, 0b11011) => (a * b).to_bits(),
                     (true, false, 0b11111) => (a / b).to_bits(),
                     (false, false, 0b11001) => a.mul_add(b, d).to_bits(),

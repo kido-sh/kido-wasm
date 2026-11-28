@@ -447,6 +447,7 @@ dependencies = [
  "flate2",
  "kido-arm64-core",
  "kido-devices",
+ "kido-virtio-metal",
  "kido-virtio-net",
  "lz4_flex",
 ]
@@ -476,8 +477,12 @@ version = "0.1.0"
 dependencies = [
  "kido-arm64-core",
  "kido-devices",
+ "kido-metal-wgsl",
  "kido-snapshot",
+ "kido-virtio-metal",
  "kido-virtio-net",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]
@@ -486,7 +491,9 @@ version = "0.1.0"
 dependencies = [
  "kido-arm64-core",
  "kido-devices",
+ "kido-metal-wgsl",
  "kido-snapshot",
+ "kido-virtio-metal",
  "kido-virtio-net",
 ]
 

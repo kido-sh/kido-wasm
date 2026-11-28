@@ -24,7 +24,7 @@ use crate::pl011::{Pl011, Pl011Snapshot};
 use crate::pl031::{Pl031, Pl031Snapshot};
 use crate::virtio::blk::{BlockBackend, VirtioBlk};
 use crate::virtio::pci::VirtioPciDevice;
-use crate::virtio::{VirtioDevice, VirtioNetSnapshot};
+use crate::virtio::{VirtioDevice, VirtioMetalSnapshot, VirtioNetSnapshot};
 
 /// Complete serializable machine state (excluding Guest RAM, which is stored sparsely).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,8 @@ pub struct MachineBus {
     pub ecam: EcamLayout,
     /// Elapsed virtual seconds updated from timer counter before each batch.
     pub elapsed_secs: u64,
+    /// Set when an async host-delegated device (VirtIO-Metal) needs the host event loop.
+    pub yield_requested: bool,
 }
 
 impl MachineBus {
@@ -69,6 +71,7 @@ impl MachineBus {
             pci: PciBus::new(),
             ecam: ecam_layout_for_pa_bits(40),
             elapsed_secs: 0,
+            yield_requested: false,
         })
     }
 
@@ -161,10 +164,13 @@ impl SystemBus for MachineBus {
         } else if let Some(off) = Self::in_range(addr, size, self.ecam.base, self.ecam.size) {
             let bytes = val.to_le_bytes();
             self.pci.ecam_write(off, &bytes[..size]);
+            self.pci.flush_pending_metal_completions(&mut self.ram);
             self.sync_device_irqs();
         } else if Self::in_range(addr, size, PCIE_MMIO32_BASE, PCIE_MMIO32_SIZE).is_some() {
             let bytes = val.to_le_bytes();
             self.pci.bar_write(addr, &bytes[..size], &mut self.ram);
+            self.pci.flush_pending_metal_completions(&mut self.ram);
+            self.yield_requested = self.pci.has_pending_metal_req();
             self.sync_device_irqs();
         } else if Self::in_range(addr, size, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE).is_some() {
             let bytes = val.to_le_bytes();
@@ -180,6 +186,11 @@ impl SystemBus for MachineBus {
     #[inline(always)]
     fn gic_mut(&mut self) -> &mut GicV2 {
         &mut self.gic
+    }
+
+    #[inline(always)]
+    fn should_yield_batch(&self) -> bool {
+        self.yield_requested
     }
 }
 
@@ -248,12 +259,51 @@ impl Machine {
         slot: u8,
         device: Box<dyn VirtioDevice>,
     ) -> Result<u8, String> {
+        self.attach_virtio_device_at_with_shm(slot, device, None)
+    }
+
+    pub fn attach_virtio_device_at_with_shm(
+        &mut self,
+        slot: u8,
+        device: Box<dyn VirtioDevice>,
+        shm: Option<ShmBarConfig>,
+    ) -> Result<u8, String> {
         let vpci = VirtioPciDevice::new(device);
-        self.bus.pci.add_virtio_device(slot, vpci)?;
+        self.bus.pci.add_virtio_device_with_shm(slot, vpci, shm)?;
         if slot >= self.next_pci_slot {
             self.next_pci_slot = slot.saturating_add(1);
         }
         Ok(slot)
+    }
+
+    pub fn has_pending_metal_req(&self) -> bool {
+        self.bus.pci.has_pending_metal_req()
+    }
+
+    pub fn take_metal_req(&mut self) -> Option<Vec<u8>> {
+        let req = self.bus.pci.take_metal_req();
+        self.bus.yield_requested = self.bus.pci.has_pending_metal_req();
+        req
+    }
+
+    pub fn metal_reset_gen(&self) -> u64 {
+        self.bus.pci.metal_reset_gen()
+    }
+
+    pub fn complete_metal_req(
+        &mut self,
+        req_id: u64,
+        status: i32,
+        arg0: u64,
+        arg1: u64,
+        extra: &[u8],
+    ) -> Result<(), String> {
+        self.bus
+            .pci
+            .complete_metal_req(req_id, status, arg0, arg1, extra, &mut self.bus.ram)?;
+        self.bus.yield_requested = self.bus.pci.has_pending_metal_req();
+        self.bus.sync_device_irqs();
+        Ok(())
     }
 
     pub fn poll_network(&mut self, now_ms: u64) {
@@ -306,6 +356,7 @@ impl Machine {
     pub fn step_batch(&mut self, max_steps: u64) -> StepOutcome {
         self.bus.elapsed_secs = self.cpu.timer.counter(self.cpu.insn_count) / TIMER_FREQ_HZ;
         self.bus.pci.poll_devices(self.net_now_ms, &mut self.bus.ram);
+        self.bus.yield_requested = self.bus.pci.has_pending_metal_req();
         self.bus.sync_device_irqs();
         let outcome = self.cpu.step_batch(&mut self.bus, max_steps);
         self.bus.pci.poll_devices(self.net_now_ms, &mut self.bus.ram);
@@ -357,6 +408,29 @@ impl Machine {
     where
         F: FnMut(&VirtioNetSnapshot) -> Result<Box<dyn VirtioDevice>, String>,
     {
+        Self::from_snapshot_with_devices(
+            ram,
+            state,
+            block_backends,
+            net_factory,
+            |_metal| {
+                Err("snapshot contains VirtIO-Metal device but no metal factory was provided"
+                    .to_string())
+            },
+        )
+    }
+
+    pub fn from_snapshot_with_devices<FN, FM>(
+        ram: GuestRam,
+        state: MachineStateSnapshot,
+        block_backends: Vec<Box<dyn BlockBackend>>,
+        net_factory: FN,
+        metal_factory: FM,
+    ) -> Result<Self, String>
+    where
+        FN: FnMut(&VirtioNetSnapshot) -> Result<Box<dyn VirtioDevice>, String>,
+        FM: FnMut(&VirtioMetalSnapshot) -> Result<(Box<dyn VirtioDevice>, ShmBarConfig), String>,
+    {
         if state.next_pci_slot == 0 || state.next_pci_slot > 32 {
             return Err(format!(
                 "invalid next_pci_slot {} in snapshot",
@@ -390,7 +464,13 @@ impl Machine {
         let mut pl031 = Pl031::new(state.pl031.base_epoch_secs);
         pl031.restore(state.pl031);
 
-        let pci = PciBus::from_snapshot_with_net(&state.pci, block_backends, net_factory, &ram)?;
+        let pci = PciBus::from_snapshot_with_devices(
+            &state.pci,
+            block_backends,
+            net_factory,
+            metal_factory,
+            &ram,
+        )?;
 
         let mut bus = MachineBus {
             ram,
@@ -400,6 +480,7 @@ impl Machine {
             pci,
             ecam: state.ecam,
             elapsed_secs: state.elapsed_secs,
+            yield_requested: false,
         };
         cpu.timer.sync_to_gic(cpu.insn_count, &mut bus.gic);
         bus.sync_device_irqs();

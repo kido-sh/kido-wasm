@@ -1,20 +1,25 @@
 mod cow_file;
+mod wgpu_backend;
 mod wisp_client;
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cow_file::CowFileDisk;
 use kido_arm64_core::{ExitReason, GicVersion};
+use kido_devices::pci::{NullShmBarBackend, SharedMemoryRegion, ShmBarConfig};
 use kido_devices::virtio::blk::BlockBackend;
 use kido_devices::Machine;
 use kido_snapshot::disk_pack::native::{open_packed_disk_dir, pack_disk_file};
 use kido_snapshot::disk_pack::{ChunkCompression, DEFAULT_CHUNK_SIZE};
-use kido_snapshot::{restore_snapshot, save_snapshot, SnapshotCompression};
+use kido_snapshot::{restore_snapshot_with_metal, save_snapshot, SnapshotCompression};
+use kido_virtio_metal::{VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB};
 use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
+use wgpu_backend::WgpuMetalBackend;
 use wisp_client::WispWsClient;
 
 struct CliArgs {
@@ -31,6 +36,9 @@ struct CliArgs {
     stop_on_undef: bool,
     quiet_stats: bool,
     no_net: bool,
+    gpu: bool,
+    no_gpu: bool,
+    gpu_shm_mib: usize,
     wisp_url: Option<String>,
     wisp_origin: Option<String>,
     input_wait: Option<String>,
@@ -51,7 +59,7 @@ fn usage() -> ! {
         "usage:\n  \
          kido-wasm-run --kernel PATH [--initrd PATH] [--disk PATH | --packed-disk DIR]\n    \
            [--memory MIB] [--gic v2|v3] [--boot-args STR] [--max-steps N] [--batch N]\n    \
-           [--wisp ws://HOST:PORT/PATH [--wisp-origin ORIGIN]] [--no-net]\n    \
+           [--wisp ws://HOST:PORT/PATH [--wisp-origin ORIGIN]] [--no-net] [--gpu [--gpu-shm-mib N] | --no-gpu]\n    \
            [--input-wait SUBSTR --input-send TEXT] [--exit-wait SUBSTR] [--stop-on-undef] [--quiet-stats]\n    \
            [--save-snapshot PATH [--snapshot-wait SUBSTR] [--snapshot-settle N] [--snapshot-compression deflate|lz4|raw]]\n  \
          kido-wasm-run --restore-snapshot PATH [--disk PATH | --packed-disk DIR]\n    \
@@ -77,6 +85,9 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut stop_on_undef = false;
     let mut quiet_stats = false;
     let mut no_net = false;
+    let mut gpu = false;
+    let mut no_gpu = false;
+    let mut gpu_shm_mib: usize = DEFAULT_METAL_SHM_MIB;
     let mut wisp_url: Option<String> = None;
     let mut wisp_origin: Option<String> = None;
     let mut input_wait: Option<String> = None;
@@ -106,12 +117,25 @@ fn parse_args() -> Result<CliArgs, String> {
                 no_net = true;
                 continue;
             }
+            "--gpu" => {
+                gpu = true;
+                continue;
+            }
+            "--no-gpu" => {
+                no_gpu = true;
+                continue;
+            }
             _ => {}
         }
         let val = args
             .next()
             .ok_or_else(|| format!("missing value for {flag}"))?;
         match flag.as_str() {
+            "--gpu-shm-mib" => {
+                gpu_shm_mib = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --gpu-shm-mib '{val}'"))?;
+            }
             "--kernel" => kernel = Some(PathBuf::from(val)),
             "--initrd" => initrd = Some(PathBuf::from(val)),
             "--disk" => disk = Some(PathBuf::from(val)),
@@ -188,6 +212,9 @@ fn parse_args() -> Result<CliArgs, String> {
     if !(64..=2048).contains(&memory_mib) {
         return Err(format!("--memory {memory_mib} MiB out of range 64..=2048"));
     }
+    if !(16..=256).contains(&gpu_shm_mib) {
+        return Err(format!("--gpu-shm-mib {gpu_shm_mib} MiB out of range 16..=256"));
+    }
 
     if save_snapshot_path.is_some() && snapshot_wait.is_none() {
         snapshot_wait = Some("# ".to_string());
@@ -211,6 +238,9 @@ fn parse_args() -> Result<CliArgs, String> {
         stop_on_undef,
         quiet_stats,
         no_net,
+        gpu,
+        no_gpu,
+        gpu_shm_mib,
         wisp_url,
         wisp_origin,
         input_wait,
@@ -313,7 +343,33 @@ fn run(cfg: CliArgs) -> Result<(), String> {
         if let Some(backend) = open_disk_backend(&cfg)? {
             backends.push(backend);
         }
-        let (mut restored, hdr) = restore_snapshot(&snap_bytes, backends)?;
+        let no_gpu = cfg.no_gpu;
+        let quiet_stats = cfg.quiet_stats;
+        let (mut restored, hdr) = restore_snapshot_with_metal(&snap_bytes, backends, |metal_snap| {
+            if no_gpu {
+                let dev = VirtioMetal::new_unavailable(
+                    metal_snap.shm_size,
+                    "VirtIO-Metal disabled via --no-gpu",
+                )?;
+                let shm_cfg =
+                    ShmBarConfig::new(metal_snap.shm_size, Arc::new(NullShmBarBackend))?;
+                return Ok((Box::new(dev), shm_cfg));
+            }
+            let shm_len = usize::try_from(metal_snap.shm_size)
+                .map_err(|_| "snapshot Metal SHM size overflows usize".to_string())?;
+            let shm = SharedMemoryRegion::new(shm_len)?;
+            let shm_cfg = ShmBarConfig::from_region(&shm)?;
+            let wgpu_backend = WgpuMetalBackend::new()?;
+            if !quiet_stats {
+                eprintln!(
+                    "[kido-wasm] virtio-metal restored: {} (shm={}MiB)",
+                    wgpu_backend.adapter_name(),
+                    shm_len / (1024 * 1024)
+                );
+            }
+            let dev = VirtioMetal::new(shm, Box::new(wgpu_backend));
+            Ok((Box::new(dev), shm_cfg))
+        })?;
         restored.cpu.stop_on_undef = cfg.stop_on_undef;
         let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if !cfg.quiet_stats {
@@ -350,6 +406,26 @@ fn run(cfg: CliArgs) -> Result<(), String> {
             vm.attach_virtio_device(
                 DEFAULT_NET_PCI_SLOT,
                 Box::new(VirtioNet::new(DEFAULT_GUEST_MAC)),
+            )?;
+        }
+        if cfg.gpu && !cfg.no_gpu {
+            let shm_bytes = cfg.gpu_shm_mib * 1024 * 1024;
+            let shm = SharedMemoryRegion::new(shm_bytes)?;
+            let shm_cfg = ShmBarConfig::from_region(&shm)?;
+            let wgpu_backend = WgpuMetalBackend::new()?;
+            if !cfg.quiet_stats {
+                eprintln!(
+                    "[kido-wasm] virtio-metal ready: {} (slot={}, shm={}MiB)",
+                    wgpu_backend.adapter_name(),
+                    DEFAULT_METAL_PCI_SLOT,
+                    cfg.gpu_shm_mib
+                );
+            }
+            let metal = VirtioMetal::new(shm, Box::new(wgpu_backend));
+            vm.attach_virtio_device_at_with_shm(
+                DEFAULT_METAL_PCI_SLOT,
+                Box::new(metal),
+                Some(shm_cfg),
             )?;
         }
 

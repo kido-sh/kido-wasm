@@ -4,6 +4,8 @@ pub const KMTL_VIRTIO_DEVICE_ID: u16 = 0x0050;
 pub const KMTL_PCI_VENDOR_ID: u16 = 0x1af4;
 pub const KMTL_PCI_DEVICE_ID: u16 = 0x1040 + KMTL_VIRTIO_DEVICE_ID; // 0x1090
 pub const KMTL_PCI_CLASS_CODE: u32 = 0x030200; // 3D controller (class 0x03, subclass 0x02)
+pub const DEFAULT_METAL_PCI_SLOT: u8 = 3;
+pub const DEFAULT_METAL_SHM_MIB: usize = 64;
 
 pub const KMTL_MAGIC: u32 = 0x4B4D_544C; // "KMTL"
 pub const KMTL_PROTO_VERSION: u32 = 1;
@@ -743,7 +745,9 @@ impl KmtlCmd {
             }
             let op_raw = read_u16_le(stream, pos).ok_or("truncated command opcode")?;
             let flags = read_u16_le(stream, pos + 2).ok_or("truncated command flags")?;
-            if flags != 0 {
+            let flags_ok = flags == 0
+                || (op_raw == KmtlCmdOp::BeginCompute as u16 && flags == 1);
+            if !flags_ok {
                 return Err("non-zero reserved command flags");
             }
             let size = read_u32_le(stream, pos + 4).ok_or("truncated command size")? as usize;

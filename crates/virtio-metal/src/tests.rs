@@ -532,9 +532,20 @@ fn virtio_metal_security_audit_regressions() {
     );
     assert_eq!(r_unclosed.status, KmtlStatus::ErrInval as i32);
 
-    // Non-zero command header flags rejected
+    // BeginCompute allows flags=1 (MTLDispatchTypeConcurrent) as emitted by KidoMetalCommand.m
+    let mut concurrent = KmtlCmd::BeginCompute.encode();
+    concurrent[2] = 1;
+    concurrent.extend_from_slice(&KmtlCmd::EndEncoder.encode());
+    let (r_conc, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CommitCommandBuffer, 1, q_h, 0, 0),
+        &concurrent,
+        64,
+    );
+    assert_eq!(r_conc.status, KmtlStatus::Ok as i32);
+
+    // Unsupported BeginCompute flags (> 1) and non-zero flags on other commands are rejected
     let mut bad_flags = KmtlCmd::BeginCompute.encode();
-    bad_flags[2] = 1;
+    bad_flags[2] = 2;
     bad_flags.extend_from_slice(&KmtlCmd::EndEncoder.encode());
     let (r_flags, _) = dev.handle_rpc(
         &KmtlReqHdr::new(KmtlOpcode::CommitCommandBuffer, 1, q_h, 0, 0),
@@ -542,6 +553,17 @@ fn virtio_metal_security_audit_regressions() {
         64,
     );
     assert_eq!(r_flags.status, KmtlStatus::ErrInval as i32);
+
+    let mut bad_end_flags = KmtlCmd::BeginCompute.encode();
+    let mut end = KmtlCmd::EndEncoder.encode();
+    end[2] = 1;
+    bad_end_flags.extend_from_slice(&end);
+    let (r_end_flags, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CommitCommandBuffer, 1, q_h, 0, 0),
+        &bad_end_flags,
+        64,
+    );
+    assert_eq!(r_end_flags.status, KmtlStatus::ErrInval as i32);
 
     // Freed SHM is zeroed on DestroyBuffer so next client cannot read stale data
     let (r_b1, _) = dev.handle_rpc(

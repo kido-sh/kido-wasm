@@ -457,11 +457,62 @@ impl VirtioPciDevice {
         self.device.set_wisp_connected(connected);
     }
 
+    pub fn has_pending_metal_req(&self) -> bool {
+        self.device.has_pending_metal_req()
+    }
+
+    pub fn take_metal_req(&mut self) -> Option<Vec<u8>> {
+        self.device.take_metal_req()
+    }
+
+    pub fn metal_reset_gen(&self) -> u64 {
+        self.device.metal_reset_gen()
+    }
+
+    pub fn flush_pending_metal_completions(&mut self, mem: &mut GuestRam) {
+        if !self.is_ready() || !self.device.has_pending_metal_completions() {
+            return;
+        }
+        if let Some(vq0) = self.queues.get_mut(0) {
+            if vq0.enabled() {
+                let out = self.device.flush_metal_completions(vq0, mem);
+                if out.needs_reset {
+                    self.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+                }
+                if out.raise_irq {
+                    self.isr_status |= 1;
+                }
+            }
+        }
+    }
+
+    pub fn complete_metal_req(
+        &mut self,
+        req_id: u64,
+        status: i32,
+        arg0: u64,
+        arg1: u64,
+        extra: &[u8],
+        mem: &mut GuestRam,
+    ) -> Result<(), String> {
+        self.device
+            .complete_metal_req(req_id, status, arg0, arg1, extra)?;
+        self.flush_pending_metal_completions(mem);
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> Result<VirtioPciSnapshot, String> {
-        let device = self
-            .device
-            .snapshot_device_state()
-            .ok_or_else(|| "unsupported VirtIO device for snapshot".to_string())?;
+        let device = self.device.snapshot_device_state_checked()?;
+        if matches!(device, VirtioDeviceSnapshot::Metal(_)) {
+            for (idx, q) in self.queues.iter().enumerate() {
+                let snap = q.snapshot();
+                if snap.next_avail != snap.next_used {
+                    return Err(format!(
+                        "cannot snapshot VirtIO-Metal while VQ{idx} has unconsumed descriptors"
+                    ));
+                }
+            }
+        }
         Ok(VirtioPciSnapshot {
             device_feature_select: self.device_feature_select,
             driver_feature_select: self.driver_feature_select,
