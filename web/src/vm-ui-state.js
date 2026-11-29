@@ -157,11 +157,21 @@ export function buildWebGpuTierPopover(metalInfo, browserFamily = "other") {
       copyText: null,
     };
   }
+  if (browserFamily === "safari") {
+    return {
+      pillText: "WebGPU | Baseline T2",
+      tierClass: "tier-2",
+      headline: "Tier 2: Baseline WGSL",
+      body: "Safari WebGPU does not yet expose the subgroups extension; using Baseline (T2). Use Chrome 134+ for Subgroups (T1) or Matrix (T0).",
+      adapterText,
+      copyText: null,
+    };
+  }
   return {
     pillText: "WebGPU | Baseline T2",
     tierClass: "tier-2",
     headline: "Tier 2: Baseline WGSL",
-    body: "Using GPU Baseline (T2). Update to Chrome 134+ or Safari 26+ (or enable chrome://flags/#enable-unsafe-webgpu) to unlock 3-5x faster Subgroups (T1) / Matrix (T0)",
+    body: "Using GPU Baseline (T2). Update to Chrome 134+ (or enable chrome://flags/#enable-unsafe-webgpu) to unlock 3-5x faster Subgroups (T1) / Matrix (T0).",
     adapterText,
     copyText: browserFamily === "chromium" ? CHROME_WEBGPU_FLAG_URL : null,
   };
