@@ -23,6 +23,7 @@ OTP_URL="https://github.com/cocoa-xu/otp-build/releases/download/v${OTP_VERSION}
 OTP_SHA_URL="${OTP_URL}.sha256"
 
 BASE_IMAGE_DIR=""
+STAGED_IMAGE_DIR=""
 ACCELERATE_DIR=""
 EMLX_BUILD_DIR=""
 ELIXIR_DIR=""
@@ -32,10 +33,12 @@ OUT_DIR="/tmp/emlx-wasm-build/assets"
 RAM_MIB="512"
 DISK_PARTITION_OFFSET="68157440"
 COMPRESSION="deflate"
+SMP_CPUS="0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --base-image-dir) BASE_IMAGE_DIR="$2"; shift 2 ;;
+    --staged-image-dir) STAGED_IMAGE_DIR="$2"; shift 2 ;;
     --accelerate-dir) ACCELERATE_DIR="$2"; shift 2 ;;
     --emlx-build-dir) EMLX_BUILD_DIR="$2"; shift 2 ;;
     --elixir-dir) ELIXIR_DIR="$2"; shift 2 ;;
@@ -44,6 +47,7 @@ while [[ $# -gt 0 ]]; do
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --ram-mib) RAM_MIB="$2"; shift 2 ;;
     --compression) COMPRESSION="$2"; shift 2 ;;
+    --smp-cpus) SMP_CPUS="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,15p' "$0"
       exit 0
@@ -55,15 +59,32 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for req in BASE_IMAGE_DIR ACCELERATE_DIR EMLX_BUILD_DIR ELIXIR_DIR METALLIB_PATH; do
-  if [[ -z "${!req}" ]]; then
-    echo "Missing required flag for $req" >&2
-    exit 2
-  fi
-done
+if ! [[ "${SMP_CPUS}" =~ ^[0-9]+$ ]] || { [[ "${SMP_CPUS}" -ne 0 ]] && { [[ "${SMP_CPUS}" -lt 2 ]] || [[ "${SMP_CPUS}" -gt 16 ]]; }; }; then
+  echo "Invalid --smp-cpus '${SMP_CPUS}' (expected 0 or 2..=16)" >&2
+  exit 2
+fi
 
-mkdir -p "$WORK_DIR/downloads" "$WORK_DIR/runtime" "$WORK_DIR/test-image" "$OUT_DIR"
+if [[ -n "$STAGED_IMAGE_DIR" ]]; then
+  for req in kernel initrd.cpio disk.img; do
+    if [[ ! -r "$STAGED_IMAGE_DIR/$req" ]]; then
+      echo "Missing readable staged image file: $STAGED_IMAGE_DIR/$req" >&2
+      exit 2
+    fi
+  done
+  IMAGE_DIR="$STAGED_IMAGE_DIR"
+  mkdir -p "$OUT_DIR"
+else
+  for req in BASE_IMAGE_DIR ACCELERATE_DIR EMLX_BUILD_DIR ELIXIR_DIR METALLIB_PATH; do
+    if [[ -z "${!req}" ]]; then
+      echo "Missing required flag for $req" >&2
+      exit 2
+    fi
+  done
+  IMAGE_DIR="$WORK_DIR/test-image"
+  mkdir -p "$WORK_DIR/downloads" "$WORK_DIR/runtime" "$WORK_DIR/test-image" "$OUT_DIR"
+fi
 
+if [[ -z "$STAGED_IMAGE_DIR" ]]; then
 # 1. Fetch and verify relocatable arm64 OTP release from cocoa-xu/otp-build
 OTP_TAR="$WORK_DIR/downloads/otp-arm64-apple-darwin.tar.gz"
 OTP_SHA="$WORK_DIR/downloads/otp-arm64-apple-darwin.tar.gz.sha256"
@@ -223,19 +244,21 @@ PlayDemo.help()
 EOF
     sync
   "
+fi
 
-# 6. Build kido-wasm-run, pack sparse chunks, and bake warm iex(1)> snapshot
+# 6. Build kido-wasm-run, pack sparse chunks, and bake warm iex(1)> snapshot(s)
 (cd "$REPO_ROOT" && cargo build --release -p kido-wasm-cli)
 CLI="$REPO_ROOT/target/release/kido-wasm-run"
 
-rm -rf "$OUT_DIR/chunks" "$OUT_DIR/disk.manifest.json" "$OUT_DIR/snapshot.kwsn"
-cp "$WORK_DIR/test-image/kernel" "$OUT_DIR/kernel"
-gzip -c -9 "$WORK_DIR/test-image/initrd.cpio" > "$OUT_DIR/initrd.cpio.gz"
+rm -rf "$OUT_DIR/chunks" "$OUT_DIR/disk.manifest.json" "$OUT_DIR/snapshot.kwsn" "$OUT_DIR/snapshot-smp.kwsn"
+cp "$IMAGE_DIR/kernel" "$OUT_DIR/kernel"
+chmod 0644 "$OUT_DIR/kernel"
+gzip -c -9 "$IMAGE_DIR/initrd.cpio" > "$OUT_DIR/initrd.cpio.gz"
 
-"$CLI" --pack-disk "$OUT_DIR" --disk "$WORK_DIR/test-image/disk.img" --chunk-size 262144 --chunk-compression "$COMPRESSION"
+"$CLI" --pack-disk "$OUT_DIR" --disk "$IMAGE_DIR/disk.img" --chunk-size 262144 --chunk-compression "$COMPRESSION"
 "$CLI" \
-  --kernel "$WORK_DIR/test-image/kernel" \
-  --initrd "$WORK_DIR/test-image/initrd.cpio" \
+  --kernel "$IMAGE_DIR/kernel" \
+  --initrd "$IMAGE_DIR/initrd.cpio" \
   --packed-disk "$OUT_DIR" \
   --memory "$RAM_MIB" \
   --gpu \
@@ -249,40 +272,95 @@ gzip -c -9 "$WORK_DIR/test-image/initrd.cpio" > "$OUT_DIR/initrd.cpio.gz"
   --snapshot-settle 8000000 \
   --snapshot-compression "$COMPRESSION"
 
-SNAP_BYTES=$(stat -f%z "$OUT_DIR/snapshot.kwsn")
-SNAP_SHA=$(shasum -a 256 "$OUT_DIR/snapshot.kwsn" | awk '{print $1}')
-KERN_BYTES=$(stat -f%z "$OUT_DIR/kernel")
-INITRD_BYTES=$(stat -f%z "$OUT_DIR/initrd.cpio.gz")
+SMP_SNAP_BYTES=0
+SMP_SNAP_SHA=""
+if [[ "${SMP_CPUS}" -ge 2 ]]; then
+  echo "[build-emlx-assets] capturing ${SMP_CPUS}-vCPU SMP v2 iex(1)> snapshot -> ${OUT_DIR}/snapshot-smp.kwsn..."
+  "$CLI" \
+    --cpus "$SMP_CPUS" \
+    --kernel "$IMAGE_DIR/kernel" \
+    --initrd "$IMAGE_DIR/initrd.cpio" \
+    --packed-disk "$OUT_DIR" \
+    --memory "$RAM_MIB" \
+    --gpu \
+    --boot-args "serial=3 rd=disk0s2 -s" \
+    --max-steps 40000000000 \
+    --stop-on-undef \
+    --input-wait "# " \
+    --input-send $'/usr/local/bin/emlx-iex\n' \
+    --save-snapshot "$OUT_DIR/snapshot-smp.kwsn" \
+    --snapshot-wait "iex(1)>" \
+    --snapshot-settle 8000000 \
+    --snapshot-compression "$COMPRESSION"
+  SMP_SNAP_BYTES=$(wc -c < "$OUT_DIR/snapshot-smp.kwsn" | tr -d ' ')
+  SMP_SNAP_SHA=$(shasum -a 256 "$OUT_DIR/snapshot-smp.kwsn" | awk '{print $1}')
+fi
 
-cat > "$OUT_DIR/manifest.json" <<EOF
-{
-  "version": 1,
-  "profile": "emlx",
-  "guest": {
-    "name": "Darwin 25.5.0 (Elixir 1.20.5 + EMLX)",
-    "arch": "arm64"
-  },
-  "snapshot": {
-    "path": "snapshot.kwsn",
-    "bytes": ${SNAP_BYTES},
-    "compression": "${COMPRESSION}",
-    "ramMib": ${RAM_MIB},
-    "prompt": "iex(1)> ",
-    "sha256": "${SNAP_SHA}"
-  },
-  "coldBoot": {
-    "kernelPath": "kernel",
-    "kernelBytes": ${KERN_BYTES},
-    "initrdPath": "initrd.cpio.gz",
-    "initrdBytes": ${INITRD_BYTES},
-    "initrdGzip": true,
-    "ramMib": ${RAM_MIB},
-    "bootArgs": "serial=3 rd=disk0s2 -s"
-  },
-  "diskManifest": "disk.manifest.json",
-  "wispUrl": "wss://wisp.play.kido.sh/"
+SNAP_BYTES=$(wc -c < "$OUT_DIR/snapshot.kwsn" | tr -d ' ')
+SNAP_SHA=$(shasum -a 256 "$OUT_DIR/snapshot.kwsn" | awk '{print $1}')
+KERN_BYTES=$(wc -c < "$OUT_DIR/kernel" | tr -d ' ')
+INITRD_BYTES=$(wc -c < "$OUT_DIR/initrd.cpio.gz" | tr -d ' ')
+
+python3 - "$OUT_DIR" "$RAM_MIB" "$COMPRESSION" "$SNAP_BYTES" "$SNAP_SHA" "$SMP_CPUS" "$SMP_SNAP_BYTES" "$SMP_SNAP_SHA" "$KERN_BYTES" "$INITRD_BYTES" <<'PY'
+import json, os, sys
+(
+    out_dir,
+    ram_mib,
+    comp,
+    snap_b,
+    snap_sha,
+    smp_cpus,
+    smp_snap_b,
+    smp_snap_sha,
+    kern_b,
+    initrd_b,
+) = sys.argv[1:]
+manifest = {
+    "version": 1,
+    "profile": "emlx",
+    "guest": {
+        "name": "Darwin 25.5.0 (Elixir 1.20.5 + EMLX)",
+        "arch": "arm64",
+    },
+    "snapshot": {
+        "path": "snapshot.kwsn",
+        "bytes": int(snap_b),
+        "compression": comp,
+        "ramMib": int(ram_mib),
+        "prompt": "iex(1)> ",
+        "sha256": snap_sha,
+    },
+    "coldBoot": {
+        "kernelPath": "kernel",
+        "kernelBytes": int(kern_b),
+        "initrdPath": "initrd.cpio.gz",
+        "initrdBytes": int(initrd_b),
+        "initrdGzip": True,
+        "ramMib": int(ram_mib),
+        "bootArgs": "serial=3 rd=disk0s2 -s",
+        "autoCommand": "/usr/local/bin/emlx-iex",
+    },
+    "diskManifest": "disk.manifest.json",
+    "wispUrl": "wss://wisp.play.kido.sh/",
 }
-EOF
+if int(smp_cpus) >= 2 and int(smp_snap_b) > 0:
+    manifest["smpSnapshot"] = {
+        "path": "snapshot-smp.kwsn",
+        "bytes": int(smp_snap_b),
+        "cpus": int(smp_cpus),
+        "compression": comp,
+        "ramMib": int(ram_mib),
+        "prompt": "iex(1)> ",
+        "sha256": smp_snap_sha,
+    }
+with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
+    json.dump(manifest, f, indent=2)
+    f.write("\n")
+PY
 
 echo "Built EMLX browser assets in $OUT_DIR"
-ls -lh "$OUT_DIR/snapshot.kwsn" "$OUT_DIR/kernel" "$OUT_DIR/initrd.cpio.gz" "$OUT_DIR/disk.manifest.json" "$OUT_DIR/manifest.json"
+OUT_FILES=("$OUT_DIR/snapshot.kwsn" "$OUT_DIR/kernel" "$OUT_DIR/initrd.cpio.gz" "$OUT_DIR/disk.manifest.json" "$OUT_DIR/manifest.json")
+if [[ "${SMP_CPUS}" -ge 2 ]]; then
+  OUT_FILES+=("$OUT_DIR/snapshot-smp.kwsn")
+fi
+ls -lh "${OUT_FILES[@]}"

@@ -1,6 +1,7 @@
 import { Ghostty, Terminal, init as initGhostty } from "ghostty-web";
 import {
   MipsHudController,
+  canInstantBootCpuSelection,
   canUseSharedMemory,
   parseCpuParam,
   resolveCpuSelection,
@@ -221,6 +222,7 @@ const forkTranscriptRing = new TranscriptRing();
 let focusedVmId = 1;
 let activePane = "primary";
 let activeProfile = PLAYGROUND_PROFILE.MINIMAL;
+const knownSmpSnapshotCpusByProfile = Object.create(null);
 let metalInfo = null;
 let gpuPopoverOpen = false;
 let gpuCopyResetTimer = null;
@@ -273,11 +275,11 @@ let latestStats = {
   lastForkBootMs: 0,
   numVcpus: 1,
   smpMode: false,
+  smpSnapshotCpus: 0,
   onlineMask: 1,
   runningMask: 0,
   perCpuMips: [],
   perCpuStates: [],
-  jitBlocks: 0,
   ramMib: 0,
 };
 
@@ -1765,6 +1767,16 @@ async function spawnBoot(mode) {
   decoder = new TextDecoder("utf-8", { fatal: false });
   const targetCpus = cpuPlan.effectiveVcpus;
   const wantSmp = targetCpus > 1 && sabAvailable;
+  const knownSmpSnapCpus = Number(knownSmpSnapshotCpusByProfile[activeProfile] || 0);
+  const expectedVcpus =
+    mode === "cold"
+      ? targetCpus
+      : wantSmp
+        ? knownSmpSnapCpus >= 2 && (cpuPlan.selection === "auto" || targetCpus === knownSmpSnapCpus)
+          ? knownSmpSnapCpus
+          : targetCpus
+        : 1;
+  const expectedSmp = expectedVcpus > 1 && sabAvailable;
   latestStats = {
     ...latestStats,
     ready: false,
@@ -1779,8 +1791,9 @@ async function spawnBoot(mode) {
     downloadMs: 0,
     totalMs: 0,
     cached: false,
-    numVcpus: mode === "cold" ? targetCpus : 1,
-    smpMode: mode === "cold" && wantSmp,
+    numVcpus: expectedVcpus,
+    smpMode: expectedSmp,
+    smpSnapshotCpus: knownSmpSnapCpus,
     onlineMask: 1,
     runningMask: 0,
     perCpuMips: [],
@@ -1854,6 +1867,17 @@ async function spawnBoot(mode) {
     switch (msg.type) {
       case "status": {
         elOverlayLabel.textContent = msg.message || "Working...";
+        if (msg.sub) {
+          elOverlaySub.textContent = msg.sub;
+        }
+        if (msg.mode === "cold") {
+          latestStats.mode = "cold";
+          if (Number(msg.numVcpus) > 0) {
+            latestStats.numVcpus = Math.max(1, Number(msg.numVcpus));
+            latestStats.smpMode = Boolean(msg.smpMode && latestStats.numVcpus > 1);
+            mipsHud?.setCpuPlan(cpuPlan, latestStats.numVcpus, latestStats.smpMode);
+          }
+        }
         break;
       }
       case "progress": {
@@ -1890,20 +1914,36 @@ async function spawnBoot(mode) {
         setProgress(100);
         hideOverlay();
         latestStats.ready = true;
+        latestStats.mode = msg.mode || mode;
         latestStats.restoreMs = msg.restoreMs;
         latestStats.downloadMs = msg.downloadMs;
         latestStats.totalMs = msg.totalMs;
         latestStats.cached = Boolean(msg.cached);
         latestStats.numVcpus = Math.max(1, Number(msg.numVcpus || 1));
         latestStats.smpMode = Boolean(msg.smpMode && latestStats.numVcpus > 1);
+        latestStats.smpSnapshotCpus = Math.max(0, Math.floor(Number(msg.smpSnapshotCpus || 0)));
+        latestStats.onlineMask =
+          typeof msg.onlineMask === "number" ? msg.onlineMask >>> 0 : 1;
+        latestStats.runningMask =
+          typeof msg.runningMask === "number" ? msg.runningMask >>> 0 : 0;
+        latestStats.perCpuStates = Array.isArray(msg.perCpuStates)
+          ? msg.perCpuStates
+          : [2];
+        latestStats.jitTableCapacity = Number(msg.jitTableCapacity || 0);
         latestStats.ramMib = Number(msg.ramMib || 512);
+        if (typeof msg.smpSnapshotCpus === "number") {
+          knownSmpSnapshotCpusByProfile[activeProfile] = latestStats.smpSnapshotCpus;
+        }
         mipsHud?.setCpuPlan(cpuPlan, latestStats.numVcpus, latestStats.smpMode);
         mipsHud?.update({
           numVcpus: latestStats.numVcpus,
           smpMode: latestStats.smpMode,
           ramMib: latestStats.ramMib,
           fetchedChunks: 0,
-          onlineMask: 1,
+          onlineMask: latestStats.onlineMask,
+          runningMask: latestStats.runningMask,
+          perCpuStates: latestStats.perCpuStates,
+          jitTableCapacity: latestStats.jitTableCapacity,
           totalMips: 0,
         });
         if (msg.metalInfo) {
@@ -1921,6 +1961,7 @@ async function spawnBoot(mode) {
           guestArch: msg.guestArch || "arm64",
           prompt: msg.prompt || "# ",
           ramMib: msg.ramMib || 512,
+          smpSnapshotCpus: latestStats.smpSnapshotCpus,
         };
 
         elStatCache.hidden = !msg.cached;
@@ -2074,6 +2115,7 @@ async function spawnBoot(mode) {
     wasmModule: precompiledWasm,
     smpWasmModule: precompiledSmpWasm,
     cpus: targetCpus,
+    cpuSelection: cpuPlan.selection,
   });
 }
 
@@ -2088,10 +2130,22 @@ function handleCpuSelectionChange(nextSelection, { updateUrl = true, boot = true
     }
     window.history.replaceState(null, "", url.toString());
   }
+  const hasKnownSmpMeta =
+    primaryBootInfo !== null || knownSmpSnapshotCpusByProfile[activeProfile] !== undefined;
+  const knownSmpSnapCpus = Number(
+    primaryBootInfo?.smpSnapshotCpus ?? knownSmpSnapshotCpusByProfile[activeProfile] ?? 0,
+  );
   const willSmp = cpuPlan.effectiveVcpus > 1 && sabAvailable;
-  mipsHud?.setCpuPlan(cpuPlan, cpuPlan.effectiveVcpus, willSmp);
+  const useInstant = hasKnownSmpMeta
+    ? canInstantBootCpuSelection(cpuPlan, knownSmpSnapCpus)
+    : true;
+  const displayVcpus =
+    useInstant && willSmp && knownSmpSnapCpus >= 2 && cpuPlan.selection === "auto"
+      ? knownSmpSnapCpus
+      : cpuPlan.effectiveVcpus;
+  mipsHud?.setCpuPlan(cpuPlan, displayVcpus, displayVcpus > 1 && sabAvailable);
   if (boot) {
-    void spawnBoot(willSmp ? "cold" : "instant");
+    void spawnBoot(useInstant ? "instant" : "cold");
   }
 }
 
@@ -2299,15 +2353,8 @@ async function bootUi() {
   };
 
   const initial = resolveInitialUrlConfig(window.location.search);
-  const rawParams = new URLSearchParams(window.location.search);
-  const explicitInstant = String(rawParams.get("boot") || "").trim().toLowerCase() === "instant";
-  const initialBootMode =
-    initial.bootMode === "cold" ||
-    (cpuPlan.explicit && cpuPlan.effectiveVcpus > 1 && sabAvailable && !explicitInstant)
-      ? "cold"
-      : initial.bootMode;
   applyProfileUi(initial.profile, { updateUrl: false });
-  void spawnBoot(initialBootMode);
+  void spawnBoot(initial.bootMode);
 }
 
 void bootUi();

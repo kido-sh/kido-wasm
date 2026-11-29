@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   VCPU_STATE,
+  canInstantBootCpuSelection,
   canUseSharedMemory,
   formatCompactCount,
   formatMipsValue,
   isSharedBuffer,
+  normalizeColdAutoCommand,
   parseCpuParam,
   popcount32,
   resolveAutoVcpus,
   resolveCpuSelection,
+  selectBootStrategy,
   toUnsharedBytes,
   vcpuStateToken,
 } from "../src/mips-hud.js";
@@ -103,4 +106,199 @@ test("formatting and bitmask helpers work accurately", () => {
   assert.equal(vcpuStateToken(VCPU_STATE.WFI), "wfi");
   assert.equal(vcpuStateToken(VCPU_STATE.BOOTING), "boot");
   assert.equal(vcpuStateToken(VCPU_STATE.OFF), "off");
+});
+
+test("selectBootStrategy picks SMP v2 snapshot, 1c snapshot, or exact cold boot cleanly", () => {
+  const smp16 = { path: "snapshot-smp.kwsn", cpus: 16 };
+  const smp8 = { path: "snapshot-smp.kwsn", cpus: 8 };
+
+  // Auto on SAB-capable multi-core host with smpSnapshot -> instant SMP restore!
+  assert.deepEqual(
+    selectBootStrategy({
+      requestedMode: "instant",
+      cpuSelection: "auto",
+      requestedVcpus: 16,
+      sabAvailable: true,
+      smpSnapshot: smp16,
+    }),
+    {
+      effectiveMode: "instant",
+      snapshotKind: "smp",
+      wantSmpWasm: true,
+      configureCpus: 16,
+      smpSnapshotCpus: 16,
+    },
+  );
+
+  // Auto on 8-core host (requestedVcpus=6) with 16c smpSnapshot -> instant 16c SMP restore!
+  assert.deepEqual(
+    selectBootStrategy({
+      requestedMode: "instant",
+      cpuSelection: "auto",
+      requestedVcpus: 6,
+      sabAvailable: true,
+      smpSnapshot: smp16,
+    }),
+    {
+      effectiveMode: "instant",
+      snapshotKind: "smp",
+      wantSmpWasm: true,
+      configureCpus: 16,
+      smpSnapshotCpus: 16,
+    },
+  );
+
+  // Explicit 16 matching smpSnapshot(16) -> instant SMP restore!
+  assert.deepEqual(
+    selectBootStrategy({
+      requestedMode: "instant",
+      cpuSelection: 16,
+      requestedVcpus: 16,
+      sabAvailable: true,
+      smpSnapshot: smp16,
+    }),
+    {
+      effectiveMode: "instant",
+      snapshotKind: "smp",
+      wantSmpWasm: true,
+      configureCpus: 16,
+      smpSnapshotCpus: 16,
+    },
+  );
+
+  // Explicit 8 not matching smpSnapshot(16) -> cold boot 8 vCPUs!
+  assert.deepEqual(
+    selectBootStrategy({
+      requestedMode: "instant",
+      cpuSelection: 8,
+      requestedVcpus: 8,
+      sabAvailable: true,
+      smpSnapshot: smp16,
+    }),
+    {
+      effectiveMode: "cold",
+      snapshotKind: null,
+      wantSmpWasm: true,
+      configureCpus: 8,
+      smpSnapshotCpus: 16,
+    },
+  );
+
+  // Explicit 8 matching smpSnapshot(8) -> instant 8c SMP restore!
+  assert.deepEqual(
+    selectBootStrategy({
+      requestedMode: "instant",
+      cpuSelection: 8,
+      requestedVcpus: 8,
+      sabAvailable: true,
+      smpSnapshot: smp8,
+    }),
+    {
+      effectiveMode: "instant",
+      snapshotKind: "smp",
+      wantSmpWasm: true,
+      configureCpus: 8,
+      smpSnapshotCpus: 8,
+    },
+  );
+
+  // Explicit 1 -> instant 1-vCPU fallback snapshot (never SMP).
+  assert.deepEqual(
+    selectBootStrategy({
+      requestedMode: "instant",
+      cpuSelection: 1,
+      requestedVcpus: 1,
+      sabAvailable: true,
+      smpSnapshot: smp16,
+    }),
+    {
+      effectiveMode: "instant",
+      snapshotKind: "single",
+      wantSmpWasm: false,
+      configureCpus: 1,
+      smpSnapshotCpus: 16,
+    },
+  );
+
+  // No SharedArrayBuffer (Safari/non-isolated) -> instant 1-vCPU snapshot.
+  assert.deepEqual(
+    selectBootStrategy({
+      requestedMode: "instant",
+      cpuSelection: "auto",
+      requestedVcpus: 16,
+      sabAvailable: false,
+      smpSnapshot: smp16,
+    }),
+    {
+      effectiveMode: "instant",
+      snapshotKind: "single",
+      wantSmpWasm: false,
+      configureCpus: 1,
+      smpSnapshotCpus: 16,
+    },
+  );
+
+  // Auto with no smpSnapshot in manifest -> 1-vCPU single snapshot (never 1/16 online!).
+  assert.deepEqual(
+    selectBootStrategy({
+      requestedMode: "instant",
+      cpuSelection: "auto",
+      requestedVcpus: 16,
+      sabAvailable: true,
+      smpSnapshot: null,
+    }),
+    {
+      effectiveMode: "instant",
+      snapshotKind: "single",
+      wantSmpWasm: false,
+      configureCpus: 1,
+      smpSnapshotCpus: 0,
+    },
+  );
+
+  // Explicit cold mode always cold boots with requested vCPUs even when smpSnapshot matches.
+  assert.deepEqual(
+    selectBootStrategy({
+      requestedMode: "cold",
+      cpuSelection: 16,
+      requestedVcpus: 16,
+      sabAvailable: true,
+      smpSnapshot: smp16,
+    }),
+    {
+      effectiveMode: "cold",
+      snapshotKind: null,
+      wantSmpWasm: true,
+      configureCpus: 16,
+      smpSnapshotCpus: 16,
+    },
+  );
+
+  // canInstantBootCpuSelection matches selectBootStrategy for HUD clicks.
+  assert.equal(canInstantBootCpuSelection(resolveCpuSelection("auto", 18, true), 16), true);
+  assert.equal(canInstantBootCpuSelection(resolveCpuSelection(16, 18, true), 16), true);
+  assert.equal(canInstantBootCpuSelection(resolveCpuSelection(1, 18, true), 16), true);
+  assert.equal(canInstantBootCpuSelection(resolveCpuSelection(8, 18, true), 16), false);
+  assert.equal(canInstantBootCpuSelection(resolveCpuSelection(4, 18, true), 16), false);
+  assert.equal(canInstantBootCpuSelection(resolveCpuSelection(8, 18, true), 8), true);
+  assert.equal(canInstantBootCpuSelection(resolveCpuSelection(16, 18, false), 16), true);
+});
+
+test("normalizeColdAutoCommand validates and normalizes coldBoot.autoCommand", () => {
+  assert.equal(normalizeColdAutoCommand(null), null);
+  assert.equal(normalizeColdAutoCommand({}), null);
+  assert.equal(normalizeColdAutoCommand({ autoCommand: "   " }), null);
+  assert.equal(normalizeColdAutoCommand({ autoCommand: "foo\nbar" }), null);
+  assert.equal(normalizeColdAutoCommand({ autoCommand: "foo\rbar" }), null);
+  assert.deepEqual(
+    normalizeColdAutoCommand({ autoCommand: " /usr/local/bin/emlx-iex " }),
+    { command: "/usr/local/bin/emlx-iex", wait: "# " },
+  );
+  assert.deepEqual(
+    normalizeColdAutoCommand({
+      autoCommand: "/usr/local/bin/emlx-iex",
+      autoCommandWait: "sh-3.2# ",
+    }),
+    { command: "/usr/local/bin/emlx-iex", wait: "sh-3.2# " },
+  );
 });

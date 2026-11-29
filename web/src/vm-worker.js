@@ -1,6 +1,11 @@
 /* Dedicated Web Worker driving the kido-wasm AArch64 Wasm runtime. */
 
-import { canUseSharedMemory, toUnsharedBytes } from "./mips-hud.js";
+import {
+  canUseSharedMemory,
+  normalizeColdAutoCommand,
+  selectBootStrategy,
+  toUnsharedBytes,
+} from "./mips-hud.js";
 import {
   KMTL_STATUS,
   WEBGPU_MATRIX_TIER,
@@ -195,6 +200,8 @@ let metalBootGen = 0;
 let pendingForkPrepare = null;
 let pendingOffscreenCanvas = null;
 let pendingCanvasScaleMilli = 1000;
+let pendingColdAutoCommand = null;
+let coldAutoCommandDecoder = null;
 
 const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
 
@@ -322,6 +329,74 @@ function readJitStats() {
   };
 }
 
+function clearColdAutoCommand() {
+  if (pendingColdAutoCommand?.timer != null) {
+    clearTimeout(pendingColdAutoCommand.timer);
+  }
+  pendingColdAutoCommand = null;
+  coldAutoCommandDecoder = null;
+}
+
+function pushConsoleInputBytes(bytes) {
+  if (!running || !wasmExports || !bytes || bytes.byteLength === 0) return false;
+  let ptr = 0;
+  try {
+    ptr = copyIntoWasm(bytes);
+    wasmExports.vm_push_console_input(ptr, bytes.byteLength);
+  } finally {
+    if (ptr) {
+      wasmExports.wasm_dealloc(ptr, bytes.byteLength);
+    }
+  }
+  interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
+  wakeFromIdle();
+  return true;
+}
+
+function armColdAutoCommand(coldBoot, expectedBootGen) {
+  clearColdAutoCommand();
+  const cfg = normalizeColdAutoCommand(coldBoot);
+  if (!cfg) return;
+  coldAutoCommandDecoder = new TextDecoder("utf-8", { fatal: false });
+  pendingColdAutoCommand = {
+    command: cfg.command,
+    wait: cfg.wait,
+    bootGen: expectedBootGen,
+    buf: "",
+    matched: false,
+    sent: false,
+    timer: null,
+  };
+}
+
+function observeConsoleForAutoCommand(bytes) {
+  const pending = pendingColdAutoCommand;
+  if (!pending || pending.matched || pending.sent || !coldAutoCommandDecoder) return;
+  const text = coldAutoCommandDecoder.decode(bytes, { stream: true });
+  if (!text) return;
+  pending.buf = (pending.buf + text).slice(-512);
+  if (pending.buf.includes(pending.wait)) {
+    pending.matched = true;
+    const expectedGen = pending.bootGen;
+    pending.timer = setTimeout(() => {
+      if (
+        !pendingColdAutoCommand ||
+        pendingColdAutoCommand !== pending ||
+        pending.sent ||
+        expectedGen !== metalBootGen ||
+        !running ||
+        !wasmExports
+      ) {
+        return;
+      }
+      pending.sent = true;
+      pending.timer = null;
+      pushConsoleInputBytes(textEncoder.encode(`${pending.command}\n`));
+      clearColdAutoCommand();
+    }, 60);
+  }
+}
+
 function drainConsole() {
   const len = wasmExports.vm_drain_console() >>> 0;
   if (len > 0) {
@@ -329,6 +404,9 @@ function drainConsole() {
     if (!ptr) return;
     const copy = new Uint8Array(len);
     copy.set(new Uint8Array(wasmMemory.buffer, ptr, len));
+    if (pendingColdAutoCommand && !pendingColdAutoCommand.matched) {
+      observeConsoleForAutoCommand(copy);
+    }
     self.postMessage({ type: "console", data: copy }, [copy.buffer]);
   }
 }
@@ -2910,6 +2988,7 @@ function scheduleNextStep(idle, delayOverrideMs) {
 function stopLoop() {
   running = false;
   pausedForSnapshot = false;
+  clearColdAutoCommand();
   teardownSecondaryWorkers();
   prevPerCpuInsns.fill(0n);
   prevSmpStatsTimeMs = 0;
@@ -3138,6 +3217,7 @@ async function bootVm(
   rawCpus = 1,
   rawSmpWasmUrl = null,
   precompiledSmpWasm = null,
+  rawCpuSelection = "auto",
 ) {
   stopLoop();
   const myBootGen = metalBootGen;
@@ -3177,12 +3257,34 @@ async function bootVm(
   ]);
   if (myBootGen !== metalBootGen) return;
 
-  const wantSmp = requestedVcpus > 1 && canUseSharedMemory();
-  await ensureWasm(rawWasmUrl, precompiledWasm, wantSmp, rawSmpWasmUrl, precompiledSmpWasm);
+  const strategy = selectBootStrategy({
+    requestedMode: mode,
+    cpuSelection: rawCpuSelection,
+    requestedVcpus,
+    sabAvailable: canUseSharedMemory(),
+    smpSnapshot: manifest.smpSnapshot || null,
+  });
+  const effectiveMode = strategy.effectiveMode;
+  let snapshotKind = strategy.snapshotKind;
+  let targetCpus = strategy.configureCpus;
+  bootMode = effectiveMode;
+
+  await ensureWasm(
+    rawWasmUrl,
+    precompiledWasm,
+    strategy.wantSmpWasm,
+    rawSmpWasmUrl,
+    precompiledSmpWasm,
+  );
   if (myBootGen !== metalBootGen) return;
-  const effectiveCpus = wasmIsSmp ? requestedVcpus : 1;
+  if (!wasmIsSmp) {
+    if (snapshotKind === "smp") {
+      snapshotKind = "single";
+    }
+    targetCpus = 1;
+  }
   if (wasmExports.vm_configure_cpus) {
-    wasmExports.vm_configure_cpus(effectiveCpus >>> 0);
+    wasmExports.vm_configure_cpus(targetCpus >>> 0);
   }
   await configureDiskFromManifest(diskManifest, baseUrl, diskManifestEtag);
   if (myBootGen !== metalBootGen) return;
@@ -3199,29 +3301,40 @@ async function bootVm(
     effectiveWispUrl = queryWisp || manifestWisp || null;
   }
 
+  const selectedSnap =
+    effectiveMode === "instant" && snapshotKind === "smp" && manifest.smpSnapshot
+      ? manifest.smpSnapshot
+      : manifest.snapshot;
+
   currentAssetsBase = baseUrl.href;
   currentDiskManifest = diskManifest;
   currentGuestName = manifest.guest?.name || "Darwin 25.5.0";
   currentGuestArch = manifest.guest?.arch || "arm64";
-  currentPrompt = manifest.snapshot?.prompt || "# ";
+  currentPrompt = selectedSnap?.prompt || manifest.snapshot?.prompt || "# ";
   currentEffectiveWispUrl = effectiveWispUrl;
   currentMirrorBaseUrl = mirrorBaseUrl.href;
   const hasMetal3dDemo = Boolean(manifest?.demos?.metal3d);
+  const smpSnapshotCpus = strategy.smpSnapshotCpus;
 
-  if (mode === "instant") {
-    const snap = manifest.snapshot;
+  if (effectiveMode === "instant") {
+    const snap = selectedSnap;
     if (!snap || typeof snap.path !== "string") {
       throw new Error("manifest.json missing snapshot metadata");
     }
     const snapUrl = safeJoinUrl(baseUrl, snap.path);
+    const kindTag = snapshotKind === "smp" ? `smp${smpSnapshotCpus}` : "1c";
     const verTag = sanitizeCacheTag(snap.sha256 || `${snap.bytes}-${snap.compression}`);
-    const cacheKey = `snap-${baseTag}-${verTag}.kwsn`;
+    const cacheKey = `snap-${baseTag}-${kindTag}-${verTag}.kwsn`;
+    const progressLabel =
+      snapshotKind === "smp"
+        ? `Loading ${smpSnapshotCpus}-vCPU Darwin snapshot`
+        : "Loading Darwin snapshot";
     const tDl0 = performance.now();
     const { bytes: snapBytes, cached } = await fetchBinaryWithProgress(
       snapUrl,
       cacheKey,
       Number(snap.bytes || 0),
-      "Loading Darwin snapshot",
+      progressLabel,
     );
     if (myBootGen !== metalBootGen) return;
     const downloadMs = performance.now() - tDl0;
@@ -3229,7 +3342,10 @@ async function bootVm(
     self.postMessage({
       type: "status",
       state: "loading",
-      message: "Restoring Darwin memory...",
+      message:
+        snapshotKind === "smp"
+          ? `Restoring ${smpSnapshotCpus}-vCPU Darwin memory...`
+          : "Restoring Darwin memory...",
     });
 
     const tRestore0 = performance.now();
@@ -3254,6 +3370,7 @@ async function bootVm(
       spawnSecondaryWorkers(activeVcpus);
     }
     const st = readStats();
+    const initSmp = activeVcpus > 1 ? readSmpTelemetry(performance.now()) : null;
 
     self.postMessage({
       type: "ready",
@@ -3269,6 +3386,11 @@ async function bootVm(
       ramMib: st.ramMib,
       numVcpus: activeVcpus,
       smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
+      smpSnapshotCpus,
+      onlineMask: initSmp ? initSmp.onlineMask : 1,
+      runningMask: initSmp ? initSmp.runningMask : 0,
+      perCpuStates: initSmp ? initSmp.perCpuStates : [2],
+      jitTableCapacity,
       diskPresentChunks: diskManifest.presentCount || 0,
       diskTotalChunks: diskManifest.totalChunks || 0,
       diskManifest,
@@ -3287,6 +3409,21 @@ async function bootVm(
   if (!cb || typeof cb.kernelPath !== "string" || typeof cb.initrdPath !== "string") {
     throw new Error("manifest.json does not include valid coldBoot assets");
   }
+  self.postMessage({
+    type: "status",
+    state: "cold",
+    mode: "cold",
+    numVcpus: targetCpus,
+    smpMode: Boolean(wasmIsSmp && targetCpus > 1),
+    message:
+      targetCpus > 1
+        ? `Cold booting ${targetCpus}-vCPU Apple XNU...`
+        : "Loading XNU kernel and initrd...",
+    sub:
+      targetCpus > 1
+        ? `Booting unmodified arm64 Darwin SMP across ${targetCpus} Web Workers`
+        : "Booting unmodified Apple XNU from instruction 0",
+  });
   const tDl0 = performance.now();
   const [kernelRes, initrdResult] = await Promise.all([
     fetch(safeJoinUrl(baseUrl, cb.kernelPath)),
@@ -3309,7 +3446,10 @@ async function bootVm(
   self.postMessage({
     type: "status",
     state: "cold",
-    message: "Cold booting Apple XNU...",
+    mode: "cold",
+    numVcpus: targetCpus,
+    smpMode: Boolean(wasmIsSmp && targetCpus > 1),
+    message: targetCpus > 1 ? `Cold booting ${targetCpus}-vCPU Apple XNU...` : "Cold booting Apple XNU...",
   });
 
   const bootArgsBytes = textEncoder.encode(cb.bootArgs || "serial=3 rd=disk0s2 -s");
@@ -3357,6 +3497,7 @@ async function bootVm(
     spawnSecondaryWorkers(activeVcpus);
   }
   const st = readStats();
+  const initSmp = activeVcpus > 1 ? readSmpTelemetry(performance.now()) : null;
 
   self.postMessage({
     type: "ready",
@@ -3371,6 +3512,11 @@ async function bootVm(
     ramMib: st.ramMib,
     numVcpus: activeVcpus,
     smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
+    smpSnapshotCpus,
+    onlineMask: initSmp ? initSmp.onlineMask : 1,
+    runningMask: initSmp ? initSmp.runningMask : 0,
+    perCpuStates: initSmp ? initSmp.perCpuStates : [2],
+    jitTableCapacity,
     diskPresentChunks: diskManifest.presentCount || 0,
     diskTotalChunks: diskManifest.totalChunks || 0,
     diskManifest,
@@ -3380,6 +3526,7 @@ async function bootVm(
     metalInfo: getMetalCapabilitySnapshot(),
     hasMetal3dDemo,
   });
+  armColdAutoCommand(cb, myBootGen);
   startLoop(effectiveWispUrl, mirrorBaseUrl);
 }
 
@@ -3842,18 +3989,7 @@ self.onmessage = async (event) => {
   if (msg.type === "input") {
     if (!running || !wasmExports || !msg.data) return;
     const bytes = msg.data instanceof Uint8Array ? msg.data : new Uint8Array(msg.data);
-    if (bytes.byteLength === 0) return;
-    let ptr = 0;
-    try {
-      ptr = copyIntoWasm(bytes);
-      wasmExports.vm_push_console_input(ptr, bytes.byteLength);
-    } finally {
-      if (ptr) {
-        wasmExports.wasm_dealloc(ptr, bytes.byteLength);
-      }
-    }
-    interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
-    wakeFromIdle();
+    pushConsoleInputBytes(bytes);
     return;
   }
 
@@ -3919,6 +4055,7 @@ self.onmessage = async (event) => {
         msg.cpus,
         msg.smpWasmUrl,
         msg.smpWasmModule,
+        msg.cpuSelection,
       );
     } catch (err) {
       stopLoop();

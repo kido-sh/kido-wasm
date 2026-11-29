@@ -156,6 +156,136 @@ export function parseCpuParam(search, hwConcurrency = 4, sabAvailable = false) {
 }
 
 /**
+ * Resolve whether a boot should instant-restore the SMP v2 snapshot, instant-restore
+ * the 1-vCPU snapshot, or cold-boot an exact vCPU count.
+ *
+ * @param {{
+ *   requestedMode?: "instant" | "cold",
+ *   cpuSelection?: "auto" | number | null,
+ *   requestedVcpus?: number,
+ *   sabAvailable?: boolean,
+ *   smpSnapshot?: { path?: string, cpus?: number } | null,
+ * }} opts
+ * @returns {{
+ *   effectiveMode: "instant" | "cold",
+ *   snapshotKind: "smp" | "single" | null,
+ *   wantSmpWasm: boolean,
+ *   configureCpus: number,
+ *   smpSnapshotCpus: number,
+ * }}
+ */
+export function selectBootStrategy({
+  requestedMode = "instant",
+  cpuSelection = "auto",
+  requestedVcpus = 1,
+  sabAvailable = false,
+  smpSnapshot = null,
+} = {}) {
+  const sab = Boolean(sabAvailable);
+  const clampedReq = sab
+    ? Math.max(1, Math.min(MAX_SMP_VCPUS, Math.floor(Number(requestedVcpus) || 1)))
+    : 1;
+  const isAuto = cpuSelection === "auto" || cpuSelection === null || cpuSelection === undefined;
+  const rawSnapCpus =
+    smpSnapshot && typeof smpSnapshot.path === "string" && smpSnapshot.path.length > 0
+      ? Math.floor(Number(smpSnapshot.cpus) || 0)
+      : 0;
+  const smpSnapshotCpus =
+    rawSnapCpus >= 2 && rawSnapCpus <= MAX_SMP_VCPUS ? rawSnapCpus : 0;
+  const hasSmpSnapshot = smpSnapshotCpus >= 2;
+
+  if (requestedMode === "cold") {
+    return {
+      effectiveMode: "cold",
+      snapshotKind: null,
+      wantSmpWasm: sab && clampedReq > 1,
+      configureCpus: clampedReq,
+      smpSnapshotCpus,
+    };
+  }
+
+  if (!sab || clampedReq <= 1) {
+    return {
+      effectiveMode: "instant",
+      snapshotKind: "single",
+      wantSmpWasm: false,
+      configureCpus: 1,
+      smpSnapshotCpus,
+    };
+  }
+
+  if (hasSmpSnapshot && (isAuto || clampedReq === smpSnapshotCpus)) {
+    return {
+      effectiveMode: "instant",
+      snapshotKind: "smp",
+      wantSmpWasm: true,
+      configureCpus: smpSnapshotCpus,
+      smpSnapshotCpus,
+    };
+  }
+
+  if (!isAuto) {
+    return {
+      effectiveMode: "cold",
+      snapshotKind: null,
+      wantSmpWasm: true,
+      configureCpus: clampedReq,
+      smpSnapshotCpus,
+    };
+  }
+
+  return {
+    effectiveMode: "instant",
+    snapshotKind: "single",
+    wantSmpWasm: false,
+    configureCpus: 1,
+    smpSnapshotCpus: 0,
+  };
+}
+
+/**
+ * Return true when switching to `cpuPlan` can instant-restore either the 1-vCPU
+ * snapshot or a matching SMP v2 snapshot instead of cold booting.
+ *
+ * @param {{ selection: "auto" | number, effectiveVcpus: number, sabAvailable: boolean } | null} cpuPlan
+ * @param {number} [smpSnapshotCpus]
+ * @returns {boolean}
+ */
+export function canInstantBootCpuSelection(cpuPlan, smpSnapshotCpus = 0) {
+  if (!cpuPlan) return true;
+  const snapCpus = Math.floor(Number(smpSnapshotCpus) || 0);
+  const strategy = selectBootStrategy({
+    requestedMode: "instant",
+    cpuSelection: cpuPlan.selection,
+    requestedVcpus: cpuPlan.effectiveVcpus,
+    sabAvailable: cpuPlan.sabAvailable,
+    smpSnapshot: snapCpus >= 2 ? { path: "snapshot-smp.kwsn", cpus: snapCpus } : null,
+  });
+  return strategy.effectiveMode === "instant";
+}
+
+/**
+ * Validate optional `manifest.coldBoot.autoCommand` configuration.
+ *
+ * @param {{ autoCommand?: unknown, autoCommandWait?: unknown } | null | undefined} coldBoot
+ * @returns {{ command: string, wait: string } | null}
+ */
+export function normalizeColdAutoCommand(coldBoot) {
+  if (!coldBoot || typeof coldBoot.autoCommand !== "string") {
+    return null;
+  }
+  const command = coldBoot.autoCommand.trim();
+  if (!command || command.length > 512 || /[\r\n\0]/.test(command)) {
+    return null;
+  }
+  const wait =
+    typeof coldBoot.autoCommandWait === "string" && coldBoot.autoCommandWait.length > 0
+      ? coldBoot.autoCommandWait
+      : "# ";
+  return { command, wait };
+}
+
+/**
  * Format a MIPS throughput value concisely with fixed width.
  *
  * @param {number} mips
