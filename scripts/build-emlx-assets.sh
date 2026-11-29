@@ -172,7 +172,10 @@ docker run --rm --privileged \
     rm -rf /mnt/root/System/Library/Frameworks/Accelerate.framework
     cp -a /accel /mnt/root/System/Library/Frameworks/Accelerate.framework
     rm -rf /mnt/root/usr/local/emlx
+    mkdir -p /mnt/root/usr/local/bin /mnt/root/var/root
     cp -a /work/runtime /mnt/root/usr/local/emlx
+    ln -sf /usr/local/emlx/elixir/bin/elixir /mnt/root/usr/local/bin/elixir
+    ln -sf /usr/local/emlx/elixir/bin/iex /mnt/root/usr/local/bin/iex
     cat > /mnt/root/usr/local/bin/erl <<'EOF'
 #!/bin/sh
 export ERL_ROOTDIR=/usr/local/emlx/erlang
@@ -181,6 +184,11 @@ EOF
     chmod 0755 /mnt/root/usr/local/bin/erl
     cat > /mnt/root/usr/local/bin/emlx-iex <<'EOF'
 #!/bin/sh
+if [ -x /usr/local/bin/tty-utf8 ]; then
+  /usr/local/bin/tty-utf8 2>/dev/null || true
+else
+  stty -istrip -parenb cs8 2>/dev/null || true
+fi
 export HOME=/var/root
 export LANG=en_US.UTF-8
 export LC_ALL=en_US.UTF-8
@@ -188,7 +196,7 @@ export TERM=xterm-256color
 export ERL_ROOTDIR=/usr/local/emlx/erlang
 export PATH=/usr/local/emlx/elixir/bin:/usr/local/emlx/erlang/bin:/usr/local/bin:/usr/bin:/bin
 export MLX_DISABLE_COMPILE=1
-export ERL_FLAGS=\"+S 1:1 +SDcpu 1:1 +SDio 1 +sbwt none +sbwtdcpu none +sbwtdio none +JMsingle true\"
+export ERL_FLAGS=\"+SDio 1 +sbwt none +sbwtdcpu none +sbwtdio none +JMsingle true\"
 cd /var/root
 exec /usr/local/emlx/elixir/bin/iex \\
   -pa /usr/local/emlx/deps/nx/ebin \\
@@ -203,8 +211,15 @@ exec /usr/local/emlx/elixir/bin/iex \\
 EOF
     chmod 0755 /mnt/root/usr/local/bin/emlx-iex
     cat > /mnt/root/var/root/.iex.exs <<'EOF'
-Nx.global_default_backend({PlayDemo.Backend, []})
-PlayDemo.banner()
+{:ok, _} = Application.ensure_all_started(:nx)
+Code.ensure_loaded!(EMLX)
+Code.ensure_loaded!(EMLX.Backend)
+Code.ensure_loaded!(EMLX.NIF)
+Code.ensure_loaded!(PlayDemo)
+Code.ensure_loaded!(PlayDemo.Backend)
+Nx.global_default_backend(PlayDemo.Backend)
+IEx.configure(colors: [enabled: true])
+PlayDemo.help()
 EOF
     sync
   "
