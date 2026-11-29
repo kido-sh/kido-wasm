@@ -2,7 +2,7 @@ use vm_fdt::FdtWriter;
 
 use crate::memory::{GuestRam, RAM_BASE};
 use kido_arm64_core::{
-    GicVersion, GICC_BASE, GICC_SIZE, GICD_BASE, GICD_SIZE, GICR_BASE, GICR_SIZE,
+    GicVersion, GICC_BASE, GICC_SIZE, GICD_BASE, GICD_SIZE, GICR_BASE, GICR_SIZE, TIMER_FREQ_HZ,
 };
 
 pub const FDT_GPA: u64 = RAM_BASE;
@@ -316,7 +316,7 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("clk compatible: {e}"))?;
     fdt.property_u32("#clock-cells", 0)
         .map_err(|e| format!("clk #clock-cells: {e}"))?;
-    fdt.property_u32("clock-frequency", 24_000_000)
+    fdt.property_u32("clock-frequency", TIMER_FREQ_HZ as u32)
         .map_err(|e| format!("clk clock-frequency: {e}"))?;
     fdt.property_string("clock-output-names", "clk24mhz")
         .map_err(|e| format!("clk clock-output-names: {e}"))?;

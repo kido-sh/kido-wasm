@@ -917,7 +917,36 @@ assert.equal(mockStats.draws.length, g3DrawsBefore + 1);
   // Only 2 draw bind groups (vtx + frag), 0 blit bind group (cached on swapchain texture)!
   assert.equal(fastStats.createBindGroups - bgBefore, 2, "swapchain blit bind group must be cached");
   assert.equal(fastFrames.length, 3);
+  assert.equal(fastFrames[0].fps, 0, "initial presented frame must report 0 FPS instead of synthetic 60");
   assert.equal(fastBridge.getPerfStats().presentFused, 3);
+
+  // Device maxTextureDimension2D clamp: reject surfaces and 2D textures exceeding device limit.
+  fastDevice.limits.maxTextureDimension2D = 8192;
+  assert.throws(
+    () =>
+      fastBridge.createSurface(
+        431n,
+        encodeSurfaceDesc({ width: 8193, height: 64, pixelFormat: 80, drawableCount: 2 }),
+      ),
+    /invalid surface dimensions/,
+  );
+  assert.throws(
+    () =>
+      fastBridge.createTexture(432n, {
+        width: 8193,
+        height: 64,
+        depth: 1,
+        arrayLength: 1,
+        mipmapLevelCount: 1,
+        sampleCount: 1,
+        pixelFormat: 80,
+        textureType: 2,
+        usage: 1,
+        flags: 0,
+      }),
+    /maxTextureDimension2D \(8192\)/,
+  );
+
   fastBridge.reset();
 }
 

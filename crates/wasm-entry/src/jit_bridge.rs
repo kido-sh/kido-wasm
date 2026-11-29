@@ -3,8 +3,8 @@ use std::slice;
 use std::sync::atomic::Ordering;
 
 use kido_arm64_core::{
-    exec, mmu, Cpu, JitCpuState, JitEntryFn, SystemBus, JIT_CODE_PAGE_SIZE, JIT_EXIT_FAULT,
-    JIT_EXIT_INTERP_ONE, JIT_EXIT_SMC, JIT_EXIT_WFI, JIT_EXIT_YIELD, JIT_HELPER_OK,
+    exec, mmu, Cpu, JitCpuState, JitEntryFn, SystemBus, JIT_CODE_PAGE_SHIFT, JIT_CODE_PAGE_SIZE,
+    JIT_EXIT_FAULT, JIT_EXIT_INTERP_ONE, JIT_EXIT_SMC, JIT_EXIT_WFI, JIT_EXIT_YIELD, JIT_HELPER_OK,
 };
 use kido_devices::{MachineBus, SmpVcpuBus};
 use kido_kirito::{compile_page, ChainMode, CompileOptions};
@@ -20,6 +20,11 @@ use std::collections::BTreeMap;
 /// Per-page Kirito Wasm output cap (256 KiB) and max block cap (512) to keep compile latency <0.5 ms.
 const KIRITO_MAX_WASM_BYTES: usize = 256 * 1024;
 const KIRITO_MAX_BLOCKS: usize = 512;
+const MAX_EXTRA_ENTRIES: usize = 64;
+const CPACR_FPEN_SHIFT: u32 = 20;
+const JIT_PAGE_MASK: u64 = (JIT_CODE_PAGE_SIZE as u64) - 1;
+const JIT_INSN_MASK: u32 = ((JIT_CODE_PAGE_SIZE as u32) - 1) & !3;
+const JIT_RETRY_BLOCKS: usize = 128;
 
 #[derive(Clone, Copy)]
 enum ActiveJitBus {
@@ -497,19 +502,19 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
         let extra_entries: &[u32] = if extra_entries_len == 0 || extra_entries_ptr.is_null() {
             &[]
         } else {
-            let len = (extra_entries_len as usize).min(64);
+            let len = (extra_entries_len as usize).min(MAX_EXTRA_ENTRIES);
             unsafe { slice::from_raw_parts(extra_entries_ptr, len) }
         };
 
-        let pa_4k = pa & !0xFFF;
-        let va_4k = va & !0xFFF;
-        let trigger_off = (va & 0xFFC) as u32;
+        let pa_4k = pa & !JIT_PAGE_MASK;
+        let va_4k = va & !JIT_PAGE_MASK;
+        let trigger_off = (va as u32) & JIT_INSN_MASK;
 
         let mut code_buf = [0u8; JIT_CODE_PAGE_SIZE];
         let (read_ok, fp_trapped) = match st.machine {
             Some(ActiveMachine::Single(ref m)) => {
                 let ok = m.bus.ram.read_slice(pa_4k, &mut code_buf).is_ok();
-                let fpen = (m.cpu.sys.cpacr_el1 >> 20) & 3;
+                let fpen = (m.cpu.sys.cpacr_el1 >> CPACR_FPEN_SHIFT) & 3;
                 (ok, fpen == 0 || fpen == 2)
             }
             Some(ActiveMachine::Smp(ref s)) => {
@@ -529,7 +534,7 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
         let mut entry_offsets: Vec<u32> = Vec::with_capacity(extra_entries.len() + 1);
         entry_offsets.push(trigger_off);
         for &off in extra_entries {
-            let aligned = off & 0xFFC;
+            let aligned = off & JIT_INSN_MASK;
             if aligned < (JIT_CODE_PAGE_SIZE as u32) && !entry_offsets.contains(&aligned) {
                 entry_offsets.push(aligned);
             }
@@ -561,7 +566,7 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
             Err(kido_kirito::CompileError::OutputTooLarge { .. }) if extra_entries.len() <= 1 => {
                 // Retry fresh compile with smaller block cap so dense pages still JIT cleanly.
                 opts.entry_offsets = vec![trigger_off];
-                opts.max_blocks = 128;
+                opts.max_blocks = JIT_RETRY_BLOCKS;
                 compile_page(&code_buf, &opts)
             }
             Err(e) => Err(e),
@@ -655,7 +660,7 @@ pub extern "C" fn vm_jit_init(table_base: u32, table_capacity: u32, hot_threshol
     })
 }
 
-/// Linear-memory pointer to the VM's 16-byte-aligned 896-byte `JitCpuState` (vCPU 0).
+/// Linear-memory pointer to the VM's 16-byte-aligned `JitCpuState` (vCPU 0).
 #[no_mangle]
 pub extern "C" fn vm_jit_get_cpu_state_ptr() -> u32 {
     try_with_state(0, |st| match st.machine {
@@ -671,6 +676,24 @@ pub extern "C" fn vm_jit_get_cpu_state_ptr() -> u32 {
         }
         None => 0,
     })
+}
+
+/// Byte offset of `JitCpuState.insn_count` exported directly from the canonical ABI struct.
+#[no_mangle]
+pub extern "C" fn vm_jit_insn_count_offset() -> u32 {
+    core::mem::offset_of!(JitCpuState, insn_count) as u32
+}
+
+/// Byte offset of `JitCpuState.pc` exported directly from the canonical ABI struct.
+#[no_mangle]
+pub extern "C" fn vm_jit_pc_offset() -> u32 {
+    core::mem::offset_of!(JitCpuState, pc) as u32
+}
+
+/// Byte size of `JitCpuState` exported directly from the canonical ABI struct.
+#[no_mangle]
+pub extern "C" fn vm_jit_cpu_state_size() -> u32 {
+    core::mem::size_of::<JitCpuState>() as u32
 }
 
 /// Dequeue the next hot 4 KiB page ready for async Kirito JIT compilation.
@@ -711,7 +734,7 @@ pub unsafe extern "C" fn vm_jit_poll_compile_request(
                 let host_ptr = ram_host_ptr.wrapping_add(off) as u32;
                 unsafe {
                     out_pa_ptr.write_unaligned(pa_4k);
-                    out_va_ptr.write_unaligned(va_4k | ((entry_off & 0xFFC) as u64));
+                    out_va_ptr.write_unaligned(va_4k | ((entry_off & JIT_INSN_MASK) as u64));
                     out_ram_ptr.write_unaligned(host_ptr);
                     out_len_ptr.write_unaligned(JIT_CODE_PAGE_SIZE as u32);
                 }
@@ -741,7 +764,7 @@ pub unsafe extern "C" fn vm_jit_poll_compile_request(
                 let host_ptr = ram_host_ptr.wrapping_add(off) as u32;
                 unsafe {
                     out_pa_ptr.write_unaligned(pa_4k);
-                    out_va_ptr.write_unaligned(va_4k | ((entry_off & 0xFFC) as u64));
+                    out_va_ptr.write_unaligned(va_4k | ((entry_off & JIT_INSN_MASK) as u64));
                     out_ram_ptr.write_unaligned(host_ptr);
                     out_len_ptr.write_unaligned(JIT_CODE_PAGE_SIZE as u32);
                 }
@@ -785,8 +808,9 @@ pub unsafe extern "C" fn vm_jit_register_compiled_page_entries(
                     machine.cpu.init_jit_for_ram(ram_len, 0);
                 }
                 let ram_base = machine.bus.ram_base();
+                let pa_4k = pa & !JIT_PAGE_MASK;
                 let mut page_buf = [0u8; JIT_CODE_PAGE_SIZE];
-                let page_hash = if machine.bus.ram.read_slice(pa & !0xFFF, &mut page_buf).is_ok() {
+                let page_hash = if machine.bus.ram.read_slice(pa_4k, &mut page_buf).is_ok() {
                     Cpu::hash_code_page_bytes(&page_buf)
                 } else {
                     0
@@ -808,8 +832,9 @@ pub unsafe extern "C" fn vm_jit_register_compiled_page_entries(
             }
             Some(ActiveMachine::Smp(ref smp)) => {
                 let ram_base = smp.ram.base();
+                let pa_4k = pa & !JIT_PAGE_MASK;
                 let mut page_buf = [0u8; JIT_CODE_PAGE_SIZE];
-                let page_hash = if smp.ram.read_slice(pa & !0xFFF, &mut page_buf).is_ok() {
+                let page_hash = if smp.ram.read_slice(pa_4k, &mut page_buf).is_ok() {
                     Cpu::hash_code_page_bytes(&page_buf)
                 } else {
                     0
@@ -817,8 +842,10 @@ pub unsafe extern "C" fn vm_jit_register_compiled_page_entries(
                 if expected_hash != 0 && page_hash != expected_hash {
                     return -2;
                 }
-                let was_compiled = smp.shared.pa_page_has_jit_code(pa & !0xFFF, 12, ram_base);
-                smp.shared.mark_jit_page_compiled(pa & !0xFFF, ram_base);
+                let was_compiled = smp
+                    .shared
+                    .pa_page_has_jit_code(pa_4k, JIT_CODE_PAGE_SHIFT, ram_base);
+                smp.shared.mark_jit_page_compiled(pa_4k, ram_base);
                 let res = {
                     let mut g = smp.vcpus[0].lock().unwrap_or_else(|e| e.into_inner());
                     if g.cpu.jit_page_slots.is_empty() {
@@ -851,7 +878,7 @@ pub unsafe extern "C" fn vm_jit_register_compiled_page_entries(
 /// Register a newly instantiated Kirito Wasm JIT module slot for physical 4 KiB page `pa`.
 #[no_mangle]
 pub extern "C" fn vm_jit_register_compiled_page(pa: u64, va: u64, table_slot: u32) -> i32 {
-    let single_off = (va & 0xFFC) as u32;
+    let single_off = (va as u32) & JIT_INSN_MASK;
     unsafe { vm_jit_register_compiled_page_entries(pa, va, table_slot, &single_off, 1, 0) }
 }
 
@@ -880,9 +907,12 @@ pub unsafe extern "C" fn vm_smp_jit_register_vcpu_page(
         return -1;
     }
     let ram_base = smp.ram.base();
-    let pa_4k = pa & !0xFFF;
+    let pa_4k = pa & !JIT_PAGE_MASK;
     // Skip install if page was already SMC-invalidated while postMessage was in flight!
-    if !smp.shared.pa_page_has_jit_code(pa_4k, 12, ram_base) {
+    if !smp
+        .shared
+        .pa_page_has_jit_code(pa_4k, JIT_CODE_PAGE_SHIFT, ram_base)
+    {
         return 0;
     }
     let entries: &[u32] = if entries_len == 0 || entries_ptr.is_null() {

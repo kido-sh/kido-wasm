@@ -258,6 +258,18 @@ function buildRequestedLimits(adapter) {
   const al = adapter?.limits;
   if (!al) return undefined;
   const req = {};
+  if (typeof al.maxBufferSize === "number" && al.maxBufferSize > 256 * 1024 * 1024) {
+    req.maxBufferSize = al.maxBufferSize;
+  }
+  if (
+    typeof al.maxStorageBufferBindingSize === "number" &&
+    al.maxStorageBufferBindingSize > 128 * 1024 * 1024
+  ) {
+    req.maxStorageBufferBindingSize = al.maxStorageBufferBindingSize;
+  }
+  if (typeof al.maxTextureDimension2D === "number" && al.maxTextureDimension2D > 8192) {
+    req.maxTextureDimension2D = al.maxTextureDimension2D;
+  }
   if (typeof al.maxComputeInvocationsPerWorkgroup === "number" && al.maxComputeInvocationsPerWorkgroup > 256) {
     req.maxComputeInvocationsPerWorkgroup = Math.min(1024, al.maxComputeInvocationsPerWorkgroup);
   }
@@ -268,7 +280,7 @@ function buildRequestedLimits(adapter) {
     req.maxComputeWorkgroupSizeY = Math.min(1024, al.maxComputeWorkgroupSizeY);
   }
   if (typeof al.maxComputeWorkgroupStorageSize === "number" && al.maxComputeWorkgroupStorageSize > 16384) {
-    req.maxComputeWorkgroupStorageSize = Math.min(32768, al.maxComputeWorkgroupStorageSize);
+    req.maxComputeWorkgroupStorageSize = al.maxComputeWorkgroupStorageSize;
   }
   if (typeof al.maxStorageBuffersPerShaderStage === "number" && al.maxStorageBuffersPerShaderStage > 8) {
     req.maxStorageBuffersPerShaderStage = Math.min(31, al.maxStorageBuffersPerShaderStage);
@@ -755,7 +767,7 @@ export class WebGpuMetalBridge {
       maxTgX: Math.max(1, Math.min(maxInv, lim.maxComputeWorkgroupSizeX || 256)),
       maxTgY: Math.max(1, Math.min(maxInv, lim.maxComputeWorkgroupSizeY || 256)),
       maxTgZ: Math.max(1, Math.min(64, lim.maxComputeWorkgroupSizeZ || 64)),
-      maxTgMem: Math.max(16384, Math.min(32768, lim.maxComputeWorkgroupStorageSize || 16384)),
+      maxTgMem: Math.max(16384, lim.maxComputeWorkgroupStorageSize || 16384),
       // Metal permits 1-byte aligned SetBuffer offsets (used by Apple MLX bool/u8/f16 sub-tensors);
       // offsets unaligned to minStorageBufferOffsetAlignment are shadowed transparently.
       minBufAlign: 1,
@@ -1616,7 +1628,7 @@ export class WebGpuMetalBridge {
     const maxGroups = limits.maxComputeWorkgroupsPerDimension ?? 65535;
     const minOffsetAlign = limits.minStorageBufferOffsetAlignment ?? 256;
     const maxBindingSize = limits.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
-    const maxTgMem = Math.max(16384, Math.min(32768, limits.maxComputeWorkgroupStorageSize ?? 16384));
+    const maxTgMem = Math.max(16384, limits.maxComputeWorkgroupStorageSize ?? 16384);
     const maxBufSize = limits.maxBufferSize ?? 256 * 1024 * 1024;
     const maxBatchBytes = Math.min(maxBufSize, MAX_STAGING_BATCH_BYTES);
 

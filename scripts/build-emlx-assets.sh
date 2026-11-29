@@ -28,12 +28,15 @@ ACCELERATE_DIR=""
 EMLX_BUILD_DIR=""
 ELIXIR_DIR=""
 METALLIB_PATH=""
-WORK_DIR="/tmp/emlx-wasm-build"
-OUT_DIR="/tmp/emlx-wasm-build/assets"
+WORK_DIR="${TMPDIR:-/tmp}/emlx-wasm-build"
+OUT_DIR=""
 RAM_MIB="512"
-DISK_PARTITION_OFFSET="68157440"
+DISK_PARTITION_OFFSET=""
+DISK_PARTITION_INDEX="2"
 COMPRESSION="deflate"
 SMP_CPUS="0"
+GUEST_NAME="Darwin 25.5.0 (Elixir 1.20.5 + EMLX)"
+WISP_URL="wss://wisp.play.kido.sh/"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -46,8 +49,12 @@ while [[ $# -gt 0 ]]; do
     --work-dir) WORK_DIR="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --ram-mib) RAM_MIB="$2"; shift 2 ;;
+    --partition-offset) DISK_PARTITION_OFFSET="$2"; shift 2 ;;
+    --partition-index) DISK_PARTITION_INDEX="$2"; shift 2 ;;
     --compression) COMPRESSION="$2"; shift 2 ;;
     --smp-cpus) SMP_CPUS="$2"; shift 2 ;;
+    --guest-name) GUEST_NAME="$2"; shift 2 ;;
+    --wisp-url) WISP_URL="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,15p' "$0"
       exit 0
@@ -58,6 +65,39 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+WORK_DIR="${WORK_DIR%/}"
+if [[ -z "$OUT_DIR" ]]; then
+  OUT_DIR="$WORK_DIR/assets"
+fi
+
+probe_gpt_partition_offset() {
+  local disk_path="$1"
+  local part_idx="$2"
+  python3 - "$disk_path" "$part_idx" <<'PY'
+import struct, sys
+
+disk_path = sys.argv[1]
+part_idx = int(sys.argv[2])
+if part_idx < 1:
+    sys.exit("partition index must be >= 1")
+
+with open(disk_path, "rb") as f:
+    f.seek(512)
+    hdr = f.read(92)
+    if len(hdr) < 92 or hdr[:8] != b"EFI PART":
+        sys.exit(f"missing GPT header in {disk_path}")
+    part_lba, num_parts, entry_sz = struct.unpack_from("<QII", hdr, 72)
+    if entry_sz < 128 or part_idx > num_parts:
+        sys.exit(f"GPT partition {part_idx} out of range (num_parts={num_parts})")
+    f.seek(part_lba * 512 + (part_idx - 1) * entry_sz)
+    ent = f.read(entry_sz)
+    type_guid, _, start_lba, _ = struct.unpack_from("<16s16sQQ", ent, 0)
+    if type_guid == b"\x00" * 16 or start_lba == 0:
+        sys.exit(f"GPT partition {part_idx} is empty in {disk_path}")
+    print(start_lba * 512)
+PY
+}
 
 if ! [[ "${SMP_CPUS}" =~ ^[0-9]+$ ]] || { [[ "${SMP_CPUS}" -ne 0 ]] && { [[ "${SMP_CPUS}" -lt 2 ]] || [[ "${SMP_CPUS}" -gt 16 ]]; }; }; then
   echo "Invalid --smp-cpus '${SMP_CPUS}' (expected 0 or 2..=16)" >&2
@@ -183,6 +223,10 @@ cp "$BASE_IMAGE_DIR/kernel" "$WORK_DIR/test-image/kernel"
 cp "$BASE_IMAGE_DIR/initrd.cpio" "$WORK_DIR/test-image/initrd.cpio"
 cp "$BASE_IMAGE_DIR/disk.img" "$WORK_DIR/test-image/disk.img"
 
+if [[ -z "$DISK_PARTITION_OFFSET" ]]; then
+  DISK_PARTITION_OFFSET="$(probe_gpt_partition_offset "$WORK_DIR/test-image/disk.img" "$DISK_PARTITION_INDEX")"
+fi
+
 docker run --rm --privileged \
   -v "$WORK_DIR:/work" \
   -v "$ACCELERATE_DIR:/accel:ro" \
@@ -301,7 +345,7 @@ SNAP_SHA=$(shasum -a 256 "$OUT_DIR/snapshot.kwsn" | awk '{print $1}')
 KERN_BYTES=$(wc -c < "$OUT_DIR/kernel" | tr -d ' ')
 INITRD_BYTES=$(wc -c < "$OUT_DIR/initrd.cpio.gz" | tr -d ' ')
 
-python3 - "$OUT_DIR" "$RAM_MIB" "$COMPRESSION" "$SNAP_BYTES" "$SNAP_SHA" "$SMP_CPUS" "$SMP_SNAP_BYTES" "$SMP_SNAP_SHA" "$KERN_BYTES" "$INITRD_BYTES" <<'PY'
+python3 - "$OUT_DIR" "$RAM_MIB" "$COMPRESSION" "$SNAP_BYTES" "$SNAP_SHA" "$SMP_CPUS" "$SMP_SNAP_BYTES" "$SMP_SNAP_SHA" "$KERN_BYTES" "$INITRD_BYTES" "$GUEST_NAME" "$WISP_URL" <<'PY'
 import json, os, sys
 (
     out_dir,
@@ -314,12 +358,14 @@ import json, os, sys
     smp_snap_sha,
     kern_b,
     initrd_b,
+    guest_name,
+    wisp_url,
 ) = sys.argv[1:]
 manifest = {
     "version": 1,
     "profile": "emlx",
     "guest": {
-        "name": "Darwin 25.5.0 (Elixir 1.20.5 + EMLX)",
+        "name": guest_name,
         "arch": "arm64",
     },
     "snapshot": {
@@ -341,8 +387,9 @@ manifest = {
         "autoCommand": "/usr/local/bin/emlx-iex",
     },
     "diskManifest": "disk.manifest.json",
-    "wispUrl": "wss://wisp.play.kido.sh/",
 }
+if wisp_url:
+    manifest["wispUrl"] = wisp_url
 if int(smp_cpus) >= 2 and int(smp_snap_b) > 0:
     manifest["smpSnapshot"] = {
         "path": "snapshot-smp.kwsn",

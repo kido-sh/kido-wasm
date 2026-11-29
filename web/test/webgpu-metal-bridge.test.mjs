@@ -660,6 +660,52 @@ assert.equal(registeredLibs.has(10n), false);
   assert.equal(roiBridge.getPerfStats().stagingPoolCount, 0);
 }
 
+// --- Adapter limits forwarding (maxBufferSize, maxStorageBufferBindingSize, maxTextureDimension2D, uncapped maxTgMem) ---
+{
+  let requestedDesc = null;
+  const mockAdapter = {
+    info: { description: "High-Limit Mock GPU" },
+    features: new Set(["subgroups"]),
+    limits: {
+      minSubgroupSize: 32,
+      maxBufferSize: 1024 * 1024 * 1024,
+      maxStorageBufferBindingSize: 512 * 1024 * 1024,
+      maxTextureDimension2D: 16384,
+      maxComputeInvocationsPerWorkgroup: 1024,
+      maxComputeWorkgroupSizeX: 1024,
+      maxComputeWorkgroupSizeY: 1024,
+      maxComputeWorkgroupStorageSize: 65536,
+      maxStorageBuffersPerShaderStage: 16,
+    },
+    async requestDevice(desc) {
+      requestedDesc = desc;
+      const dev = makeMockDevice(65536);
+      dev.limits.maxBufferSize = 1024 * 1024 * 1024;
+      dev.limits.maxStorageBufferBindingSize = 512 * 1024 * 1024;
+      dev.limits.maxTextureDimension2D = 16384;
+      return dev;
+    },
+  };
+  const highBridge = await WebGpuMetalBridge.create(
+    () => new Uint8Array(65536),
+    () => ({ wgsl: "", stage: 3 }),
+    () => new Uint8Array(0),
+    {
+      gpu: {
+        async requestAdapter() {
+          return mockAdapter;
+        },
+      },
+    },
+  );
+  assert.equal(requestedDesc.requiredLimits.maxBufferSize, 1024 * 1024 * 1024);
+  assert.equal(requestedDesc.requiredLimits.maxStorageBufferBindingSize, 512 * 1024 * 1024);
+  assert.equal(requestedDesc.requiredLimits.maxTextureDimension2D, 16384);
+  assert.equal(requestedDesc.requiredLimits.maxComputeWorkgroupStorageSize, 65536);
+  assert.equal(highBridge.getDeviceLimits().maxTgMem, 65536);
+  assert.equal(highBridge.getDeviceLimits().maxBufferBytes, 512 * 1024 * 1024);
+}
+
 console.log(
-  "web/test/webgpu-metal-bridge.test.mjs: SET_TG_MEM, 3-tier probing, fallback, cached metallib, telemetry, dirty-skip, coalesced parallel readback, and error-scope gating tests PASSED",
+  "web/test/webgpu-metal-bridge.test.mjs: SET_TG_MEM, 3-tier probing, fallback, cached metallib, telemetry, dirty-skip, coalesced parallel readback, error-scope gating, and limits forwarding tests PASSED",
 );

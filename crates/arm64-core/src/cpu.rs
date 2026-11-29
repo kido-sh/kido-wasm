@@ -3,9 +3,10 @@ use std::collections::VecDeque;
 use crate::exception::{self, ExceptionClass};
 use crate::jit_abi::{
     jit_chain_index_pc, FastTlbEntry, JitChainEntry, JitCpuState, FAST_TLB_FLAG_HAS_JIT_CODE,
-    FAST_TLB_MAX_GEN, JIT_CHAIN_SIZE, JIT_CODE_PAGE_SHIFT, JIT_DEFAULT_HOT_THRESHOLD,
-    JIT_EXIT_BRANCH_MISS, JIT_EXIT_BUDGET, JIT_EXIT_FAULT, JIT_EXIT_INTERP_ONE, JIT_EXIT_NONE,
-    JIT_EXIT_SMC, JIT_EXIT_WFI, JIT_EXIT_YIELD, JIT_SMC_THRASH_LIMIT,
+    FAST_TLB_MAX_GEN, JIT_CHAIN_SIZE, JIT_CODE_PAGE_SHIFT, JIT_CODE_PAGE_SIZE,
+    JIT_DEFAULT_HOT_THRESHOLD, JIT_EXIT_BRANCH_MISS, JIT_EXIT_BUDGET, JIT_EXIT_FAULT,
+    JIT_EXIT_INTERP_ONE, JIT_EXIT_NONE, JIT_EXIT_SMC, JIT_EXIT_WFI, JIT_EXIT_YIELD,
+    JIT_SMC_THRASH_LIMIT,
 };
 use crate::mmu::{self, AccessType, TlbAux, TLB_MASK, TLB_SIZE};
 use crate::smp::SmpShared;
@@ -40,6 +41,17 @@ const CONSOLE_WFI_WAKE_MAX_TICKS: u64 = TIMER_FREQ_HZ / 10;
 const JIT_MAX_COMPILE_QUEUE: usize = 256;
 /// Maximum ASLR VA rebinds per 4 KiB physical page (allows repeat `execve`, stops alias ping-pong).
 const JIT_MAX_VA_REBINDS: u8 = 64;
+/// Byte offset mask within a 4 KiB JIT code page.
+const JIT_PAGE_MASK: u64 = (JIT_CODE_PAGE_SIZE as u64) - 1;
+/// 4-byte aligned instruction offset mask within a 4 KiB JIT code page.
+const JIT_INSN_MASK: u32 = ((JIT_CODE_PAGE_SIZE as u32) - 1) & !3;
+/// Maximum incremental missing-entry recompiles per 4 KiB JIT code page.
+const JIT_MAX_RECOMPILES: u8 = 24;
+/// Bit shift of `CPACR_EL1.FPEN[21:20]`.
+const CPACR_FPEN_SHIFT: u32 = 20;
+/// 64-bit FNV-1a basis and prime for fast code-page content hashing.
+const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x1000_0000_01b3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitReason {
@@ -712,7 +724,7 @@ impl Cpu {
             return Err("JIT page PA out of guest RAM range");
         }
 
-        let va_4k = va & !0xFFF;
+        let va_4k = va & !JIT_PAGE_MASK;
         let was_compiled = self.jit_page_slots[p4k] != 0;
         let va_changed = was_compiled && self.jit_page_vas[p4k] != va_4k;
         self.jit_page_slots[p4k] = table_slot;
@@ -743,7 +755,7 @@ impl Cpu {
             };
         } else {
             for &entry_off in entry_offsets {
-                let aligned = (entry_off & 0xFFC) as usize;
+                let aligned = (entry_off & JIT_INSN_MASK) as usize;
                 let bit_idx = aligned >> 2;
                 entry_bits[bit_idx >> 6] |= 1u64 << (bit_idx & 63);
                 let entry_va = va_4k.wrapping_add(aligned as u64);
@@ -783,7 +795,7 @@ impl Cpu {
         table_slot: u32,
         ram_base: u64,
     ) -> Result<(), &'static str> {
-        let entry_off = (va & 0xFFC) as u32;
+        let entry_off = (va as u32) & JIT_INSN_MASK;
         self.register_jit_page_entries(pa, va, table_slot, &[entry_off], ram_base)
     }
 
@@ -852,7 +864,7 @@ impl Cpu {
         // Thrash breaker: after > 8 SMC invalidations, permanently pin `u16::MAX` (`no_jit`).
         self.jit_hot_counts[p4k] = if thrashing { u16::MAX } else { 0 };
         if enqueue_host_invalidation {
-            self.jit_invalidations.push_back(pa & !0xFFF);
+            self.jit_invalidations.push_back(pa & !JIT_PAGE_MASK);
         }
         self.jit_invalidations_total += 1;
         self.bump_jit_epoch();
@@ -975,7 +987,7 @@ impl Cpu {
     /// Compute a fast non-zero 64-bit content hash over a 4 KiB guest RAM code page.
     #[inline]
     pub fn hash_code_page_bytes(page: &[u8]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h: u64 = FNV1A_OFFSET;
         let mut i = 0usize;
         while i + 8 <= page.len() {
             let w = u64::from_le_bytes([
@@ -988,7 +1000,7 @@ impl Cpu {
                 page[i + 6],
                 page[i + 7],
             ]);
-            h = (h ^ w).wrapping_mul(0x1000_0000_01b3);
+            h = (h ^ w).wrapping_mul(FNV1A_PRIME);
             i += 8;
         }
         if h == 0 {
@@ -1001,11 +1013,11 @@ impl Cpu {
     /// Compute the same 64-bit content hash directly from guest RAM via `SystemBus`.
     #[inline]
     pub fn hash_code_page_bus<B: SystemBus>(bus: &B, ram_off_4k: usize) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h: u64 = FNV1A_OFFSET;
         let mut off = ram_off_4k;
         for _ in 0..512 {
             let w = bus.ram_read_u64(off);
-            h = (h ^ w).wrapping_mul(0x1000_0000_01b3);
+            h = (h ^ w).wrapping_mul(FNV1A_PRIME);
             off += 8;
         }
         if h == 0 {
@@ -1046,7 +1058,7 @@ impl Cpu {
             let stored = self.jit_page_hashes.get(p4k).copied().unwrap_or(0);
             let ram_off = p4k << JIT_CODE_PAGE_SHIFT;
             let unchanged = stored != 0
-                && ram_off + 4096 <= ram_len
+                && ram_off + JIT_CODE_PAGE_SIZE <= ram_len
                 && Self::hash_code_page_bus(bus, ram_off) == stored;
             if unchanged {
                 kept.push(p4k);
@@ -1155,7 +1167,7 @@ impl Cpu {
 
     #[inline]
     pub fn check_fp_trapped(&mut self) -> bool {
-        let fpen = (self.sys.cpacr_el1 >> 20) & 3;
+        let fpen = (self.sys.cpacr_el1 >> CPACR_FPEN_SHIFT) & 3;
         let el = self.current_el();
         let trapped = match fpen {
             0 | 2 => true,
@@ -1378,9 +1390,9 @@ impl Cpu {
                     && self.fetch_ram_off != usize::MAX
                 {
                     let pa = self.fetch_pa_page.wrapping_add(pc & self.fetch_page_mask);
-                    let pa_4k = pa & !0xFFF;
-                    let va_4k = pc & !0xFFF;
-                    let pc_off = (pc & 0xFFF) as u32;
+                    let pa_4k = pa & !JIT_PAGE_MASK;
+                    let va_4k = pc & !JIT_PAGE_MASK;
+                    let pc_off = (pc & JIT_PAGE_MASK) as u32;
                     let ram_base = bus.ram_base();
                     if let Some(off_4k) = pa_4k.checked_sub(ram_base) {
                         let p4k = (off_4k >> JIT_CODE_PAGE_SHIFT) as usize;
@@ -1390,7 +1402,7 @@ impl Cpu {
                                 // O(1) entry-bitmap pre-check: if `pc_off` isn't compiled in this
                                 // page module yet, avoid copying 896B `JitCpuState` twice or
                                 // thrashing `fetch_insn_slow`! Queue a deduplicated recompile once.
-                                let bit_idx = ((pc_off & 0xFFC) >> 2) as usize;
+                                let bit_idx = ((pc_off & JIT_INSN_MASK) >> 2) as usize;
                                 let has_entry = self
                                     .jit_entry_bitmaps
                                     .get(p4k)
@@ -1398,7 +1410,7 @@ impl Cpu {
                                     .is_none_or(|bits| (bits[bit_idx >> 6] & (1u64 << (bit_idx & 63))) != 0);
                                 if !has_entry {
                                     if p4k < self.jit_page_recompiles.len()
-                                        && self.jit_page_recompiles[p4k] < 24
+                                        && self.jit_page_recompiles[p4k] < JIT_MAX_RECOMPILES
                                     {
                                         let req = (pa_4k, va_4k, pc_off);
                                         if let Some(shared) = bus.smp_shared() {

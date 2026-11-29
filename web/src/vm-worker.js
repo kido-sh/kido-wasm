@@ -6,6 +6,7 @@ import {
   selectBootStrategy,
   toUnsharedBytes,
 } from "./mips-hud.js";
+import { MTL_FUNCTION_TYPE } from "./webgpu-graphics.js";
 import {
   KMTL_STATUS,
   WEBGPU_MATRIX_TIER,
@@ -63,6 +64,37 @@ const HOST_METAL_OP = Object.freeze({
   CONFIGURE_SURFACE: 25,
   ACQUIRE_DRAWABLE: 26,
   PRESENT_DRAWABLE: 27,
+});
+
+const HOST_HDR_LEN = 24;
+const REQ_LEN_HDR = HOST_HDR_LEN + 4;
+const REQ_BUF_LEN = HOST_HDR_LEN + 24;
+const REQ_FN_LEN = HOST_HDR_LEN + 16;
+const REQ_FN_CONST_LEN = 12;
+const REQ_PSO_LEN = HOST_HDR_LEN + 12;
+const REQ_COMMIT_LEN = HOST_HDR_LEN + 12;
+const REQ_TEX_DESC_LEN = 80;
+const REQ_TEX_READ_LEN = 64;
+const REQ_SAMPLER_LEN = 64;
+const REQ_DS_DESC_LEN = 64;
+const REQ_SURF_DESC_LEN = 32;
+const REQ_ACQUIRE_LEN = 24;
+const REQ_PRESENT_LEN = 40;
+
+const WASM_OP = Object.freeze({
+  FUNC_TYPE: 0x60,
+  I32: 0x7f,
+  I64: 0x7e,
+  FUNCREF: 0x70,
+  LOCAL_GET: 0x20,
+  I64_LOAD: 0x29,
+  I64_STORE: 0x37,
+  I32_CONST: 0x41,
+  I64_CONST: 0x42,
+  I64_ADD: 0x7c,
+  I64_EXTEND_U: 0xad,
+  CALL: 0x10,
+  END: 0x0b,
 });
 
 const COMPRESSION_ID = {
@@ -1265,13 +1297,13 @@ function encodeWasmSection(id, payload) {
  * Used to verify zero-JS-crossing Rust `call_indirect` dispatch + shared linear memory +
  * re-entrant slow helpers in real browsers.
  */
-function buildSelfTestJitWasmModule() {
+function buildSelfTestJitWasmModule(insnCountOff) {
   const typeSection = encodeWasmSection(1, [
     2,
     // type 0: jit_slow_load (i32, i64, i32) -> i64
-    0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7e,
+    WASM_OP.FUNC_TYPE, 3, WASM_OP.I32, WASM_OP.I64, WASM_OP.I32, 1, WASM_OP.I64,
     // type 1: run (i32, i32) -> i32
-    0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+    WASM_OP.FUNC_TYPE, 2, WASM_OP.I32, WASM_OP.I32, 1, WASM_OP.I32,
   ]);
   const memLimits = wasmIsSmp
     ? [0x03, 0x01, ...encodeUleb128(SMP_MAX_MEMORY_PAGES)]
@@ -1279,7 +1311,7 @@ function buildSelfTestJitWasmModule() {
   const importSection = encodeWasmSection(2, [
     3,
     ...encodeWasmStr("env"), ...encodeWasmStr("memory"), 0x02, ...memLimits,
-    ...encodeWasmStr("env"), ...encodeWasmStr("jit_table"), 0x01, 0x70, 0x00, 0x01,
+    ...encodeWasmStr("env"), ...encodeWasmStr("jit_table"), 0x01, WASM_OP.FUNCREF, 0x00, 0x01,
     ...encodeWasmStr("env"), ...encodeWasmStr("jit_slow_load"), 0x00, 0x00,
   ]);
   const funcSection = encodeWasmSection(3, [1, 1]);
@@ -1288,35 +1320,35 @@ function buildSelfTestJitWasmModule() {
   const body = [
     0x00, // 0 local declarations
     // x[0] (offset 0) += 0x1234
-    0x20, 0x00,
-    0x20, 0x00,
-    0x29, 0x03, 0x00,
-    0x42, ...encodeSleb128(0x1234),
-    0x7c,
-    0x37, 0x03, 0x00,
+    WASM_OP.LOCAL_GET, 0x00,
+    WASM_OP.LOCAL_GET, 0x00,
+    WASM_OP.I64_LOAD, 0x03, 0x00,
+    WASM_OP.I64_CONST, ...encodeSleb128(0x1234),
+    WASM_OP.I64_ADD,
+    WASM_OP.I64_STORE, 0x03, 0x00,
     // x[1] (offset 8) = u64(pc_off)
-    0x20, 0x00,
-    0x20, 0x01,
-    0xad,
-    0x37, 0x03, 0x08,
+    WASM_OP.LOCAL_GET, 0x00,
+    WASM_OP.LOCAL_GET, 0x01,
+    WASM_OP.I64_EXTEND_U,
+    WASM_OP.I64_STORE, 0x03, 0x08,
     // x[3] (offset 24) = env.jit_slow_load(cpu_ptr, x[2] (offset 16), 4)
-    0x20, 0x00,
-    0x20, 0x00,
-    0x20, 0x00,
-    0x29, 0x03, 0x10,
-    0x41, 0x04,
-    0x10, 0x00,
-    0x37, 0x03, 0x18,
-    // insn_count (offset 800) += 1000
-    0x20, 0x00,
-    0x20, 0x00,
-    0x29, 0x03, ...encodeUleb128(800),
-    0x42, ...encodeSleb128(1000),
-    0x7c,
-    0x37, 0x03, ...encodeUleb128(800),
+    WASM_OP.LOCAL_GET, 0x00,
+    WASM_OP.LOCAL_GET, 0x00,
+    WASM_OP.LOCAL_GET, 0x00,
+    WASM_OP.I64_LOAD, 0x03, 0x10,
+    WASM_OP.I32_CONST, 0x04,
+    WASM_OP.CALL, 0x00,
+    WASM_OP.I64_STORE, 0x03, 0x18,
+    // insn_count += 1000
+    WASM_OP.LOCAL_GET, 0x00,
+    WASM_OP.LOCAL_GET, 0x00,
+    WASM_OP.I64_LOAD, 0x03, ...encodeUleb128(insnCountOff),
+    WASM_OP.I64_CONST, ...encodeSleb128(1000),
+    WASM_OP.I64_ADD,
+    WASM_OP.I64_STORE, 0x03, ...encodeUleb128(insnCountOff),
     // return 0 (JIT_EXIT_BUDGET)
-    0x41, 0x00,
-    0x0b,
+    WASM_OP.I32_CONST, 0x00,
+    WASM_OP.END,
   ];
   const codeSection = encodeWasmSection(10, [1, ...encodeUleb128(body.length), ...body]);
 
@@ -1341,7 +1373,16 @@ async function runJitTableSelfTest(requestId) {
     ) {
       throw new Error("JIT table pool is not initialized");
     }
-    const wasmBytes = buildSelfTestJitWasmModule();
+    const insnCountOff = wasmExports.vm_jit_insn_count_offset
+      ? wasmExports.vm_jit_insn_count_offset() >>> 0
+      : 800;
+    const pcOff = wasmExports.vm_jit_pc_offset ? wasmExports.vm_jit_pc_offset() >>> 0 : 272;
+    const cpuStateBytes = wasmExports.vm_jit_cpu_state_size
+      ? wasmExports.vm_jit_cpu_state_size() >>> 0
+      : 896;
+    const allocBytes = cpuStateBytes + 16;
+
+    const wasmBytes = buildSelfTestJitWasmModule(insnCountOff);
     const tComp0 = performance.now();
     const mod = await WebAssembly.compile(wasmBytes);
     const compileMs = performance.now() - tComp0;
@@ -1355,7 +1396,7 @@ async function runJitTableSelfTest(requestId) {
       throw new Error("No free JIT table slot");
     }
 
-    const rawBuf = wasmExports.wasm_alloc(912) >>> 0;
+    const rawBuf = wasmExports.wasm_alloc(allocBytes) >>> 0;
     if (!rawBuf) {
       freeJitSlot(slot);
       throw new Error("wasm_alloc failed for scratch JitCpuState");
@@ -1364,13 +1405,12 @@ async function runJitTableSelfTest(requestId) {
     try {
       wasmTable.set(slot, inst.exports.run);
       const cpuStatePtr = wasmExports.vm_jit_get_cpu_state_ptr() >>> 0;
-      // Read the live VM PC from JitCpuState.pc (+272) so jit_slow_load hits a valid mapped VA.
-      const liveDv = new DataView(wasmMemory.buffer, cpuStatePtr, 896);
-      const livePc = liveDv.getBigUint64(272, true);
+      const liveDv = new DataView(wasmMemory.buffer, cpuStatePtr, cpuStateBytes);
+      const livePc = liveDv.getBigUint64(pcOff, true);
 
-      const scratchU8 = new Uint8Array(wasmMemory.buffer, alignedPtr, 896);
+      const scratchU8 = new Uint8Array(wasmMemory.buffer, alignedPtr, cpuStateBytes);
       scratchU8.fill(0);
-      const dv = new DataView(wasmMemory.buffer, alignedPtr, 896);
+      const dv = new DataView(wasmMemory.buffer, alignedPtr, cpuStateBytes);
       dv.setBigUint64(0, 42n, true); // x[0]
       dv.setBigUint64(16, livePc, true); // x[2] = valid VA for jit_slow_load
 
@@ -1378,7 +1418,7 @@ async function runJitTableSelfTest(requestId) {
       const x0 = dv.getBigUint64(0, true);
       const x1 = dv.getBigUint64(8, true);
       const x3 = dv.getBigUint64(24, true);
-      const insnCount = dv.getBigUint64(800, true);
+      const insnCount = dv.getBigUint64(insnCountOff, true);
 
       const ok =
         exitCode === 0 &&
@@ -1418,7 +1458,7 @@ async function runJitTableSelfTest(requestId) {
       });
     } finally {
       freeJitSlot(slot);
-      wasmExports.wasm_dealloc(rawBuf, 912);
+      wasmExports.wasm_dealloc(rawBuf, allocBytes);
     }
   } catch (err) {
     self.postMessage({
@@ -2573,7 +2613,7 @@ function readU64List(view, pos) {
 }
 
 async function executeOneHostMetalReq(reqBuf) {
-  assertReqBytes(reqBuf, 24, "header");
+  assertReqBytes(reqBuf, HOST_HDR_LEN, "header");
   const view = new DataView(reqBuf.buffer, reqBuf.byteOffset, reqBuf.byteLength);
   const reqId = view.getBigUint64(0, true);
   const op = view.getUint32(8, true);
@@ -2591,9 +2631,9 @@ async function executeOneHostMetalReq(reqBuf) {
     } else {
       switch (op) {
         case HOST_METAL_OP.CREATE_BUFFER: {
-          assertReqBytes(reqBuf, 48, "CREATE_BUFFER");
-          const shmOff = Number(view.getBigUint64(24, true));
-          const alignedLen = Number(view.getBigUint64(32, true));
+          assertReqBytes(reqBuf, REQ_BUF_LEN, "CREATE_BUFFER");
+          const shmOff = Number(view.getBigUint64(HOST_HDR_LEN, true));
+          const alignedLen = Number(view.getBigUint64(HOST_HDR_LEN + 8, true));
           await metalBridge.createBuffer(handle, shmOff, alignedLen);
           break;
         }
@@ -2601,18 +2641,18 @@ async function executeOneHostMetalReq(reqBuf) {
           metalBridge.destroyBuffer(handle);
           break;
         case HOST_METAL_OP.CREATE_LIBRARY_DATA: {
-          assertReqBytes(reqBuf, 28, "CREATE_LIBRARY_DATA header");
-          const dataLen = view.getUint32(24, true);
-          assertReqBytes(reqBuf, 28 + dataLen, "CREATE_LIBRARY_DATA payload");
-          const data = reqBuf.subarray(28, 28 + dataLen);
+          assertReqBytes(reqBuf, REQ_LEN_HDR, "CREATE_LIBRARY_DATA header");
+          const dataLen = view.getUint32(HOST_HDR_LEN, true);
+          assertReqBytes(reqBuf, REQ_LEN_HDR + dataLen, "CREATE_LIBRARY_DATA payload");
+          const data = reqBuf.subarray(REQ_LEN_HDR, REQ_LEN_HDR + dataLen);
           extra = metalBridge.createLibraryData(handle, data);
           break;
         }
         case HOST_METAL_OP.CREATE_LIBRARY_SOURCE: {
-          assertReqBytes(reqBuf, 28, "CREATE_LIBRARY_SOURCE header");
-          const srcLen = view.getUint32(24, true);
-          assertReqBytes(reqBuf, 28 + srcLen, "CREATE_LIBRARY_SOURCE payload");
-          const srcBytes = reqBuf.subarray(28, 28 + srcLen);
+          assertReqBytes(reqBuf, REQ_LEN_HDR, "CREATE_LIBRARY_SOURCE header");
+          const srcLen = view.getUint32(HOST_HDR_LEN, true);
+          assertReqBytes(reqBuf, REQ_LEN_HDR + srcLen, "CREATE_LIBRARY_SOURCE payload");
+          const srcBytes = reqBuf.subarray(REQ_LEN_HDR, REQ_LEN_HDR + srcLen);
           extra = metalBridge.createLibrarySource(handle, srcBytes);
           break;
         }
@@ -2620,24 +2660,24 @@ async function executeOneHostMetalReq(reqBuf) {
           metalBridge.destroyLibrary(handle);
           break;
         case HOST_METAL_OP.CREATE_FUNCTION: {
-          assertReqBytes(reqBuf, 40, "CREATE_FUNCTION header");
-          const libHandle = view.getBigUint64(24, true);
-          const nameLen = view.getUint32(32, true);
-          const numConsts = view.getUint32(36, true);
+          assertReqBytes(reqBuf, REQ_FN_LEN, "CREATE_FUNCTION header");
+          const libHandle = view.getBigUint64(HOST_HDR_LEN, true);
+          const nameLen = view.getUint32(HOST_HDR_LEN + 8, true);
+          const numConsts = view.getUint32(HOST_HDR_LEN + 12, true);
           if (numConsts > 256) {
             throw new RangeError("too many function constants");
           }
-          let pos = 40;
+          let pos = REQ_FN_LEN;
           assertReqBytes(reqBuf, pos + nameLen, "CREATE_FUNCTION name");
           const name = textDecoder.decode(reqBuf.subarray(pos, pos + nameLen));
           pos += nameLen;
           const constants = [];
           for (let i = 0; i < numConsts; i++) {
-            assertReqBytes(reqBuf, pos + 12, "CREATE_FUNCTION constant header");
+            assertReqBytes(reqBuf, pos + REQ_FN_CONST_LEN, "CREATE_FUNCTION constant header");
             const index = view.getUint32(pos, true);
             const dataType = view.getUint32(pos + 4, true);
             const valLen = view.getUint32(pos + 8, true);
-            pos += 12;
+            pos += REQ_FN_CONST_LEN;
             assertReqBytes(reqBuf, pos + valLen, "CREATE_FUNCTION constant value");
             constants.push({
               index,
@@ -2647,16 +2687,16 @@ async function executeOneHostMetalReq(reqBuf) {
             pos += valLen;
           }
           const fnType = metalBridge.createFunction(handle, libHandle, name, constants);
-          arg0 = BigInt((fnType || 3) >>> 0);
+          arg0 = BigInt((fnType || MTL_FUNCTION_TYPE.KERNEL) >>> 0);
           break;
         }
         case HOST_METAL_OP.DESTROY_FUNCTION:
           metalBridge.destroyFunction(handle);
           break;
         case HOST_METAL_OP.CREATE_COMPUTE_PIPELINE: {
-          assertReqBytes(reqBuf, 36, "CREATE_COMPUTE_PIPELINE");
-          const fnHandle = view.getBigUint64(24, true);
-          const reqMaxTg = view.getUint32(32, true);
+          assertReqBytes(reqBuf, REQ_PSO_LEN, "CREATE_COMPUTE_PIPELINE");
+          const fnHandle = view.getBigUint64(HOST_HDR_LEN, true);
+          const reqMaxTg = view.getUint32(HOST_HDR_LEN + 8, true);
           const info = metalBridge.createComputePipeline(handle, fnHandle, reqMaxTg);
           arg0 = BigInt(info.maxTotalThreads >>> 0) | (BigInt(info.execWidth >>> 0) << 32n);
           break;
@@ -2665,10 +2705,10 @@ async function executeOneHostMetalReq(reqBuf) {
           metalBridge.destroyPipeline(handle);
           break;
         case HOST_METAL_OP.COMMIT: {
-          assertReqBytes(reqBuf, 36, "COMMIT header");
-          const streamLen = view.getUint32(32, true);
-          assertReqBytes(reqBuf, 36 + streamLen, "COMMIT stream");
-          const rawStream = reqBuf.subarray(36, 36 + streamLen);
+          assertReqBytes(reqBuf, REQ_COMMIT_LEN, "COMMIT header");
+          const streamLen = view.getUint32(HOST_HDR_LEN + 8, true);
+          assertReqBytes(reqBuf, REQ_COMMIT_LEN + streamLen, "COMMIT stream");
+          const rawStream = reqBuf.subarray(REQ_COMMIT_LEN, REQ_COMMIT_LEN + streamLen);
           const cmds = decodeKmtlCmdStream(rawStream);
           const timing = await metalBridge.commit(cmds);
           arg0 = timing.startNs;
@@ -2682,7 +2722,7 @@ async function executeOneHostMetalReq(reqBuf) {
           break;
         }
         case HOST_METAL_OP.CLIENT_CLOSE: {
-          let pos = 24;
+          let pos = HOST_HDR_LEN;
           const ps = readU64List(view, pos);
           pos = ps.nextPos;
           const fs = readU64List(view, pos);
@@ -2728,8 +2768,11 @@ async function executeOneHostMetalReq(reqBuf) {
           break;
         }
         case HOST_METAL_OP.CREATE_TEXTURE: {
-          assertReqBytes(reqBuf, 24 + 80, "CREATE_TEXTURE");
-          const info = metalBridge.createTexture(handle, reqBuf.subarray(24, 104));
+          assertReqBytes(reqBuf, HOST_HDR_LEN + REQ_TEX_DESC_LEN, "CREATE_TEXTURE");
+          const info = metalBridge.createTexture(
+            handle,
+            reqBuf.subarray(HOST_HDR_LEN, HOST_HDR_LEN + REQ_TEX_DESC_LEN),
+          );
           arg0 = info.allocatedSize;
           arg1 = BigInt(info.mipLevelCount >>> 0) | (BigInt(info.sampleCount >>> 0) << 32n);
           break;
@@ -2738,47 +2781,63 @@ async function executeOneHostMetalReq(reqBuf) {
           metalBridge.destroyTexture(handle);
           break;
         case HOST_METAL_OP.TEXTURE_REPLACE_REGION: {
-          assertReqBytes(reqBuf, 28, "TEXTURE_REPLACE_REGION header");
-          const payloadLen = view.getUint32(24, true);
-          assertReqBytes(reqBuf, 28 + payloadLen, "TEXTURE_REPLACE_REGION payload");
-          metalBridge.textureReplaceRegion(handle, reqBuf.subarray(28, 28 + payloadLen));
+          assertReqBytes(reqBuf, REQ_LEN_HDR, "TEXTURE_REPLACE_REGION header");
+          const payloadLen = view.getUint32(HOST_HDR_LEN, true);
+          assertReqBytes(reqBuf, REQ_LEN_HDR + payloadLen, "TEXTURE_REPLACE_REGION payload");
+          metalBridge.textureReplaceRegion(
+            handle,
+            reqBuf.subarray(REQ_LEN_HDR, REQ_LEN_HDR + payloadLen),
+          );
           break;
         }
         case HOST_METAL_OP.TEXTURE_GET_BYTES: {
-          assertReqBytes(reqBuf, 24 + 64, "TEXTURE_GET_BYTES");
-          extra = await metalBridge.textureGetBytes(handle, reqBuf.subarray(24, 88));
+          assertReqBytes(reqBuf, HOST_HDR_LEN + REQ_TEX_READ_LEN, "TEXTURE_GET_BYTES");
+          extra = await metalBridge.textureGetBytes(
+            handle,
+            reqBuf.subarray(HOST_HDR_LEN, HOST_HDR_LEN + REQ_TEX_READ_LEN),
+          );
           break;
         }
         case HOST_METAL_OP.CREATE_SAMPLER: {
-          assertReqBytes(reqBuf, 24 + 64, "CREATE_SAMPLER");
-          metalBridge.createSampler(handle, reqBuf.subarray(24, 88));
+          assertReqBytes(reqBuf, HOST_HDR_LEN + REQ_SAMPLER_LEN, "CREATE_SAMPLER");
+          metalBridge.createSampler(
+            handle,
+            reqBuf.subarray(HOST_HDR_LEN, HOST_HDR_LEN + REQ_SAMPLER_LEN),
+          );
           break;
         }
         case HOST_METAL_OP.DESTROY_SAMPLER:
           metalBridge.destroySampler(handle);
           break;
         case HOST_METAL_OP.CREATE_DEPTH_STENCIL: {
-          assertReqBytes(reqBuf, 24 + 64, "CREATE_DEPTH_STENCIL");
-          metalBridge.createDepthStencil(handle, reqBuf.subarray(24, 88));
+          assertReqBytes(reqBuf, HOST_HDR_LEN + REQ_DS_DESC_LEN, "CREATE_DEPTH_STENCIL");
+          metalBridge.createDepthStencil(
+            handle,
+            reqBuf.subarray(HOST_HDR_LEN, HOST_HDR_LEN + REQ_DS_DESC_LEN),
+          );
           break;
         }
         case HOST_METAL_OP.DESTROY_DEPTH_STENCIL:
           metalBridge.destroyDepthStencil(handle);
           break;
         case HOST_METAL_OP.CREATE_RENDER_PIPELINE: {
-          assertReqBytes(reqBuf, 28, "CREATE_RENDER_PIPELINE header");
-          const descLen = view.getUint32(24, true);
-          assertReqBytes(reqBuf, 28 + descLen, "CREATE_RENDER_PIPELINE payload");
-          metalBridge.createRenderPipeline(handle, reqBuf.subarray(28, 28 + descLen));
+          assertReqBytes(reqBuf, REQ_LEN_HDR, "CREATE_RENDER_PIPELINE header");
+          const descLen = view.getUint32(HOST_HDR_LEN, true);
+          assertReqBytes(reqBuf, REQ_LEN_HDR + descLen, "CREATE_RENDER_PIPELINE payload");
+          metalBridge.createRenderPipeline(
+            handle,
+            reqBuf.subarray(REQ_LEN_HDR, REQ_LEN_HDR + descLen),
+          );
           break;
         }
         case HOST_METAL_OP.DESTROY_RENDER_PIPELINE:
           metalBridge.destroyRenderPipeline(handle);
           break;
         case HOST_METAL_OP.CREATE_SURFACE: {
-          assertReqBytes(reqBuf, 24 + 32 + 4, "CREATE_SURFACE");
-          const descBytes = reqBuf.subarray(24, 56);
-          const texList = readU64List(view, 56);
+          assertReqBytes(reqBuf, HOST_HDR_LEN + REQ_SURF_DESC_LEN + 4, "CREATE_SURFACE");
+          const surfEnd = HOST_HDR_LEN + REQ_SURF_DESC_LEN;
+          const descBytes = reqBuf.subarray(HOST_HDR_LEN, surfEnd);
+          const texList = readU64List(view, surfEnd);
           const info = metalBridge.createSurface(handle, descBytes, texList.list);
           extra = info.infoBytes;
           arg0 = BigInt(info.width >>> 0) | (BigInt(info.height >>> 0) << 32n);
@@ -2789,9 +2848,10 @@ async function executeOneHostMetalReq(reqBuf) {
           metalBridge.destroySurface(handle);
           break;
         case HOST_METAL_OP.CONFIGURE_SURFACE: {
-          assertReqBytes(reqBuf, 24 + 32 + 4, "CONFIGURE_SURFACE");
-          const descBytes = reqBuf.subarray(24, 56);
-          const newTexList = readU64List(view, 56);
+          assertReqBytes(reqBuf, HOST_HDR_LEN + REQ_SURF_DESC_LEN + 4, "CONFIGURE_SURFACE");
+          const surfEnd = HOST_HDR_LEN + REQ_SURF_DESC_LEN;
+          const descBytes = reqBuf.subarray(HOST_HDR_LEN, surfEnd);
+          const newTexList = readU64List(view, surfEnd);
           const info = metalBridge.configureSurface(
             handle,
             descBytes,
@@ -2803,18 +2863,18 @@ async function executeOneHostMetalReq(reqBuf) {
           break;
         }
         case HOST_METAL_OP.ACQUIRE_DRAWABLE: {
-          assertReqBytes(reqBuf, 24 + 24, "ACQUIRE_DRAWABLE");
-          const drawableId = view.getBigUint64(24, true);
-          const texHandle = view.getBigUint64(32, true);
-          const flags = Number(view.getBigUint64(40, true) & 0xffffffffn);
+          assertReqBytes(reqBuf, HOST_HDR_LEN + REQ_ACQUIRE_LEN, "ACQUIRE_DRAWABLE");
+          const drawableId = view.getBigUint64(HOST_HDR_LEN, true);
+          const texHandle = view.getBigUint64(HOST_HDR_LEN + 8, true);
+          const flags = Number(view.getBigUint64(HOST_HDR_LEN + 16, true) & 0xffffffffn);
           const dinfo = metalBridge.acquireDrawable(handle, flags, drawableId, texHandle);
           arg0 = dinfo.drawableId;
           arg1 = BigInt(dinfo.stateFlags >>> 0);
           break;
         }
         case HOST_METAL_OP.PRESENT_DRAWABLE: {
-          assertReqBytes(reqBuf, 24 + 32 + 8, "PRESENT_DRAWABLE");
-          const reqBytes = reqBuf.subarray(24, 56);
+          assertReqBytes(reqBuf, HOST_HDR_LEN + REQ_PRESENT_LEN, "PRESENT_DRAWABLE");
+          const reqBytes = reqBuf.subarray(HOST_HDR_LEN, HOST_HDR_LEN + REQ_SURF_DESC_LEN);
           const res = await metalBridge.presentDrawable(handle, reqBytes);
           arg0 = res.presentedTimeNs;
           arg1 = BigInt(res.stateFlags >>> 0);

@@ -17,6 +17,7 @@ INPUT_WAIT=""
 INPUT_SEND=""
 CLEAN_HISTORY=1
 WISP_URL=""
+GUEST_NAME="Darwin 25.5.0"
 METAL3D_DEMO=0
 SMP_CPUS=0
 COLD_AUTO_COMMAND=""
@@ -40,6 +41,7 @@ while [[ $# -gt 0 ]]; do
     --clean-history) CLEAN_HISTORY=1; shift ;;
     --no-clean-history) CLEAN_HISTORY=0; shift ;;
     --wisp-url) WISP_URL="$2"; shift 2 ;;
+    --guest-name) GUEST_NAME="$2"; shift 2 ;;
     -h|--help)
       echo "usage: $0 [--image-dir PATH] [--out-dir PATH] [--memory MIB] [--chunk-size BYTES] [--compression deflate|lz4] [--boot-args STR] [--gpu] [--gpu-shm-mib MIB] [--metal3d] [--smp-cpus 0|2..16] [--cold-auto-command STR] [--input-wait STR] [--input-send STR] [--clean-history|--no-clean-history] [--snapshot-wait STR] [--wisp-url URL]"
       exit 0
@@ -155,7 +157,7 @@ KERN_BYTES=$(wc -c < "${OUT_DIR}/kernel" | tr -d ' ')
 INITRD_GZ_BYTES=$(wc -c < "${OUT_DIR}/initrd.cpio.gz" | tr -d ' ')
 INITRD_RAW_BYTES=$(wc -c < "${IMAGE_DIR}/initrd.cpio" | tr -d ' ')
 
-python3 - "${OUT_DIR}" "${MEMORY_MIB}" "${COMPRESSION}" "${BOOT_ARGS}" "${SNAP_BYTES}" "${SNAP_SHA}" "${SMP_CPUS}" "${SMP_SNAP_BYTES}" "${SMP_SNAP_SHA}" "${KERN_BYTES}" "${INITRD_GZ_BYTES}" "${INITRD_RAW_BYTES}" "${WISP_URL}" "${METAL3D_DEMO}" "${COLD_AUTO_COMMAND}" <<'PY'
+python3 - "${OUT_DIR}" "${MEMORY_MIB}" "${COMPRESSION}" "${BOOT_ARGS}" "${SNAP_BYTES}" "${SNAP_SHA}" "${SMP_CPUS}" "${SMP_SNAP_BYTES}" "${SMP_SNAP_SHA}" "${KERN_BYTES}" "${INITRD_GZ_BYTES}" "${INITRD_RAW_BYTES}" "${WISP_URL}" "${METAL3D_DEMO}" "${COLD_AUTO_COMMAND}" "${GUEST_NAME}" <<'PY'
 import json, os, sys
 (
     out_dir,
@@ -173,6 +175,7 @@ import json, os, sys
     wisp_url,
     metal3d_demo,
     cold_auto_cmd,
+    guest_name,
 ) = sys.argv[1:]
 with open(os.path.join(out_dir, "disk.manifest.json"), "r", encoding="utf-8") as f:
     disk = json.load(f)
@@ -191,7 +194,7 @@ if cold_auto_cmd:
 manifest = {
     "version": 1,
     "guest": {
-        "name": "Darwin 25.5.0",
+        "name": guest_name,
         "arch": "arm64",
         "ramMib": int(mem_mib),
     },

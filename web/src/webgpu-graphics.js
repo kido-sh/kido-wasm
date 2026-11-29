@@ -78,7 +78,17 @@ function kmtlError(status, message) {
   return err;
 }
 
-const VALID_SURFACE_PIXEL_FORMATS = new Set([70, 71, 80, 81, 90, 94, 115]);
+export const MTL_FMT = Object.freeze({
+  RGBA8_UNORM: 70,
+  RGBA8_SRGB: 71,
+  BGRA8_UNORM: 80,
+  BGRA8_SRGB: 81,
+  RGB10A2_UNORM: 90,
+  BGR10A2_UNORM: 94,
+  RGBA16_FLOAT: 115,
+});
+
+const VALID_SURFACE_PIXEL_FORMATS = new Set(Object.values(MTL_FMT));
 
 export function isValidSurfacePixelFormat(pf) {
   return VALID_SURFACE_PIXEL_FORMATS.has(pf);
@@ -1607,7 +1617,7 @@ export class WebGpuGraphicsEngine {
     ) {
       this._fpsWindowStart = now;
       this._fpsWindowFrames = 0;
-      this._lastFps = 60;
+      this._lastFps = 0;
     } else {
       this._fpsWindowFrames++;
       const dt = now - this._fpsWindowStart;
@@ -1725,19 +1735,28 @@ export class WebGpuGraphicsEngine {
     });
   }
 
+  _maxTextureDim2D() {
+    const devMax = this.device?.limits?.maxTextureDimension2D;
+    if (typeof devMax === "number" && devMax > 0) {
+      return Math.min(KMTL_SURFACE_MAX_DIM, devMax);
+    }
+    return KMTL_SURFACE_MAX_DIM;
+  }
+
   createSurface(handle, descBytes, texHandles = null) {
     this.bridge._assertAlive();
     const sd = descBytes instanceof Uint8Array ? decodeSurfaceDesc(descBytes) : descBytes;
-    if (sd.width > KMTL_SURFACE_MAX_DIM || sd.height > KMTL_SURFACE_MAX_DIM) {
+    const maxDim = this._maxTextureDim2D();
+    if (sd.width > maxDim || sd.height > maxDim) {
       throw kmtlError(GFX_ERR_INVAL, "invalid surface dimensions");
     }
-    const pf = sd.pixelFormat === 0 ? 80 : sd.pixelFormat;
+    const pf = sd.pixelFormat === 0 ? MTL_FMT.BGRA8_UNORM : sd.pixelFormat;
     if (!isValidSurfacePixelFormat(pf)) {
       throw kmtlError(GFX_ERR_INVAL, `unsupported display surface pixel format ${pf}`);
     }
     const live = this._liveCanvasDims();
-    const width = sd.width > 0 ? sd.width : live.width;
-    const height = sd.height > 0 ? sd.height : live.height;
+    const width = Math.min(maxDim, sd.width > 0 ? sd.width : live.width);
+    const height = Math.min(maxDim, sd.height > 0 ? sd.height : live.height);
     const dcount = clampSurfaceDrawableCount(sd.drawableCount);
     const framebufferOnly = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) !== 0;
     const displaySync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) !== 0;
@@ -1810,12 +1829,13 @@ export class WebGpuGraphicsEngine {
       };
     }
 
-    if (sd.width > KMTL_SURFACE_MAX_DIM || sd.height > KMTL_SURFACE_MAX_DIM) {
+    const maxDim = this._maxTextureDim2D();
+    if (sd.width > maxDim || sd.height > maxDim) {
       throw kmtlError(GFX_ERR_INVAL, "invalid surface dimensions");
     }
     const live = this._liveCanvasDims();
-    const width = sd.width > 0 ? sd.width : live.width;
-    const height = sd.height > 0 ? sd.height : live.height;
+    const width = Math.min(maxDim, sd.width > 0 ? sd.width : live.width);
+    const height = Math.min(maxDim, sd.height > 0 ? sd.height : live.height);
     const pf = sd.pixelFormat > 0 ? sd.pixelFormat : surface.pixelFormat;
     if (!isValidSurfacePixelFormat(pf)) {
       throw kmtlError(GFX_ERR_INVAL, `unsupported display surface pixel format ${pf}`);
@@ -2054,6 +2074,10 @@ export class WebGpuGraphicsEngine {
       td.depth,
       td.arrayLength,
     );
+    const maxDim2d = this._maxTextureDim2D();
+    if (dims.dimension === "2d" && (dims.w > maxDim2d || dims.h > maxDim2d)) {
+      throw kmtlError(GFX_ERR_INVAL, `2D texture exceeds maxTextureDimension2D (${maxDim2d})`);
+    }
     const sampleCount = Math.max(1, td.sampleCount || 1);
     const mipLevelCount = Math.max(1, td.mipmapLevelCount || 1);
     const tu = this._textureUsageBits();
