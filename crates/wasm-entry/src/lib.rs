@@ -9,7 +9,7 @@ use std::sync::Arc;
 use air2_core::{TargetCaps, TargetProfile};
 use air2_naga::{
     compile_metallib_kernel_to_wgsl, list_metallib_compute_kernels, CompileOptions,
-    FunctionConstantValue,
+    FunctionConstantValue, SubgroupMatrixTier,
 };
 use kido_arm64_core::ExitReason;
 use kido_devices::memory::PLATFORM_MAX_RAM_SIZE;
@@ -920,6 +920,14 @@ fn parse_wasm_function_constants(
             45 if val.len() == 1 => FunctionConstantValue::I32((val[0] as i8) as i32),
             // MTLDataTypeUChar (49)
             49 if val.len() == 1 => FunctionConstantValue::U32(val[0] as u32),
+            // MTLDataTypeLong (81)
+            81 if val.len() == 8 => FunctionConstantValue::I64(i64::from_le_bytes([
+                val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7],
+            ])),
+            // MTLDataTypeULong (82)
+            82 if val.len() == 8 => FunctionConstantValue::U64(u64::from_le_bytes([
+                val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7],
+            ])),
             _ => {
                 return Err(format!(
                     "unsupported function constant data_type={data_type} len={}",
@@ -982,13 +990,17 @@ fn compile_metallib_slice_to_json(
         dynamic_threadgroup_bytes.next_multiple_of(4)
     };
     let function_constants = parse_wasm_function_constants(consts_raw)?;
-    // Integration hook for air2-naga MLX matrix-tier lowering:
-    // once air2-naga exposes matrix_tier on CompileOptions, forward matrix_tier
-    // (0 = subgroup-matrix, 1 = subgroups, 2 = baseline) directly here.
+    let wgsl_matrix_tier = match matrix_tier {
+        WEBGPU_MATRIX_TIER_SUBGROUP_MATRIX => SubgroupMatrixTier::SubgroupMatrix,
+        WEBGPU_MATRIX_TIER_SUBGROUPS => SubgroupMatrixTier::Subgroups,
+        WEBGPU_MATRIX_TIER_BASELINE => SubgroupMatrixTier::Baseline,
+        _ => return Err(format!("invalid WebGPU matrix tier {matrix_tier}")),
+    };
     let opts = CompileOptions {
         workgroup_size: [wg_x, wg_y, wg_z],
         function_constants,
         dynamic_threadgroup_bytes: normalized_tg_bytes,
+        matrix_tier: wgsl_matrix_tier,
         ..Default::default()
     };
     let compiled = compile_metallib_kernel_to_wgsl(data, name, &opts).map_err(|e| e.to_string())?;

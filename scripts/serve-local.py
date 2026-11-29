@@ -44,11 +44,13 @@ class IsolatedStaticHandler(http.server.SimpleHTTPRequestHandler):
         *args,
         root_dir: str,
         assets_dir: str | None,
+        emlx_assets_dir: str | None,
         kl_proxy_upstream: str | None,
         **kwargs,
     ):
         self.root_dir = os.path.realpath(root_dir)
         self.assets_dir = os.path.realpath(assets_dir) if assets_dir else None
+        self.emlx_assets_dir = os.path.realpath(emlx_assets_dir) if emlx_assets_dir else None
         self.kl_proxy_upstream = kl_proxy_upstream.rstrip("/") if kl_proxy_upstream else None
         super().__init__(*args, directory=self.root_dir, **kwargs)
 
@@ -136,7 +138,10 @@ class IsolatedStaticHandler(http.server.SimpleHTTPRequestHandler):
     def translate_path(self, path: str) -> str:
         parsed = urllib.parse.urlsplit(path).path
         clean = "/" + posixpath.normpath(urllib.parse.unquote(parsed)).lstrip("/")
-        if self.assets_dir and (clean == "/vm" or clean.startswith("/vm/")):
+        if self.emlx_assets_dir and (clean == "/vm-emlx" or clean.startswith("/vm-emlx/")):
+            rel = clean[len("/vm-emlx"):].lstrip("/")
+            base = self.emlx_assets_dir
+        elif self.assets_dir and (clean == "/vm" or clean.startswith("/vm/")):
             rel = clean[len("/vm"):].lstrip("/")
             base = self.assets_dir
         else:
@@ -163,6 +168,11 @@ def main() -> None:
     parser.add_argument("--root", default="web/dist", help="Web dist root directory")
     parser.add_argument("--assets", default=None, help="Optional demo-assets directory mounted at /vm")
     parser.add_argument(
+        "--emlx-assets",
+        default=None,
+        help="Optional EMLX demo-assets directory mounted at /vm-emlx",
+    )
+    parser.add_argument(
         "--kl-proxy-upstream",
         default="https://kl.kido.sh",
         help="Dev-only upstream origin for /_kl_proxy/v1/... (empty string disables)",
@@ -176,12 +186,15 @@ def main() -> None:
         IsolatedStaticHandler,
         root_dir=args.root,
         assets_dir=args.assets,
+        emlx_assets_dir=args.emlx_assets,
         kl_proxy_upstream=args.kl_proxy_upstream or None,
     )
     server = http.server.ThreadingHTTPServer((args.host, args.port), handler)
     print(f"Serving {os.path.realpath(args.root)} on http://{args.host}:{args.port}/")
     if args.assets:
         print(f"Mounted /vm -> {os.path.realpath(args.assets)}")
+    if args.emlx_assets:
+        print(f"Mounted /vm-emlx -> {os.path.realpath(args.emlx_assets)}")
     if args.kl_proxy_upstream:
         print(f"Mounted {KL_PROXY_PREFIX}/v1/... -> {args.kl_proxy_upstream.rstrip('/')}/v1/...")
     try:

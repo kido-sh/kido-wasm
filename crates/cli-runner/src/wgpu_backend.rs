@@ -5,7 +5,7 @@ use std::time::Instant;
 use air2_core::{TargetCaps, TargetProfile};
 use air2_naga::{
     compile_metallib_kernel_to_wgsl, list_metallib_compute_kernels, CompileOptions, CompiledWgsl,
-    FunctionConstantValue,
+    FunctionConstantValue, SubgroupMatrixTier,
 };
 use kido_devices::pci::SharedMemoryRegion;
 use kido_virtio_metal::{
@@ -186,6 +186,26 @@ impl WgpuMetalBackend {
             )),
             45 if fc.value.len() == 1 => Ok(FunctionConstantValue::I32((fc.value[0] as i8) as i32)),
             49 if fc.value.len() == 1 => Ok(FunctionConstantValue::U32(fc.value[0] as u32)),
+            81 if fc.value.len() == 8 => Ok(FunctionConstantValue::I64(i64::from_le_bytes([
+                fc.value[0],
+                fc.value[1],
+                fc.value[2],
+                fc.value[3],
+                fc.value[4],
+                fc.value[5],
+                fc.value[6],
+                fc.value[7],
+            ]))),
+            82 if fc.value.len() == 8 => Ok(FunctionConstantValue::U64(u64::from_le_bytes([
+                fc.value[0],
+                fc.value[1],
+                fc.value[2],
+                fc.value[3],
+                fc.value[4],
+                fc.value[5],
+                fc.value[6],
+                fc.value[7],
+            ]))),
             _ => Err(BackendError::new(
                 KmtlStatus::ErrUnsupp,
                 format!(
@@ -225,6 +245,7 @@ impl WgpuMetalBackend {
             workgroup_size: wg_size,
             function_constants: constants,
             dynamic_threadgroup_bytes,
+            matrix_tier: SubgroupMatrixTier::Baseline,
             ..Default::default()
         };
         let compiled = compile_metallib_kernel_to_wgsl(&lib, &name, &opts)
