@@ -473,6 +473,10 @@ impl VirtioPciDevice {
         self.device.metal_reset_gen()
     }
 
+    pub fn set_metal_host_checkpoint(&mut self, blob: Vec<u8>) {
+        self.device.set_metal_host_checkpoint(blob);
+    }
+
     pub fn flush_pending_metal_completions(&mut self, mem: &mut GuestRam) {
         if !self.is_ready() || !self.device.has_pending_metal_completions() {
             return;

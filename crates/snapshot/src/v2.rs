@@ -16,10 +16,10 @@ use kido_devices::{SmpMachine, SmpMachineStateSnapshot, VcpuSnapshot};
 use kido_virtio_net::VirtioNet;
 
 use crate::{
-    inspect_snapshot_header, read_cpu_snapshot, read_devices_and_ram, read_payload,
-    scan_ram_bitmap, write_cpu_snapshot, write_devices_and_ram, BoundedCrcReader,
-    CrcCountingWriter, SnapshotCompression, SnapshotHeader, SnapshotStats, HEADER_LEN, PAGE_SIZE,
-    SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
+    inspect_snapshot_header, metal_live_reserve_bytes, pci_snapshot_flags, read_cpu_snapshot,
+    read_devices_and_ram, read_payload, scan_ram_bitmap, write_cpu_snapshot,
+    write_devices_and_ram, BoundedCrcReader, CrcCountingWriter, SnapshotCompression,
+    SnapshotHeader, SnapshotStats, HEADER_LEN, PAGE_SIZE, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
 };
 
 pub const SNAPSHOT_VERSION_V2: u32 = 2;
@@ -31,6 +31,7 @@ fn write_v2_payload<W: Write>(
     total_pages: usize,
     present_pages: usize,
     bitmap: &[u8],
+    flags: u32,
 ) -> Result<(usize, usize, usize), String> {
     // Section 1: Machine metadata & SMP globals
     w.write_u64(state.ecam.base)?;
@@ -115,6 +116,7 @@ fn write_v2_payload<W: Write>(
         total_pages,
         present_pages,
         bitmap,
+        flags,
     )?;
 
     Ok((total_pages, present_pages, dirty_blocks_total))
@@ -124,6 +126,7 @@ fn read_v2_payload<R: Read>(
     r: &mut BoundedCrcReader<R>,
     ram_base: u64,
     ram_size: usize,
+    flags: u32,
 ) -> Result<(SmpMachineStateSnapshot, GuestRam), String> {
     let ecam = EcamLayout {
         base: r.read_u64()?,
@@ -255,7 +258,7 @@ fn read_v2_payload<R: Read>(
         });
     }
 
-    let (pl011, pl031, pci, ram) = read_devices_and_ram(r, ram_base, ram_size)?;
+    let (pl011, pl031, pci, ram) = read_devices_and_ram(r, ram_base, ram_size, flags)?;
 
     Ok((
         SmpMachineStateSnapshot {
@@ -284,21 +287,21 @@ pub(crate) fn decompress_v2_payload(
     match hdr.compression {
         SnapshotCompression::Raw => {
             let mut reader = BoundedCrcReader::new(compressed_payload, hdr.uncompressed_len);
-            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size)?;
+            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
             reader.finish_and_verify(hdr.uncompressed_crc32)?;
             Ok(res)
         }
         SnapshotCompression::Lz4 => {
             let dec = lz4_flex::frame::FrameDecoder::new(compressed_payload);
             let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size)?;
+            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
             reader.finish_and_verify(hdr.uncompressed_crc32)?;
             Ok(res)
         }
         SnapshotCompression::Deflate => {
             let dec = DeflateDecoder::new(compressed_payload);
             let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size)?;
+            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
             let dec = reader.finish_and_verify(hdr.uncompressed_crc32)?;
             if dec.total_in() != compressed_payload.len() as u64 {
                 return Err(format!(
@@ -333,8 +336,12 @@ pub fn save_smp_snapshot(
             _ => 0,
         })
         .sum();
+    let flags = pci_snapshot_flags(&state.pci);
+    let metal_bytes = metal_live_reserve_bytes(&state.pci);
     let reserve_hint = match compression {
-        SnapshotCompression::Raw => 131_072 + dirty_bytes + bitmap.len() + present_pages * PAGE_SIZE,
+        SnapshotCompression::Raw => {
+            131_072 + dirty_bytes + metal_bytes + bitmap.len() + present_pages * PAGE_SIZE
+        }
         SnapshotCompression::Lz4 => (ram_bytes / 8).min(48 * 1024 * 1024),
         SnapshotCompression::Deflate => (ram_bytes / 16).min(32 * 1024 * 1024),
     };
@@ -345,16 +352,30 @@ pub fn save_smp_snapshot(
         match compression {
             SnapshotCompression::Raw => {
                 let mut w = CrcCountingWriter::new(&mut out);
-                let (tp, pp, db) =
-                    write_v2_payload(&mut w, &state, ram, total_pages, present_pages, &bitmap)?;
+                let (tp, pp, db) = write_v2_payload(
+                    &mut w,
+                    &state,
+                    ram,
+                    total_pages,
+                    present_pages,
+                    &bitmap,
+                    flags,
+                )?;
                 let (_, len, crc) = w.finish()?;
                 (tp, pp, db, len, crc)
             }
             SnapshotCompression::Lz4 => {
                 let enc = lz4_flex::frame::FrameEncoder::new(&mut out);
                 let mut w = CrcCountingWriter::new(enc);
-                let (tp, pp, db) =
-                    write_v2_payload(&mut w, &state, ram, total_pages, present_pages, &bitmap)?;
+                let (tp, pp, db) = write_v2_payload(
+                    &mut w,
+                    &state,
+                    ram,
+                    total_pages,
+                    present_pages,
+                    &bitmap,
+                    flags,
+                )?;
                 let (enc, len, crc) = w.finish()?;
                 enc.finish()
                     .map_err(|e| format!("lz4 frame finish error: {e}"))?;
@@ -363,8 +384,15 @@ pub fn save_smp_snapshot(
             SnapshotCompression::Deflate => {
                 let enc = DeflateEncoder::new(&mut out, Compression::default());
                 let mut w = CrcCountingWriter::new(enc);
-                let (tp, pp, db) =
-                    write_v2_payload(&mut w, &state, ram, total_pages, present_pages, &bitmap)?;
+                let (tp, pp, db) = write_v2_payload(
+                    &mut w,
+                    &state,
+                    ram,
+                    total_pages,
+                    present_pages,
+                    &bitmap,
+                    flags,
+                )?;
                 let (enc, len, crc) = w.finish()?;
                 enc.finish()
                     .map_err(|e| format!("deflate finish error: {e}"))?;
@@ -384,7 +412,7 @@ pub fn save_smp_snapshot(
 
     out[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
     out[4..8].copy_from_slice(&SNAPSHOT_VERSION_V2.to_le_bytes());
-    out[8..12].copy_from_slice(&0u32.to_le_bytes());
+    out[8..12].copy_from_slice(&flags.to_le_bytes());
     out[12] = compression as u8;
     out[13..16].copy_from_slice(&[0u8; 3]);
     out[16..24].copy_from_slice(&ram_base.to_le_bytes());
@@ -465,21 +493,21 @@ where
         let (v1_state, ram) = match hdr.compression {
             SnapshotCompression::Raw => {
                 let mut reader = BoundedCrcReader::new(compressed_payload, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
                 reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 res
             }
             SnapshotCompression::Lz4 => {
                 let dec = lz4_flex::frame::FrameDecoder::new(compressed_payload);
                 let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
                 reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 res
             }
             SnapshotCompression::Deflate => {
                 let dec = DeflateDecoder::new(compressed_payload);
                 let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
                 let dec = reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 if dec.total_in() != compressed_payload.len() as u64 {
                     return Err(format!(

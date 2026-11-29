@@ -706,6 +706,322 @@ assert.equal(registeredLibs.has(10n), false);
   assert.equal(highBridge.getDeviceLimits().maxBufferBytes, 512 * 1024 * 1024);
 }
 
+// 13. Live GPU checkpoint / restore / fork isolation + texture pixel round-trip + SHA-256 WGSL cache sharing.
+{
+  function makeFullMockDevice() {
+    const writtenTextures = [];
+    return {
+      writtenTextures,
+      limits: {
+        maxBufferSize: 64 * 1024 * 1024,
+        maxStorageBufferBindingSize: 64 * 1024 * 1024,
+        maxTextureDimension2D: 8192,
+        maxComputeInvocationsPerWorkgroup: 256,
+        maxComputeWorkgroupSizeX: 256,
+        maxComputeWorkgroupSizeY: 256,
+        maxComputeWorkgroupSizeZ: 64,
+        maxComputeWorkgroupStorageSize: 16384,
+        minStorageBufferOffsetAlignment: 256,
+        maxComputeWorkgroupsPerDimension: 65535,
+      },
+      pushErrorScope() {},
+      async popErrorScope() {
+        return null;
+      },
+      createBuffer({ size }) {
+        const backing = new Uint8Array(size);
+        return {
+          size,
+          _data: backing,
+          async mapAsync() {},
+          getMappedRange(off = 0, len = size) {
+            return backing.buffer.slice(off, off + len);
+          },
+          unmap() {},
+          destroy() {},
+        };
+      },
+      createTexture({ size, format, usage }) {
+        const w = size.width || 1;
+        const h = size.height || 1;
+        const d = size.depthOrArrayLayers || 1;
+        const data = new Uint8Array(w * h * d * 4);
+        return {
+          width: w,
+          height: h,
+          depthOrArrayLayers: d,
+          format,
+          usage,
+          _data: data,
+          createView() {
+            return {};
+          },
+          destroy() {},
+        };
+      },
+      createSampler(desc) {
+        return { desc };
+      },
+      createShaderModule({ code }) {
+        return { code };
+      },
+      async createComputePipelineAsync({ label, compute }) {
+        return {
+          label,
+          code: compute.module.code,
+          getBindGroupLayout() {
+            return {};
+          },
+        };
+      },
+      createBindGroupLayout() {
+        return {};
+      },
+      createPipelineLayout() {
+        return {};
+      },
+      createBindGroup({ entries }) {
+        return { entries };
+      },
+      createCommandEncoder() {
+        return {
+          beginComputePass() {
+            return {
+              setPipeline() {},
+              setBindGroup() {},
+              dispatchWorkgroups() {},
+              end() {},
+            };
+          },
+          copyBufferToBuffer(src, srcOff, dst, dstOff, size) {
+            dst._data.set(src._data.subarray(srcOff, srcOff + size), dstOff);
+          },
+          copyTextureToBuffer(src, dst, copySize) {
+            const tex = src.texture;
+            const rowBytes = copySize.width * 4;
+            for (let y = 0; y < copySize.height; y++) {
+              const sOff = y * rowBytes;
+              const dOff = (dst.offset || 0) + y * dst.bytesPerRow;
+              dst.buffer._data.set(tex._data.subarray(sOff, sOff + rowBytes), dOff);
+            }
+          },
+          finish() {
+            return {};
+          },
+        };
+      },
+      queue: {
+        writeBuffer(buf, off, data) {
+          const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+          buf._data.set(u8, off);
+        },
+        writeTexture(dst, data, layout, size) {
+          const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+          dst.texture._data.set(u8.subarray(0, dst.texture._data.byteLength), 0);
+          writtenTextures.push({
+            tex: dst.texture,
+            mipLevel: dst.mipLevel,
+            bytes: new Uint8Array(u8),
+            width: size.width,
+            height: size.height,
+          });
+        },
+        submit() {},
+      },
+    };
+  }
+
+  const shmParent = new Uint8Array(65536);
+  shmParent.set([0x11, 0x22, 0x33, 0x44], 0);
+  const wasmLibStoreParent = new Map();
+  let parentCompileCalls = 0;
+
+  const devParent = makeFullMockDevice();
+  const bridgeParent = new WebGpuMetalBridge(
+    devParent,
+    "Parent WebGPU",
+    () => shmParent,
+    () => {
+      throw new Error("should use cached wasm compiler");
+    },
+    () => new Uint8Array(0),
+    {
+      tier: WEBGPU_MATRIX_TIER.SUBGROUP_MATRIX,
+      registerLibraryFn(handle, bytes) {
+        wasmLibStoreParent.set(handle, new Uint8Array(bytes));
+        return new TextEncoder().encode("vec_add\0");
+      },
+      unregisterLibraryFn(handle) {
+        wasmLibStoreParent.delete(handle);
+      },
+      getLibraryBytesFn(handle) {
+        return wasmLibStoreParent.get(handle) || null;
+      },
+      compileLibraryKernelFn(libHandle, fnName, wgSize) {
+        parentCompileCalls++;
+        return {
+          entryPoint: fnName,
+          wgsl: `@compute @workgroup_size(${wgSize[0]}) fn ${fnName}() {}`,
+          workgroupSize: wgSize,
+          bindings: [{ group: 0, binding: 0, readOnly: false, atomic: false }],
+          stage: 3,
+        };
+      },
+    },
+  );
+
+  // Empty bridge exports null checkpoint (preserving legacy zero-overhead snapshots).
+  assert.equal(await bridgeParent.exportCheckpoint(), null);
+
+  await bridgeParent.createBuffer(10n, 0, 4096);
+  const fakeMetallib = new Uint8Array([0x4d, 0x54, 0x4c, 0x42, 1, 2, 3, 4, 5, 6, 7, 8]);
+  bridgeParent.createLibraryData(20n, fakeMetallib);
+  await bridgeParent.libraries.get(20n)._sha256Promise;
+  bridgeParent.createFunction(30n, 20n, "vec_add", [
+    { index: 0, dataType: 53, bytes: new Uint8Array([1]) },
+  ]);
+  bridgeParent.createComputePipeline(40n, 30n, 128);
+
+  // Create a WGSL graphics library + color texture with live pixels + surface + sampler + depthStencil.
+  bridgeParent.createLibrarySource(
+    50n,
+    "@vertex fn vs_m() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n" +
+      "@fragment fn fs_m() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\n",
+  );
+  bridgeParent.createFunction(51n, 50n, "vs_m", []);
+  bridgeParent.createFunction(52n, 50n, "fs_m", []);
+  bridgeParent.createTexture(55n, {
+    textureType: 2,
+    pixelFormat: 80,
+    width: 2,
+    height: 2,
+    depth: 1,
+    mipmapLevelCount: 1,
+    sampleCount: 1,
+    arrayLength: 1,
+    storageMode: 0,
+    usage: 0x5,
+    flags: 0,
+  });
+  const texPixels = new Uint8Array([
+    10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+  ]);
+  bridgeParent.graphics.textures.get(55n).gpuTexture._data.set(texPixels);
+
+  bridgeParent.createSurface(
+    60n,
+    { width: 64, height: 64, pixelFormat: 80, drawableCount: 2, flags: 0 },
+    [61n, 62n],
+  );
+  const acq = bridgeParent.acquireDrawable(60n, 0, 7n, 61n);
+  assert.equal(acq.drawableId, 7n);
+  bridgeParent.createSampler(70n, {
+    minFilter: 1,
+    magFilter: 1,
+    mipFilter: 2,
+    maxAnisotropy: 1,
+    sAddressMode: 0,
+    tAddressMode: 0,
+    rAddressMode: 0,
+    compareFunction: 0,
+    lodMinClamp: 0,
+    lodMaxClamp: 32,
+  });
+  bridgeParent.createDepthStencil(71n, {
+    depthCompareFunction: 1,
+    depthWriteEnabled: 1,
+    hasFrontStencil: 0,
+    hasBackStencil: 0,
+  });
+
+  // Trigger compute dispatch so WGSL cache captures `vec_add`.
+  await bridgeParent.commit([
+    { op: KMTL_CMD.BEGIN_COMPUTE },
+    { op: KMTL_CMD.SET_PIPELINE, psoHandle: 40n },
+    { op: KMTL_CMD.SET_BUFFER, slot: 0, bufHandle: 10n, offset: 0 },
+    { op: KMTL_CMD.DISPATCH_THREADGROUPS, groups: [1, 1, 1], tgsz: [32, 1, 1] },
+    { op: KMTL_CMD.END_ENCODER },
+  ]);
+  assert.ok(parentCompileCalls >= 2, "expected probe + dispatch compile on parent");
+
+  // Simulate Apple MLX / Metal ARC releasing the MTLFunction & MTLLibrary handles
+  // right after creating the retained MTLComputePipelineState (handle 40)!
+  bridgeParent.destroyFunction(30n);
+  bridgeParent.destroyLibrary(20n);
+  assert.equal(bridgeParent.functions.has(30n), false);
+  assert.equal(bridgeParent.libraries.has(20n), false);
+  assert.equal(bridgeParent._retainedLibraries.has(20n), true);
+
+  const cpBytes = await bridgeParent.exportCheckpoint();
+  assert.ok(cpBytes instanceof Uint8Array && cpBytes.byteLength > 32);
+
+  // Import into an isolated forked child bridge with its own SHM and GPUDevice!
+  const shmChild = new Uint8Array(shmParent);
+  const wasmLibStoreChild = new Map();
+  let childCompileCalls = 0;
+  const devChild = makeFullMockDevice();
+  const bridgeChild = new WebGpuMetalBridge(
+    devChild,
+    "Child WebGPU",
+    () => shmChild,
+    () => {
+      throw new Error("should not call fallback compiler");
+    },
+    () => new Uint8Array(0),
+    {
+      tier: WEBGPU_MATRIX_TIER.SUBGROUP_MATRIX,
+      registerLibraryFn(handle, bytes) {
+        wasmLibStoreChild.set(handle, new Uint8Array(bytes));
+        return new TextEncoder().encode("vec_add\0");
+      },
+      unregisterLibraryFn(handle) {
+        wasmLibStoreChild.delete(handle);
+      },
+      getLibraryBytesFn(handle) {
+        return wasmLibStoreChild.get(handle) || null;
+      },
+      compileLibraryKernelFn() {
+        childCompileCalls++;
+        throw new Error("forked child should hit shared WGSL cache with 0 air2-naga compiles!");
+      },
+    },
+  );
+
+  const summary = await bridgeChild.importCheckpoint(cpBytes);
+  assert.equal(summary.libraries, 1); // WGSL lib 21 live; metallib 20 restored as retained-only
+  assert.equal(summary.functions, 2); // vs/fs live; compute fn 30 already released
+  assert.equal(summary.pipelines, 1);
+  assert.equal(bridgeChild._retainedLibraries.has(20n), true);
+  assert.equal(summary.buffers, 1);
+  assert.equal(summary.surfaces, 1);
+  assert.equal(summary.textures, 3); // 1 regular + 2 swapchain
+  assert.ok(summary.wgslCached >= 1, "expected WGSL cache transfer on fork");
+  assert.deepEqual(wasmLibStoreChild.get(20n), fakeMetallib);
+
+  // Verify live color texture pixels survived checkpoint/restore bit-exact!
+  assert.deepEqual(bridgeChild.graphics.textures.get(55n).gpuTexture._data, texPixels);
+
+  // Verify swapchain surface acquired slot preserved identically on child.
+  const childSurf = bridgeChild.graphics.surfaces.get(60n);
+  assert.equal(childSurf.nextDrawableId, 7n);
+  assert.equal(childSurf.slots[0].acquired, true);
+  assert.equal(childSurf.slots[0].drawableId, 7n);
+
+  // Dispatch on forked child's restored pipeline handle -> MUST hit WGSL cache (0 compiles)!
+  await bridgeChild.commit([
+    { op: KMTL_CMD.BEGIN_COMPUTE },
+    { op: KMTL_CMD.SET_PIPELINE, psoHandle: 40n },
+    { op: KMTL_CMD.SET_BUFFER, slot: 0, bufHandle: 10n, offset: 0 },
+    { op: KMTL_CMD.DISPATCH_THREADGROUPS, groups: [1, 1, 1], tgsz: [32, 1, 1] },
+    { op: KMTL_CMD.END_ENCODER },
+  ]);
+  assert.equal(childCompileCalls, 0, "forked child hit WGSL cache with 0 recompiles");
+  assert.ok(bridgeChild._wgslCacheHits >= 1);
+  // Mutating child SHM never affects parent SHM (full buffer isolation).
+  shmChild[0] = 0xff;
+  assert.equal(shmParent[0], 0x11);
+}
+
 console.log(
-  "web/test/webgpu-metal-bridge.test.mjs: SET_TG_MEM, 3-tier probing, fallback, cached metallib, telemetry, dirty-skip, coalesced parallel readback, error-scope gating, and limits forwarding tests PASSED",
+  "web/test/webgpu-metal-bridge.test.mjs: SET_TG_MEM, 3-tier probing, fallback, cached metallib, telemetry, dirty-skip, coalesced parallel readback, error-scope gating, limits forwarding, and live GPU checkpoint/fork tests PASSED",
 );

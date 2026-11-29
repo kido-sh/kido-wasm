@@ -6,8 +6,10 @@ use kido_devices::memory::GuestRam;
 use kido_devices::pci::{SharedMemoryRegion, SHM_PAGE_ALIGN};
 use kido_devices::virtio::queue::{QueueError, VirtQueue};
 use kido_devices::virtio::{
-    QueueOutcome, VirtioDevice, VirtioDeviceSnapshot, VirtioMetalSnapshot, VIRTIO_F_VERSION_1,
-    VIRTIO_RING_F_INDIRECT_DESC,
+    MetalBufferSnap, MetalClientObjSnap, MetalFunctionSnap, MetalLibrarySnap, MetalPipelineSnap,
+    MetalQueueSnap, MetalSurfaceSnap, MetalSwapSlotSnap, MetalTextureSnap, QueueOutcome,
+    VirtioDevice, VirtioDeviceSnapshot, VirtioMetalLiveSnapshot, VirtioMetalSnapshot,
+    VIRTIO_F_VERSION_1, VIRTIO_RING_F_INDIRECT_DESC,
 };
 
 use crate::backend::{
@@ -490,6 +492,7 @@ pub struct VirtioMetal {
     depth_stencils: BTreeMap<u64, ClientObjMeta>,
     render_pipelines: BTreeMap<u64, ClientObjMeta>,
     surfaces: BTreeMap<u64, SurfaceMeta>,
+    host_checkpoint: Vec<u8>,
 }
 
 impl VirtioMetal {
@@ -519,6 +522,7 @@ impl VirtioMetal {
             depth_stencils: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            host_checkpoint: Vec::new(),
         }
     }
 
@@ -550,6 +554,7 @@ impl VirtioMetal {
             depth_stencils: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            host_checkpoint: Vec::new(),
         }
     }
 
@@ -586,7 +591,48 @@ impl VirtioMetal {
             depth_stencils: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            host_checkpoint: Vec::new(),
         })
+    }
+
+    /// Restore an async host-delegated VirtIO-Metal device from a snapshot (idle or live).
+    pub fn from_snapshot_async(
+        shm: SharedMemoryRegion,
+        caps: DeviceCaps,
+        snap: &VirtioMetalSnapshot,
+    ) -> Result<Self, String> {
+        if shm.size() != snap.shm_size {
+            return Err(format!(
+                "VirtIO-Metal SHM size mismatch: allocated {:#x}, snapshot expects {:#x}",
+                shm.size(),
+                snap.shm_size
+            ));
+        }
+        let mut dev = Self::new_async(shm, caps);
+        if let Some(ref live) = snap.live {
+            dev.restore_live_state(live)?;
+        }
+        Ok(dev)
+    }
+
+    /// Restore a synchronous VirtIO-Metal device from a snapshot (idle or live).
+    pub fn from_snapshot(
+        shm: SharedMemoryRegion,
+        backend: Box<dyn MetalBackend>,
+        snap: &VirtioMetalSnapshot,
+    ) -> Result<Self, String> {
+        if shm.size() != snap.shm_size {
+            return Err(format!(
+                "VirtIO-Metal SHM size mismatch: allocated {:#x}, snapshot expects {:#x}",
+                shm.size(),
+                snap.shm_size
+            ));
+        }
+        let mut dev = Self::new(shm, backend);
+        if let Some(ref live) = snap.live {
+            dev.restore_live_state(live)?;
+        }
+        Ok(dev)
     }
 
     fn alloc_client_gen(&mut self) -> u64 {
@@ -621,6 +667,492 @@ impl VirtioMetal {
             MetalMode::Sync(ref mut b) => Some(&mut **b),
             MetalMode::AsyncHost(_) => None,
         }
+    }
+
+    /// Check whether this VirtIO-Metal device is quiesced (no in-flight async RPCs)
+    /// and ready for a live GPU checkpoint/snapshot.
+    pub fn check_quiesced_for_snapshot(&self) -> Result<(), String> {
+        if !self.closing_clients.is_empty() {
+            return Err("cannot snapshot VirtIO-Metal while client close is pending".to_string());
+        }
+        if self.pending_lib_bytes != 0 {
+            return Err("cannot snapshot VirtIO-Metal while library upload is pending".to_string());
+        }
+        if let MetalMode::AsyncHost(ref a) = self.mode {
+            if !a.pending_to_host.is_empty()
+                || !a.in_flight.is_empty()
+                || !a.completed.is_empty()
+            {
+                return Err(
+                    "cannot snapshot VirtIO-Metal with pending async GPU requests".to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Capture live VirtIO-Metal state + non-zero 4 KiB BAR4 SHM pages + host checkpoint blob.
+    /// Returns `Ok(None)` when completely idle (preserving exact legacy `.kwsn` layout).
+    pub fn snapshot_live_state(&self) -> Result<Option<VirtioMetalLiveSnapshot>, String> {
+        self.check_quiesced_for_snapshot()?;
+        const SHM_PAGE: usize = 4096;
+        let mut shm_pages = Vec::new();
+        if let Some(ref shm) = self.shm {
+            shm.with_slice(|slice| {
+                let (pages, _) = slice.as_chunks::<SHM_PAGE>();
+                for (idx, page) in pages.iter().enumerate() {
+                    let (chunks, rem) = page.as_chunks::<8>();
+                    let is_zero = chunks.iter().all(|&c| u64::from_ne_bytes(c) == 0)
+                        && rem.iter().all(|&b| b == 0);
+                    if !is_zero {
+                        shm_pages.push((idx as u32, *page));
+                    }
+                }
+            });
+        }
+        let has_live = !self.clients.is_empty()
+            || !self.buffers.is_empty()
+            || !self.libraries.is_empty()
+            || !self.functions.is_empty()
+            || !self.pipelines.is_empty()
+            || !self.queues.is_empty()
+            || !self.textures.is_empty()
+            || !self.samplers.is_empty()
+            || !self.depth_stencils.is_empty()
+            || !self.render_pipelines.is_empty()
+            || !self.surfaces.is_empty()
+            || !shm_pages.is_empty()
+            || !self.host_checkpoint.is_empty();
+        if !has_live {
+            return Ok(None);
+        }
+        Ok(Some(VirtioMetalLiveSnapshot {
+            next_handle: self.next_handle,
+            next_client_gen: self.next_client_gen,
+            clients: self.clients.iter().map(|(&k, &v)| (k, v)).collect(),
+            buffers: self
+                .buffers
+                .iter()
+                .map(|(&handle, m)| MetalBufferSnap {
+                    handle,
+                    client_id: m.client_id,
+                    shm_offset: m.shm_offset,
+                    aligned_len: m.aligned_len,
+                })
+                .collect(),
+            libraries: self
+                .libraries
+                .iter()
+                .map(|(&handle, m)| MetalLibrarySnap {
+                    handle,
+                    client_id: m.client_id,
+                    byte_len: m.byte_len as u64,
+                })
+                .collect(),
+            functions: self
+                .functions
+                .iter()
+                .map(|(&handle, m)| MetalFunctionSnap {
+                    handle,
+                    client_id: m.client_id,
+                    function_type: m.function_type,
+                })
+                .collect(),
+            pipelines: self
+                .pipelines
+                .iter()
+                .map(|(&handle, m)| MetalPipelineSnap {
+                    handle,
+                    client_id: m.client_id,
+                    max_total_threads: m.max_total_threads,
+                })
+                .collect(),
+            queues: self
+                .queues
+                .iter()
+                .map(|(&handle, m)| MetalQueueSnap {
+                    handle,
+                    client_id: m.client_id,
+                    submitted_seq: m.submitted_seq,
+                    completed_seq: m.completed_seq,
+                    gpu_start_ns: m.last_timing.gpu_start_ns,
+                    gpu_end_ns: m.last_timing.gpu_end_ns,
+                })
+                .collect(),
+            textures: self
+                .textures
+                .iter()
+                .map(|(&handle, m)| MetalTextureSnap {
+                    handle,
+                    client_id: m.client_id,
+                    storage_mode: m.storage_mode,
+                    is_swapchain: m.is_swapchain,
+                })
+                .collect(),
+            samplers: self
+                .samplers
+                .iter()
+                .map(|(&handle, m)| MetalClientObjSnap {
+                    handle,
+                    client_id: m.client_id,
+                })
+                .collect(),
+            depth_stencils: self
+                .depth_stencils
+                .iter()
+                .map(|(&handle, m)| MetalClientObjSnap {
+                    handle,
+                    client_id: m.client_id,
+                })
+                .collect(),
+            render_pipelines: self
+                .render_pipelines
+                .iter()
+                .map(|(&handle, m)| MetalClientObjSnap {
+                    handle,
+                    client_id: m.client_id,
+                })
+                .collect(),
+            surfaces: self
+                .surfaces
+                .iter()
+                .map(|(&handle, s)| MetalSurfaceSnap {
+                    handle,
+                    client_id: s.client_id,
+                    width: s.width,
+                    height: s.height,
+                    pixel_format: s.pixel_format,
+                    drawable_count: s.drawable_count,
+                    framebuffer_only: s.framebuffer_only,
+                    display_sync: s.display_sync,
+                    next_drawable_id: s.next_drawable_id,
+                    cursor: s.cursor as u32,
+                    slots: s
+                        .slots
+                        .iter()
+                        .map(|sl| MetalSwapSlotSnap {
+                            tex_handle: sl.tex_handle,
+                            drawable_id: sl.drawable_id,
+                            acquired: sl.acquired,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            shm_pages,
+            host_state: self.host_checkpoint.clone(),
+        }))
+    }
+
+    /// Restore live VirtIO-Metal handle tables, SHM allocator reservations, and BAR4 SHM pages.
+    pub fn restore_live_state(&mut self, live: &VirtioMetalLiveSnapshot) -> Result<(), String> {
+        const SHM_PAGE: u64 = 4096;
+        if live.next_handle == 0 || live.next_client_gen == 0 {
+            return Err("invalid VirtIO-Metal live snapshot counters".to_string());
+        }
+        let max_pages = self.shm_size / SHM_PAGE;
+        let mut clients = BTreeMap::new();
+        for &(cid, gen) in &live.clients {
+            if cid == 0 || gen == 0 {
+                return Err("invalid client_id or generation in Metal snapshot".to_string());
+            }
+            if clients.insert(cid, gen).is_some() {
+                return Err(format!("duplicate Metal client_id {cid} in snapshot"));
+            }
+        }
+
+        let mut shm_alloc = ShmAllocator::new(self.shm_size);
+        let mut max_handle = 0u64;
+        let mut track_handle = |h: u64| -> Result<(), String> {
+            if h == 0 {
+                return Err("zero handle in Metal live snapshot".to_string());
+            }
+            if h > max_handle {
+                max_handle = h;
+            }
+            Ok(())
+        };
+
+        let mut buffers = BTreeMap::new();
+        for b in &live.buffers {
+            track_handle(b.handle)?;
+            if !clients.contains_key(&b.client_id) {
+                return Err(format!("Metal buffer {} references unknown client {}", b.handle, b.client_id));
+            }
+            if !shm_alloc.reserve(b.shm_offset, b.aligned_len) {
+                return Err(format!(
+                    "Metal buffer {} SHM span [{:#x}, +{:#x}) overlaps or exceeds aperture",
+                    b.handle, b.shm_offset, b.aligned_len
+                ));
+            }
+            if buffers
+                .insert(
+                    b.handle,
+                    BufferMeta {
+                        client_id: b.client_id,
+                        shm_offset: b.shm_offset,
+                        aligned_len: b.aligned_len,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate Metal buffer handle {}", b.handle));
+            }
+        }
+
+        let mut total_lib_bytes = 0usize;
+        let mut libraries = BTreeMap::new();
+        for l in &live.libraries {
+            track_handle(l.handle)?;
+            if !clients.contains_key(&l.client_id) {
+                return Err(format!("Metal library {} references unknown client {}", l.handle, l.client_id));
+            }
+            let blen = usize::try_from(l.byte_len)
+                .map_err(|_| "Metal library byte_len overflow".to_string())?;
+            total_lib_bytes = total_lib_bytes
+                .checked_add(blen)
+                .ok_or_else(|| "Metal total_lib_bytes overflow".to_string())?;
+            if total_lib_bytes > MAX_TOTAL_LIB_BYTES {
+                return Err(format!("Metal total_lib_bytes {total_lib_bytes} exceeds limit"));
+            }
+            if libraries
+                .insert(
+                    l.handle,
+                    LibraryMeta {
+                        client_id: l.client_id,
+                        byte_len: blen,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate Metal library handle {}", l.handle));
+            }
+        }
+
+        let mut functions = BTreeMap::new();
+        for f in &live.functions {
+            track_handle(f.handle)?;
+            if !clients.contains_key(&f.client_id) {
+                return Err(format!("Metal function {} references unknown client {}", f.handle, f.client_id));
+            }
+            if functions
+                .insert(
+                    f.handle,
+                    FunctionMeta {
+                        client_id: f.client_id,
+                        function_type: f.function_type,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate Metal function handle {}", f.handle));
+            }
+        }
+
+        let mut pipelines = BTreeMap::new();
+        for p in &live.pipelines {
+            track_handle(p.handle)?;
+            if !clients.contains_key(&p.client_id) {
+                return Err(format!("Metal pipeline {} references unknown client {}", p.handle, p.client_id));
+            }
+            if pipelines
+                .insert(
+                    p.handle,
+                    PipelineMeta {
+                        client_id: p.client_id,
+                        max_total_threads: p.max_total_threads,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate Metal pipeline handle {}", p.handle));
+            }
+        }
+
+        let mut queues = BTreeMap::new();
+        for q in &live.queues {
+            track_handle(q.handle)?;
+            if !clients.contains_key(&q.client_id) {
+                return Err(format!("Metal queue {} references unknown client {}", q.handle, q.client_id));
+            }
+            if queues
+                .insert(
+                    q.handle,
+                    QueueMeta {
+                        client_id: q.client_id,
+                        submitted_seq: q.submitted_seq,
+                        completed_seq: q.completed_seq,
+                        last_timing: CommitTiming {
+                            gpu_start_ns: q.gpu_start_ns,
+                            gpu_end_ns: q.gpu_end_ns,
+                        },
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate Metal queue handle {}", q.handle));
+            }
+        }
+
+        let mut textures = BTreeMap::new();
+        for t in &live.textures {
+            track_handle(t.handle)?;
+            if !clients.contains_key(&t.client_id) {
+                return Err(format!("Metal texture {} references unknown client {}", t.handle, t.client_id));
+            }
+            if textures
+                .insert(
+                    t.handle,
+                    TextureMeta {
+                        client_id: t.client_id,
+                        storage_mode: t.storage_mode,
+                        is_swapchain: t.is_swapchain,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate Metal texture handle {}", t.handle));
+            }
+        }
+
+        let mut samplers = BTreeMap::new();
+        for s in &live.samplers {
+            track_handle(s.handle)?;
+            if !clients.contains_key(&s.client_id) {
+                return Err(format!("Metal sampler {} references unknown client {}", s.handle, s.client_id));
+            }
+            if samplers
+                .insert(s.handle, ClientObjMeta { client_id: s.client_id })
+                .is_some()
+            {
+                return Err(format!("duplicate Metal sampler handle {}", s.handle));
+            }
+        }
+
+        let mut depth_stencils = BTreeMap::new();
+        for d in &live.depth_stencils {
+            track_handle(d.handle)?;
+            if !clients.contains_key(&d.client_id) {
+                return Err(format!(
+                    "Metal depth_stencil {} references unknown client {}",
+                    d.handle, d.client_id
+                ));
+            }
+            if depth_stencils
+                .insert(d.handle, ClientObjMeta { client_id: d.client_id })
+                .is_some()
+            {
+                return Err(format!("duplicate Metal depth_stencil handle {}", d.handle));
+            }
+        }
+
+        let mut render_pipelines = BTreeMap::new();
+        for rp in &live.render_pipelines {
+            track_handle(rp.handle)?;
+            if !clients.contains_key(&rp.client_id) {
+                return Err(format!(
+                    "Metal render_pipeline {} references unknown client {}",
+                    rp.handle, rp.client_id
+                ));
+            }
+            if render_pipelines
+                .insert(rp.handle, ClientObjMeta { client_id: rp.client_id })
+                .is_some()
+            {
+                return Err(format!("duplicate Metal render_pipeline handle {}", rp.handle));
+            }
+        }
+
+        let mut surfaces = BTreeMap::new();
+        for sf in &live.surfaces {
+            track_handle(sf.handle)?;
+            if !clients.contains_key(&sf.client_id) {
+                return Err(format!("Metal surface {} references unknown client {}", sf.handle, sf.client_id));
+            }
+            let slots: Vec<SwapSlot> = sf
+                .slots
+                .iter()
+                .map(|sl| SwapSlot {
+                    tex_handle: sl.tex_handle,
+                    drawable_id: sl.drawable_id,
+                    acquired: sl.acquired,
+                })
+                .collect();
+            for sl in &slots {
+                track_handle(sl.tex_handle)?;
+            }
+            let cursor = if slots.is_empty() {
+                0
+            } else {
+                (sf.cursor as usize) % slots.len()
+            };
+            if surfaces
+                .insert(
+                    sf.handle,
+                    SurfaceMeta {
+                        client_id: sf.client_id,
+                        width: sf.width,
+                        height: sf.height,
+                        pixel_format: sf.pixel_format,
+                        drawable_count: sf.drawable_count,
+                        framebuffer_only: sf.framebuffer_only,
+                        display_sync: sf.display_sync,
+                        next_drawable_id: sf.next_drawable_id,
+                        cursor,
+                        slots,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate Metal surface handle {}", sf.handle));
+            }
+        }
+
+        if let Some(ref shm) = self.shm {
+            shm.with_mut_slice(|slice| {
+                slice.fill(0);
+                for &(page_idx, ref page) in &live.shm_pages {
+                    if (page_idx as u64) >= max_pages {
+                        return Err(format!(
+                            "Metal SHM page index {page_idx} out of bounds ({max_pages})"
+                        ));
+                    }
+                    let off = (page_idx as usize) * (SHM_PAGE as usize);
+                    slice[off..off + (SHM_PAGE as usize)].copy_from_slice(page);
+                }
+                Ok(())
+            })?;
+        } else if !live.shm_pages.is_empty() {
+            return Err("snapshot contains Metal SHM data but no backing SHM is attached".to_string());
+        }
+
+        self.clients = clients;
+        self.closing_clients.clear();
+        self.shm_alloc = shm_alloc;
+        self.buffers = buffers;
+        self.libraries = libraries;
+        self.functions = functions;
+        self.pipelines = pipelines;
+        self.queues = queues;
+        self.textures = textures;
+        self.samplers = samplers;
+        self.depth_stencils = depth_stencils;
+        self.render_pipelines = render_pipelines;
+        self.surfaces = surfaces;
+        self.total_lib_bytes = total_lib_bytes;
+        self.pending_lib_bytes = 0;
+        self.next_handle = live.next_handle.max(max_handle.saturating_add(1));
+        self.next_client_gen = live.next_client_gen;
+        self.host_checkpoint.clear();
+
+        // Preserve KMTL_FEAT_DISPLAY on headless forks when live surfaces exist.
+        if !self.surfaces.is_empty() && (self.caps.flags & KMTL_FEAT_DISPLAY) == 0 {
+            let mut next_caps = self.caps.clone();
+            next_caps.flags |= KMTL_FEAT_DISPLAY;
+            let (norm, cfg) = normalize_caps(next_caps, self.shm_size);
+            self.caps = norm;
+            self.dev_config = cfg;
+        }
+        Ok(())
     }
 
     /// Check whether this VirtIO-Metal device is completely idle and safe to snapshot.
@@ -5805,6 +6337,7 @@ impl VirtioDevice for VirtioMetal {
         self.next_handle = 1;
         self.total_lib_bytes = 0;
         self.pending_lib_bytes = 0;
+        self.host_checkpoint.clear();
         self.shm_alloc.reset();
         self.zero_shm_span(0, self.shm_size);
         match self.mode {
@@ -5819,14 +6352,19 @@ impl VirtioDevice for VirtioMetal {
     }
 
     fn snapshot_device_state_checked(&self) -> Result<VirtioDeviceSnapshot, String> {
-        self.check_idle_for_snapshot()?;
+        let live = self.snapshot_live_state()?.map(Box::new);
         Ok(VirtioDeviceSnapshot::Metal(VirtioMetalSnapshot {
             shm_size: self.shm_size,
+            live,
         }))
     }
 
     fn check_snapshot_idle(&self) -> Result<(), String> {
-        self.check_idle_for_snapshot()
+        self.check_quiesced_for_snapshot()
+    }
+
+    fn set_metal_host_checkpoint(&mut self, blob: Vec<u8>) {
+        self.host_checkpoint = blob;
     }
 
     fn has_pending_metal_req(&self) -> bool {

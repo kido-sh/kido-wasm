@@ -141,6 +141,7 @@ pub(crate) struct RuntimeState {
     metal_req_staging: Vec<u8>,
     metal_compile_out: Vec<u8>,
     metal_libraries: BTreeMap<u64, Vec<u8>>,
+    metal_host_checkpoint: Vec<u8>,
     snapshot_staging: Vec<u8>,
     pub(crate) last_error: String,
     pub(crate) jit_table_base: u32,
@@ -166,6 +167,7 @@ impl RuntimeState {
             metal_req_staging: Vec::new(),
             metal_compile_out: Vec::new(),
             metal_libraries: BTreeMap::new(),
+            metal_host_checkpoint: Vec::new(),
             snapshot_staging: Vec::new(),
             last_error: String::new(),
             jit_table_base: 0,
@@ -470,6 +472,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
         st.metal_req_staging.clear();
         st.metal_compile_out.clear();
         st.metal_libraries.clear();
+        st.metal_host_checkpoint.clear();
         st.halted = false;
         st.last_exit_code = 0;
 
@@ -500,6 +503,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
             .map(|c| c.caps.clone())
             .unwrap_or_default();
         let mut restored_shm: Option<SharedMemoryRegion> = None;
+        let mut restored_host_cp: Vec<u8> = Vec::new();
 
         let use_smp = hdr.version == SNAPSHOT_VERSION_V2 || st.configured_cpus > 1;
         let mut metal_factory = |metal_snap: &kido_devices::virtio::VirtioMetalSnapshot| {
@@ -508,10 +512,23 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                     .map_err(|_| "snapshot Metal SHM size overflows usize".to_string())?;
                 let shm = SharedMemoryRegion::new(shm_len)?;
                 let shm_cfg = ShmBarConfig::from_region(&shm)?;
-                let dev = VirtioMetal::new_async(shm.clone(), metal_caps.clone());
+                let dev = VirtioMetal::from_snapshot_async(
+                    shm.clone(),
+                    metal_caps.clone(),
+                    metal_snap,
+                )?;
+                if let Some(ref live) = metal_snap.live {
+                    restored_host_cp = live.host_state.clone();
+                }
                 restored_shm = Some(shm);
                 Ok((Box::new(dev) as Box<dyn kido_devices::virtio::VirtioDevice>, shm_cfg))
             } else {
+                if metal_snap.live.is_some() {
+                    return Err(
+                        "Cannot restore live GPU snapshot without WebGPU (navigator.gpu)"
+                            .to_string(),
+                    );
+                }
                 let dev = VirtioMetal::new_unavailable(
                     metal_snap.shm_size,
                     "WebGPU (navigator.gpu) is unavailable in this browser context",
@@ -535,6 +552,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                     let _ = register_smp_machine(Arc::clone(&arc));
                     st.machine = Some(ActiveMachine::Smp(arc));
                     st.metal_shm = restored_shm;
+                    st.metal_host_checkpoint = restored_host_cp;
                     0
                 }
                 Err(e) => st.set_error(e),
@@ -544,6 +562,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                 Ok((machine, _hdr)) => {
                     st.machine = Some(ActiveMachine::Single(machine));
                     st.metal_shm = restored_shm;
+                    st.metal_host_checkpoint = restored_host_cp;
                     0
                 }
                 Err(e) => st.set_error(e),
@@ -581,6 +600,7 @@ pub unsafe extern "C" fn vm_cold_boot(
         st.metal_req_staging.clear();
         st.metal_compile_out.clear();
         st.metal_libraries.clear();
+        st.metal_host_checkpoint.clear();
         st.halted = false;
         st.last_exit_code = 0;
 
@@ -1056,6 +1076,60 @@ pub unsafe extern "C" fn vm_metal_complete_req(
     })
 }
 
+/// Flush any queued VirtIO-Metal completions into VQ0 and sync device IRQs without stepping vCPUs.
+#[no_mangle]
+pub extern "C" fn vm_metal_flush_completions() -> u32 {
+    try_with_state(0, |st| {
+        if let Some(ref mut machine) = st.machine {
+            machine.flush_metal_completions();
+            u32::from(machine.has_pending_metal_req())
+        } else {
+            0
+        }
+    })
+}
+
+/// Attach a serialized WebGPU host checkpoint blob (`KMGP`) to be embedded in the next `vm_save_snapshot`.
+///
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes when `len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vm_metal_set_host_checkpoint(ptr: *const u8, len: usize) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        let data = match unsafe { checked_slice(ptr, len, 96 * 1024 * 1024) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let Some(ref mut machine) = st.machine else {
+            return st.set_error("no active VM instance".to_string());
+        };
+        machine.set_metal_host_checkpoint(data.to_vec());
+        0
+    })
+}
+
+/// Pointer to the restored WebGPU host checkpoint blob extracted by `vm_restore_snapshot`.
+#[no_mangle]
+pub extern "C" fn vm_metal_host_checkpoint_ptr() -> *const u8 {
+    try_with_state(std::ptr::null(), |st| st.metal_host_checkpoint.as_ptr())
+}
+
+/// Byte length of the restored WebGPU host checkpoint blob extracted by `vm_restore_snapshot`.
+#[no_mangle]
+pub extern "C" fn vm_metal_host_checkpoint_len() -> usize {
+    try_with_state(0, |st| st.metal_host_checkpoint.len())
+}
+
+/// Release memory backing the restored WebGPU host checkpoint blob after JS import.
+#[no_mangle]
+pub extern "C" fn vm_metal_clear_host_checkpoint() {
+    try_with_state((), |st| {
+        st.metal_host_checkpoint.clear();
+        st.metal_host_checkpoint.shrink_to_fit();
+    });
+}
+
 fn push_json_escaped(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
@@ -1529,6 +1603,22 @@ pub extern "C" fn vm_metal_unregister_library(handle: u64) {
     });
 }
 
+/// Byte length of a cached `.metallib` previously registered under `handle` (0 if absent).
+#[no_mangle]
+pub extern "C" fn vm_metal_get_library_len(handle: u64) -> usize {
+    try_with_state(0, |st| st.metal_libraries.get(&handle).map_or(0, Vec::len))
+}
+
+/// Pointer to a cached `.metallib` previously registered under `handle` (null if absent).
+#[no_mangle]
+pub extern "C" fn vm_metal_get_library_ptr(handle: u64) -> *const u8 {
+    try_with_state(std::ptr::null(), |st| {
+        st.metal_libraries
+            .get(&handle)
+            .map_or(std::ptr::null(), Vec::as_ptr)
+    })
+}
+
 /// List all shader functions (`vertex=1`, `fragment=2`, `compute=3`) in a cached `.metallib`
 /// as JSON `[{"name":"...","stage":1|2|3},...]`, stored in `vm_metal_compile_out_ptr()`.
 #[no_mangle]
@@ -1950,21 +2040,28 @@ pub extern "C" fn vm_save_snapshot(compression: u32) -> i32 {
         st.last_error.clear();
         st.snapshot_staging.clear();
 
-        let Some(ref machine) = st.machine else {
+        let Some(ref mut machine) = st.machine else {
             return st.set_error("no active VM instance".to_string());
         };
         if let Err(e) = machine.check_metal_snapshot_idle() {
+            machine.set_metal_host_checkpoint(Vec::new());
             st.last_error = e;
             return VM_SNAPSHOT_ERR_METAL_BUSY;
         }
         let Ok(comp_u8) = u8::try_from(compression) else {
+            machine.set_metal_host_checkpoint(Vec::new());
             return st.set_error(format!("invalid snapshot compression id {compression}"));
         };
         let comp = match SnapshotCompression::from_u8(comp_u8) {
             Ok(c) => c,
-            Err(e) => return st.set_error(e),
+            Err(e) => {
+                machine.set_metal_host_checkpoint(Vec::new());
+                return st.set_error(e);
+            }
         };
-        match machine.save_snapshot_bytes(comp) {
+        let res = machine.save_snapshot_bytes(comp);
+        machine.set_metal_host_checkpoint(Vec::new());
+        match res {
             Ok((bytes, _stats)) => {
                 st.snapshot_staging = bytes;
                 0
@@ -2009,6 +2106,8 @@ pub extern "C" fn vm_destroy() {
         st.metal_req_staging.clear();
         st.metal_compile_out.clear();
         st.metal_libraries.clear();
+        st.metal_host_checkpoint.clear();
+        st.metal_host_checkpoint.shrink_to_fit();
         st.snapshot_staging.clear();
         st.snapshot_staging.shrink_to_fit();
         st.halted = false;
@@ -2504,12 +2603,12 @@ mod tests {
         assert_eq!(vm_snapshot_len(), 0);
 
         // Open a Metal client via VQ0 so VirtioMetal becomes busy.
-        let send_metal_op = |avail_idx: u16, op: KmtlOpcode| {
+        let send_metal_op = |avail_idx: u16, op: KmtlOpcode, arg0: u64| {
             try_with_state((), |st| {
                 let Some(ActiveMachine::Single(vm)) = st.machine.as_mut() else {
                     panic!("expected single-vCPU machine");
                 };
-                let req = KmtlReqHdr::new(op, 7, 0, 0, 0).encode();
+                let req = KmtlReqHdr::new(op, 7, 0, arg0, 0).encode();
                 let req_gpa = RAM_BASE + 0x5_0000;
                 let resp_gpa = RAM_BASE + 0x5_1000;
                 vm.bus.ram.write_slice(req_gpa, &req).unwrap();
@@ -2548,7 +2647,75 @@ mod tests {
             });
         };
 
-        send_metal_op(0, KmtlOpcode::ClientOpen);
+        send_metal_op(0, KmtlOpcode::ClientOpen, 0);
+        // Live Metal client with no in-flight async RPC now checkpoints cleanly!
+        let fake_host_cp = b"KMGP\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00{}";
+        assert_eq!(
+            unsafe { vm_metal_set_host_checkpoint(fake_host_cp.as_ptr(), fake_host_cp.len()) },
+            0
+        );
+        // Write non-zero sentinel into BAR4 SHM to verify SHM page round-trip.
+        unsafe {
+            let shm_ptr = vm_metal_shm_ptr();
+            assert!(!shm_ptr.is_null());
+            *shm_ptr.add(4096) = 0x5A;
+            *shm_ptr.add(4097) = 0xA5;
+        }
+        assert_eq!(vm_save_snapshot(1), 0);
+        assert!(vm_snapshot_len() > 56);
+        let saved = unsafe { slice::from_raw_parts(vm_snapshot_ptr(), vm_snapshot_len()) }.to_vec();
+        vm_snapshot_clear();
+
+        // Configure disk and WebGPU Metal before restoring a live GPU snapshot.
+        let bmp = [0u8; 1];
+        assert_eq!(
+            unsafe { vm_configure_disk(64 * 1024, 16 * 1024, 1, bmp.as_ptr(), bmp.len()) },
+            0
+        );
+        let adapter = b"Test GPU";
+        assert_eq!(
+            unsafe {
+                vm_configure_metal(
+                    1,
+                    adapter.as_ptr(),
+                    adapter.len(),
+                    2,
+                    2 * 1024 * 1024,
+                    256,
+                    256,
+                    64,
+                    16384,
+                    1,
+                    65535,
+                )
+            },
+            0
+        );
+        // Restore live Metal snapshot and verify SHM + host checkpoint survived intact.
+        assert_eq!(
+            unsafe { vm_restore_snapshot(saved.as_ptr(), saved.len()) },
+            0
+        );
+        assert_eq!(vm_metal_host_checkpoint_len(), fake_host_cp.len());
+        let restored_cp = unsafe {
+            slice::from_raw_parts(
+                vm_metal_host_checkpoint_ptr(),
+                vm_metal_host_checkpoint_len(),
+            )
+        };
+        assert_eq!(restored_cp, fake_host_cp);
+        vm_metal_clear_host_checkpoint();
+        assert_eq!(vm_metal_host_checkpoint_len(), 0);
+        unsafe {
+            let shm_ptr = vm_metal_shm_ptr();
+            assert_eq!(*shm_ptr.add(4096), 0x5A);
+            assert_eq!(*shm_ptr.add(4097), 0xA5);
+        }
+
+        // Verify CreateBuffer on the restored active client queues an async host request,
+        // and snapshot returns VM_SNAPSHOT_ERR_METAL_BUSY while an async RPC is genuinely in-flight.
+        send_metal_op(1, KmtlOpcode::CreateBuffer, 16384);
+        assert_eq!(vm_metal_has_pending_req(), 1);
         assert_eq!(vm_save_snapshot(1), VM_SNAPSHOT_ERR_METAL_BUSY);
         assert_eq!(vm_snapshot_len(), 0);
         let err_len = vm_last_error_len();
@@ -2556,10 +2723,22 @@ mod tests {
             slice::from_raw_parts(vm_last_error_ptr(), err_len)
         })
         .unwrap();
-        assert!(err_str.contains("active client"), "unexpected err: {err_str}");
-
-        // Close the Metal client; snapshot succeeds again.
-        send_metal_op(1, KmtlOpcode::ClientClose);
+        assert!(
+            err_str.contains("pending async"),
+            "unexpected err: {err_str}"
+        );
+        // Drain and complete the pending CreateBuffer request; quiesced snapshot succeeds again.
+        let req_len = vm_metal_take_req();
+        assert!(req_len >= 24);
+        let req_id = unsafe {
+            let p = vm_metal_req_ptr();
+            u64::from_le_bytes(slice::from_raw_parts(p, 8).try_into().unwrap())
+        };
+        assert_eq!(
+            unsafe { vm_metal_complete_req(req_id, 0, 0, 0, std::ptr::null(), 0) },
+            0
+        );
+        assert_eq!(vm_metal_flush_completions(), 0);
         assert_eq!(vm_save_snapshot(1), 0);
         assert!(vm_snapshot_len() > 56);
         vm_snapshot_clear();

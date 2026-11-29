@@ -318,6 +318,16 @@ impl Machine {
         self.bus.pci.metal_reset_gen()
     }
 
+    pub fn set_metal_host_checkpoint(&mut self, blob: Vec<u8>) {
+        self.bus.pci.set_metal_host_checkpoint(blob);
+    }
+
+    pub fn flush_metal_completions(&mut self) {
+        self.bus.pci.flush_pending_metal_completions(&mut self.bus.ram);
+        self.bus.yield_requested = self.bus.pci.has_pending_metal_req();
+        self.bus.sync_device_irqs();
+    }
+
     pub fn complete_metal_req(
         &mut self,
         req_id: u64,

@@ -74,6 +74,62 @@ const MAX_STAGING_POOL_TOTAL_BYTES = 32 * 1024 * 1024;
 const MAX_STAGING_BATCH_BYTES = 64 * 1024 * 1024;
 const LARGE_BUFFER_OOM_SCOPE_BYTES = 64 * 1024 * 1024;
 const COMPUTE_INLINE_RING_BYTES = 256 * 1024;
+export const KMGP_MAGIC = 0x50474d4b; // "KMGP"
+export const KMGP_VERSION = 1;
+const KMGP_HDR_LEN = 16;
+const MAX_WGSL_CACHE = 256;
+
+const _cpTextEnc = new TextEncoder();
+const _cpTextDec = new TextDecoder();
+
+function bytesToHex(u8) {
+  let out = "";
+  for (let i = 0; i < u8.byteLength; i++) {
+    out += u8[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function fallbackHashHex(u8) {
+  let h1 = 0x811c9dc5 | 0;
+  let h2 = 0x9e3779b9 | 0;
+  let h3 = 0x243f6a88 | 0;
+  let h4 = 0x85a308d3 | 0;
+  for (let i = 0; i < u8.byteLength; i++) {
+    const b = u8[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193);
+    h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b);
+    h3 = Math.imul(h3 ^ (b + (i << 1)), 0xc2b2ae35);
+    h4 = Math.imul(h4 ^ (b ^ 0xa5), 0x27d4eb2f);
+  }
+  return (
+    (h1 >>> 0).toString(16).padStart(8, "0") +
+    (h2 >>> 0).toString(16).padStart(8, "0") +
+    (h3 >>> 0).toString(16).padStart(8, "0") +
+    (h4 >>> 0).toString(16).padStart(8, "0")
+  );
+}
+
+async function sha256HexAsync(bytes) {
+  const safe = toUnsharedBytes(bytes);
+  try {
+    const subtle = globalThis.crypto?.subtle;
+    if (subtle && typeof subtle.digest === "function") {
+      const digest = await subtle.digest("SHA-256", safe);
+      return bytesToHex(new Uint8Array(digest));
+    }
+  } catch {
+    // Fallback to deterministic hash if subtle crypto is unavailable.
+  }
+  return fallbackHashHex(safe);
+}
+
+function formatConstantsKey(constants) {
+  if (!Array.isArray(constants) || constants.length === 0) return "";
+  return constants
+    .map((c) => `${c.index}:${c.dataType}:${bytesToHex(c.bytes || new Uint8Array(0))}`)
+    .join(",");
+}
 
 /**
  * Fast 4-lane MSB-safe 64-bit fingerprint over a Uint32Array word range.
@@ -580,6 +636,8 @@ export class WebGpuMetalBridge {
       typeof options.registerLibraryFn === "function" ? options.registerLibraryFn : null;
     this._unregisterLibrary =
       typeof options.unregisterLibraryFn === "function" ? options.unregisterLibraryFn : null;
+    this._getLibraryBytes =
+      typeof options.getLibraryBytesFn === "function" ? options.getLibraryBytesFn : null;
     this._listLibraryFunctions =
       typeof options.listLibraryFunctionsFn === "function"
         ? options.listLibraryFunctionsFn
@@ -597,6 +655,8 @@ export class WebGpuMetalBridge {
 
     this.compiledKernelCount = 0;
     this.compiledKernelNames = [];
+    this._wgslCache = new Map();
+    this._wgslCacheHits = 0;
 
     this._debugValidation = Boolean(
       options.debugValidation ||
@@ -639,6 +699,7 @@ export class WebGpuMetalBridge {
 
     this.buffers = new Map();
     this.libraries = new Map();
+    this._retainedLibraries = new Map();
     this.functions = new Map();
     this.pipelines = new Map();
     this.graphics = new WebGpuGraphicsEngine(this, {
@@ -1101,6 +1162,47 @@ export class WebGpuMetalBridge {
     );
   }
 
+  _getCachedWgsl(key) {
+    if (!key) return null;
+    const hit = this._wgslCache.get(key);
+    if (hit) {
+      this._wgslCacheHits++;
+      return hit;
+    }
+    return null;
+  }
+
+  _putCachedWgsl(key, entry) {
+    if (!key || !entry || typeof entry.wgsl !== "string") return;
+    if (this._wgslCache.size >= MAX_WGSL_CACHE && !this._wgslCache.has(key)) {
+      const oldest = this._wgslCache.keys().next().value;
+      this._wgslCache.delete(oldest);
+    }
+    this._wgslCache.set(key, entry);
+  }
+
+  _buildGraphicsWgslCacheKey(fnRec, stage, varyingLocations) {
+    const sha = fnRec?.libRec?.sha256;
+    if (!sha) return null;
+    const constsKey = formatConstantsKey(fnRec.constants);
+    const varyKey =
+      varyingLocations && typeof varyingLocations === "object"
+        ? Object.keys(varyingLocations)
+            .sort()
+            .map((k) => `${k}=${varyingLocations[k]}`)
+            .join(",")
+        : "";
+    return `g:${sha}:${fnRec.name}:s${stage}:${constsKey}:${varyKey}:t${this.tier}`;
+  }
+
+  _attachLibSha256(rec, bytes) {
+    const p = sha256HexAsync(bytes).then((hex) => {
+      rec.sha256 = hex;
+      return hex;
+    });
+    rec._sha256Promise = p;
+  }
+
   createLibraryData(handle, metallibBytes) {
     this._assertAlive();
     if (this._registerLibrary && this._compileLibraryKernel) {
@@ -1121,24 +1223,34 @@ export class WebGpuMetalBridge {
           functionStages = null;
         }
       }
-      this.libraries.set(handle, {
+      const rec = {
         handle,
+        kind: "metallib",
         cachedInWasm: true,
         functionStages,
         bytes: null,
         byteLength: metallibBytes.byteLength,
-      });
+        sha256: null,
+        _sha256Promise: null,
+      };
+      this._attachLibSha256(rec, metallibBytes);
+      this.libraries.set(handle, rec);
       return nulSeparatedNames;
     }
     const copy = new Uint8Array(metallibBytes);
     const nulSeparatedNames = this.listKernels(copy);
-    this.libraries.set(handle, {
+    const rec = {
       handle,
+      kind: "metallib",
       cachedInWasm: false,
       functionStages: null,
       bytes: copy,
       byteLength: copy.byteLength,
-    });
+      sha256: null,
+      _sha256Promise: null,
+    };
+    this._attachLibSha256(rec, copy);
+    this.libraries.set(handle, rec);
     return nulSeparatedNames;
   }
 
@@ -1156,7 +1268,7 @@ export class WebGpuMetalBridge {
       err.kmtlStatus = KMTL_STATUS.ERR_COMPILE;
       throw err;
     }
-    this.libraries.set(handle, {
+    const rec = {
       handle,
       kind: "wgsl",
       cachedInWasm: false,
@@ -1164,22 +1276,79 @@ export class WebGpuMetalBridge {
       reflected,
       bytes: null,
       byteLength: source.length,
-    });
+      sha256: null,
+      _sha256Promise: null,
+    };
+    this._attachLibSha256(rec, _cpTextEnc.encode(source));
+    this.libraries.set(handle, rec);
     const names = Array.from(reflected.entryPoints.keys());
     return new TextEncoder().encode(names.length > 0 ? `${names.join("\0")}\0` : "");
+  }
+
+  _findLibrary(handle) {
+    return this.libraries.get(handle) || this._retainedLibraries.get(handle) || null;
+  }
+
+  _isLibraryReferenced(handle) {
+    for (const fnRec of this.functions.values()) {
+      const h = fnRec.libHandle !== undefined ? fnRec.libHandle : fnRec.libRec?.handle;
+      if (h === handle) return true;
+    }
+    for (const pso of this.pipelines.values()) {
+      if (pso.libRec?.handle === handle) return true;
+    }
+    if (this.graphics && this.graphics.renderPipelines) {
+      for (const rp of this.graphics.renderPipelines.values()) {
+        if (rp.vtxFnRec?.libRec?.handle === handle || rp.fragFnRec?.libRec?.handle === handle) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  _gcRetainedLibrary(handle) {
+    if (handle === undefined || handle === null) return;
+    const rec = this._retainedLibraries.get(handle);
+    if (!rec) return;
+    if (this._isLibraryReferenced(handle)) return;
+    if (rec.cachedInWasm && this._unregisterLibrary) {
+      try {
+        this._unregisterLibrary(handle);
+      } catch {
+        // Ignore teardown errors when Wasm state was already reset.
+      }
+    }
+    this._retainedLibraries.delete(handle);
   }
 
   destroyLibrary(handle) {
     const rec = this.libraries.get(handle);
     if (rec) {
+      this.libraries.delete(handle);
+      const retained = this._isLibraryReferenced(handle);
+      if (retained && rec.kind === "metallib" && !rec.bytes && rec.cachedInWasm && this._getLibraryBytes) {
+        try {
+          const bytes = this._getLibraryBytes(handle);
+          if (bytes && bytes.byteLength > 0) {
+            rec.bytes = new Uint8Array(bytes);
+          }
+        } catch {
+          // Best-effort retain copy.
+        }
+      }
       if (rec.cachedInWasm && this._unregisterLibrary) {
         try {
           this._unregisterLibrary(handle);
         } catch {
           // Ignore teardown errors when Wasm state was already reset.
         }
+        rec.cachedInWasm = false;
       }
-      this.libraries.delete(handle);
+      if (retained) {
+        // Retain library backing until all functions/pipelines referencing it are destroyed.
+        this._retainedLibraries.set(handle, rec);
+      }
     }
   }
 
@@ -1202,6 +1371,7 @@ export class WebGpuMetalBridge {
         throw err;
       }
       this.functions.set(handle, {
+        libHandle,
         libRec,
         name,
         constants: copiedConsts,
@@ -1262,6 +1432,7 @@ export class WebGpuMetalBridge {
       }
     }
     this.functions.set(handle, {
+      libHandle,
       libRec,
       name,
       constants: copiedConsts,
@@ -1271,7 +1442,11 @@ export class WebGpuMetalBridge {
   }
 
   destroyFunction(handle) {
-    this.functions.delete(handle);
+    const rec = this.functions.get(handle);
+    if (rec) {
+      this.functions.delete(handle);
+      this._gcRetainedLibrary(rec.libHandle !== undefined ? rec.libHandle : rec.libRec?.handle);
+    }
   }
 
   // --- Stage G3 Graphics & Stage G2 Live Canvas Display Delegation ---
@@ -1356,6 +1531,8 @@ export class WebGpuMetalBridge {
       throw new Error(`unknown function handle ${fnHandle}`);
     }
     this.pipelines.set(handle, {
+      fnHandle,
+      requestedMaxThreads: requestedMaxThreads || 0,
       libRec: fnRec.libRec,
       name: fnRec.name,
       constants: fnRec.constants,
@@ -1372,7 +1549,11 @@ export class WebGpuMetalBridge {
   }
 
   destroyPipeline(handle) {
-    this.pipelines.delete(handle);
+    const pso = this.pipelines.get(handle);
+    if (pso) {
+      this.pipelines.delete(handle);
+      this._gcRetainedLibrary(pso.libRec?.handle);
+    }
   }
 
   closeClient(
@@ -1412,18 +1593,21 @@ export class WebGpuMetalBridge {
     this._cachedShmBuffer = null;
     this._cachedShmU32 = null;
     if (this._unregisterLibrary) {
-      for (const [handle, rec] of this.libraries.entries()) {
-        if (rec.cachedInWasm) {
-          try {
-            this._unregisterLibrary(handle);
-          } catch {
-            // Ignore teardown errors when Wasm state was already reset.
+      for (const map of [this.libraries, this._retainedLibraries]) {
+        for (const [handle, rec] of map.entries()) {
+          if (rec.cachedInWasm) {
+            try {
+              this._unregisterLibrary(handle);
+            } catch {
+              // Ignore teardown errors when Wasm state was already reset.
+            }
           }
         }
       }
     }
     this.buffers.clear();
     this.libraries.clear();
+    this._retainedLibraries.clear();
     this.functions.clear();
     this.pipelines.clear();
     this.compiledKernelCount = 0;
@@ -1446,24 +1630,40 @@ export class WebGpuMetalBridge {
       return cached;
     }
     const tCompile0 = performance.now();
-    const compiled =
-      pso.libRec.kind === "wgsl"
-        ? {
-            entryPoint: pso.name,
-            wgsl: pso.libRec.source,
-            workgroupSize: wgSize,
-            bindings: filterBindingsForEntryPoint(pso.libRec.reflected, pso.name).filter(
-              (b) => b.group === 0,
-            ),
-          }
-        : this._compileKernelFromLib(
-            pso.libRec,
-            pso.name,
-            wgSize,
-            pso.constants,
-            dynamicTgBytes,
-            gridSize,
-          );
+    const wgslCacheKey =
+      pso.libRec.kind !== "wgsl" && pso.libRec.sha256
+        ? `c:${pso.libRec.sha256}:${pso.name}:${key}:${formatConstantsKey(pso.constants)}:t${this.tier}`
+        : null;
+    let compiled = wgslCacheKey ? this._getCachedWgsl(wgslCacheKey) : null;
+    if (!compiled) {
+      compiled =
+        pso.libRec.kind === "wgsl"
+          ? {
+              entryPoint: pso.name,
+              wgsl: pso.libRec.source,
+              workgroupSize: wgSize,
+              bindings: filterBindingsForEntryPoint(pso.libRec.reflected, pso.name).filter(
+                (b) => b.group === 0,
+              ),
+            }
+          : this._compileKernelFromLib(
+              pso.libRec,
+              pso.name,
+              wgSize,
+              pso.constants,
+              dynamicTgBytes,
+              gridSize,
+            );
+      if (wgslCacheKey) {
+        this._putCachedWgsl(wgslCacheKey, {
+          entryPoint: compiled.entryPoint,
+          wgsl: compiled.wgsl,
+          workgroupSize: compiled.workgroupSize || wgSize,
+          bindings: compiled.bindings || [],
+          stage: compiled.stage || MTL_FUNCTION_TYPE.KERNEL,
+        });
+      }
+    }
     this.device.pushErrorScope("validation");
     this._perf.errorScopes++;
     let scopePopped = false;
@@ -1609,6 +1809,398 @@ export class WebGpuMetalBridge {
   async waitQueue() {
     await this._commitChain;
     return this._lastTiming;
+  }
+
+  hasLiveResources() {
+    return (
+      this.buffers.size > 0 ||
+      this.libraries.size > 0 ||
+      this.functions.size > 0 ||
+      this.pipelines.size > 0 ||
+      this.graphics.hasLiveResources()
+    );
+  }
+
+  /**
+   * Quiesce GPU work and export all live WebGPU Metal objects, deduplicated `.metallib`/WGSL
+   * libraries (by SHA-256), live color texture pixels, display surfaces, and cached WGSL shaders
+   * into a compact self-contained binary `"KMGP"` v1 envelope.
+   *
+   * Returns `null` when no live GPU resources exist.
+   */
+  async exportCheckpoint() {
+    this._assertAlive();
+    await this.waitQueue();
+    if (!this.hasLiveResources()) {
+      return null;
+    }
+
+    const binParts = [];
+    let binOffset = 0;
+    const pushBin = (u8) => {
+      const bytes = u8 instanceof Uint8Array ? u8 : new Uint8Array(u8);
+      const off = binOffset;
+      const len = bytes.byteLength;
+      if (len > 0) {
+        binParts.push(bytes);
+        binOffset += len;
+      }
+      return { off, len };
+    };
+
+    const libBlobMap = new Map();
+    const libBlobs = [];
+    const liveShaSet = new Set();
+    const libraries = [];
+    const retainedLibraries = [];
+    const exportedLibHandles = new Set();
+
+    const exportLibRec = async (handle, rec, isRetainedOnly) => {
+      if (exportedLibHandles.has(handle)) return;
+      exportedLibHandles.add(handle);
+      if (rec._sha256Promise) {
+        try {
+          await rec._sha256Promise;
+        } catch {
+          // Ignore and compute below if needed.
+        }
+      }
+      const target = isRetainedOnly ? retainedLibraries : libraries;
+      if (rec.kind === "wgsl") {
+        const srcBytes = _cpTextEnc.encode(rec.source || "");
+        const sha256 = rec.sha256 || (await sha256HexAsync(srcBytes));
+        rec.sha256 = sha256;
+        liveShaSet.add(sha256);
+        const ref = pushBin(srcBytes);
+        target.push({
+          h: handle.toString(),
+          kind: "wgsl",
+          sha256,
+          sourceOff: ref.off,
+          sourceLen: ref.len,
+        });
+      } else {
+        const rawBytes =
+          rec.bytes ||
+          (rec.cachedInWasm && this._getLibraryBytes ? this._getLibraryBytes(handle) : null);
+        if (!rawBytes || rawBytes.byteLength === 0) {
+          throw new Error(`unable to read cached library bytes for handle ${handle}`);
+        }
+        const sha256 = rec.sha256 || (await sha256HexAsync(rawBytes));
+        rec.sha256 = sha256;
+        liveShaSet.add(sha256);
+        if (!libBlobMap.has(sha256)) {
+          const ref = pushBin(new Uint8Array(rawBytes));
+          libBlobMap.set(sha256, ref);
+          libBlobs.push({ sha256, off: ref.off, len: ref.len });
+        }
+        const stages = rec.functionStages ? Array.from(rec.functionStages.entries()) : null;
+        target.push({
+          h: handle.toString(),
+          kind: "metallib",
+          sha256,
+          byteLength: rawBytes.byteLength,
+          functionStages: stages,
+        });
+      }
+    };
+
+    for (const [handle, rec] of this.libraries.entries()) {
+      await exportLibRec(handle, rec, false);
+    }
+    for (const fnRec of this.functions.values()) {
+      if (fnRec.libRec) {
+        await exportLibRec(fnRec.libRec.handle, fnRec.libRec, true);
+      }
+    }
+    for (const pso of this.pipelines.values()) {
+      if (pso.libRec) {
+        await exportLibRec(pso.libRec.handle, pso.libRec, true);
+      }
+    }
+    if (this.graphics && this.graphics.renderPipelines) {
+      for (const rp of this.graphics.renderPipelines.values()) {
+        if (rp.vtxFnRec?.libRec) {
+          await exportLibRec(rp.vtxFnRec.libRec.handle, rp.vtxFnRec.libRec, true);
+        }
+        if (rp.fragFnRec?.libRec) {
+          await exportLibRec(rp.fragFnRec.libRec.handle, rp.fragFnRec.libRec, true);
+        }
+      }
+    }
+
+    const encodeConsts = (list) =>
+      (list || []).map((c) => {
+        const ref = pushBin(c.bytes || new Uint8Array(0));
+        return {
+          index: c.index >>> 0,
+          dataType: c.dataType >>> 0,
+          off: ref.off,
+          len: ref.len,
+        };
+      });
+
+    const functions = [];
+    for (const [handle, fnRec] of this.functions.entries()) {
+      const libH =
+        fnRec.libHandle !== undefined ? fnRec.libHandle : fnRec.libRec?.handle ?? 0n;
+      functions.push({
+        h: handle.toString(),
+        libH: libH.toString(),
+        name: fnRec.name,
+        fnType: (fnRec.functionType || MTL_FUNCTION_TYPE.KERNEL) >>> 0,
+        consts: encodeConsts(fnRec.constants),
+      });
+    }
+
+    const computePipelines = [];
+    for (const [handle, pso] of this.pipelines.entries()) {
+      computePipelines.push({
+        h: handle.toString(),
+        fnH: (pso.fnHandle ?? 0n).toString(),
+        libH: (pso.libRec?.handle ?? 0n).toString(),
+        name: pso.name,
+        consts: encodeConsts(pso.constants),
+        maxThreads: pso.requestedMaxThreads >>> 0,
+      });
+    }
+
+    const buffers = [];
+    for (const [handle, brec] of this.buffers.entries()) {
+      buffers.push({
+        h: handle.toString(),
+        shmOffset: brec.shmOffset,
+        size: brec.size,
+      });
+    }
+
+    const graphics = await this.graphics.exportCheckpoint(pushBin);
+
+    const wgslCache = [];
+    for (const [key, entry] of this._wgslCache.entries()) {
+      const parts = key.split(":");
+      const sha = parts.length >= 2 ? parts[1] : "";
+      if (!sha || !liveShaSet.has(sha)) continue;
+      const wgslBytes = _cpTextEnc.encode(entry.wgsl);
+      const ref = pushBin(wgslBytes);
+      wgslCache.push({
+        key,
+        entryPoint: entry.entryPoint,
+        wgslOff: ref.off,
+        wgslLen: ref.len,
+        workgroupSize: entry.workgroupSize || null,
+        bindings: entry.bindings || [],
+        varyingLocations: entry.varyingLocations || null,
+        stage: entry.stage || MTL_FUNCTION_TYPE.KERNEL,
+      });
+    }
+
+    const meta = {
+      v: KMGP_VERSION,
+      tier: this.tier,
+      libBlobs,
+      libraries,
+      retainedLibraries,
+      functions,
+      computePipelines,
+      buffers,
+      graphics,
+      wgslCache,
+    };
+    const jsonBytes = _cpTextEnc.encode(JSON.stringify(meta));
+    const totalLen = KMGP_HDR_LEN + jsonBytes.byteLength + binOffset;
+    const out = new Uint8Array(totalLen);
+    const hdr = new DataView(out.buffer);
+    hdr.setUint32(0, KMGP_MAGIC, true);
+    hdr.setUint32(4, KMGP_VERSION, true);
+    hdr.setUint32(8, jsonBytes.byteLength >>> 0, true);
+    hdr.setUint32(12, binOffset >>> 0, true);
+    out.set(jsonBytes, KMGP_HDR_LEN);
+    let pos = KMGP_HDR_LEN + jsonBytes.byteLength;
+    for (const part of binParts) {
+      out.set(part, pos);
+      pos += part.byteLength;
+    }
+    return out;
+  }
+
+  /**
+   * Restore live WebGPU Metal objects from a `"KMGP"` v1 checkpoint blob with identical
+   * guest handle IDs, pre-warming the SHA-256 WGSL cache for instant post-fork/resume execution.
+   */
+  async importCheckpoint(bytes) {
+    this._assertAlive();
+    const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (raw.byteLength < KMGP_HDR_LEN) {
+      throw new Error("truncated KMGP checkpoint header");
+    }
+    const hdr = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const magic = hdr.getUint32(0, true);
+    const version = hdr.getUint32(4, true);
+    const jsonLen = hdr.getUint32(8, true);
+    const binLen = hdr.getUint32(12, true);
+    if (magic !== KMGP_MAGIC || version !== KMGP_VERSION) {
+      throw new Error(`invalid KMGP checkpoint header (magic=${magic.toString(16)}, v=${version})`);
+    }
+    if (KMGP_HDR_LEN + jsonLen + binLen !== raw.byteLength) {
+      throw new Error("KMGP checkpoint length mismatch");
+    }
+    const meta = JSON.parse(
+      _cpTextDec.decode(raw.subarray(KMGP_HDR_LEN, KMGP_HDR_LEN + jsonLen)),
+    );
+    const binBuf = raw.subarray(KMGP_HDR_LEN + jsonLen, raw.byteLength);
+
+    await this.waitQueue().catch(() => {});
+    this.reset();
+
+    // 1. Pre-warm content-addressed WGSL cache (same WebGPU tier only so subgroup/MMA tiers match).
+    let wgslCached = 0;
+    if (Array.isArray(meta.wgslCache) && meta.tier === this.tier) {
+      for (const item of meta.wgslCache) {
+        if (typeof item.key !== "string" || typeof item.wgslOff !== "number") continue;
+        const wgsl = _cpTextDec.decode(binBuf.subarray(item.wgslOff, item.wgslOff + item.wgslLen));
+        this._putCachedWgsl(item.key, {
+          entryPoint: item.entryPoint,
+          wgsl,
+          workgroupSize: item.workgroupSize || null,
+          bindings: item.bindings || [],
+          varyingLocations: item.varyingLocations || null,
+          stage: item.stage || MTL_FUNCTION_TYPE.KERNEL,
+        });
+        wgslCached++;
+      }
+    }
+
+    // 2. Restore deduplicated library blobs and library handles (live + retained-only).
+    const blobsBySha = new Map();
+    for (const b of meta.libBlobs || []) {
+      blobsBySha.set(b.sha256, binBuf.subarray(b.off, b.off + b.len));
+    }
+    const restoreLib = (lib, targetMap) => {
+      const handle = BigInt(lib.h);
+      if (lib.kind === "wgsl") {
+        const src = _cpTextDec.decode(
+          binBuf.subarray(lib.sourceOff, lib.sourceOff + lib.sourceLen),
+        );
+        const reflected = reflectWgslModule(src);
+        targetMap.set(handle, {
+          handle,
+          kind: "wgsl",
+          cachedInWasm: false,
+          source: src,
+          reflected,
+          bytes: null,
+          byteLength: src.length,
+          sha256: lib.sha256 || null,
+          _sha256Promise: null,
+        });
+      } else {
+        const blob = blobsBySha.get(lib.sha256);
+        if (!blob) {
+          throw new Error(`missing metallib blob for sha256 ${lib.sha256}`);
+        }
+        const functionStages = Array.isArray(lib.functionStages)
+          ? new Map(lib.functionStages)
+          : null;
+        if (this._registerLibrary && this._compileLibraryKernel) {
+          this._registerLibrary(handle, blob);
+          targetMap.set(handle, {
+            handle,
+            kind: "metallib",
+            cachedInWasm: true,
+            functionStages,
+            bytes: null,
+            byteLength: blob.byteLength,
+            sha256: lib.sha256,
+            _sha256Promise: null,
+          });
+        } else {
+          const copy = new Uint8Array(blob);
+          targetMap.set(handle, {
+            handle,
+            kind: "metallib",
+            cachedInWasm: false,
+            functionStages,
+            bytes: copy,
+            byteLength: copy.byteLength,
+            sha256: lib.sha256,
+            _sha256Promise: null,
+          });
+        }
+      }
+    };
+    for (const lib of meta.libraries || []) {
+      restoreLib(lib, this.libraries);
+    }
+    for (const lib of meta.retainedLibraries || []) {
+      restoreLib(lib, this._retainedLibraries);
+    }
+
+    const decodeConsts = (list) =>
+      (list || []).map((c) => ({
+        index: c.index >>> 0,
+        dataType: c.dataType >>> 0,
+        bytes: new Uint8Array(binBuf.subarray(c.off, c.off + c.len)),
+      }));
+
+    // 3. Restore functions directly with their saved functionType (skipping redundant air2-naga probe).
+    for (const fn of meta.functions || []) {
+      const handle = BigInt(fn.h);
+      const libHandle = BigInt(fn.libH);
+      const libRec = this._findLibrary(libHandle);
+      if (!libRec) {
+        throw new Error(`checkpoint function ${handle} references missing library ${libHandle}`);
+      }
+      this.functions.set(handle, {
+        libHandle,
+        libRec,
+        name: fn.name,
+        constants: decodeConsts(fn.consts),
+        functionType: fn.fnType || MTL_FUNCTION_TYPE.KERNEL,
+      });
+    }
+
+    // 4. Restore compute pipelines (supporting released MTLFunction / MTLLibrary handles).
+    for (const pso of meta.computePipelines || []) {
+      const handle = BigInt(pso.h);
+      const fnHandle = BigInt(pso.fnH || "0");
+      if (typeof pso.name === "string" && pso.libH !== undefined) {
+        const libHandle = BigInt(pso.libH);
+        const libRec = this._findLibrary(libHandle);
+        if (!libRec) {
+          throw new Error(`checkpoint pipeline ${handle} references missing library ${libHandle}`);
+        }
+        this.pipelines.set(handle, {
+          fnHandle,
+          requestedMaxThreads: pso.maxThreads || 0,
+          libRec,
+          name: pso.name,
+          constants: decodeConsts(pso.consts),
+          cache: new Map(),
+        });
+      } else {
+        this.createComputePipeline(handle, fnHandle, pso.maxThreads || 0);
+      }
+    }
+
+    // 5. Restore GPU buffers backed by already-restored BAR4 SHM.
+    for (const b of meta.buffers || []) {
+      await this.createBuffer(BigInt(b.h), b.shmOffset, b.size);
+    }
+
+    // 6. Restore graphics and display objects (surfaces, textures + pixels, samplers, DS, render PSOs).
+    this.graphics.importCheckpoint(meta.graphics, binBuf);
+
+    return {
+      libraries: this.libraries.size,
+      functions: this.functions.size,
+      pipelines: this.pipelines.size,
+      buffers: this.buffers.size,
+      surfaces: this.graphics.surfaces.size,
+      textures: this.graphics.textures.size,
+      renderPipelines: this.graphics.renderPipelines.size,
+      wgslCached,
+    };
   }
 
   async _commitImpl(commands) {

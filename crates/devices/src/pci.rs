@@ -782,6 +782,15 @@ impl PciBus {
         0
     }
 
+    pub fn set_metal_host_checkpoint(&mut self, blob: Vec<u8>) {
+        for slot in &mut self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL {
+                slot.virtio.set_metal_host_checkpoint(blob);
+                return;
+            }
+        }
+    }
+
     pub fn flush_pending_metal_completions(&mut self, mem: &mut GuestRam) {
         for slot in &mut self.slots {
             if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL {
@@ -981,7 +990,7 @@ impl PciBus {
                     ));
                 }
                 match virtio.device {
-                    VirtioDeviceSnapshot::Metal(metal) if metal.shm_size == sc.size => {}
+                    VirtioDeviceSnapshot::Metal(ref metal) if metal.shm_size == sc.size => {}
                     _ => {
                         return Err(format!(
                             "cannot snapshot PCI slot {} with active shared memory BAR4",

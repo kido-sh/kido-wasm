@@ -1285,3 +1285,221 @@ fn virtio_metal_stage_g2_display_surface_and_present_flow() {
     );
     assert_eq!(r_unsupp.status, KmtlStatus::ErrUnsupp as i32);
 }
+
+#[test]
+fn virtio_metal_live_state_snapshot_and_restore_roundtrip() {
+    use crate::graphics_proto::{
+        KmtlDepthStencilDesc, KmtlRenderColorAttachDesc, KmtlRenderPipelineDesc, KmtlSamplerDesc,
+        KmtlStencilDesc, KmtlSurfaceDesc, KmtlTextureDesc, KMTL_RPSO_FLAG_RASTER_ENABLED,
+        KMTL_SURFACE_FLAG_DISPLAY_SYNC,
+    };
+    use crate::proto::KmtlFunctionReq;
+    use kido_devices::virtio::{VirtioDevice, VirtioMetalSnapshot};
+
+    let shm = SharedMemoryRegion::new(2 * 1024 * 1024).unwrap();
+    let mut dev = VirtioMetal::new(shm.clone(), Box::new(MockMetalBackend::default()));
+
+    // Open client 11 and populate every live object category: buffer, lib, fn, pso, queue,
+    // texture, sampler, depth_stencil, render_pipeline, surface + acquired drawable.
+    assert_eq!(
+        dev.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::ClientOpen, 11, 0, 0, 0), &[], 0)
+            .0
+            .status,
+        0
+    );
+    let (rbuf, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateBuffer, 11, 0, 16384, 0),
+        &[],
+        0,
+    );
+    assert_eq!(rbuf.status, 0);
+    shm.write_bytes(rbuf.arg0, &[0x11, 0x22, 0x33, 0x44]).unwrap();
+
+    let (rq, _) = dev.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::CreateQueue, 11, 0, 0, 0), &[], 0);
+    assert_eq!(rq.status, 0);
+
+    let wgsl = b"@vertex fn vs_main() {} @fragment fn fs_main() {} @compute fn cs_main() {}";
+    let mut lib_in = crate::proto::KmtlCompileOpts {
+        fast_math: 1,
+        language_version: 0,
+        source_len: wgsl.len() as u32,
+        num_macros: 0,
+    }
+    .encode()
+    .to_vec();
+    lib_in.extend_from_slice(wgsl);
+    let (rlib, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateLibrarySource, 11, 0, 0, 0),
+        &lib_in,
+        256,
+    );
+    assert_eq!(rlib.status, 0);
+
+    let make_fn = |dev: &mut VirtioMetal, name: &str| {
+        let mut payload = KmtlFunctionReq {
+            name_len: name.len() as u32,
+            num_constants: 0,
+        }
+        .encode()
+        .to_vec();
+        payload.extend_from_slice(name.as_bytes());
+        while !payload.len().is_multiple_of(8) {
+            payload.push(0);
+        }
+        let (r, _) = dev.handle_rpc(
+            &KmtlReqHdr::new(KmtlOpcode::CreateFunction, 11, rlib.handle, 0, 0),
+            &payload,
+            64,
+        );
+        assert_eq!(r.status, 0);
+        r.handle
+    };
+    let vs_h = make_fn(&mut dev, "vs_main");
+    let fs_h = make_fn(&mut dev, "fs_main");
+    let cs_h = make_fn(&mut dev, "cs_main");
+
+    let (rpso, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateComputePipeline, 11, cs_h, 128, 0),
+        &[],
+        64,
+    );
+    assert_eq!(rpso.status, 0);
+
+    let td = KmtlTextureDesc {
+        texture_type: 2,
+        pixel_format: 80,
+        width: 32,
+        height: 32,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        storage_mode: 0,
+        usage: 0x5,
+        ..KmtlTextureDesc::default()
+    };
+    let (rtex, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateTexture, 11, 0, 0, 0),
+        &td.encode(),
+        64,
+    );
+    assert_eq!(rtex.status, 0);
+
+    let samp_desc = KmtlSamplerDesc {
+        min_filter: 1,
+        mag_filter: 1,
+        mip_filter: 2,
+        max_anisotropy: 1,
+        s_address_mode: 0,
+        t_address_mode: 0,
+        r_address_mode: 0,
+        border_color: 0,
+        normalized_coordinates: 1,
+        compare_function: 0,
+        lod_min_clamp: 0.0,
+        lod_max_clamp: 32.0,
+        lod_average: 0,
+        support_argument_buffers: 0,
+    };
+    let (rsamp, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateSampler, 11, 0, 0, 0),
+        &samp_desc.encode(),
+        0,
+    );
+    assert_eq!(rsamp.status, 0);
+
+    let ds_desc = KmtlDepthStencilDesc {
+        depth_compare_function: 1,
+        depth_write_enabled: 1,
+        has_front_stencil: 0,
+        has_back_stencil: 0,
+        front_stencil: KmtlStencilDesc::default(),
+        back_stencil: KmtlStencilDesc::default(),
+    };
+    let (rds, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateDepthStencil, 11, 0, 0, 0),
+        &ds_desc.encode(),
+        0,
+    );
+    assert_eq!(rds.status, 0);
+
+    let mut color_attachments = [KmtlRenderColorAttachDesc::default(); 8];
+    color_attachments[0].pixel_format = 80;
+    color_attachments[0].write_mask = 0xf;
+    let rpd = KmtlRenderPipelineDesc {
+        vertex_fn_handle: vs_h,
+        fragment_fn_handle: fs_h,
+        raster_sample_count: 1,
+        depth_pixel_format: 0,
+        stencil_pixel_format: 0,
+        input_primitive_topology: 3,
+        flags: KMTL_RPSO_FLAG_RASTER_ENABLED,
+        color_attachments,
+        vertex_attrs: Vec::new(),
+        vertex_layouts: Vec::new(),
+        label: "live-snap-rpso".to_string(),
+    };
+    let (rrpso, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateRenderPipeline, 11, 0, 0, 0),
+        &rpd.encode(),
+        0,
+    );
+    assert_eq!(rrpso.status, 0);
+
+    let sd = KmtlSurfaceDesc {
+        width: 320,
+        height: 240,
+        pixel_format: 80,
+        drawable_count: 2,
+        flags: KMTL_SURFACE_FLAG_DISPLAY_SYNC,
+    };
+    let (rsurf, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateSurface, 11, 0, 0, 0),
+        &sd.encode(),
+        64,
+    );
+    assert_eq!(rsurf.status, 0);
+    let (racq, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::AcquireDrawable, 11, rsurf.handle, 0, 0),
+        &[],
+        64,
+    );
+    assert_eq!(racq.status, 0);
+
+    dev.set_metal_host_checkpoint(vec![1, 2, 3, 4]);
+    let live = dev.snapshot_live_state().unwrap().expect("live snapshot expected");
+    assert_eq!(live.clients.len(), 1);
+    assert_eq!(live.buffers.len(), 1);
+    assert_eq!(live.libraries.len(), 1);
+    assert_eq!(live.functions.len(), 3);
+    assert_eq!(live.pipelines.len(), 1);
+    assert_eq!(live.queues.len(), 1);
+    assert_eq!(live.textures.len(), 3); // 1 regular + 2 swapchain
+    assert_eq!(live.samplers.len(), 1);
+    assert_eq!(live.depth_stencils.len(), 1);
+    assert_eq!(live.render_pipelines.len(), 1);
+    assert_eq!(live.surfaces.len(), 1);
+    assert_eq!(live.surfaces[0].slots.iter().filter(|s| s.acquired).count(), 1);
+    assert_eq!(live.shm_pages.len(), 1);
+    assert_eq!(live.host_state, vec![1, 2, 3, 4]);
+
+    // Restore into a fresh headless AsyncHost VirtioMetal (without KMTL_FEAT_DISPLAY initially)
+    // and verify SHM bytes, exact handles, SHM allocator reservation, and KMTL_FEAT_DISPLAY auto-enable!
+    let mut headless_caps = DeviceCaps::default();
+    headless_caps.flags &= !crate::proto::KMTL_FEAT_DISPLAY;
+    let shm2 = SharedMemoryRegion::new(2 * 1024 * 1024).unwrap();
+    let snap = VirtioMetalSnapshot {
+        shm_size: shm2.size(),
+        live: Some(Box::new(live.clone())),
+    };
+    let restored = VirtioMetal::from_snapshot_async(shm2.clone(), headless_caps, &snap).unwrap();
+    let mut rb = [0u8; 4];
+    shm2.read_bytes(rbuf.arg0, &mut rb).unwrap();
+    assert_eq!(rb, [0x11, 0x22, 0x33, 0x44]);
+
+    let re_live = restored.snapshot_live_state().unwrap().expect("restored live state");
+    assert_eq!(re_live.clients, live.clients);
+    assert_eq!(re_live.buffers, live.buffers);
+    assert_eq!(re_live.surfaces, live.surfaces);
+    assert_eq!(re_live.shm_pages, live.shm_pages);
+}

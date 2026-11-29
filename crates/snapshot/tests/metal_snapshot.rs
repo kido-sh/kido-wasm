@@ -194,35 +194,118 @@ fn idle_metal_snapshot_restore_preserves_bar4_and_allows_post_restore_rpc() {
 }
 
 #[test]
-fn metal_snapshot_rejected_when_active_or_dirty() {
+fn metal_live_snapshot_roundtrips_clients_buffers_shm_and_host_state() {
     let (mut vm, shm) = make_probed_metal_vm(2 * 1024 * 1024);
     let mut avail = 0u16;
 
-    // Reject if SHM has non-zero data even with 0 clients.
-    shm.write_bytes(0, &[1, 2, 3, 4]).unwrap();
-    let err = save_snapshot(&vm, SnapshotCompression::Raw).unwrap_err();
-    assert!(err.contains("non-zero"), "unexpected err: {err}");
-    shm.fill_bytes(0, 4, 0).unwrap();
-    assert!(save_snapshot(&vm, SnapshotCompression::Raw).is_ok());
-
-    // Reject if a Metal client is open.
+    // Open client + write non-zero BAR4 SHM bytes + attach opaque host checkpoint blob.
     let resp = send_vq0_rpc(
         &mut vm,
         &mut avail,
-        &KmtlReqHdr::new(KmtlOpcode::ClientOpen, 1, 0, 0, 0),
+        &KmtlReqHdr::new(KmtlOpcode::ClientOpen, 7, 0, 0, 0),
     );
     assert_eq!(resp.status, 0);
-    let err = save_snapshot(&vm, SnapshotCompression::Raw).unwrap_err();
-    assert!(err.contains("active client"), "unexpected err: {err}");
 
-    // Closing the client returns the device to idle so snapshot succeeds again.
-    let resp = send_vq0_rpc(
+    // Create a queue (immediate in AsyncHost mode, no pending host op).
+    let q_resp = send_vq0_rpc(
         &mut vm,
         &mut avail,
-        &KmtlReqHdr::new(KmtlOpcode::ClientClose, 1, 0, 0, 0),
+        &KmtlReqHdr::new(KmtlOpcode::CreateQueue, 7, 0, 0, 0),
     );
-    assert_eq!(resp.status, 0);
-    assert!(save_snapshot(&vm, SnapshotCompression::Raw).is_ok());
+    assert_eq!(q_resp.status, 0);
+    let q_handle = q_resp.handle;
+    assert!(q_handle >= 1);
+
+    // Create a buffer (async in AsyncHost mode -> complete it cleanly).
+    let _ = send_vq0_rpc(
+        &mut vm,
+        &mut avail,
+        &KmtlReqHdr::new(KmtlOpcode::CreateBuffer, 7, 0, 32768, 0),
+    );
+    assert!(vm.has_pending_metal_req());
+    // While async host request is in-flight, snapshot must be rejected as busy.
+    let busy_err = save_snapshot(&vm, SnapshotCompression::Raw).unwrap_err();
+    assert!(
+        busy_err.contains("pending async"),
+        "unexpected err while in-flight: {busy_err}"
+    );
+    let req_buf = vm.take_metal_req().unwrap();
+    let req_id = u64::from_le_bytes(req_buf[0..8].try_into().unwrap());
+    let buf_handle = u64::from_le_bytes(req_buf[16..24].try_into().unwrap());
+    let shm_off = u64::from_le_bytes(req_buf[24..32].try_into().unwrap());
+    vm.complete_metal_req(req_id, 0, 0, 0, &[]).unwrap();
+    assert!(!vm.has_pending_metal_req());
+
+    // Populate live buffer data in BAR4 SHM and attach host checkpoint payload.
+    shm.write_bytes(shm_off, &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+    let host_blob = b"KMGP\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00{}".to_vec();
+    vm.set_metal_host_checkpoint(host_blob.clone());
+
+    for comp in [
+        SnapshotCompression::Raw,
+        SnapshotCompression::Lz4,
+        SnapshotCompression::Deflate,
+    ] {
+        let (blob, _stats) = save_snapshot(&vm, comp).expect("live Metal snapshot must succeed");
+        let mut restored_shm: Option<SharedMemoryRegion> = None;
+        let mut restored_host = Vec::new();
+        let (mut restored, hdr) = restore_snapshot_with_metal(&blob, Vec::new(), |ms| {
+            let live = ms.live.as_ref().expect("live metal state expected");
+            restored_host = live.host_state.clone();
+            assert_eq!(live.clients.len(), 1);
+            assert_eq!(live.clients[0].0, 7);
+            assert_eq!(live.buffers.len(), 1);
+            assert_eq!(live.buffers[0].handle, buf_handle);
+            assert_eq!(live.queues.len(), 1);
+            assert_eq!(live.queues[0].handle, q_handle);
+            let s = SharedMemoryRegion::new(ms.shm_size as usize)?;
+            let cfg = ShmBarConfig::from_region(&s)?;
+            let dev = VirtioMetal::from_snapshot_async(s.clone(), test_caps("Restored Live"), ms)?;
+            restored_shm = Some(s);
+            Ok((Box::new(dev), cfg))
+        })
+        .expect("live Metal restore must succeed");
+        assert_ne!(hdr.flags & kido_snapshot::SNAPSHOT_FLAG_METAL_LIVE, 0);
+        assert_eq!(restored_host, host_blob);
+
+        // Verify BAR4 SHM bytes survived bit-exact and are isolated from parent.
+        let mut readback = [0u8; 4];
+        restored_shm
+            .as_ref()
+            .unwrap()
+            .read_bytes(shm_off, &mut readback)
+            .unwrap();
+        assert_eq!(readback, [0xDE, 0xAD, 0xBE, 0xEF]);
+        restored_shm
+            .as_ref()
+            .unwrap()
+            .write_bytes(shm_off, &[1, 2, 3, 4])
+            .unwrap();
+        let mut parent_rb = [0u8; 4];
+        shm.read_bytes(shm_off, &mut parent_rb).unwrap();
+        assert_eq!(parent_rb, [0xDE, 0xAD, 0xBE, 0xEF]);
+
+        // Verify restored VM can destroy the restored queue handle and allocate new handles
+        // without colliding with existing handles or SHM spans.
+        let mut post_avail = avail;
+        let dq = send_vq0_rpc(
+            &mut restored,
+            &mut post_avail,
+            &KmtlReqHdr::new(KmtlOpcode::DestroyQueue, 7, q_handle, 0, 0),
+        );
+        assert_eq!(dq.status, 0);
+
+        let _ = send_vq0_rpc(
+            &mut restored,
+            &mut post_avail,
+            &KmtlReqHdr::new(KmtlOpcode::CreateBuffer, 7, 0, 16384, 0),
+        );
+        let req2 = restored.take_metal_req().unwrap();
+        let buf2_handle = u64::from_le_bytes(req2[16..24].try_into().unwrap());
+        let buf2_off = u64::from_le_bytes(req2[24..32].try_into().unwrap());
+        assert!(buf2_handle > buf_handle);
+        assert!(buf2_off >= shm_off + 32768);
+    }
 }
 
 #[test]

@@ -71,6 +71,60 @@ impl ShmAllocator {
         None
     }
 
+    /// Reserve an exact `[offset, offset + len)` range (used when restoring live snapshots).
+    /// Returns `false` if out of bounds, zero-length, or already partially allocated.
+    pub fn reserve(&mut self, offset: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        if end > self.total_size {
+            return false;
+        }
+        let idx = match self.free_list.binary_search_by_key(&offset, |s| s.offset) {
+            Ok(i) => i,
+            Err(0) => return false,
+            Err(i) => i - 1,
+        };
+        let span = self.free_list[idx];
+        let Some(span_end) = span.offset.checked_add(span.len) else {
+            return false;
+        };
+        if offset < span.offset || end > span_end {
+            return false;
+        }
+        let before = offset - span.offset;
+        let after = span_end - end;
+        match (before, after) {
+            (0, 0) => {
+                self.free_list.remove(idx);
+            }
+            (0, _) => {
+                self.free_list[idx] = FreeSpan {
+                    offset: end,
+                    len: after,
+                };
+            }
+            (_, 0) => {
+                self.free_list[idx].len = before;
+            }
+            (_, _) => {
+                self.free_list[idx].len = before;
+                self.free_list.insert(
+                    idx + 1,
+                    FreeSpan {
+                        offset: end,
+                        len: after,
+                    },
+                );
+            }
+        }
+        self.used_bytes = self.used_bytes.saturating_add(len);
+        true
+    }
+
     /// Free `[offset, offset + len)` and coalesce adjacent spans.
     /// Rejects out-of-range, double-free, or overlapping spans safely without corrupting state.
     pub fn free(&mut self, offset: u64, len: u64) -> bool {

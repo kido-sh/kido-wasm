@@ -27,8 +27,105 @@ pub struct VirtioNetSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalBufferSnap {
+    pub handle: u64,
+    pub client_id: u32,
+    pub shm_offset: u64,
+    pub aligned_len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalLibrarySnap {
+    pub handle: u64,
+    pub client_id: u32,
+    pub byte_len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalFunctionSnap {
+    pub handle: u64,
+    pub client_id: u32,
+    pub function_type: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalPipelineSnap {
+    pub handle: u64,
+    pub client_id: u32,
+    pub max_total_threads: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalQueueSnap {
+    pub handle: u64,
+    pub client_id: u32,
+    pub submitted_seq: u64,
+    pub completed_seq: u64,
+    pub gpu_start_ns: u64,
+    pub gpu_end_ns: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalTextureSnap {
+    pub handle: u64,
+    pub client_id: u32,
+    pub storage_mode: u32,
+    pub is_swapchain: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalClientObjSnap {
+    pub handle: u64,
+    pub client_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalSwapSlotSnap {
+    pub tex_handle: u64,
+    pub drawable_id: u64,
+    pub acquired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetalSurfaceSnap {
+    pub handle: u64,
+    pub client_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: u32,
+    pub drawable_count: u32,
+    pub framebuffer_only: bool,
+    pub display_sync: bool,
+    pub next_drawable_id: u64,
+    pub cursor: u32,
+    pub slots: Vec<MetalSwapSlotSnap>,
+}
+
+/// Complete live VirtIO-Metal device state, BAR4 SHM non-zero 4 KiB pages,
+/// and opaque host WebGPU checkpoint blob for live GPU snapshot and fork.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtioMetalLiveSnapshot {
+    pub next_handle: u64,
+    pub next_client_gen: u64,
+    pub clients: Vec<(u32, u64)>,
+    pub buffers: Vec<MetalBufferSnap>,
+    pub libraries: Vec<MetalLibrarySnap>,
+    pub functions: Vec<MetalFunctionSnap>,
+    pub pipelines: Vec<MetalPipelineSnap>,
+    pub queues: Vec<MetalQueueSnap>,
+    pub textures: Vec<MetalTextureSnap>,
+    pub samplers: Vec<MetalClientObjSnap>,
+    pub depth_stencils: Vec<MetalClientObjSnap>,
+    pub render_pipelines: Vec<MetalClientObjSnap>,
+    pub surfaces: Vec<MetalSurfaceSnap>,
+    pub shm_pages: Vec<(u32, [u8; 4096])>,
+    pub host_state: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtioMetalSnapshot {
     pub shm_size: u64,
+    pub live: Option<Box<VirtioMetalLiveSnapshot>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,4 +204,5 @@ pub trait VirtioDevice: Send {
     fn metal_reset_gen(&self) -> u64 {
         0
     }
+    fn set_metal_host_checkpoint(&mut self, _blob: Vec<u8>) {}
 }

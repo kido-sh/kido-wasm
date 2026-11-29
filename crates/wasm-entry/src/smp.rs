@@ -189,6 +189,20 @@ impl ActiveMachine {
         }
     }
 
+    pub fn set_metal_host_checkpoint(&mut self, blob: Vec<u8>) {
+        match self {
+            Self::Single(m) => m.set_metal_host_checkpoint(blob),
+            Self::Smp(s) => s.set_metal_host_checkpoint(blob),
+        }
+    }
+
+    pub fn flush_metal_completions(&mut self) {
+        match self {
+            Self::Single(m) => m.flush_metal_completions(),
+            Self::Smp(s) => s.flush_metal_completions(),
+        }
+    }
+
     pub fn has_pending_metal_req(&self) -> bool {
         match self {
             Self::Single(m) => m.has_pending_metal_req(),

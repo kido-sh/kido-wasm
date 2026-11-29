@@ -1392,6 +1392,22 @@ impl SmpMachine {
         dev.pci.metal_reset_gen()
     }
 
+    pub fn set_metal_host_checkpoint(&self, blob: Vec<u8>) {
+        let mut dev = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        dev.pci.set_metal_host_checkpoint(blob);
+    }
+
+    pub fn flush_metal_completions(&self) {
+        let mut dev = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        let SharedDevices { pci, ram, .. } = &mut *dev;
+        pci.flush_pending_metal_completions(ram);
+        self.metal_yield_hint.store(
+            u32::from(pci.has_pending_metal_req()),
+            Ordering::Release,
+        );
+        dev.sync_device_irqs(&self.shared);
+    }
+
     pub fn complete_metal_req(
         &self,
         req_id: u64,

@@ -25,7 +25,9 @@ use kido_devices::virtio::blk::{BlockBackend, VirtioBlkSnapshot, COW_BLOCK_SIZE}
 use kido_devices::virtio::pci::VirtioPciSnapshot;
 use kido_devices::virtio::queue::VirtQueueSnapshot;
 use kido_devices::virtio::{
-    VirtioDevice, VirtioDeviceSnapshot, VirtioMetalSnapshot, VirtioNetSnapshot,
+    MetalBufferSnap, MetalClientObjSnap, MetalFunctionSnap, MetalLibrarySnap, MetalPipelineSnap,
+    MetalQueueSnap, MetalSurfaceSnap, MetalSwapSlotSnap, MetalTextureSnap, VirtioDevice,
+    VirtioDeviceSnapshot, VirtioMetalLiveSnapshot, VirtioMetalSnapshot, VirtioNetSnapshot,
 };
 use kido_devices::{Machine, MachineStateSnapshot};
 use kido_virtio_net::VirtioNet;
@@ -38,6 +40,7 @@ pub const SNAPSHOT_MAGIC: [u8; 4] = *b"KWSN";
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const HEADER_LEN: usize = 56;
 pub const PAGE_SIZE: usize = 4096;
+pub const SNAPSHOT_FLAG_METAL_LIVE: u32 = 1 << 0;
 
 const MAX_UNCOMPRESSED_OVERHEAD: u64 = 128 * 1024 * 1024 + 16 * 1024 * 1024;
 const MAX_PCI_SLOTS: usize = 31;
@@ -45,6 +48,11 @@ const MAX_VIRTIO_QUEUES: usize = 16;
 const MAX_TOTAL_DIRTY_BLOCKS: usize = 32_768; // 128 MiB global cap across all slots
 const MAX_PL011_RX: usize = 512;
 const MAX_PL011_TX: usize = 65_536;
+const MAX_METAL_CLIENTS: usize = 256;
+const MAX_METAL_OBJS: usize = 65_536;
+const MAX_METAL_SURFACES: usize = 256;
+const MAX_METAL_SWAP_SLOTS: usize = 16;
+const MAX_METAL_HOST_STATE: usize = 96 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -460,6 +468,387 @@ pub(crate) fn write_cpu_snapshot<W: Write>(
     Ok(())
 }
 
+pub(crate) fn pci_snapshot_flags(pci: &PciBusSnapshot) -> u32 {
+    let has_metal_live = pci.slots.iter().any(|slot| {
+        matches!(
+            slot.virtio.device,
+            VirtioDeviceSnapshot::Metal(ref m) if m.live.is_some()
+        )
+    });
+    if has_metal_live {
+        SNAPSHOT_FLAG_METAL_LIVE
+    } else {
+        0
+    }
+}
+
+pub(crate) fn metal_live_reserve_bytes(pci: &PciBusSnapshot) -> usize {
+    pci.slots
+        .iter()
+        .map(|slot| match slot.virtio.device {
+            VirtioDeviceSnapshot::Metal(ref m) => m.live.as_ref().map_or(0, |l| {
+                4096 + l.shm_pages.len() * (4 + PAGE_SIZE) + l.host_state.len()
+            }),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn write_metal_live<W: Write>(
+    w: &mut CrcCountingWriter<W>,
+    live: &VirtioMetalLiveSnapshot,
+) -> Result<(), String> {
+    w.write_u64(live.next_handle)?;
+    w.write_u64(live.next_client_gen)?;
+
+    w.write_u32(
+        u32::try_from(live.clients.len()).map_err(|_| "metal clients count overflow".to_string())?,
+    )?;
+    for &(cid, gen) in &live.clients {
+        w.write_u32(cid)?;
+        w.write_u64(gen)?;
+    }
+
+    w.write_u32(
+        u32::try_from(live.buffers.len()).map_err(|_| "metal buffers count overflow".to_string())?,
+    )?;
+    for b in &live.buffers {
+        w.write_u64(b.handle)?;
+        w.write_u32(b.client_id)?;
+        w.write_u64(b.shm_offset)?;
+        w.write_u64(b.aligned_len)?;
+    }
+
+    w.write_u32(
+        u32::try_from(live.libraries.len())
+            .map_err(|_| "metal libraries count overflow".to_string())?,
+    )?;
+    for l in &live.libraries {
+        w.write_u64(l.handle)?;
+        w.write_u32(l.client_id)?;
+        w.write_u64(l.byte_len)?;
+    }
+
+    w.write_u32(
+        u32::try_from(live.functions.len())
+            .map_err(|_| "metal functions count overflow".to_string())?,
+    )?;
+    for f in &live.functions {
+        w.write_u64(f.handle)?;
+        w.write_u32(f.client_id)?;
+        w.write_u32(f.function_type)?;
+    }
+
+    w.write_u32(
+        u32::try_from(live.pipelines.len())
+            .map_err(|_| "metal pipelines count overflow".to_string())?,
+    )?;
+    for p in &live.pipelines {
+        w.write_u64(p.handle)?;
+        w.write_u32(p.client_id)?;
+        w.write_u32(p.max_total_threads)?;
+    }
+
+    w.write_u32(
+        u32::try_from(live.queues.len()).map_err(|_| "metal queues count overflow".to_string())?,
+    )?;
+    for q in &live.queues {
+        w.write_u64(q.handle)?;
+        w.write_u32(q.client_id)?;
+        w.write_u64(q.submitted_seq)?;
+        w.write_u64(q.completed_seq)?;
+        w.write_u64(q.gpu_start_ns)?;
+        w.write_u64(q.gpu_end_ns)?;
+    }
+
+    w.write_u32(
+        u32::try_from(live.textures.len())
+            .map_err(|_| "metal textures count overflow".to_string())?,
+    )?;
+    for t in &live.textures {
+        w.write_u64(t.handle)?;
+        w.write_u32(t.client_id)?;
+        w.write_u32(t.storage_mode)?;
+        w.write_bool(t.is_swapchain)?;
+    }
+
+    for objs in [&live.samplers, &live.depth_stencils, &live.render_pipelines] {
+        w.write_u32(
+            u32::try_from(objs.len()).map_err(|_| "metal object count overflow".to_string())?,
+        )?;
+        for o in objs {
+            w.write_u64(o.handle)?;
+            w.write_u32(o.client_id)?;
+        }
+    }
+
+    w.write_u32(
+        u32::try_from(live.surfaces.len())
+            .map_err(|_| "metal surfaces count overflow".to_string())?,
+    )?;
+    for s in &live.surfaces {
+        w.write_u64(s.handle)?;
+        w.write_u32(s.client_id)?;
+        w.write_u32(s.width)?;
+        w.write_u32(s.height)?;
+        w.write_u32(s.pixel_format)?;
+        w.write_u32(s.drawable_count)?;
+        w.write_bool(s.framebuffer_only)?;
+        w.write_bool(s.display_sync)?;
+        w.write_u64(s.next_drawable_id)?;
+        w.write_u32(s.cursor)?;
+        w.write_u32(
+            u32::try_from(s.slots.len()).map_err(|_| "metal swap slots overflow".to_string())?,
+        )?;
+        for sl in &s.slots {
+            w.write_u64(sl.tex_handle)?;
+            w.write_u64(sl.drawable_id)?;
+            w.write_bool(sl.acquired)?;
+        }
+    }
+
+    w.write_u32(
+        u32::try_from(live.shm_pages.len())
+            .map_err(|_| "metal shm_pages count overflow".to_string())?,
+    )?;
+    for &(page_idx, ref page) in &live.shm_pages {
+        w.write_u32(page_idx)?;
+        w.write_bytes(page)?;
+    }
+
+    if live.host_state.len() > MAX_METAL_HOST_STATE {
+        return Err(format!(
+            "metal host_state {} exceeds limit {MAX_METAL_HOST_STATE}",
+            live.host_state.len()
+        ));
+    }
+    w.write_u32(live.host_state.len() as u32)?;
+    w.write_bytes(&live.host_state)?;
+    Ok(())
+}
+
+fn read_metal_client_objs<R: Read>(
+    r: &mut BoundedCrcReader<R>,
+    label: &str,
+) -> Result<Vec<MetalClientObjSnap>, String> {
+    let n = r.read_u32()? as usize;
+    if n > MAX_METAL_OBJS {
+        return Err(format!("snapshot metal {label} count {n} exceeds {MAX_METAL_OBJS}"));
+    }
+    let mut out = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        out.push(MetalClientObjSnap {
+            handle: r.read_u64()?,
+            client_id: r.read_u32()?,
+        });
+    }
+    Ok(out)
+}
+
+fn read_metal_live<R: Read>(
+    r: &mut BoundedCrcReader<R>,
+    shm_size: u64,
+) -> Result<VirtioMetalLiveSnapshot, String> {
+    let next_handle = r.read_u64()?;
+    let next_client_gen = r.read_u64()?;
+
+    let client_n = r.read_u32()? as usize;
+    if client_n > MAX_METAL_CLIENTS {
+        return Err(format!("snapshot metal clients count {client_n} exceeds {MAX_METAL_CLIENTS}"));
+    }
+    let mut clients = Vec::with_capacity(client_n);
+    for _ in 0..client_n {
+        clients.push((r.read_u32()?, r.read_u64()?));
+    }
+
+    let buf_n = r.read_u32()? as usize;
+    if buf_n > MAX_METAL_OBJS {
+        return Err(format!("snapshot metal buffers count {buf_n} exceeds {MAX_METAL_OBJS}"));
+    }
+    let mut buffers = Vec::with_capacity(buf_n.min(1024));
+    for _ in 0..buf_n {
+        buffers.push(MetalBufferSnap {
+            handle: r.read_u64()?,
+            client_id: r.read_u32()?,
+            shm_offset: r.read_u64()?,
+            aligned_len: r.read_u64()?,
+        });
+    }
+
+    let lib_n = r.read_u32()? as usize;
+    if lib_n > MAX_METAL_OBJS {
+        return Err(format!("snapshot metal libraries count {lib_n} exceeds {MAX_METAL_OBJS}"));
+    }
+    let mut libraries = Vec::with_capacity(lib_n.min(1024));
+    for _ in 0..lib_n {
+        libraries.push(MetalLibrarySnap {
+            handle: r.read_u64()?,
+            client_id: r.read_u32()?,
+            byte_len: r.read_u64()?,
+        });
+    }
+
+    let fn_n = r.read_u32()? as usize;
+    if fn_n > MAX_METAL_OBJS {
+        return Err(format!("snapshot metal functions count {fn_n} exceeds {MAX_METAL_OBJS}"));
+    }
+    let mut functions = Vec::with_capacity(fn_n.min(1024));
+    for _ in 0..fn_n {
+        functions.push(MetalFunctionSnap {
+            handle: r.read_u64()?,
+            client_id: r.read_u32()?,
+            function_type: r.read_u32()?,
+        });
+    }
+
+    let pso_n = r.read_u32()? as usize;
+    if pso_n > MAX_METAL_OBJS {
+        return Err(format!("snapshot metal pipelines count {pso_n} exceeds {MAX_METAL_OBJS}"));
+    }
+    let mut pipelines = Vec::with_capacity(pso_n.min(1024));
+    for _ in 0..pso_n {
+        pipelines.push(MetalPipelineSnap {
+            handle: r.read_u64()?,
+            client_id: r.read_u32()?,
+            max_total_threads: r.read_u32()?,
+        });
+    }
+
+    let q_n = r.read_u32()? as usize;
+    if q_n > MAX_METAL_OBJS {
+        return Err(format!("snapshot metal queues count {q_n} exceeds {MAX_METAL_OBJS}"));
+    }
+    let mut queues = Vec::with_capacity(q_n.min(1024));
+    for _ in 0..q_n {
+        queues.push(MetalQueueSnap {
+            handle: r.read_u64()?,
+            client_id: r.read_u32()?,
+            submitted_seq: r.read_u64()?,
+            completed_seq: r.read_u64()?,
+            gpu_start_ns: r.read_u64()?,
+            gpu_end_ns: r.read_u64()?,
+        });
+    }
+
+    let tex_n = r.read_u32()? as usize;
+    if tex_n > MAX_METAL_OBJS {
+        return Err(format!("snapshot metal textures count {tex_n} exceeds {MAX_METAL_OBJS}"));
+    }
+    let mut textures = Vec::with_capacity(tex_n.min(1024));
+    for _ in 0..tex_n {
+        textures.push(MetalTextureSnap {
+            handle: r.read_u64()?,
+            client_id: r.read_u32()?,
+            storage_mode: r.read_u32()?,
+            is_swapchain: r.read_bool()?,
+        });
+    }
+
+    let samplers = read_metal_client_objs(r, "samplers")?;
+    let depth_stencils = read_metal_client_objs(r, "depth_stencils")?;
+    let render_pipelines = read_metal_client_objs(r, "render_pipelines")?;
+
+    let surf_n = r.read_u32()? as usize;
+    if surf_n > MAX_METAL_SURFACES {
+        return Err(format!("snapshot metal surfaces count {surf_n} exceeds {MAX_METAL_SURFACES}"));
+    }
+    let mut surfaces = Vec::with_capacity(surf_n);
+    for _ in 0..surf_n {
+        let handle = r.read_u64()?;
+        let client_id = r.read_u32()?;
+        let width = r.read_u32()?;
+        let height = r.read_u32()?;
+        let pixel_format = r.read_u32()?;
+        let drawable_count = r.read_u32()?;
+        let framebuffer_only = r.read_bool()?;
+        let display_sync = r.read_bool()?;
+        let next_drawable_id = r.read_u64()?;
+        let cursor = r.read_u32()?;
+        let slot_n = r.read_u32()? as usize;
+        if slot_n > MAX_METAL_SWAP_SLOTS {
+            return Err(format!(
+                "snapshot metal surface slots {slot_n} exceeds {MAX_METAL_SWAP_SLOTS}"
+            ));
+        }
+        let mut slots = Vec::with_capacity(slot_n);
+        for _ in 0..slot_n {
+            slots.push(MetalSwapSlotSnap {
+                tex_handle: r.read_u64()?,
+                drawable_id: r.read_u64()?,
+                acquired: r.read_bool()?,
+            });
+        }
+        surfaces.push(MetalSurfaceSnap {
+            handle,
+            client_id,
+            width,
+            height,
+            pixel_format,
+            drawable_count,
+            framebuffer_only,
+            display_sync,
+            next_drawable_id,
+            cursor,
+            slots,
+        });
+    }
+
+    let max_shm_pages = shm_size / PAGE_SIZE as u64;
+    let shm_page_n = r.read_u32()? as usize;
+    if (shm_page_n as u64) > max_shm_pages {
+        return Err(format!(
+            "snapshot metal shm_pages {shm_page_n} exceeds aperture pages ({max_shm_pages})"
+        ));
+    }
+    let needed_shm = (shm_page_n as u64)
+        .checked_mul(4 + PAGE_SIZE as u64)
+        .ok_or_else(|| "snapshot metal shm_pages byte count overflow".to_string())?;
+    if needed_shm > r.remaining() {
+        return Err("snapshot metal shm_pages exceed remaining payload bytes".to_string());
+    }
+    let mut shm_pages = Vec::with_capacity(shm_page_n.min(1024));
+    let mut prev_page_idx: Option<u32> = None;
+    for _ in 0..shm_page_n {
+        let page_idx = r.read_u32()?;
+        if (page_idx as u64) >= max_shm_pages {
+            return Err(format!(
+                "snapshot metal shm page {page_idx} out of bounds ({max_shm_pages})"
+            ));
+        }
+        if let Some(prev) = prev_page_idx {
+            if page_idx <= prev {
+                return Err(format!(
+                    "snapshot metal shm page {page_idx} duplicate or out of order after {prev}"
+                ));
+            }
+        }
+        prev_page_idx = Some(page_idx);
+        let mut page = [0u8; PAGE_SIZE];
+        r.read_exact_checked(&mut page)?;
+        shm_pages.push((page_idx, page));
+    }
+
+    let host_state = r.read_vec(MAX_METAL_HOST_STATE)?;
+
+    Ok(VirtioMetalLiveSnapshot {
+        next_handle,
+        next_client_gen,
+        clients,
+        buffers,
+        libraries,
+        functions,
+        pipelines,
+        queues,
+        textures,
+        samplers,
+        depth_stencils,
+        render_pipelines,
+        surfaces,
+        shm_pages,
+        host_state,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_devices_and_ram<W: Write>(
     w: &mut CrcCountingWriter<W>,
@@ -470,6 +859,7 @@ pub(crate) fn write_devices_and_ram<W: Write>(
     total_pages: usize,
     present_pages: usize,
     bitmap: &[u8],
+    flags: u32,
 ) -> Result<usize, String> {
     // Section 3: PL011 + PL031
     w.write_u32(pl011.rx_fifo.len() as u32)?;
@@ -554,6 +944,12 @@ pub(crate) fn write_devices_and_ram<W: Write>(
             VirtioDeviceSnapshot::Metal(ref metal) => {
                 w.write_u64(metal.shm_size)?;
                 w.write_u64(slot.active_bar4)?;
+                if (flags & SNAPSHOT_FLAG_METAL_LIVE) != 0 {
+                    w.write_bool(metal.live.is_some())?;
+                    if let Some(ref live) = metal.live {
+                        write_metal_live(w, live)?;
+                    }
+                }
             }
         }
     }
@@ -581,6 +977,7 @@ fn write_payload<W: Write>(
     total_pages: usize,
     present_pages: usize,
     bitmap: &[u8],
+    flags: u32,
 ) -> Result<(usize, usize, usize), String> {
     // Section 1: Machine metadata & CPU
     w.write_u64(state.ecam.base)?;
@@ -638,6 +1035,7 @@ fn write_payload<W: Write>(
         total_pages,
         present_pages,
         bitmap,
+        flags,
     )?;
 
     Ok((total_pages, present_pages, dirty_blocks_total))
@@ -752,6 +1150,7 @@ pub(crate) fn read_devices_and_ram<R: Read>(
     r: &mut BoundedCrcReader<R>,
     ram_base: u64,
     ram_size: usize,
+    flags: u32,
 ) -> Result<(Pl011Snapshot, Pl031Snapshot, PciBusSnapshot, GuestRam), String> {
     // Section 3: PL011 + PL031
     let rx_fifo = r.read_vec(MAX_PL011_RX)?;
@@ -914,7 +1313,12 @@ pub(crate) fn read_devices_and_ram<R: Read>(
                         "invalid VirtIO-Metal SHM size {shm_size:#x} in snapshot"
                     ));
                 }
-                VirtioDeviceSnapshot::Metal(VirtioMetalSnapshot { shm_size })
+                let live = if (flags & SNAPSHOT_FLAG_METAL_LIVE) != 0 && r.read_bool()? {
+                    Some(Box::new(read_metal_live(r, shm_size)?))
+                } else {
+                    None
+                };
+                VirtioDeviceSnapshot::Metal(VirtioMetalSnapshot { shm_size, live })
             }
             _ => unreachable!(),
         };
@@ -1004,6 +1408,7 @@ pub(crate) fn read_payload<R: Read>(
     r: &mut BoundedCrcReader<R>,
     ram_base: u64,
     ram_size: usize,
+    flags: u32,
 ) -> Result<(MachineStateSnapshot, GuestRam), String> {
     // Section 1: Machine metadata & CPU
     let ecam = EcamLayout {
@@ -1088,7 +1493,7 @@ pub(crate) fn read_payload<R: Read>(
         active_prios,
     };
 
-    let (pl011, pl031, pci, ram) = read_devices_and_ram(r, ram_base, ram_size)?;
+    let (pl011, pl031, pci, ram) = read_devices_and_ram(r, ram_base, ram_size, flags)?;
 
     let state = MachineStateSnapshot {
         cpu,
@@ -1120,7 +1525,7 @@ pub fn inspect_snapshot_header(bytes: &[u8]) -> Result<SnapshotHeader, String> {
         ));
     }
     let flags = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if flags != 0 {
+    if (flags & !SNAPSHOT_FLAG_METAL_LIVE) != 0 {
         return Err(format!("unsupported snapshot flags {flags:#x}"));
     }
     let compression = SnapshotCompression::from_u8(bytes[12])?;
@@ -1147,7 +1552,14 @@ pub fn inspect_snapshot_header(bytes: &[u8]) -> Result<SnapshotHeader, String> {
     {
         return Err(format!("invalid snapshot ram_size {ram_size:#x}"));
     }
-    let max_uncomp = ram_size.saturating_add(MAX_UNCOMPRESSED_OVERHEAD);
+    let metal_extra = if (flags & SNAPSHOT_FLAG_METAL_LIVE) != 0 {
+        MAX_SNAPSHOT_METAL_SHM_BYTES.saturating_add(MAX_METAL_HOST_STATE as u64)
+    } else {
+        0
+    };
+    let max_uncomp = ram_size
+        .saturating_add(MAX_UNCOMPRESSED_OVERHEAD)
+        .saturating_add(metal_extra);
     if uncompressed_len == 0 || uncompressed_len > max_uncomp {
         return Err(format!(
             "snapshot uncompressed_len {uncompressed_len} out of bounds (max {max_uncomp})"
@@ -1192,8 +1604,12 @@ pub fn save_snapshot(
             _ => 0,
         })
         .sum();
+    let flags = pci_snapshot_flags(&state.pci);
+    let metal_bytes = metal_live_reserve_bytes(&state.pci);
     let reserve_hint = match compression {
-        SnapshotCompression::Raw => 65_536 + dirty_bytes + bitmap.len() + present_pages * PAGE_SIZE,
+        SnapshotCompression::Raw => {
+            65_536 + dirty_bytes + metal_bytes + bitmap.len() + present_pages * PAGE_SIZE
+        }
         SnapshotCompression::Lz4 => (ram_bytes / 8).min(48 * 1024 * 1024),
         SnapshotCompression::Deflate => (ram_bytes / 16).min(32 * 1024 * 1024),
     };
@@ -1203,16 +1619,30 @@ pub fn save_snapshot(
         match compression {
             SnapshotCompression::Raw => {
                 let mut w = CrcCountingWriter::new(&mut out);
-                let (tp, pp, db) =
-                    write_payload(&mut w, &state, ram, total_pages, present_pages, &bitmap)?;
+                let (tp, pp, db) = write_payload(
+                    &mut w,
+                    &state,
+                    ram,
+                    total_pages,
+                    present_pages,
+                    &bitmap,
+                    flags,
+                )?;
                 let (_, len, crc) = w.finish()?;
                 (tp, pp, db, len, crc)
             }
             SnapshotCompression::Lz4 => {
                 let enc = lz4_flex::frame::FrameEncoder::new(&mut out);
                 let mut w = CrcCountingWriter::new(enc);
-                let (tp, pp, db) =
-                    write_payload(&mut w, &state, ram, total_pages, present_pages, &bitmap)?;
+                let (tp, pp, db) = write_payload(
+                    &mut w,
+                    &state,
+                    ram,
+                    total_pages,
+                    present_pages,
+                    &bitmap,
+                    flags,
+                )?;
                 let (enc, len, crc) = w.finish()?;
                 enc.finish()
                     .map_err(|e| format!("lz4 frame finish error: {e}"))?;
@@ -1221,8 +1651,15 @@ pub fn save_snapshot(
             SnapshotCompression::Deflate => {
                 let enc = DeflateEncoder::new(&mut out, Compression::default());
                 let mut w = CrcCountingWriter::new(enc);
-                let (tp, pp, db) =
-                    write_payload(&mut w, &state, ram, total_pages, present_pages, &bitmap)?;
+                let (tp, pp, db) = write_payload(
+                    &mut w,
+                    &state,
+                    ram,
+                    total_pages,
+                    present_pages,
+                    &bitmap,
+                    flags,
+                )?;
                 let (enc, len, crc) = w.finish()?;
                 enc.finish()
                     .map_err(|e| format!("deflate finish error: {e}"))?;
@@ -1242,7 +1679,7 @@ pub fn save_snapshot(
 
     out[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
     out[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-    out[8..12].copy_from_slice(&0u32.to_le_bytes());
+    out[8..12].copy_from_slice(&flags.to_le_bytes());
     out[12] = compression as u8;
     out[13..16].copy_from_slice(&[0u8; 3]);
     out[16..24].copy_from_slice(&ram_base.to_le_bytes());
@@ -1321,21 +1758,21 @@ where
         match hdr.compression {
             SnapshotCompression::Raw => {
                 let mut reader = BoundedCrcReader::new(compressed_payload, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
                 reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 res
             }
             SnapshotCompression::Lz4 => {
                 let dec = lz4_flex::frame::FrameDecoder::new(compressed_payload);
                 let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
                 reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 res
             }
             SnapshotCompression::Deflate => {
                 let dec = DeflateDecoder::new(compressed_payload);
                 let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
                 let dec = reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 if dec.total_in() != compressed_payload.len() as u64 {
                     return Err(format!(
