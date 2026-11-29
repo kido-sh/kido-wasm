@@ -109,29 +109,36 @@ export function formatWebGpuTierCode(tier) {
   }
 }
 
+function readMinSubgroupSize(source) {
+  const fromInfo = source?.info?.subgroupMinSize;
+  if (typeof fromInfo === "number" && fromInfo > 0) {
+    return fromInfo;
+  }
+  const fromLimits = source?.limits?.minSubgroupSize;
+  if (typeof fromLimits === "number" && fromLimits > 0) {
+    return fromLimits;
+  }
+  return 32;
+}
+
 function hasWideSubgroups(source) {
   if (!featureSetHas(source?.features, WEBGPU_FEATURE_SUBGROUPS)) {
     return false;
   }
-  const minSubgroupSize = source?.limits?.minSubgroupSize;
-  const effectiveMin = typeof minSubgroupSize === "number" ? minSubgroupSize : 32;
-  return effectiveMin >= 32;
+  return readMinSubgroupSize(source) >= 32;
 }
 
 /**
  * Probe WebGPU adapter features in strict 3-tier priority order:
  *   Tier 0: chromium-experimental-subgroup-matrix
- *   Tier 1: subgroups with minSubgroupSize >= 32 (NVIDIA 32, Apple 32, AMD 32/64; avoids Intel 8/16 shuffle mismatch)
+ *   Tier 1: subgroups with subgroupMinSize >= 32 (NVIDIA 32, Apple 32, AMD 32/64; avoids Intel 8/16 shuffle mismatch)
  *   Tier 2: baseline (portable WGSL)
  *
  * @param {GPUAdapter | null | undefined} adapter
  */
 export function probeAdapterCapabilities(adapter) {
   const features = adapter?.features;
-  const minSubgroupSize =
-    typeof adapter?.limits?.minSubgroupSize === "number"
-      ? adapter.limits.minSubgroupSize
-      : 32;
+  const minSubgroupSize = readMinSubgroupSize(adapter);
   const hasSubgroupMatrix = featureSetHas(features, WEBGPU_FEATURE_SUBGROUP_MATRIX);
   const hasRawSubgroups = featureSetHas(features, WEBGPU_FEATURE_SUBGROUPS);
   const hasSubgroups = hasWideSubgroups(adapter);
@@ -222,6 +229,13 @@ async function requestTieredDevice(adapter) {
       requiredFeatures: [WEBGPU_FEATURE_SUBGROUPS],
       requiredLimits,
     });
+    if (requiredLimits) {
+      attempts.push({
+        tier: WEBGPU_MATRIX_TIER.SUBGROUPS,
+        requiredFeatures: [WEBGPU_FEATURE_SUBGROUPS],
+        requiredLimits: undefined,
+      });
+    }
   }
   if (requiredLimits) {
     attempts.push({
@@ -252,9 +266,11 @@ async function requestTieredDevice(adapter) {
       // Re-verify against device.features and subgroup size when exposed.
       const devFeatures = device?.features;
       const devMinSubgroup =
-        typeof device?.limits?.minSubgroupSize === "number"
-          ? device.limits.minSubgroupSize
-          : probed.minSubgroupSize;
+        typeof device?.adapterInfo?.subgroupMinSize === "number" && device.adapterInfo.subgroupMinSize > 0
+          ? device.adapterInfo.subgroupMinSize
+          : typeof device?.limits?.minSubgroupSize === "number" && device.limits.minSubgroupSize > 0
+            ? device.limits.minSubgroupSize
+            : probed.minSubgroupSize;
       let effectiveTier = attempt.tier;
       let effectiveFeatures = [...attempt.requiredFeatures];
       if (devFeatures && (typeof devFeatures.has === "function" || Array.isArray(devFeatures))) {
@@ -266,6 +282,12 @@ async function requestTieredDevice(adapter) {
           effectiveTier = WEBGPU_MATRIX_TIER.BASELINE;
           effectiveFeatures = [];
         }
+      }
+      if (typeof self !== "undefined" && typeof self.navigator !== "undefined" && typeof console !== "undefined") {
+        const adapterFeatList = adapter?.features ? Array.from(adapter.features) : [];
+        console.info(
+          `[kido-webgpu] tier=${formatWebGpuTierCode(effectiveTier)} minSubgroup=${devMinSubgroup} requested=${JSON.stringify(effectiveFeatures)} adapterFeatures=${JSON.stringify(adapterFeatList)}`,
+        );
       }
       return {
         device,
