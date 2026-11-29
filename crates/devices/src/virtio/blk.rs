@@ -125,7 +125,6 @@ pub struct VirtioBlk {
     read_only: bool,
     disk_id: [u8; 20],
     config: [u8; 64],
-    scratch: Vec<u8>,
 }
 
 impl VirtioBlk {
@@ -154,7 +153,6 @@ impl VirtioBlk {
             read_only,
             disk_id,
             config,
-            scratch: Vec::with_capacity(65536),
         })
     }
 
@@ -197,7 +195,6 @@ impl VirtioBlk {
             read_only: snap.read_only,
             disk_id: snap.disk_id,
             config,
-            scratch: Vec::with_capacity(65536),
         })
     }
 
@@ -250,11 +247,10 @@ impl VirtioBlk {
             if end > self.disk_bytes {
                 return (VIRTIO_BLK_S_IOERR, written);
             }
-            self.scratch.resize(len, 0);
-            if self.backend.read_at(off, &mut self.scratch).is_err() {
+            let Ok(dst) = mem.slice_mut(d.addr, len) else {
                 return (VIRTIO_BLK_S_IOERR, written);
-            }
-            if mem.write_slice(d.addr, &self.scratch).is_err() {
+            };
+            if self.backend.read_at(off, dst).is_err() {
                 return (VIRTIO_BLK_S_IOERR, written);
             }
             off = end;
@@ -281,11 +277,10 @@ impl VirtioBlk {
             if end > self.disk_bytes {
                 return (VIRTIO_BLK_S_IOERR, 0);
             }
-            self.scratch.resize(len, 0);
-            if mem.read_slice(d.addr, &mut self.scratch).is_err() {
+            let Ok(src) = mem.slice(d.addr, len) else {
                 return (VIRTIO_BLK_S_IOERR, 0);
-            }
-            if self.backend.write_at(off, &self.scratch).is_err() {
+            };
+            if self.backend.write_at(off, src).is_err() {
                 return (VIRTIO_BLK_S_IOERR, 0);
             }
             off = end;

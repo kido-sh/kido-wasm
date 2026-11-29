@@ -50,6 +50,12 @@ pub struct MachineBus {
     pub elapsed_secs: u64,
     /// Set when an async host-delegated device (VirtIO-Metal) needs the host event loop.
     pub yield_requested: bool,
+    /// Set when host pushes console RX; transitions to `console_rx_drained` once guest reads UARTDR.
+    pub console_rx_pending_echo: bool,
+    /// Set once guest drains a pending RX byte from PL011 UARTDR.
+    pub console_rx_drained: bool,
+    /// Set on the first PL011 TX write following an RX drain so keystroke echo yields in <1 ms.
+    pub console_tx_yield: bool,
 }
 
 impl MachineBus {
@@ -72,6 +78,9 @@ impl MachineBus {
             ecam: ecam_layout_for_pa_bits(40),
             elapsed_secs: 0,
             yield_requested: false,
+            console_rx_pending_echo: false,
+            console_rx_drained: false,
+            console_tx_yield: false,
         })
     }
 
@@ -123,7 +132,11 @@ impl SystemBus for MachineBus {
         } else if !self.gic.is_v3() && Self::in_range(addr, size, GICC_BASE, GICC_SIZE).is_some() {
             self.gic.read_cpu(addr - GICC_BASE)
         } else if let Some(off) = Self::in_range(addr, size, PL011_BASE, PL011_SIZE) {
+            let had_rx = off == 0 && self.pl011.rx_fifo_len() > 0;
             let val = self.pl011.read(off, size);
+            if had_rx && self.console_rx_pending_echo {
+                self.console_rx_drained = true;
+            }
             self.gic.set_spi_level(PL011_SPI, self.pl011.irq_asserted());
             val
         } else if let Some(off) = Self::in_range(addr, size, PL031_BASE, PL031_SIZE) {
@@ -158,6 +171,13 @@ impl SystemBus for MachineBus {
             self.gic.write_cpu(addr - GICC_BASE, val);
         } else if let Some(off) = Self::in_range(addr, size, PL011_BASE, PL011_SIZE) {
             self.pl011.write(off, val);
+            if off == 0 && self.console_rx_drained {
+                self.console_tx_yield = true;
+                self.console_rx_drained = false;
+                if self.pl011.rx_fifo_len() == 0 {
+                    self.console_rx_pending_echo = false;
+                }
+            }
             self.gic.set_spi_level(PL011_SPI, self.pl011.irq_asserted());
         } else if let Some(off) = Self::in_range(addr, size, PL031_BASE, PL031_SIZE) {
             self.pl031.write(off, val, self.elapsed_secs);
@@ -190,7 +210,12 @@ impl SystemBus for MachineBus {
 
     #[inline(always)]
     fn should_yield_batch(&self) -> bool {
-        self.yield_requested
+        self.yield_requested || self.console_tx_yield
+    }
+
+    #[inline(always)]
+    fn has_pending_console_rx(&self) -> bool {
+        self.pl011.rx_fifo_len() > 0
     }
 }
 
@@ -358,6 +383,7 @@ impl Machine {
     }
 
     pub fn step_batch(&mut self, max_steps: u64) -> StepOutcome {
+        self.bus.console_tx_yield = false;
         self.bus.elapsed_secs = self.cpu.timer.counter(self.cpu.insn_count) / TIMER_FREQ_HZ;
         self.bus.pci.poll_devices(self.net_now_ms, &mut self.bus.ram);
         self.bus.yield_requested = self.bus.pci.has_pending_metal_req();
@@ -368,12 +394,54 @@ impl Machine {
         outcome
     }
 
+    pub fn step_batch_with_time(&mut self, max_steps: u64, host_now_ns: u64) -> StepOutcome {
+        self.step_batch_with_time_and_jit(
+            max_steps,
+            Some(host_now_ns),
+            &mut |_cpu, _bus, _slot, _pc_off| kido_arm64_core::JIT_EXIT_FALLBACK,
+        )
+    }
+
+    pub fn step_batch_with_time_and_jit<F>(
+        &mut self,
+        max_steps: u64,
+        host_now_ns: Option<u64>,
+        jit_invoke: &mut F,
+    ) -> StepOutcome
+    where
+        F: FnMut(&mut Cpu, &mut MachineBus, u32, u32) -> u32,
+    {
+        if let Some(now_ns) = host_now_ns {
+            self.net_now_ms = self.net_now_ms.max(now_ns / 1_000_000);
+        }
+        self.bus.console_tx_yield = false;
+        self.bus.elapsed_secs = self.cpu.timer.counter(self.cpu.insn_count) / TIMER_FREQ_HZ;
+        self.bus.pci.poll_devices(self.net_now_ms, &mut self.bus.ram);
+        self.bus.yield_requested = self.bus.pci.has_pending_metal_req();
+        self.bus.sync_device_irqs();
+        let outcome = self
+            .cpu
+            .step_batch_with_time_and_jit(&mut self.bus, max_steps, host_now_ns, jit_invoke);
+        self.bus.pci.poll_devices(self.net_now_ms, &mut self.bus.ram);
+        self.bus.sync_device_irqs();
+        outcome
+    }
+
     pub fn take_console_output(&mut self) -> Vec<u8> {
+        self.bus.console_tx_yield = false;
         self.bus.pl011.take_tx()
     }
 
     pub fn push_console_input(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let was_empty = self.bus.pl011.rx_fifo_len() == 0;
         self.bus.pl011.push_rx(bytes);
+        self.bus.console_rx_pending_echo = true;
+        if was_empty || self.cpu.wfi_waiting {
+            self.cpu.arm_console_wfi_wake(bytes.len() as u32);
+        }
         self.bus.sync_device_irqs();
     }
 
@@ -489,6 +557,9 @@ impl Machine {
             ecam: state.ecam,
             elapsed_secs: state.elapsed_secs,
             yield_requested: false,
+            console_rx_pending_echo: false,
+            console_rx_drained: false,
+            console_tx_yield: false,
         };
         cpu.timer.sync_to_gic(cpu.insn_count, &mut bus.gic);
         bus.sync_device_irqs();

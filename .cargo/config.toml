@@ -1,0 +1,6 @@
+[target.wasm32-unknown-unknown]
+rustflags = [
+  "-C", "target-feature=+simd128,+bulk-memory,+tail-call",
+  "-C", "link-arg=--export-table",
+  "-C", "link-arg=--growable-table",
+]

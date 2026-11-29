@@ -495,11 +495,16 @@ pub fn msr<B: SystemBus>(
         TTBR0_EL1 => {
             let old = cpu.sys.ttbr0_el1;
             cpu.sys.ttbr0_el1 = val;
-            // If BADDR changed while keeping same ASID, flush TLB; if ASID changed, invalidate fetch cache.
-            if (old >> 48) == (val >> 48) {
-                cpu.flush_tlb_all();
-            } else {
-                cpu.invalidate_fetch_cache();
+            if old != val {
+                // If BADDR changed while keeping same ASID, flush all; if ASID changed,
+                // flush only non-global entries so global kernel TTBR1 entries stay hot
+                // while FastTlbEntry (which carries no ASID tag) stays strictly coherent.
+                if (old >> 48) == (val >> 48) {
+                    cpu.flush_tlb_all();
+                } else {
+                    cpu.flush_tlb_non_global();
+                    cpu.invalidate_fetch_cache();
+                }
             }
         }
         TTBR1_EL1 => {
@@ -511,6 +516,7 @@ pub fn msr<B: SystemBus>(
         TCR_EL1 => {
             if cpu.sys.tcr_el1 != val {
                 cpu.sys.tcr_el1 = val;
+                cpu.update_tlb_granule();
                 cpu.flush_tlb_all();
             }
         }
@@ -692,6 +698,16 @@ pub fn msr_imm(cpu: &mut Cpu, op1: u32, crm: u32, op2: u32) {
     cpu.pc = cpu.pc.wrapping_add(4);
 }
 
+#[inline(always)]
+fn decode_tlbi_va(xt: u64) -> u64 {
+    let va_56 = (xt & 0x0000_0FFF_FFFF_FFFF) << 12;
+    if (va_56 & (1u64 << 55)) != 0 {
+        va_56 | 0xFF00_0000_0000_0000
+    } else {
+        va_56
+    }
+}
+
 /// Handle `SYS` instructions (`IC`, `DC`, `AT`, `TLBI`).
 pub fn sys_op<B: SystemBus>(
     cpu: &mut Cpu,
@@ -703,17 +719,30 @@ pub fn sys_op<B: SystemBus>(
     rt: u32,
 ) {
     match (op1, crn, crm, op2) {
-        // DC ZVA (op1=3, CRn=7, CRm=4, op2=1): zero 64-byte cache line
+        // DC ZVA (op1=3, CRn=7, CRm=4, op2=1): 1 TLB translate + 64-byte slice fill(0)
         (3, 7, 4, 1) => {
             let va = cpu.reg(rt) & !63u64;
-            for i in 0..8u64 {
-                if !mmu::store_u64(cpu, bus, va + i * 8, 0) {
-                    return;
-                }
+            if !mmu::zero_line_64(cpu, bus, va) {
+                return;
             }
             cpu.pc = cpu.pc.wrapping_add(4);
         }
-        // IC instructions (CRn=7, CRm=1 or 5): invalidate fetch cache
+        // IC IVAU (op1=3, CRn=7, CRm=5, op2=1): per-4K-PA invalidation (BEAM JIT-on-JIT safe!)
+        (3, 7, 5, 1) => {
+            let va = cpu.reg(rt);
+            cpu.invalidate_ic_va(bus, va);
+            cpu.pc = cpu.pc.wrapping_add(4);
+        }
+        // IC IALLUIS / IC IALLU (op1=0, CRn=7, CRm=1/5, op2=0): invalidate all instruction caches + JIT
+        (0, 7, 1, 0) | (0, 7, 5, 0) => {
+            if cpu.current_el() == 0 {
+                trap_sysreg(cpu, 1, op1, crn, crm, op2, rt, false);
+                return;
+            }
+            cpu.invalidate_ic_all();
+            cpu.pc = cpu.pc.wrapping_add(4);
+        }
+        // Other IC instructions (CRn=7, CRm=1 or 5): invalidate fetch cache
         (_, 7, 1, _) | (_, 7, 5, _) => {
             cpu.invalidate_fetch_cache();
             cpu.pc = cpu.pc.wrapping_add(4);
@@ -739,13 +768,38 @@ pub fn sys_op<B: SystemBus>(
             cpu.sys.par_el1 = mmu::address_translate_par(cpu, bus, va, target_el, is_write);
             cpu.pc = cpu.pc.wrapping_add(4);
         }
-        // TLBI (CRn=8): flush software TLB
+        // TLBI (CRn=8): targeted VA/ASID invalidation preserving unrelated kernel entries
         (_, 8, _, _) => {
             if cpu.current_el() == 0 {
                 trap_sysreg(cpu, 1, op1, crn, crm, op2, rt, false);
                 return;
             }
-            cpu.flush_tlb_all();
+            if op1 == 0 && matches!(crm, 1 | 3 | 7) {
+                match op2 {
+                    // VAE1* / VALE1*: invalidate targeted VA (+ ASID for non-global entries)
+                    1 | 5 => {
+                        let xt = cpu.reg(rt);
+                        let asid = (xt >> 48) as u16;
+                        let va = decode_tlbi_va(xt);
+                        cpu.flush_tlb_va(va, Some(asid));
+                    }
+                    // VAAE1* / VAALE1*: invalidate targeted VA (all ASIDs)
+                    3 | 7 => {
+                        let xt = cpu.reg(rt);
+                        let va = decode_tlbi_va(xt);
+                        cpu.flush_tlb_va(va, None);
+                    }
+                    // ASIDE1*: invalidate only non-global entries matching ASID
+                    2 => {
+                        let asid = (cpu.reg(rt) >> 48) as u16;
+                        cpu.flush_tlb_asid(asid);
+                    }
+                    // VMALLE1* and all other ops
+                    _ => cpu.flush_tlb_all(),
+                }
+            } else {
+                cpu.flush_tlb_all();
+            }
             cpu.pc = cpu.pc.wrapping_add(4);
         }
         _ => {

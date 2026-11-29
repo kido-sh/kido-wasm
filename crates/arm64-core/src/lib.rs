@@ -4,6 +4,7 @@ pub mod exception;
 pub mod exec;
 pub mod exec_fp;
 pub mod gic;
+pub mod jit_abi;
 pub mod mmu;
 pub mod psci;
 pub mod sysreg;
@@ -16,6 +17,12 @@ pub use cpu::{Cpu, CpuSnapshot, ExclusiveMonitor, ExitReason, StepOutcome};
 pub use gic::{
     GicSnapshot, GicV2, GicVersion, GICC_BASE, GICC_SIZE, GICD_BASE, GICD_SIZE, GICR_BASE,
     GICR_SIZE, GIC_NUM_IRQS,
+};
+pub use jit_abi::{
+    FastTlbEntry, JitChainEntry, JitCpuState, JitEntryFn, FAST_TLB_FLAG_HAS_JIT_CODE,
+    FAST_TLB_GEN_MASK, FAST_TLB_PERM_PAN_OK, JIT_CHAIN_MASK, JIT_CHAIN_SIZE, JIT_CODE_PAGE_SHIFT,
+    JIT_CODE_PAGE_SIZE, JIT_DEFAULT_HOT_THRESHOLD, JIT_EXIT_BUDGET, JIT_EXIT_CHAIN_MISS,
+    JIT_EXIT_EXCEPTION, JIT_EXIT_FALLBACK, JIT_EXIT_NONE, JIT_EXIT_SMC, JIT_EXIT_WFI,
 };
 pub use sysreg::SysRegs;
 pub use timer::{GenericTimer, TimerSnapshot, TIMER_FREQ_HZ, TIMER_PPI_PHYS, TIMER_PPI_VIRT};
@@ -36,9 +43,16 @@ pub trait SystemBus {
     fn gic_mut(&mut self) -> &mut GicV2;
 
     /// Optional hint allowing devices with async host-delegated work (e.g. browser
-    /// WebGPU VirtIO-Metal) to yield `step_batch` early without blocking.
+    /// WebGPU VirtIO-Metal) or interactive console echo TX to yield `step_batch` early.
     #[inline(always)]
     fn should_yield_batch(&self) -> bool {
+        false
+    }
+
+    /// Optional hint indicating unread console RX bytes are queued for timer-polled UARTs
+    /// (enables 0 ms single-WFI wakeup in wall-clock mode for instant CLI echo).
+    #[inline(always)]
+    fn has_pending_console_rx(&self) -> bool {
         false
     }
 

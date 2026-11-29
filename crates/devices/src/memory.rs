@@ -113,6 +113,18 @@ impl GuestRam {
         self.offset_of(gpa, len).map(|_| ())
     }
 
+    #[inline]
+    pub fn slice(&self, gpa: u64, len: usize) -> Result<&[u8], MemError> {
+        let off = self.offset_of(gpa, len)?;
+        Ok(&self.data[off..off + len])
+    }
+
+    #[inline]
+    pub fn slice_mut(&mut self, gpa: u64, len: usize) -> Result<&mut [u8], MemError> {
+        let off = self.offset_of(gpa, len)?;
+        Ok(&mut self.data[off..off + len])
+    }
+
     pub fn write_slice(&mut self, gpa: u64, src: &[u8]) -> Result<(), MemError> {
         let off = self.offset_of(gpa, src.len())?;
         self.data[off..off + src.len()].copy_from_slice(src);

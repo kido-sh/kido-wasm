@@ -68,7 +68,19 @@ const COMPRESSION_ID = {
 const EXIT_WFI_IDLE = 1;
 const SNAPSHOT_ERR_METAL_BUSY = -2;
 const METAL_IDLE_WAIT_MS = 1_500;
-const BATCH_INSNS_ACTIVE = 250_000;
+const BATCH_INSNS_INITIAL = 50_000;
+const BATCH_INSNS_MIN = 25_000;
+const BATCH_INSNS_MAX = 4_000_000;
+const TARGET_BATCH_MS = 3.0;
+const INTERACTIVE_BURST_BATCHES = 8;
+const JIT_TABLE_GROW_PRIMARY = 16_384;
+const JIT_TABLE_GROW_FALLBACK = 4_096;
+const JIT_DEFAULT_HOT_THRESHOLD = 64;
+const OPFS_DISK_CACHE_MAGIC = 0x4b444331; // "KDC1"
+const OPFS_DISK_CACHE_VERSION = 1;
+const OPFS_DISK_CACHE_HEADER_BYTES = 32;
+const OPFS_DISK_CACHE_ENTRY_BYTES = 16;
+const OPFS_DISK_CACHE_MAX_CHUNKS = 65_536;
 const STATS_INTERVAL_MS = 250;
 const MAX_TOTAL_CHUNKS = 16_777_216;
 const WISP_BACKOFF_INITIAL_MS = 500;
@@ -83,10 +95,29 @@ const textEncoder = new TextEncoder();
 
 let wasmExports = null;
 let wasmMemory = null;
+let wasmTable = null;
 let statsPtr = 0;
+let jitStatsPtr = 0;
+let jitPollPtr = 0;
+let jitInvPtr = 0;
+
+let jitTableBase = 0;
+let jitTableCapacity = 0;
+let jitNextAllocSlot = 0;
+const jitFreeSlots = [];
+const jitCompiledPages = new Map();
+const jitInFlightPages = new Set();
+let jitEnvImports = null;
+let jitPageCompiler = null;
+let jitHotPagesObserved = 0;
 
 let diskBaseUrl = null;
 let chunkPathTemplate = "chunks/{idx}.bin";
+let opfsDiskCache = null;
+let opfsDiskHits = 0;
+let opfsDiskMisses = 0;
+let opfsHitTotalMs = 0;
+let xhrMissTotalMs = 0;
 
 let running = false;
 let pausedForSnapshot = false;
@@ -107,6 +138,10 @@ let activeInsnsDelta = 0;
 let activeTimeMs = 0;
 let lastMips = 0;
 let lastIdle = false;
+let lastIdleDelayMs = 16;
+let currentBatchInsns = BATCH_INSNS_INITIAL;
+let interactiveBurstRemaining = 0;
+let lastFetchedChunksCount = 0;
 
 let currentAssetsBase = null;
 let currentDiskManifest = null;
@@ -237,6 +272,33 @@ function readStats() {
   };
 }
 
+function readJitStats() {
+  if (!wasmExports || !wasmMemory || !wasmExports.vm_jit_stats || !jitStatsPtr) {
+    return {
+      jitBlocks: 0,
+      jitInsns: 0,
+      interpInsns: 0,
+      tlbMisses: 0,
+      wfiIdleCount: 0,
+      jitInvalidations: 0,
+      jitEpoch: 0,
+      jitQueueLen: 0,
+    };
+  }
+  wasmExports.vm_jit_stats(jitStatsPtr);
+  const view = new BigUint64Array(wasmMemory.buffer, jitStatsPtr, 8);
+  return {
+    jitBlocks: Number(view[0]),
+    jitInsns: Number(view[1]),
+    interpInsns: Number(view[2]),
+    tlbMisses: Number(view[3]),
+    wfiIdleCount: Number(view[4]),
+    jitInvalidations: Number(view[5]),
+    jitEpoch: Number(view[6]),
+    jitQueueLen: Number(view[7]),
+  };
+}
+
 function drainConsole() {
   const len = wasmExports.vm_drain_console() >>> 0;
   if (len > 0) {
@@ -248,10 +310,285 @@ function drainConsole() {
   }
 }
 
+const CRC32_TABLE = (() => {
+  const tbl = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    tbl[i] = c >>> 0;
+  }
+  return tbl;
+})();
+
+function crc32Bytes(u8) {
+  let c = 0xffffffff;
+  for (let i = 0; i < u8.byteLength; i++) {
+    c = CRC32_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function hashTagHex(input) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+class OpfsDiskChunkCache {
+  constructor(handle, totalChunks, chunkSize, offsets, lens, crcs, nextWriteOffset, cachedCount) {
+    this.handle = handle;
+    this.totalChunks = totalChunks;
+    this.chunkSize = chunkSize;
+    this.offsets = offsets;
+    this.lens = lens;
+    this.crcs = crcs;
+    this.nextWriteOffset = nextWriteOffset;
+    this.cachedCount = cachedCount;
+    // Non-shared scratch buffers (Safari WebIDL requires non-shared views for SyncAccessHandle).
+    this.scratch = new Uint8Array(Math.max(chunkSize + 64, 4096));
+    this.entryBuf = new Uint8Array(OPFS_DISK_CACHE_ENTRY_BYTES);
+    this.entryView = new DataView(this.entryBuf.buffer);
+    this.headerBuf = new Uint8Array(OPFS_DISK_CACHE_HEADER_BYTES);
+    this.headerView = new DataView(this.headerBuf.buffer);
+    this.closed = false;
+  }
+
+  readSync(chunkIdx, dstCap) {
+    if (this.closed || chunkIdx >= this.totalChunks) return null;
+    const off = this.offsets[chunkIdx];
+    const len = this.lens[chunkIdx];
+    if (off === 0n || len === 0 || len > dstCap || len > this.scratch.byteLength) {
+      return null;
+    }
+    const target = this.scratch.subarray(0, len);
+    const n = this.handle.read(target, { at: Number(off) });
+    if (n !== len) return null;
+    if (crc32Bytes(target) !== this.crcs[chunkIdx]) {
+      // Corrupt / torn entry: invalidate in-memory slot so XHR refreshes it cleanly.
+      this.offsets[chunkIdx] = 0n;
+      this.lens[chunkIdx] = 0;
+      this.crcs[chunkIdx] = 0;
+      return null;
+    }
+    return target;
+  }
+
+  writeSync(chunkIdx, data) {
+    if (this.closed || chunkIdx >= this.totalChunks) return;
+    const len = data.byteLength;
+    if (len === 0 || len > this.scratch.byteLength) return;
+    // Copy into non-shared scratch if needed for strict Safari WebIDL compliance.
+    const writeView = this.scratch.subarray(0, len);
+    writeView.set(data);
+    const crc = crc32Bytes(writeView);
+    const off = this.nextWriteOffset;
+    const written = this.handle.write(writeView, { at: off });
+    if (written !== len) return;
+
+    const wasAbsent = this.offsets[chunkIdx] === 0n;
+    const nextOff = off + len;
+    this.entryView.setBigUint64(0, BigInt(off), true);
+    this.entryView.setUint32(8, len >>> 0, true);
+    this.entryView.setUint32(12, crc >>> 0, true);
+    const dirPos = OPFS_DISK_CACHE_HEADER_BYTES + chunkIdx * OPFS_DISK_CACHE_ENTRY_BYTES;
+    if (this.handle.write(this.entryBuf, { at: dirPos }) !== OPFS_DISK_CACHE_ENTRY_BYTES) {
+      return;
+    }
+
+    const newCount = wasAbsent ? this.cachedCount + 1 : this.cachedCount;
+    this.headerView.setUint32(0, OPFS_DISK_CACHE_MAGIC, true);
+    this.headerView.setUint32(4, OPFS_DISK_CACHE_VERSION, true);
+    this.headerView.setUint32(8, this.totalChunks >>> 0, true);
+    this.headerView.setUint32(12, this.chunkSize >>> 0, true);
+    this.headerView.setBigUint64(16, BigInt(nextOff), true);
+    this.headerView.setUint32(24, newCount >>> 0, true);
+    this.headerView.setUint32(28, 0, true);
+    this.handle.write(this.headerBuf, { at: 0 });
+
+    this.offsets[chunkIdx] = BigInt(off);
+    this.lens[chunkIdx] = len >>> 0;
+    this.crcs[chunkIdx] = crc >>> 0;
+    this.nextWriteOffset = nextOff;
+    this.cachedCount = newCount;
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.handle.flush();
+    } catch {
+      // Ignore flush errors on teardown.
+    }
+    try {
+      this.handle.close();
+    } catch {
+      // Ignore close errors on teardown.
+    }
+  }
+}
+
+function closeOpfsDiskCache() {
+  if (opfsDiskCache) {
+    opfsDiskCache.close();
+    opfsDiskCache = null;
+  }
+}
+
+async function pruneOldDiskCaches(dir, keepName) {
+  try {
+    if (typeof dir.entries !== "function") return;
+    const stale = [];
+    for await (const [name] of dir.entries()) {
+      if (name.startsWith("disk-chunks-") && name.endsWith(".kdc") && name !== keepName) {
+        stale.push(name);
+      }
+    }
+    // Keep at most 1 other cache file (e.g. default + EMLX profiles) so switching profiles stays warm.
+    if (stale.length > 1) {
+      for (const oldName of stale.slice(0, stale.length - 1)) {
+        try {
+          await dir.removeEntry(oldName);
+        } catch {
+          // Ignore if another tab/worker holds a lock on an older cache file.
+        }
+      }
+    }
+  } catch {
+    // Best-effort cleanup only.
+  }
+}
+
+async function openOpfsDiskChunkCache(baseUrl, diskManifest, manifestEtag) {
+  closeOpfsDiskCache();
+  const totalChunks = Number(diskManifest.totalChunks || 0);
+  const chunkSize = Number(diskManifest.chunkSize || 0);
+  if (
+    !Number.isInteger(totalChunks) ||
+    totalChunks <= 0 ||
+    totalChunks > OPFS_DISK_CACHE_MAX_CHUNKS ||
+    !Number.isInteger(chunkSize) ||
+    chunkSize <= 0
+  ) {
+    return null;
+  }
+  try {
+    const dir = await openOpfsRoot();
+    if (!dir) return null;
+    const identity = [
+      baseUrl.pathname,
+      diskManifest.totalBytes,
+      chunkSize,
+      totalChunks,
+      diskManifest.presentCount || 0,
+      diskManifest.packedBytes || 0,
+      diskManifest.compression || "",
+      diskManifest.sha256 || "",
+      manifestEtag || "",
+    ].join("|");
+    const fileName = `disk-chunks-${hashTagHex(identity)}.kdc`;
+    const fh = await dir.getFileHandle(fileName, { create: true });
+    if (typeof fh.createSyncAccessHandle !== "function") {
+      return null;
+    }
+    const handle = await fh.createSyncAccessHandle();
+    const dirBytes = totalChunks * OPFS_DISK_CACHE_ENTRY_BYTES;
+    const dataStart = OPFS_DISK_CACHE_HEADER_BYTES + dirBytes;
+    const offsets = new BigUint64Array(totalChunks);
+    const lens = new Uint32Array(totalChunks);
+    const crcs = new Uint32Array(totalChunks);
+    let nextWriteOffset = dataStart;
+    let cachedCount = 0;
+
+    const fileSize = handle.getSize();
+    let validExisting = false;
+    if (fileSize >= dataStart) {
+      const hdr = new Uint8Array(OPFS_DISK_CACHE_HEADER_BYTES);
+      if (handle.read(hdr, { at: 0 }) === OPFS_DISK_CACHE_HEADER_BYTES) {
+        const hv = new DataView(hdr.buffer);
+        const magic = hv.getUint32(0, true);
+        const ver = hv.getUint32(4, true);
+        const fChunks = hv.getUint32(8, true);
+        const fChunkSize = hv.getUint32(12, true);
+        const fNext = Number(hv.getBigUint64(16, true));
+        const fCount = hv.getUint32(24, true);
+        if (
+          magic === OPFS_DISK_CACHE_MAGIC &&
+          ver === OPFS_DISK_CACHE_VERSION &&
+          fChunks === totalChunks &&
+          fChunkSize === chunkSize &&
+          fNext >= dataStart &&
+          fNext <= fileSize
+        ) {
+          const dirBuf = new Uint8Array(dirBytes);
+          if (handle.read(dirBuf, { at: OPFS_DISK_CACHE_HEADER_BYTES }) === dirBytes) {
+            const dv = new DataView(dirBuf.buffer);
+            for (let i = 0; i < totalChunks; i++) {
+              const base = i * OPFS_DISK_CACHE_ENTRY_BYTES;
+              const off = dv.getBigUint64(base, true);
+              const len = dv.getUint32(base + 8, true);
+              const crc = dv.getUint32(base + 12, true);
+              if (off >= BigInt(dataStart) && Number(off) + len <= fNext && len > 0) {
+                offsets[i] = off;
+                lens[i] = len;
+                crcs[i] = crc;
+              }
+            }
+            nextWriteOffset = fNext;
+            cachedCount = fCount;
+            validExisting = true;
+          }
+        }
+      }
+    }
+
+    if (!validExisting) {
+      handle.truncate(0);
+      const initBuf = new Uint8Array(dataStart);
+      const hv = new DataView(initBuf.buffer);
+      hv.setUint32(0, OPFS_DISK_CACHE_MAGIC, true);
+      hv.setUint32(4, OPFS_DISK_CACHE_VERSION, true);
+      hv.setUint32(8, totalChunks >>> 0, true);
+      hv.setUint32(12, chunkSize >>> 0, true);
+      hv.setBigUint64(16, BigInt(dataStart), true);
+      hv.setUint32(24, 0, true);
+      hv.setUint32(28, 0, true);
+      handle.write(initBuf, { at: 0 });
+      handle.flush();
+      nextWriteOffset = dataStart;
+      cachedCount = 0;
+    }
+
+    opfsDiskCache = new OpfsDiskChunkCache(
+      handle,
+      totalChunks,
+      chunkSize,
+      offsets,
+      lens,
+      crcs,
+      nextWriteOffset,
+      cachedCount,
+    );
+    void pruneOldDiskCaches(dir, fileName);
+    return opfsDiskCache;
+  } catch {
+    // Clean fallback to XHR if OPFS is unavailable or locked by another worker/tab.
+    opfsDiskCache = null;
+    return null;
+  }
+}
+
 /**
  * Synchronous host import called by VirtioBlk on cache misses inside the Worker.
- * Rust's ChunkedDisk caches each decompressed 256 KiB chunk in Wasm memory,
- * so each chunk is fetched at most once per VM instance.
+ * Fast-path hits OPFS `FileSystemSyncAccessHandle` (~0.1 ms local read) before
+ * falling back to synchronous XHR and persisting the chunk into OPFS.
  */
 function hostFetchDiskChunk(rawChunkIdx, rawDstPtr, rawDstCap) {
   try {
@@ -259,6 +596,19 @@ function hostFetchDiskChunk(rawChunkIdx, rawDstPtr, rawDstCap) {
     const chunkIdx = rawChunkIdx >>> 0;
     const dstPtr = rawDstPtr >>> 0;
     const dstCap = rawDstCap >>> 0;
+
+    if (opfsDiskCache) {
+      const tHit0 = performance.now();
+      const cached = opfsDiskCache.readSync(chunkIdx, dstCap);
+      if (cached) {
+        new Uint8Array(wasmMemory.buffer, dstPtr, cached.byteLength).set(cached);
+        opfsDiskHits++;
+        opfsHitTotalMs += performance.now() - tHit0;
+        return cached.byteLength;
+      }
+    }
+
+    const tMiss0 = performance.now();
     const rel = chunkPathTemplate.replace("{idx}", String(chunkIdx));
     const url = safeJoinUrl(diskBaseUrl, rel);
     const xhr = new XMLHttpRequest();
@@ -273,6 +623,15 @@ function hostFetchDiskChunk(rawChunkIdx, rawDstPtr, rawDstCap) {
       return -2;
     }
     new Uint8Array(wasmMemory.buffer, dstPtr, data.byteLength).set(data);
+    opfsDiskMisses++;
+    xhrMissTotalMs += performance.now() - tMiss0;
+    if (opfsDiskCache) {
+      try {
+        opfsDiskCache.writeSync(chunkIdx, data);
+      } catch {
+        // Best-effort OPFS persistence.
+      }
+    }
     return data.byteLength;
   } catch {
     return -1;
@@ -413,6 +772,388 @@ async function fetchBinaryWithProgress(url, cacheKey, expectedBytes, label) {
   return { bytes: merged, cached: false };
 }
 
+function initJitTablePool() {
+  wasmTable =
+    wasmExports?.__indirect_function_table instanceof WebAssembly.Table
+      ? wasmExports.__indirect_function_table
+      : null;
+  jitTableBase = 0;
+  jitTableCapacity = 0;
+  jitNextAllocSlot = 0;
+  jitFreeSlots.length = 0;
+  jitCompiledPages.clear();
+  jitInFlightPages.clear();
+  jitEnvImports = null;
+
+  if (!wasmTable || !wasmMemory) return;
+  try {
+    jitTableBase = wasmTable.grow(JIT_TABLE_GROW_PRIMARY);
+    jitTableCapacity = JIT_TABLE_GROW_PRIMARY;
+  } catch {
+    try {
+      jitTableBase = wasmTable.grow(JIT_TABLE_GROW_FALLBACK);
+      jitTableCapacity = JIT_TABLE_GROW_FALLBACK;
+    } catch {
+      jitTableBase = 0;
+      jitTableCapacity = 0;
+    }
+  }
+  jitNextAllocSlot = jitTableBase;
+  if (jitTableCapacity > 0) {
+    jitEnvImports = {
+      env: {
+        memory: wasmMemory,
+        jit_table: wasmTable,
+        jit_slow_load: wasmExports.jit_slow_load,
+        jit_slow_store: wasmExports.jit_slow_store,
+        jit_slow_load_v128: wasmExports.jit_slow_load_v128,
+        jit_slow_store_v128: wasmExports.jit_slow_store_v128,
+        jit_interp_one: wasmExports.jit_interp_one,
+        jit_dc_zva: wasmExports.jit_dc_zva,
+      },
+    };
+  }
+}
+
+function allocJitSlot() {
+  if (jitTableCapacity === 0) return 0;
+  if (jitFreeSlots.length > 0) {
+    return jitFreeSlots.pop();
+  }
+  if (jitNextAllocSlot < jitTableBase + jitTableCapacity) {
+    return jitNextAllocSlot++;
+  }
+  return 0;
+}
+
+function freeJitSlot(slot) {
+  if (!wasmTable || slot < jitTableBase || slot >= jitTableBase + jitTableCapacity) return;
+  try {
+    wasmTable.set(slot, null);
+  } catch {
+    // Ignore table clear errors.
+  }
+  jitFreeSlots.push(slot);
+}
+
+function resetJitPoolForNewVm() {
+  if (wasmTable) {
+    for (const entry of jitCompiledPages.values()) {
+      try {
+        wasmTable.set(entry.slot, null);
+      } catch {
+        // Ignore clear errors.
+      }
+    }
+  }
+  jitCompiledPages.clear();
+  jitInFlightPages.clear();
+  jitFreeSlots.length = 0;
+  jitNextAllocSlot = jitTableBase;
+  jitHotPagesObserved = 0;
+
+  if (wasmExports?.vm_jit_init && jitTableBase > 0 && jitTableCapacity > 0) {
+    wasmExports.vm_jit_init(jitTableBase >>> 0, jitTableCapacity >>> 0, JIT_DEFAULT_HOT_THRESHOLD);
+  }
+}
+
+async function compileAndInstallJitPage(pa, va, codeBytes, expectedBootGen) {
+  try {
+    if (typeof jitPageCompiler !== "function" || !jitEnvImports || !wasmTable) {
+      return;
+    }
+    const wasmBytes = jitPageCompiler(codeBytes, pa, va);
+    if (!wasmBytes || wasmBytes.byteLength === 0) return;
+    const mod = await WebAssembly.compile(wasmBytes);
+    if (!running || expectedBootGen !== metalBootGen || !wasmExports) return;
+    if (!jitInFlightPages.has(pa)) return;
+    const inst = await WebAssembly.instantiate(mod, jitEnvImports);
+    if (!running || expectedBootGen !== metalBootGen || !wasmExports) return;
+    if (!jitInFlightPages.has(pa)) return;
+    const entryFn = inst.exports.run;
+    if (typeof entryFn !== "function") return;
+    const slot = allocJitSlot();
+    if (slot === 0) return;
+    wasmTable.set(slot, entryFn);
+    const rc = wasmExports.vm_jit_register_compiled_page(pa, va, slot >>> 0) | 0;
+    if (rc !== 0) {
+      freeJitSlot(slot);
+      return;
+    }
+    jitCompiledPages.set(pa, { slot, va, module: mod });
+  } catch {
+    // Non-fatal: interpreter seamlessly continues executing the page.
+  } finally {
+    jitInFlightPages.delete(pa);
+  }
+}
+
+function pollJitRuntime() {
+  if (!wasmExports || !wasmMemory || jitTableCapacity === 0) return;
+
+  // 1. Drain SMC / IC IVAU invalidated PAs and recycle their Wasm table slots.
+  if (wasmExports.vm_jit_poll_invalidations && jitInvPtr) {
+    const count = wasmExports.vm_jit_poll_invalidations(jitInvPtr, 64) | 0;
+    if (count > 0) {
+      const invView = new BigUint64Array(wasmMemory.buffer, jitInvPtr, count);
+      for (let i = 0; i < count; i++) {
+        const pa = invView[i];
+        if (pa === 0xffffffffffffffffn) {
+          for (const entry of jitCompiledPages.values()) {
+            freeJitSlot(entry.slot);
+          }
+          jitCompiledPages.clear();
+          jitInFlightPages.clear();
+        } else {
+          jitInFlightPages.delete(pa);
+          const existing = jitCompiledPages.get(pa);
+          if (existing) {
+            jitCompiledPages.delete(pa);
+            freeJitSlot(existing.slot);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Drain hot 4 KiB page compile requests and kick off async WebAssembly.compile.
+  if (wasmExports.vm_jit_poll_compile_request && jitPollPtr) {
+    const myGen = metalBootGen;
+    for (let i = 0; i < 4; i++) {
+      const got =
+        wasmExports.vm_jit_poll_compile_request(
+          jitPollPtr,
+          jitPollPtr + 8,
+          jitPollPtr + 16,
+          jitPollPtr + 20,
+        ) | 0;
+      if (got <= 0) break;
+      jitHotPagesObserved++;
+      if (typeof jitPageCompiler !== "function") {
+        continue;
+      }
+      const dv = new DataView(wasmMemory.buffer, jitPollPtr, 24);
+      const pa = dv.getBigUint64(0, true);
+      const va = dv.getBigUint64(8, true);
+      const ramPtr = dv.getUint32(16, true);
+      const byteLen = dv.getUint32(20, true);
+      if (jitCompiledPages.has(pa) || jitInFlightPages.has(pa) || byteLen === 0 || ramPtr === 0) {
+        continue;
+      }
+      const codeCopy = new Uint8Array(byteLen);
+      codeCopy.set(new Uint8Array(wasmMemory.buffer, ramPtr, byteLen));
+      jitInFlightPages.add(pa);
+      void compileAndInstallJitPage(pa, va, codeCopy, myGen);
+    }
+  }
+}
+
+function encodeUleb128(v) {
+  const out = [];
+  let n = v >>> 0;
+  do {
+    let b = n & 0x7f;
+    n >>>= 7;
+    if (n !== 0) b |= 0x80;
+    out.push(b);
+  } while (n !== 0);
+  return out;
+}
+
+function encodeSleb128(v) {
+  const out = [];
+  let n = Number(v);
+  let more = true;
+  while (more) {
+    let b = n & 0x7f;
+    n >>= 7;
+    if ((n === 0 && (b & 0x40) === 0) || (n === -1 && (b & 0x40) !== 0)) {
+      more = false;
+    } else {
+      b |= 0x80;
+    }
+    out.push(b);
+  }
+  return out;
+}
+
+function encodeWasmStr(s) {
+  const bytes = textEncoder.encode(s);
+  return [...encodeUleb128(bytes.length), ...bytes];
+}
+
+function encodeWasmSection(id, payload) {
+  return [id, ...encodeUleb128(payload.length), ...payload];
+}
+
+/**
+ * Emit a minimal, spec-valid Wasm JIT test module importing `env.memory`, `env.jit_table`,
+ * and `env.jit_slow_load`, and exporting `run(cpu_ptr: i32, pc_off: i32) -> i32`.
+ * Used to verify zero-JS-crossing Rust `call_indirect` dispatch + shared linear memory +
+ * re-entrant slow helpers in real browsers.
+ */
+function buildSelfTestJitWasmModule() {
+  const typeSection = encodeWasmSection(1, [
+    2,
+    // type 0: jit_slow_load (i32, i64, i32) -> i64
+    0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7e,
+    // type 1: run (i32, i32) -> i32
+    0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+  ]);
+  const importSection = encodeWasmSection(2, [
+    3,
+    ...encodeWasmStr("env"), ...encodeWasmStr("memory"), 0x02, 0x00, 0x01,
+    ...encodeWasmStr("env"), ...encodeWasmStr("jit_table"), 0x01, 0x70, 0x00, 0x01,
+    ...encodeWasmStr("env"), ...encodeWasmStr("jit_slow_load"), 0x00, 0x00,
+  ]);
+  const funcSection = encodeWasmSection(3, [1, 1]);
+  const exportSection = encodeWasmSection(7, [1, ...encodeWasmStr("run"), 0x00, 0x01]);
+
+  const body = [
+    0x00, // 0 local declarations
+    // x[0] (offset 0) += 0x1234
+    0x20, 0x00,
+    0x20, 0x00,
+    0x29, 0x03, 0x00,
+    0x42, ...encodeSleb128(0x1234),
+    0x7c,
+    0x37, 0x03, 0x00,
+    // x[1] (offset 8) = u64(pc_off)
+    0x20, 0x00,
+    0x20, 0x01,
+    0xad,
+    0x37, 0x03, 0x08,
+    // x[3] (offset 24) = env.jit_slow_load(cpu_ptr, x[2] (offset 16), 4)
+    0x20, 0x00,
+    0x20, 0x00,
+    0x20, 0x00,
+    0x29, 0x03, 0x10,
+    0x41, 0x04,
+    0x10, 0x00,
+    0x37, 0x03, 0x18,
+    // insn_count (offset 800) += 1000
+    0x20, 0x00,
+    0x20, 0x00,
+    0x29, 0x03, ...encodeUleb128(800),
+    0x42, ...encodeSleb128(1000),
+    0x7c,
+    0x37, 0x03, ...encodeUleb128(800),
+    // return 1 (JIT_EXIT_BUDGET)
+    0x41, 0x01,
+    0x0b,
+  ];
+  const codeSection = encodeWasmSection(10, [1, ...encodeUleb128(body.length), ...body]);
+
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...typeSection,
+    ...importSection,
+    ...funcSection,
+    ...exportSection,
+    ...codeSection,
+  ]);
+}
+
+async function runJitTableSelfTest(requestId) {
+  try {
+    if (
+      !wasmExports ||
+      !wasmMemory ||
+      !wasmTable ||
+      !jitEnvImports ||
+      !wasmExports.vm_jit_probe_slot
+    ) {
+      throw new Error("JIT table pool is not initialized");
+    }
+    const wasmBytes = buildSelfTestJitWasmModule();
+    const tComp0 = performance.now();
+    const mod = await WebAssembly.compile(wasmBytes);
+    const compileMs = performance.now() - tComp0;
+
+    const tInst0 = performance.now();
+    const inst = await WebAssembly.instantiate(mod, jitEnvImports);
+    const instantiateMs = performance.now() - tInst0;
+
+    const slot = allocJitSlot();
+    if (slot === 0) {
+      throw new Error("No free JIT table slot");
+    }
+
+    const rawBuf = wasmExports.wasm_alloc(912) >>> 0;
+    if (!rawBuf) {
+      freeJitSlot(slot);
+      throw new Error("wasm_alloc failed for scratch JitCpuState");
+    }
+    const alignedPtr = (rawBuf + 15) & ~15;
+    try {
+      wasmTable.set(slot, inst.exports.run);
+      const cpuStatePtr = wasmExports.vm_jit_get_cpu_state_ptr() >>> 0;
+      // Read the live VM PC from JitCpuState.pc (+272) so jit_slow_load hits a valid mapped VA.
+      const liveDv = new DataView(wasmMemory.buffer, cpuStatePtr, 896);
+      const livePc = liveDv.getBigUint64(272, true);
+
+      const scratchU8 = new Uint8Array(wasmMemory.buffer, alignedPtr, 896);
+      scratchU8.fill(0);
+      const dv = new DataView(wasmMemory.buffer, alignedPtr, 896);
+      dv.setBigUint64(0, 42n, true); // x[0]
+      dv.setBigUint64(16, livePc, true); // x[2] = valid VA for jit_slow_load
+
+      const exitCode = wasmExports.vm_jit_probe_slot(slot >>> 0, alignedPtr >>> 0, 0x104) >>> 0;
+      const x0 = dv.getBigUint64(0, true);
+      const x1 = dv.getBigUint64(8, true);
+      const x3 = dv.getBigUint64(24, true);
+      const insnCount = dv.getBigUint64(800, true);
+
+      const ok =
+        exitCode === 1 &&
+        x0 === 42n + 0x1234n &&
+        x1 === 0x104n &&
+        insnCount === 1000n &&
+        cpuStatePtr !== 0 &&
+        (cpuStatePtr & 15) === 0;
+
+      // Benchmark 10,000 zero-JS-crossing Rust->Wasm call_indirect + env.jit_slow_load calls.
+      const iters = 10_000;
+      const tBench0 = performance.now();
+      for (let i = 0; i < iters; i++) {
+        wasmExports.vm_jit_probe_slot(slot >>> 0, alignedPtr >>> 0, 0x104);
+      }
+      const benchMs = performance.now() - tBench0;
+      const nsPerCall = benchMs > 0 ? (benchMs * 1e6) / iters : 0;
+
+      self.postMessage({
+        type: "jit-self-test-result",
+        requestId,
+        ok,
+        exitCode,
+        compileMs,
+        instantiateMs,
+        benchMs,
+        nsPerCall,
+        iters,
+        x0: x0.toString(),
+        x1: x1.toString(),
+        x3: `0x${x3.toString(16)}`,
+        insnCount: insnCount.toString(),
+        tableBase: jitTableBase,
+        tableCapacity: jitTableCapacity,
+        tableLength: wasmTable.length,
+        cpuStatePtr,
+      });
+    } finally {
+      freeJitSlot(slot);
+      wasmExports.wasm_dealloc(rawBuf, 912);
+    }
+  } catch (err) {
+    self.postMessage({
+      type: "jit-self-test-result",
+      requestId,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 async function ensureWasm(wasmUrl, precompiledModule) {
   if (wasmExports) return;
   const imports = {
@@ -451,13 +1192,21 @@ async function ensureWasm(wasmUrl, precompiledModule) {
   wasmExports = instance.exports;
   wasmMemory = wasmExports.memory;
   statsPtr = wasmExports.wasm_alloc(64) >>> 0;
-  if (!statsPtr) {
-    throw new Error("wasm_alloc failed for stats buffer");
+  jitStatsPtr = wasmExports.wasm_alloc(64) >>> 0;
+  jitPollPtr = wasmExports.wasm_alloc(32) >>> 0;
+  jitInvPtr = wasmExports.wasm_alloc(512) >>> 0;
+  if (!statsPtr || !jitStatsPtr || !jitPollPtr || !jitInvPtr) {
+    throw new Error("wasm_alloc failed for telemetry/JIT buffers");
   }
+  initJitTablePool();
 }
 
-function configureDiskFromManifest(diskManifest, baseUrl) {
+async function configureDiskFromManifest(diskManifest, baseUrl, manifestEtag = "") {
   diskBaseUrl = baseUrl;
+  opfsDiskHits = 0;
+  opfsDiskMisses = 0;
+  opfsHitTotalMs = 0;
+  xhrMissTotalMs = 0;
   const tpl = diskManifest.chunkPathTemplate || "chunks/{idx}.bin";
   if (
     typeof tpl !== "string" ||
@@ -479,6 +1228,8 @@ function configureDiskFromManifest(diskManifest, baseUrl) {
   if (!Number.isInteger(totalChunks) || totalChunks <= 0 || totalChunks > MAX_TOTAL_CHUNKS) {
     throw new Error(`Invalid totalChunks ${diskManifest.totalChunks}`);
   }
+  await openOpfsDiskChunkCache(baseUrl, diskManifest, manifestEtag);
+
   const bitmapLen = Math.ceil(totalChunks / 8);
   const bitmap = new Uint8Array(bitmapLen);
   const presentList = Array.isArray(diskManifest.presentChunks) ? diskManifest.presentChunks : [];
@@ -1713,7 +2464,7 @@ function cancelScheduledStep() {
   }
 }
 
-function scheduleNextStep(idle) {
+function scheduleNextStep(idle, delayOverrideMs) {
   if (!running || pausedForSnapshot || metalPumping) return;
   if (stepPendingKind !== 0) return;
   const gen = ++stepGen;
@@ -1722,7 +2473,9 @@ function scheduleNextStep(idle) {
     stepChannel.port2.postMessage(gen);
   } else {
     stepPendingKind = 1;
-    const delay = idle ? 8 : 0;
+    const delay = idle
+      ? Math.max(1, Math.min(50, Math.round(delayOverrideMs ?? lastIdleDelayMs ?? 16)))
+      : 0;
     stepTimer = setTimeout(() => {
       stepTimer = null;
       if (gen !== stepGen) return;
@@ -1756,7 +2509,7 @@ function stopLoop() {
 }
 
 function wakeFromIdle() {
-  if (running && !pausedForSnapshot && !metalPumping && lastIdle && stepPendingKind === 1) {
+  if (running && !pausedForSnapshot && !metalPumping && (lastIdle || stepPendingKind === 1)) {
     cancelScheduledStep();
     scheduleNextStep(false);
   }
@@ -1765,27 +2518,51 @@ function wakeFromIdle() {
 function pumpStep() {
   if (!running || pausedForSnapshot || !wasmExports || metalPumping) return;
   const t0 = performance.now();
-  if (wasmExports.vm_net_poll) {
-    wasmExports.vm_net_poll(t0);
+  const batchBudget =
+    interactiveBurstRemaining > 0 ? BATCH_INSNS_INITIAL : currentBatchInsns;
+  if (interactiveBurstRemaining > 0) {
+    interactiveBurstRemaining--;
   }
-  const executed = wasmExports.vm_step_batch(BATCH_INSNS_ACTIVE) >>> 0;
+  const executed = wasmExports.vm_step_batch_with_time
+    ? wasmExports.vm_step_batch_with_time(batchBudget >>> 0, t0 * 1e6) >>> 0
+    : wasmExports.vm_step_batch(batchBudget >>> 0) >>> 0;
   const t1 = performance.now();
   const dt = t1 - t0;
 
-  if (wasmExports.vm_net_poll) {
-    wasmExports.vm_net_poll(t1);
+  // Flush console TX first so interactive keystroke echo reaches the terminal with <1 ms latency.
+  drainConsole();
+
+  if (wasmExports.vm_net_drain_wisp) {
     drainWispTx();
     if (klMirrorHandler) {
       klMirrorHandler.notifyRxProgress();
     }
   }
-  drainConsole();
+
+  pollJitRuntime();
+
   const st = readStats();
+  const fetchedChunksNow = st.fetchedChunks;
+  const diskFetchedDuringBatch = fetchedChunksNow !== lastFetchedChunksCount;
+  lastFetchedChunksCount = fetchedChunksNow;
+
   if (executed > 0 && dt > 0.05) {
     activeInsnsDelta += executed;
     activeTimeMs += dt;
   }
   lastIdle = st.exitReason === EXIT_WFI_IDLE;
+
+  if (
+    !lastIdle &&
+    !diskFetchedDuringBatch &&
+    interactiveBurstRemaining === 0 &&
+    executed >= batchBudget * 0.9 &&
+    dt >= 0.05
+  ) {
+    const ideal = Math.round((batchBudget * TARGET_BATCH_MS) / dt);
+    const smoothed = Math.round(currentBatchInsns * 0.7 + ideal * 0.3);
+    currentBatchInsns = Math.max(BATCH_INSNS_MIN, Math.min(BATCH_INSNS_MAX, smoothed));
+  }
 
   if (st.halted) {
     stopLoop();
@@ -1812,7 +2589,16 @@ function pumpStep() {
     return;
   }
 
-  scheduleNextStep(lastIdle);
+  if (lastIdle) {
+    const deadlineNs = wasmExports.vm_next_timer_deadline_ns
+      ? wasmExports.vm_next_timer_deadline_ns()
+      : -1;
+    lastIdleDelayMs =
+      deadlineNs >= 0 ? Math.max(1, Math.min(50, Math.ceil(deadlineNs / 1e6))) : 25;
+    scheduleNextStep(true, lastIdleDelayMs);
+  } else {
+    scheduleNextStep(false);
+  }
 }
 
 function startLoop(targetWispUrl, mirrorBaseUrl) {
@@ -1821,6 +2607,10 @@ function startLoop(targetWispUrl, mirrorBaseUrl) {
   activeTimeMs = 0;
   lastMips = 0;
   lastIdle = false;
+  lastIdleDelayMs = 16;
+  currentBatchInsns = BATCH_INSNS_INITIAL;
+  interactiveBurstRemaining = 0;
+  lastFetchedChunksCount = 0;
 
   if (klMirrorHandler) {
     klMirrorHandler.abortAll();
@@ -1857,14 +2647,26 @@ function startLoop(targetWispUrl, mirrorBaseUrl) {
       lastMips = activeInsnsDelta / (activeTimeMs * 1000);
       activeInsnsDelta = 0;
       activeTimeMs = 0;
+    } else if (lastIdle && activeInsnsDelta === 0) {
+      lastMips = 0;
     }
     const st = readStats();
+    const jst = readJitStats();
     self.postMessage({
       type: "stats",
       mode: bootMode,
       mips: lastMips,
       idle: lastIdle,
+      batchInsns: currentBatchInsns,
+      opfsDiskEnabled: Boolean(opfsDiskCache),
+      opfsDiskHits,
+      opfsDiskMisses,
+      opfsAvgHitMs: opfsDiskHits > 0 ? opfsHitTotalMs / opfsDiskHits : 0,
+      xhrAvgMissMs: opfsDiskMisses > 0 ? xhrMissTotalMs / opfsDiskMisses : 0,
+      jitHotPages: jitHotPagesObserved,
+      jitTableCapacity,
       ...st,
+      ...jst,
     });
   }, STATS_INTERVAL_MS);
 
@@ -1908,6 +2710,8 @@ async function bootVm(
   if (!diskRes.ok) {
     throw new Error(`Missing disk.manifest.json (HTTP ${diskRes.status}).`);
   }
+  const diskManifestEtag =
+    diskRes.headers.get("etag") || diskRes.headers.get("last-modified") || "";
   const [manifest, diskManifest] = await Promise.all([
     manifestRes.json(),
     diskRes.json(),
@@ -1916,7 +2720,8 @@ async function bootVm(
 
   await ensureWasm(rawWasmUrl, precompiledWasm);
   if (myBootGen !== metalBootGen) return;
-  configureDiskFromManifest(diskManifest, baseUrl);
+  await configureDiskFromManifest(diskManifest, baseUrl, diskManifestEtag);
+  if (myBootGen !== metalBootGen) return;
   await initWebGpuMetal();
   if (myBootGen !== metalBootGen) return;
   metalLastResetGen = 0n;
@@ -1978,6 +2783,7 @@ async function bootVm(
     }
     const restoreMs = performance.now() - tRestore0;
     const totalMs = performance.now() - tTotal0;
+    resetJitPoolForNewVm();
     metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
     const st = readStats();
 
@@ -2074,6 +2880,7 @@ async function bootVm(
   }
   const restoreMs = performance.now() - tInit0;
   const totalMs = performance.now() - tTotal0;
+  resetJitPoolForNewVm();
   metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
   const st = readStats();
 
@@ -2119,7 +2926,8 @@ async function prepareForkWorker(msg) {
 
   await ensureWasm(msg.wasmUrl, msg.wasmModule);
   if (myBootGen !== metalBootGen) return null;
-  configureDiskFromManifest(msg.diskManifest, baseUrl);
+  await configureDiskFromManifest(msg.diskManifest, baseUrl);
+  if (myBootGen !== metalBootGen) return null;
   await initWebGpuMetal();
   if (myBootGen !== metalBootGen) return null;
   metalLastResetGen = 0n;
@@ -2170,6 +2978,7 @@ async function finishForkWithSnapshot(msg) {
     }
   }
   const restoreMs = performance.now() - tRestore0;
+  resetJitPoolForNewVm();
   metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
   const st = readStats();
 
@@ -2227,7 +3036,8 @@ async function bootFromSnapshotBuffer(msg) {
 
   await ensureWasm(msg.wasmUrl, msg.wasmModule);
   if (myBootGen !== metalBootGen) return;
-  configureDiskFromManifest(msg.diskManifest, baseUrl);
+  await configureDiskFromManifest(msg.diskManifest, baseUrl);
+  if (myBootGen !== metalBootGen) return;
   await initWebGpuMetal();
   if (myBootGen !== metalBootGen) return;
   metalLastResetGen = 0n;
@@ -2262,6 +3072,7 @@ async function bootFromSnapshotBuffer(msg) {
   }
   const restoreMs = performance.now() - tRestore0;
   const totalMs = performance.now() - tTotal0;
+  resetJitPoolForNewVm();
   metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
   const st = readStats();
 
@@ -2457,6 +3268,7 @@ async function restoreSnapshotInPlace(msg) {
       }
     }
     const restoreMs = performance.now() - t0;
+    resetJitPoolForNewVm();
     metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
     const st = readStats();
 
@@ -2523,7 +3335,13 @@ self.onmessage = async (event) => {
         wasmExports.wasm_dealloc(ptr, bytes.byteLength);
       }
     }
+    interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
     wakeFromIdle();
+    return;
+  }
+
+  if (msg.type === "jit-self-test") {
+    await runJitTableSelfTest(msg.requestId);
     return;
   }
 

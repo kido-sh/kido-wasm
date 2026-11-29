@@ -1,3 +1,6 @@
+mod jit_bridge;
+pub use jit_bridge::*;
+
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,11 +121,11 @@ struct MetalConfig {
     shm_bytes: usize,
 }
 
-struct RuntimeState {
+pub(crate) struct RuntimeState {
     disk_cfg: Option<DiskConfig>,
     metal_cfg: Option<MetalConfig>,
     counters: Option<Arc<ChunkedDiskCounters>>,
-    machine: Option<Machine>,
+    pub(crate) machine: Option<Machine>,
     metal_shm: Option<SharedMemoryRegion>,
     last_exit_code: u64,
     halted: bool,
@@ -132,7 +135,9 @@ struct RuntimeState {
     metal_compile_out: Vec<u8>,
     metal_libraries: BTreeMap<u64, Vec<u8>>,
     snapshot_staging: Vec<u8>,
-    last_error: String,
+    pub(crate) last_error: String,
+    pub(crate) jit_table_base: u32,
+    pub(crate) jit_table_capacity: u32,
 }
 
 impl RuntimeState {
@@ -152,10 +157,12 @@ impl RuntimeState {
             metal_libraries: BTreeMap::new(),
             snapshot_staging: Vec::new(),
             last_error: String::new(),
+            jit_table_base: 0,
+            jit_table_capacity: 0,
         }
     }
 
-    fn set_error(&mut self, msg: String) -> i32 {
+    pub(crate) fn set_error(&mut self, msg: String) -> i32 {
         self.last_error = msg;
         -1
     }
@@ -183,7 +190,7 @@ thread_local! {
     static STATE: RefCell<RuntimeState> = RefCell::new(RuntimeState::new());
 }
 
-fn try_with_state<R>(default: R, f: impl FnOnce(&mut RuntimeState) -> R) -> R {
+pub(crate) fn try_with_state<R>(default: R, f: impl FnOnce(&mut RuntimeState) -> R) -> R {
     STATE.with(|cell| match cell.try_borrow_mut() {
         Ok(mut guard) => f(&mut guard),
         Err(_) => default,
@@ -601,18 +608,59 @@ pub unsafe extern "C" fn vm_cold_boot(
     })
 }
 
-#[no_mangle]
-pub extern "C" fn vm_step_batch(max_insns: u32) -> u32 {
-    try_with_state(0, |st| {
-        let Some(ref mut machine) = st.machine else {
-            return 0;
-        };
-        let out = machine.step_batch(max_insns as u64);
-        st.last_exit_code = exit_reason_code(&out.reason);
-        if !matches!(out.reason, ExitReason::StepLimit | ExitReason::WfiIdle) {
+fn step_machine_internal(max_insns: u32, host_now_ns: Option<u64>) -> u32 {
+    // Take `machine` out of `STATE` before stepping so `RefCell` is never borrowed
+    // across `call_indirect` JIT dispatch or re-entrant `env.jit_*` slow helpers.
+    let Some(mut machine) = try_with_state(None, |st| st.machine.take()) else {
+        return 0;
+    };
+    let out = machine.step_batch_with_time_and_jit(
+        max_insns as u64,
+        host_now_ns,
+        &mut jit_bridge::invoke_jit_slot,
+    );
+    let executed = out.executed as u32;
+    let exit_code = exit_reason_code(&out.reason);
+    let halted = !matches!(out.reason, ExitReason::StepLimit | ExitReason::WfiIdle);
+    try_with_state((), |st| {
+        st.machine = Some(machine);
+        st.last_exit_code = exit_code;
+        if halted {
             st.halted = true;
         }
-        out.executed as u32
+    });
+    executed
+}
+
+#[no_mangle]
+pub extern "C" fn vm_step_batch(max_insns: u32) -> u32 {
+    step_machine_internal(max_insns, None)
+}
+
+/// Step the VM using monotonic host wall-clock time (`host_now_ns` from `performance.now() * 1e6`)
+/// so CNTVCT_EL0 runs at real 24 MHz wall time and `WFI` returns `WfiIdle` instead of spinning.
+#[no_mangle]
+pub extern "C" fn vm_step_batch_with_time(max_insns: u32, host_now_ns: f64) -> u32 {
+    let clamped_ns = if host_now_ns.is_finite() && host_now_ns > 0.0 {
+        host_now_ns.min(u64::MAX as f64) as u64
+    } else {
+        0
+    };
+    step_machine_internal(max_insns, Some(clamped_ns))
+}
+
+/// Return remaining nanoseconds until the next armed timer interrupt when idle in `WfiIdle`,
+/// or `-1.0` if no timer interrupt is armed.
+#[no_mangle]
+pub extern "C" fn vm_next_timer_deadline_ns() -> f64 {
+    try_with_state(-1.0, |st| {
+        let Some(ref machine) = st.machine else {
+            return -1.0;
+        };
+        match machine.cpu.next_timer_deadline_ns {
+            Some(ns) => ns as f64,
+            None => -1.0,
+        }
     })
 }
 
@@ -2797,6 +2845,136 @@ mod tests {
         }
 
         vm_metal_unregister_library(lib_handle);
+        vm_destroy();
+    }
+
+    #[test]
+    fn wasm_entry_jit_bridge_helpers_compile_queue_and_invalidation() {
+        use kido_arm64_core::{JitCpuState, JIT_EXIT_BUDGET, JIT_EXIT_NONE, JIT_EXIT_SMC};
+        use kido_devices::memory::RAM_BASE;
+
+        vm_destroy();
+        jit_bridge::clear_native_jit_fns();
+
+        // Set up a minimal 64 MiB VM directly in STATE for testing the full JIT FFI surface.
+        let mut machine = Machine::new(64 * 1024 * 1024, 1_700_000_000).unwrap();
+        let page_a = RAM_BASE + 0x1000;
+        let page_b = RAM_BASE + 0x2000;
+        let data_pa = RAM_BASE + 0x10000;
+        machine.cpu.reset_boot(page_a, 0);
+        // page_a: add x1, x1, #1; b page_b
+        // page_b: b page_a
+        let mut code_a = [0u8; 8];
+        code_a[0..4].copy_from_slice(&0x9100_0421u32.to_le_bytes());
+        code_a[4..8].copy_from_slice(&0x1400_03FFu32.to_le_bytes());
+        machine.bus.ram.write_slice(page_a, &code_a).unwrap();
+        machine
+            .bus
+            .ram
+            .write_slice(page_b, &0x17FF_FC00u32.to_le_bytes())
+            .unwrap();
+        machine
+            .bus
+            .ram
+            .write_slice(data_pa, &0x1122_3344_5566_7788u64.to_le_bytes())
+            .unwrap();
+
+        try_with_state((), |st| {
+            st.machine = Some(machine);
+        });
+
+        assert_eq!(vm_jit_init(100, 1024, 3), 0);
+        assert_ne!(vm_jit_get_cpu_state_ptr(), 0);
+
+        // Step until page_a crosses hot_threshold=3 and enters compile queue.
+        let ran = vm_step_batch_with_time(20, 1_000_000_000.0);
+        assert_eq!(ran, 20);
+
+        let mut req_pa = 0u64;
+        let mut req_va = 0u64;
+        let mut req_ram_ptr = 0u32;
+        let mut req_len = 0u32;
+        let got = unsafe {
+            vm_jit_poll_compile_request(
+                &mut req_pa,
+                &mut req_va,
+                &mut req_ram_ptr,
+                &mut req_len,
+            )
+        };
+        assert_eq!(got, 1);
+        assert_eq!(req_pa, page_a);
+        assert_eq!(req_va, page_a);
+        assert_eq!(req_len, 4096);
+
+        // Verify slow helpers work cleanly while ACTIVE_JIT_HOST is active during JIT dispatch!
+        extern "C" fn mock_jit_page(_cpu_ptr: u32, _pc_off: u32) -> u32 {
+            let data_pa = RAM_BASE + 0x10000;
+            let loaded = jit_slow_load(0, data_pa, 8);
+            assert_eq!(loaded, 0x1122_3344_5566_7788);
+            assert_eq!(
+                jit_slow_store(0, data_pa + 8, loaded ^ 0xFF, 8),
+                JIT_EXIT_NONE
+            );
+            assert_eq!(jit_slow_load_v128(0, data_pa, 2), JIT_EXIT_NONE);
+            assert_eq!(jit_slow_store_v128(0, data_pa + 0x20, 2), JIT_EXIT_NONE);
+            assert_eq!(jit_dc_zva(0, data_pa + 0x40), JIT_EXIT_NONE);
+            // Execute 1 real instruction at current PC via jit_interp_one!
+            assert_eq!(jit_interp_one(0), JIT_EXIT_NONE);
+            JIT_EXIT_BUDGET
+        }
+
+        // Register mock JIT fn at slot 150 (within [100, 1124)) and step!
+        jit_bridge::register_native_jit_fn(150, mock_jit_page);
+        assert_eq!(vm_jit_register_compiled_page(page_a, page_a, 150), 0);
+        // Out-of-range slot must be rejected.
+        assert_eq!(vm_jit_register_compiled_page(page_b, page_b, 50), -1);
+
+        // Reset PC to page_a and verify mock_jit_page executes via dispatch + slow helpers.
+        try_with_state((), |st| {
+            let m = st.machine.as_mut().unwrap();
+            m.cpu.pc = page_a;
+            m.bus.ram.write_slice(data_pa + 0x40, &[0xAA; 64]).unwrap();
+        });
+        let ran2 = vm_step_batch_with_time(4, 1_001_000_000.0);
+        assert!(ran2 >= 1);
+
+        // Verify slow store, v128 copy, and dc_zva effects in guest RAM.
+        try_with_state((), |st| {
+            let m = st.machine.as_ref().unwrap();
+            let mut b8 = [0u8; 8];
+            m.bus.ram.read_slice(data_pa + 8, &mut b8).unwrap();
+            assert_eq!(u64::from_le_bytes(b8), 0x1122_3344_5566_7788 ^ 0xFF);
+            let mut b16 = [0u8; 16];
+            m.bus.ram.read_slice(data_pa + 0x20, &mut b16).unwrap();
+            assert_eq!(u64::from_le_bytes(b16[0..8].try_into().unwrap()), 0x1122_3344_5566_7788);
+            assert_eq!(
+                u64::from_le_bytes(b16[8..16].try_into().unwrap()),
+                0x1122_3344_5566_7788 ^ 0xFF
+            );
+            let mut z64 = [1u8; 64];
+            m.bus.ram.read_slice(data_pa + 0x40, &mut z64).unwrap();
+            assert_eq!(z64, [0u8; 64]);
+        });
+
+        // Trigger SMC via jit_slow_store on page_a -> must return JIT_EXIT_SMC and queue invalidation!
+        let smc_rc = jit_slow_store(0, page_a, 0xD503_201F, 4);
+        assert_eq!(smc_rc, JIT_EXIT_SMC);
+
+        let mut inv_buf = [0u64; 8];
+        let inv_n = unsafe { vm_jit_poll_invalidations(inv_buf.as_mut_ptr(), 8) };
+        assert_eq!(inv_n, 1);
+        assert_eq!(inv_buf[0], page_a);
+
+        // Verify vm_jit_stats telemetry output.
+        let mut jstats = [0u64; 8];
+        unsafe { vm_jit_stats(jstats.as_mut_ptr()) };
+        assert_eq!(jstats[0], 1, "jit_blocks");
+        assert!(jstats[2] >= 20, "interp_insns");
+        assert_eq!(jstats[5], 1, "jit_invalidations");
+        assert_eq!(core::mem::size_of::<JitCpuState>(), 896);
+
+        jit_bridge::clear_native_jit_fns();
         vm_destroy();
     }
 }

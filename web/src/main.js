@@ -123,6 +123,62 @@ const cmdChips = Array.from(document.querySelectorAll(".chip"));
 let wasmModulePromise = null;
 let ghosttyWasmModule = null;
 
+class TranscriptRing {
+  constructor(maxChars = 131072, trimTarget = 65536) {
+    this.maxChars = maxChars;
+    this.trimTarget = trimTarget;
+    this.chunks = [];
+    this.totalLen = 0;
+    this.cachedStr = "";
+    this.dirty = false;
+  }
+
+  append(str) {
+    if (!str) return;
+    this.chunks.push(str);
+    this.totalLen += str.length;
+    this.dirty = true;
+    if (this.totalLen > this.maxChars) {
+      let dropIdx = 0;
+      let remain = this.totalLen;
+      while (
+        dropIdx < this.chunks.length - 1 &&
+        remain - this.chunks[dropIdx].length >= this.trimTarget
+      ) {
+        remain -= this.chunks[dropIdx].length;
+        dropIdx++;
+      }
+      if (dropIdx > 0) {
+        this.chunks.splice(0, dropIdx);
+        this.totalLen = remain;
+      }
+      if (this.totalLen > this.maxChars) {
+        const joined = this.chunks.join("");
+        const cut = joined.slice(joined.length - this.trimTarget);
+        const nl = cut.indexOf("\n");
+        const trimmed = nl >= 0 && nl + 1 < cut.length ? cut.slice(nl + 1) : cut;
+        this.chunks = [trimmed];
+        this.totalLen = trimmed.length;
+      }
+    }
+  }
+
+  clear() {
+    this.chunks.length = 0;
+    this.totalLen = 0;
+    this.cachedStr = "";
+    this.dirty = false;
+  }
+
+  toString() {
+    if (this.dirty) {
+      this.cachedStr = this.chunks.join("");
+      this.dirty = false;
+    }
+    return this.cachedStr;
+  }
+}
+
 let term = null;
 let resizeObserver = null;
 let resizeTimer = null;
@@ -130,7 +186,7 @@ let worker = null;
 let decoder = new TextDecoder("utf-8", { fatal: false });
 let vmReady = false;
 let bootGeneration = 0;
-let transcript = "";
+const primaryTranscriptRing = new TranscriptRing();
 let primaryBootInfo = null;
 let savedSnapshot = null;
 let vmOpInFlight = null;
@@ -147,7 +203,7 @@ let forkDecoder = new TextDecoder("utf-8", { fatal: false });
 let forkOpen = false;
 let forkReady = false;
 let forkGeneration = 0;
-let forkTranscript = "";
+const forkTranscriptRing = new TranscriptRing();
 let focusedVmId = 1;
 let activePane = "primary";
 let activeProfile = PLAYGROUND_PROFILE.MINIMAL;
@@ -174,10 +230,24 @@ let latestStats = {
   mode: "instant",
   mips: 0,
   maxMips: 0,
+  idle: false,
   insnCount: 0,
   fetchedChunks: 0,
   fetchedBytes: 0,
   dirtyBlocks: 0,
+  wfiIdleCount: 0,
+  tlbMisses: 0,
+  jitBlocks: 0,
+  jitInsns: 0,
+  interpInsns: 0,
+  jitHotPages: 0,
+  jitTableCapacity: 0,
+  opfsDiskEnabled: false,
+  opfsDiskHits: 0,
+  opfsDiskMisses: 0,
+  opfsAvgHitMs: 0,
+  xhrAvgMissMs: 0,
+  batchInsns: 50_000,
   restoreMs: 0,
   downloadMs: 0,
   totalMs: 0,
@@ -1001,19 +1071,12 @@ function showForkError(message) {
   elOverlayFork.classList.remove("is-hidden");
 }
 
-function trimTranscriptBuffer(buf) {
-  if (buf.length <= 131072) return buf;
-  const cut = buf.slice(buf.length - 65536);
-  const nl = cut.indexOf("\n");
-  return nl >= 0 && nl + 1 < cut.length ? cut.slice(nl + 1) : cut;
-}
-
 function appendPrimaryTranscript(str) {
-  transcript = trimTranscriptBuffer(transcript + str);
+  primaryTranscriptRing.append(str);
 }
 
 function appendForkTranscript(str) {
-  forkTranscript = trimTranscriptBuffer(forkTranscript + str);
+  forkTranscriptRing.append(str);
 }
 
 function sendPrimaryInput(str) {
@@ -1084,7 +1147,7 @@ function closeFork({ refitPrimary = true } = {}) {
   }
   disposeForkTerminal();
   forkOpen = false;
-  forkTranscript = "";
+  forkTranscriptRing.clear();
   forkDecoder = new TextDecoder("utf-8", { fatal: false });
   forkStats = {
     ready: false,
@@ -1162,7 +1225,8 @@ async function handleSnapshotClick(explicitVmId = null) {
 
     const createdAt = Date.now();
     const filename = formatSnapshotFilename(targetVmId, new Date(createdAt));
-    const snapTranscript = targetVmId === 2 ? forkTranscript : transcript;
+    const snapTranscript =
+      targetVmId === 2 ? forkTranscriptRing.toString() : primaryTranscriptRing.toString();
     const snapScreen = serializeTerminalScreen(targetVmId === 2 ? forkTerm : term);
     savedSnapshot = {
       bytes: res.data instanceof Uint8Array ? res.data : new Uint8Array(res.data),
@@ -1263,7 +1327,7 @@ async function handleRestoreClick(explicitVmId = null) {
       elPaneForkBadge.hidden = false;
 
       recreateForkTerminal();
-      forkTranscript = "";
+      forkTranscriptRing.clear();
       if (forkTerm && replayText) {
         forkTerm.write(replayText);
         appendForkTranscript(replayText);
@@ -1282,7 +1346,7 @@ async function handleRestoreClick(explicitVmId = null) {
       elPanePrimaryBadge.hidden = false;
 
       recreatePrimaryTerminal();
-      transcript = "";
+      primaryTranscriptRing.clear();
       if (term && replayText) {
         term.write(replayText);
         appendPrimaryTranscript(replayText);
@@ -1524,7 +1588,7 @@ async function handleForkClick() {
     });
     // Snapshot VM 1's rendered terminal lines right at the fork instant so VM 2
     // matches VM 1 cleanly without replaying raw 80-column libedit redraw spaces.
-    capturedTranscript = serializeTerminalScreen(term) || transcript;
+    capturedTranscript = serializeTerminalScreen(term) || primaryTranscriptRing.toString();
   } catch (err) {
     if (forkWorker === fw) {
       teardownForkWorkerOnly("Fork capture failed");
@@ -1562,7 +1626,7 @@ async function handleForkClick() {
   captureMs = Number(captured.captureMs || 0);
   snapshotBytesLen = snapBytes.byteLength;
 
-  forkTranscript = "";
+  forkTranscriptRing.clear();
   forkDecoder = new TextDecoder("utf-8", { fatal: false });
   forkStats = {
     ready: false,
@@ -1640,7 +1704,7 @@ async function spawnBoot(mode) {
   vmOpInFlight = null;
   primaryBootInfo = null;
   savedSnapshot = null;
-  transcript = "";
+  primaryTranscriptRing.clear();
   decoder = new TextDecoder("utf-8", { fatal: false });
   latestStats = {
     ...latestStats,
@@ -1794,12 +1858,26 @@ async function spawnBoot(mode) {
         if (mips > latestStats.maxMips) {
           latestStats.maxMips = mips;
         }
+        latestStats.idle = Boolean(msg.idle);
         latestStats.insnCount = msg.insnCount || 0;
         latestStats.fetchedChunks = msg.fetchedChunks || 0;
         latestStats.fetchedBytes = msg.fetchedBytes || 0;
         latestStats.dirtyBlocks = msg.dirtyBlocks || 0;
+        latestStats.wfiIdleCount = msg.wfiIdleCount || 0;
+        latestStats.tlbMisses = msg.tlbMisses || 0;
+        latestStats.jitBlocks = msg.jitBlocks || 0;
+        latestStats.jitInsns = msg.jitInsns || 0;
+        latestStats.interpInsns = msg.interpInsns || 0;
+        latestStats.jitHotPages = msg.jitHotPages || 0;
+        latestStats.jitTableCapacity = msg.jitTableCapacity || 0;
+        latestStats.opfsDiskEnabled = Boolean(msg.opfsDiskEnabled);
+        latestStats.opfsDiskHits = msg.opfsDiskHits || 0;
+        latestStats.opfsDiskMisses = msg.opfsDiskMisses || 0;
+        latestStats.opfsAvgHitMs = Number(msg.opfsAvgHitMs || 0);
+        latestStats.xhrAvgMissMs = Number(msg.xhrAvgMissMs || 0);
+        latestStats.batchInsns = msg.batchInsns || 0;
 
-        if (mips > 0) {
+        if (mips > 0.05) {
           elStatMips.textContent = `${mips.toFixed(1)} MIPS`;
         } else if (msg.idle) {
           elStatMips.textContent = "idle";
@@ -1809,6 +1887,14 @@ async function spawnBoot(mode) {
           msg.fetchedChunks > 0
             ? `${msg.fetchedChunks} chunks (${kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`})`
             : "0 chunks";
+        break;
+      }
+      case "jit-self-test-result": {
+        const pending = pendingPrimaryRequests.get(msg.requestId);
+        if (pending) {
+          pendingPrimaryRequests.delete(msg.requestId);
+          pending.resolve(msg);
+        }
         break;
       }
       case "snapshot-captured": {
@@ -2027,8 +2113,9 @@ async function bootUi() {
   window.__kidoPlay = {
     sendInput: (text) => sendPrimaryInput(String(text)),
     sendForkInput: (text) => sendForkInput(String(text)),
-    getTranscript: () => transcript,
-    getForkTranscript: () => forkTranscript,
+    getTranscript: () => primaryTranscriptRing.toString(),
+    getForkTranscript: () => forkTranscriptRing.toString(),
+    runJitTableSelfTest: () => requestPrimaryWorker({ type: "jit-self-test" }),
     getStats: () => ({
       ...latestStats,
       profile: activeProfile,

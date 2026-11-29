@@ -1,5 +1,8 @@
 use crate::cpu::{Cpu, PSTATE_PAN};
 use crate::exception::{self, ExceptionClass};
+use crate::jit_abi::{
+    FastTlbEntry, FAST_TLB_FLAG_HAS_JIT_CODE, FAST_TLB_GEN_MASK, FAST_TLB_PERM_PAN_OK,
+};
 use crate::SystemBus;
 
 pub const TLB_SIZE: usize = 2048;
@@ -13,8 +16,10 @@ pub const PERM_EL0_W: u8 = 1 << 4;
 pub const PERM_EL0_X: u8 = 1 << 5;
 pub const PERM_PAN_BLOCK: u8 = 1 << 6;
 
+/// Cold auxiliary TLB metadata paired 1:1 with `FastTlbEntry`.
+/// Never touched on fast RAM hits; consulted on MMIO hits, TLBI, ASID switches, and misses.
 #[derive(Clone, Copy)]
-pub struct TlbEntry {
+pub struct TlbAux {
     pub va_page: u64,
     pub pa_page: u64,
     pub ram_off: usize,
@@ -22,9 +27,10 @@ pub struct TlbEntry {
     pub asid: u16,
     pub perms: u8,
     pub global: bool,
+    pub is_block: bool,
 }
 
-impl TlbEntry {
+impl TlbAux {
     pub const fn empty() -> Self {
         Self {
             va_page: u64::MAX,
@@ -34,6 +40,7 @@ impl TlbEntry {
             asid: 0,
             perms: 0,
             global: false,
+            is_block: false,
         }
     }
 }
@@ -52,11 +59,41 @@ pub struct WalkResult {
     pub global: bool,
     pub attr_indx: u8,
     pub sh: u8,
+    pub block_shift: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalkFault {
     pub fsc: u32,
+}
+
+/// Compute the active TLB granule shift (`12` = 4 KiB, `14` = 16 KiB, `16` = 64 KiB)
+/// from `TCR_EL1`. When both `TTBR0` and `TTBR1` use 16 KiB (XNU), returns `14`.
+#[inline]
+pub const fn compute_tlb_page_shift(tcr: u64) -> u32 {
+    let tg0 = (tcr >> 14) & 3;
+    let tg1 = (tcr >> 30) & 3;
+    let s0 = match tg0 {
+        0b00 => 12u32,
+        0b10 => 14u32,
+        0b01 => 16u32,
+        _ => 12u32,
+    };
+    let s1 = match tg1 {
+        0b10 => 12u32,
+        0b01 => 14u32,
+        0b11 => 16u32,
+        _ => 12u32,
+    };
+    let epd0 = ((tcr >> 7) & 1) != 0;
+    let epd1 = ((tcr >> 23) & 1) != 0;
+    if epd0 && !epd1 {
+        s1
+    } else if (epd1 && !epd0) || s0 <= s1 {
+        s0
+    } else {
+        s1
+    }
 }
 
 #[inline(always)]
@@ -71,8 +108,47 @@ fn req_perm_bit(el: u8, access: AccessType) -> u8 {
     }
 }
 
+/// Encode `WalkResult::perms` into the 7-bit permission field stored in `FastTlbEntry::meta`.
+/// Bit 6 is inverted to `FAST_TLB_PERM_PAN_OK` (1 when kernel-only, 0 when EL0-accessible)
+/// so one `(meta & mask) == expected` check enforces `tlb_gen`, EL, R/W, PAN, and `!has_jit_code`.
 #[inline(always)]
-fn untag_va(tcr: u64, va: u64, is_exec: bool) -> u64 {
+pub const fn encode_fast_tlb_perms(perms: u8) -> u32 {
+    let base = (perms & 0x3F) as u32;
+    let pan_ok = if (perms & PERM_PAN_BLOCK) == 0 {
+        FAST_TLB_PERM_PAN_OK as u32
+    } else {
+        0
+    };
+    base | pan_ok
+}
+
+/// Required `FastTlbEntry::meta` permission bits for `(el, access, pan_active)`.
+#[inline(always)]
+pub const fn fast_tlb_req_perm(el: u8, access: AccessType, pan_active: bool) -> u32 {
+    match (el, access) {
+        (0, AccessType::Read) => PERM_EL0_R as u32,
+        (0, AccessType::Write) => PERM_EL0_W as u32,
+        (0, AccessType::Exec) => PERM_EL0_X as u32,
+        (_, AccessType::Read) => {
+            if pan_active {
+                (PERM_EL1_R | FAST_TLB_PERM_PAN_OK) as u32
+            } else {
+                PERM_EL1_R as u32
+            }
+        }
+        (_, AccessType::Write) => {
+            if pan_active {
+                (PERM_EL1_W | FAST_TLB_PERM_PAN_OK) as u32
+            } else {
+                PERM_EL1_W as u32
+            }
+        }
+        (_, AccessType::Exec) => PERM_EL1_X as u32,
+    }
+}
+
+#[inline(always)]
+pub(crate) fn untag_va(tcr: u64, va: u64, is_exec: bool) -> u64 {
     let high = ((va >> 55) & 1) != 0;
     let tbi = if high {
         ((tcr >> 38) & 1) != 0 && (!is_exec || ((tcr >> 52) & 1) == 0)
@@ -260,7 +336,39 @@ pub fn walk_stage1<B: SystemBus>(
         global,
         attr_indx,
         sh,
+        block_shift,
     })
+}
+
+/// Non-faulting VA -> PA lookup used by `IC IVAU` for per-page JIT invalidation.
+pub fn translate_va_to_pa_nofault<B: SystemBus>(
+    cpu: &Cpu,
+    bus: &mut B,
+    raw_va: u64,
+) -> Option<u64> {
+    if !cpu.mmu_enabled() {
+        return Some(raw_va & 0x0000_FFFF_FFFF_FFFF);
+    }
+    let page_shift = cpu.tlb_page_shift;
+    let page_mask = (1u64 << page_shift) - 1;
+    let va = untag_va(cpu.sys.tcr_el1, raw_va, false);
+    let va_page = va & !page_mask;
+    let idx = ((va >> page_shift) as usize) & TLB_MASK;
+    let entry = cpu.fast_tlb[idx];
+    if entry.va_page == va_page && (entry.meta & FAST_TLB_GEN_MASK) == (cpu.tlb_gen << 8) {
+        let ram_base_ptr = bus.ram().as_ptr() as usize as u32;
+        let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
+        return Some(
+            bus.ram_base()
+                .wrapping_add(ram_off as u64)
+                .wrapping_add(va & page_mask),
+        );
+    }
+    let el = cpu.current_el();
+    walk_stage1(cpu, bus, raw_va, el, AccessType::Read)
+        .or_else(|_| walk_stage1(cpu, bus, raw_va, 1, AccessType::Read))
+        .ok()
+        .map(|r| r.pa)
 }
 
 /// Evaluate `AT S1E1R/W` and `AT S1E0R/W`, returning the architectural `PAR_EL1` value.
@@ -288,7 +396,8 @@ pub fn address_translate_par<B: SystemBus>(
     }
 }
 
-/// Translate `raw_va` using the direct-mapped TLB, filling on miss.
+/// Translate `raw_va` using the direct-mapped 16-byte `FastTlbEntry` cache (dynamically
+/// indexed at 16 KiB under XNU, or 4 KiB / 64 KiB granules), filling on miss.
 #[inline(always)]
 pub fn translate<B: SystemBus>(
     cpu: &mut Cpu,
@@ -297,37 +406,112 @@ pub fn translate<B: SystemBus>(
     el: u8,
     access: AccessType,
 ) -> Result<(u64, usize), WalkFault> {
+    let page_shift = cpu.tlb_page_shift;
+    let page_size = cpu.tlb_page_size;
+    let page_mask = cpu.tlb_page_mask;
+
     if !cpu.mmu_enabled() {
         let pa = raw_va & 0x0000_FFFF_FFFF_FFFF;
         let off = bus
-            .ram_offset(pa & !0xFFF, 4096)
+            .ram_offset(pa & !page_mask, page_size)
             .unwrap_or(usize::MAX);
+        if access == AccessType::Write && off != usize::MAX && !cpu.jit_code_bitmap.is_empty() {
+            cpu.invalidate_jit_code_pa(pa, bus.ram_base());
+        }
         return Ok((pa, off));
     }
 
     let is_exec = access == AccessType::Exec;
     let va = untag_va(cpu.sys.tcr_el1, raw_va, is_exec);
-    let va_page = va & !0xFFF;
-    let idx = ((va >> 12) as usize) & TLB_MASK;
-    let asid = cpu.active_asid();
-    let req = req_perm_bit(el, access);
+    let va_page = va & !page_mask;
+    let idx = ((va >> page_shift) as usize) & TLB_MASK;
     let pan_active = el == 1 && !is_exec && (cpu.pstate & PSTATE_PAN) != 0;
+    let tlb_gen_shifted = cpu.tlb_gen_shifted;
+    let fast_req = fast_tlb_req_perm(el, access, pan_active);
 
-    let entry = cpu.tlb[idx];
-    if entry.gen == cpu.tlb_gen
-        && entry.va_page == va_page
-        && (entry.global || entry.asid == asid)
-        && (entry.perms & req) == req
-        && !(pan_active && (entry.perms & PERM_PAN_BLOCK) != 0)
-    {
-        return Ok((entry.pa_page | (va & 0xFFF), entry.ram_off));
+    // Fast path: 16-byte FastTlbEntry RAM hit (fits in 32 KiB L1d; zero tlb_aux touch!).
+    // On writes, FAST_TLB_FLAG_HAS_JIT_CODE must be 0 so stores to JIT pages trap to SMC handling.
+    let entry = cpu.fast_tlb[idx];
+    let check_mask = if access == AccessType::Write {
+        FAST_TLB_GEN_MASK | FAST_TLB_FLAG_HAS_JIT_CODE | fast_req
+    } else {
+        FAST_TLB_GEN_MASK | fast_req
+    };
+    let expected = tlb_gen_shifted | fast_req;
+
+    if entry.va_page == va_page && (entry.meta & check_mask) == expected {
+        let ram_base_ptr = bus.ram().as_ptr() as usize as u32;
+        let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
+        let pa = bus
+            .ram_base()
+            .wrapping_add(ram_off as u64)
+            .wrapping_add(va & page_mask);
+        return Ok((pa, ram_off));
     }
 
-    // TLB miss -> walk page tables.
+    translate_slow(cpu, bus, raw_va, va, va_page, idx, el, access, pan_active)
+}
+
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn translate_slow<B: SystemBus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    raw_va: u64,
+    va: u64,
+    va_page: u64,
+    idx: usize,
+    el: u8,
+    access: AccessType,
+    pan_active: bool,
+) -> Result<(u64, usize), WalkFault> {
+    let page_shift = cpu.tlb_page_shift;
+    let page_size = 1usize << page_shift;
+    let page_mask = (page_size as u64) - 1;
+    let tlb_gen_shifted = cpu.tlb_gen << 8;
+    let fast_req = fast_tlb_req_perm(el, access, pan_active);
+
+    // 1. Check if this was a write hit to a RAM page carrying compiled JIT code (SMC!).
+    if access == AccessType::Write {
+        let entry = cpu.fast_tlb[idx];
+        let smc_mask = FAST_TLB_GEN_MASK | fast_req;
+        if entry.va_page == va_page
+            && (entry.meta & smc_mask) == (tlb_gen_shifted | fast_req)
+            && (entry.meta & FAST_TLB_FLAG_HAS_JIT_CODE) != 0
+        {
+            let ram_base_ptr = bus.ram().as_ptr() as usize as u32;
+            let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
+            let pa_page = bus.ram_base().wrapping_add(ram_off as u64);
+            let pa = pa_page.wrapping_add(va & page_mask);
+            cpu.invalidate_jit_code_pa(pa, bus.ram_base());
+            if !cpu.pa_page_has_jit_code(pa_page, page_shift, bus.ram_base()) {
+                cpu.fast_tlb[idx].meta &= !FAST_TLB_FLAG_HAS_JIT_CODE;
+            }
+            return Ok((pa, ram_off));
+        }
+    }
+
+    // 2. Check cached MMIO entry in cold `tlb_aux` (kept out of FastTlbEntry so JIT traps MMIO).
+    let asid = cpu.active_asid();
+    let req = req_perm_bit(el, access);
+    let aux = cpu.tlb_aux[idx];
+    if aux.gen == cpu.tlb_gen
+        && aux.ram_off == usize::MAX
+        && aux.va_page == va_page
+        && (aux.global || aux.asid == asid)
+        && (aux.perms & req) == req
+        && !(pan_active && (aux.perms & PERM_PAN_BLOCK) != 0)
+    {
+        return Ok((aux.pa_page | (va & page_mask), usize::MAX));
+    }
+
+    // 3. True TLB miss -> full Stage-1 page table walk.
+    cpu.tlb_misses += 1;
     let res = walk_stage1(cpu, bus, raw_va, el, access)?;
-    let pa_page = res.pa & !0xFFF;
-    let ram_off = bus.ram_offset(pa_page, 4096).unwrap_or(usize::MAX);
-    cpu.tlb[idx] = TlbEntry {
+    let pa_page = res.pa & !page_mask;
+    let ram_off = bus.ram_offset(pa_page, page_size).unwrap_or(usize::MAX);
+
+    cpu.tlb_aux[idx] = TlbAux {
         va_page,
         pa_page,
         ram_off,
@@ -335,7 +519,28 @@ pub fn translate<B: SystemBus>(
         asid,
         perms: res.perms,
         global: res.global,
+        is_block: res.block_shift > page_shift,
     };
+    cpu.set_non_global_tlb_slot(idx, !res.global);
+
+    if ram_off != usize::MAX {
+        if access == AccessType::Write && !cpu.jit_code_bitmap.is_empty() {
+            cpu.invalidate_jit_code_pa(res.pa, bus.ram_base());
+        }
+        let has_jit = cpu.pa_page_has_jit_code(pa_page, page_shift, bus.ram_base());
+        let host_ram_ptr = (bus.ram().as_ptr() as usize).wrapping_add(ram_off) as u32;
+        let meta = tlb_gen_shifted
+            | if has_jit { FAST_TLB_FLAG_HAS_JIT_CODE } else { 0 }
+            | encode_fast_tlb_perms(res.perms);
+        cpu.fast_tlb[idx] = FastTlbEntry {
+            va_page,
+            host_ram_ptr,
+            meta,
+        };
+    } else {
+        cpu.fast_tlb[idx] = FastTlbEntry::empty();
+    }
+
     Ok((res.pa, ram_off))
 }
 
@@ -346,14 +551,28 @@ pub fn fetch_insn_slow<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, pc: u64) -> Opt
         return None;
     }
     let el = cpu.current_el();
+    let tlb_mask = cpu.tlb_page_mask;
     match translate(cpu, bus, pc, el, AccessType::Exec) {
         Ok((pa, ram_off)) => {
             if ram_off != usize::MAX {
-                cpu.fetch_va_page = pc & !0xFFF;
-                cpu.fetch_ram_off = ram_off;
+                let pa_tlb_page = pa & !tlb_mask;
+                // If any 4 KiB subpage in this 16 KiB TLB page carries compiled JIT code, clamp
+                // the fetch cache window to 4 KiB so crossing into that 4 KiB page dispatches JIT.
+                let fmask = if cpu.jit_blocks_compiled > 0
+                    && cpu.pa_page_has_jit_code(pa_tlb_page, cpu.tlb_page_shift, bus.ram_base())
+                {
+                    0xFFF
+                } else {
+                    tlb_mask
+                };
+                let sub_off = ((pa & tlb_mask) & !fmask) as usize;
+                cpu.fetch_page_mask = fmask;
+                cpu.fetch_va_page = pc & !fmask;
+                cpu.fetch_pa_page = pa & !fmask;
+                cpu.fetch_ram_off = ram_off + sub_off;
                 cpu.fetch_gen = cpu.tlb_gen;
                 cpu.fetch_el = el;
-                let off = ram_off + (pc & 0xFFF) as usize;
+                let off = ram_off + (pc & tlb_mask) as usize;
                 let r = bus.ram();
                 Some(u32::from_le_bytes([r[off], r[off + 1], r[off + 2], r[off + 3]]))
             } else {
@@ -383,13 +602,42 @@ fn take_data_abort(cpu: &mut Cpu, va: u64, is_write: bool, fsc: u32) {
     exception::take_sync_exception(cpu, ec, iss, Some(va));
 }
 
+/// Fast `DC ZVA`: 1 TLB translate + 64-byte `slice.fill(0)` on RAM.
+#[inline(always)]
+pub fn zero_line_64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, raw_va: u64) -> bool {
+    let va = raw_va & !63u64;
+    let el = cpu.current_el();
+    let page_mask = cpu.tlb_page_mask as usize;
+    match translate(cpu, bus, va, el, AccessType::Write) {
+        Ok((pa, ram_off)) => {
+            if cpu.excl.valid && (pa & !0x3F) == cpu.excl.pa_granule {
+                cpu.excl.valid = false;
+            }
+            if ram_off != usize::MAX {
+                let off = ram_off + ((pa as usize) & page_mask);
+                bus.ram_mut()[off..off + 64].fill(0);
+            } else {
+                for i in 0..8u64 {
+                    bus.write_phys_u64(pa + i * 8, 0);
+                }
+            }
+            true
+        }
+        Err(f) => {
+            take_data_abort(cpu, va, true, f.fsc);
+            false
+        }
+    }
+}
+
 #[inline(always)]
 pub fn load_u8<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u8> {
     let el = cpu.current_el();
+    let page_mask = cpu.tlb_page_mask as usize;
     match translate(cpu, bus, va, el, AccessType::Read) {
         Ok((pa, ram_off)) => {
             if ram_off != usize::MAX {
-                Some(bus.ram()[ram_off + (pa & 0xFFF) as usize])
+                Some(bus.ram()[ram_off + ((pa as usize) & page_mask)])
             } else {
                 Some(bus.read_phys_u8(pa))
             }
@@ -404,8 +652,9 @@ pub fn load_u8<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u8> 
 #[inline(always)]
 pub fn load_u16<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u16> {
     let el = cpu.current_el();
-    let page_off = (va & 0xFFF) as usize;
-    if page_off <= 4094 {
+    let page_size = cpu.tlb_page_size;
+    let page_off = (va as usize) & (page_size - 1);
+    if page_off <= page_size - 2 {
         match translate(cpu, bus, va, el, AccessType::Read) {
             Ok((pa, ram_off)) => {
                 if ram_off != usize::MAX {
@@ -431,8 +680,9 @@ pub fn load_u16<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u16
 #[inline(always)]
 pub fn load_u32<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u32> {
     let el = cpu.current_el();
-    let page_off = (va & 0xFFF) as usize;
-    if page_off <= 4092 {
+    let page_size = cpu.tlb_page_size;
+    let page_off = (va as usize) & (page_size - 1);
+    if page_off <= page_size - 4 {
         match translate(cpu, bus, va, el, AccessType::Read) {
             Ok((pa, ram_off)) => {
                 if ram_off != usize::MAX {
@@ -460,8 +710,9 @@ pub fn load_u32<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u32
 #[inline(always)]
 pub fn load_u64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u64> {
     let el = cpu.current_el();
-    let page_off = (va & 0xFFF) as usize;
-    if page_off <= 4088 {
+    let page_size = cpu.tlb_page_size;
+    let page_off = (va as usize) & (page_size - 1);
+    if page_off <= page_size - 8 {
         match translate(cpu, bus, va, el, AccessType::Read) {
             Ok((pa, ram_off)) => {
                 if ram_off != usize::MAX {
@@ -497,21 +748,46 @@ pub fn load_u64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u64
 
 #[inline(always)]
 pub fn load_u128<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u128> {
-    let lo = load_u64(cpu, bus, va)?;
-    let hi = load_u64(cpu, bus, va.wrapping_add(8))?;
-    Some((lo as u128) | ((hi as u128) << 64))
+    let el = cpu.current_el();
+    let page_size = cpu.tlb_page_size;
+    let page_off = (va as usize) & (page_size - 1);
+    if page_off <= page_size - 16 {
+        match translate(cpu, bus, va, el, AccessType::Read) {
+            Ok((pa, ram_off)) => {
+                if ram_off != usize::MAX {
+                    let r = bus.ram();
+                    let off = ram_off + page_off;
+                    let bytes: [u8; 16] = r[off..off + 16].try_into().unwrap();
+                    Some(u128::from_le_bytes(bytes))
+                } else {
+                    let lo = bus.read_phys_u64(pa);
+                    let hi = bus.read_phys_u64(pa.wrapping_add(8));
+                    Some((lo as u128) | ((hi as u128) << 64))
+                }
+            }
+            Err(f) => {
+                take_data_abort(cpu, va, false, f.fsc);
+                None
+            }
+        }
+    } else {
+        let lo = load_u64(cpu, bus, va)?;
+        let hi = load_u64(cpu, bus, va.wrapping_add(8))?;
+        Some((lo as u128) | ((hi as u128) << 64))
+    }
 }
 
 #[inline(always)]
 pub fn store_u8<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u8) -> bool {
     let el = cpu.current_el();
+    let page_mask = cpu.tlb_page_mask as usize;
     match translate(cpu, bus, va, el, AccessType::Write) {
         Ok((pa, ram_off)) => {
             if cpu.excl.valid && (pa & !0x3F) == cpu.excl.pa_granule {
                 cpu.excl.valid = false;
             }
             if ram_off != usize::MAX {
-                bus.ram_mut()[ram_off + (pa & 0xFFF) as usize] = val;
+                bus.ram_mut()[ram_off + ((pa as usize) & page_mask)] = val;
             } else {
                 bus.write_phys_u8(pa, val);
             }
@@ -527,8 +803,9 @@ pub fn store_u8<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u8) -> b
 #[inline(always)]
 pub fn store_u16<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u16) -> bool {
     let el = cpu.current_el();
-    let page_off = (va & 0xFFF) as usize;
-    if page_off <= 4094 {
+    let page_size = cpu.tlb_page_size;
+    let page_off = (va as usize) & (page_size - 1);
+    if page_off <= page_size - 2 {
         match translate(cpu, bus, va, el, AccessType::Write) {
             Ok((pa, ram_off)) => {
                 if cpu.excl.valid && (pa & !0x3F) == cpu.excl.pa_granule {
@@ -561,8 +838,9 @@ pub fn store_u16<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u16) ->
 #[inline(always)]
 pub fn store_u32<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u32) -> bool {
     let el = cpu.current_el();
-    let page_off = (va & 0xFFF) as usize;
-    if page_off <= 4092 {
+    let page_size = cpu.tlb_page_size;
+    let page_off = (va as usize) & (page_size - 1);
+    if page_off <= page_size - 4 {
         match translate(cpu, bus, va, el, AccessType::Write) {
             Ok((pa, ram_off)) => {
                 if cpu.excl.valid && (pa & !0x3F) == cpu.excl.pa_granule {
@@ -599,8 +877,9 @@ pub fn store_u32<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u32) ->
 #[inline(always)]
 pub fn store_u64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u64) -> bool {
     let el = cpu.current_el();
-    let page_off = (va & 0xFFF) as usize;
-    if page_off <= 4088 {
+    let page_size = cpu.tlb_page_size;
+    let page_off = (va as usize) & (page_size - 1);
+    if page_off <= page_size - 8 {
         match translate(cpu, bus, va, el, AccessType::Write) {
             Ok((pa, ram_off)) => {
                 if cpu.excl.valid && (pa & !0x3F) == cpu.excl.pa_granule {
@@ -637,25 +916,57 @@ pub fn store_u64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u64) ->
 #[inline(always)]
 pub fn store_u128<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u128) -> bool {
     let el = cpu.current_el();
-    // Pre-check upper half so a 16-byte store crossing pages faults cleanly before partial write.
-    if ((va & 0xFFF) as usize) > 4080 {
+    let page_size = cpu.tlb_page_size;
+    let page_off = (va as usize) & (page_size - 1);
+    if page_off <= page_size - 16 {
+        match translate(cpu, bus, va, el, AccessType::Write) {
+            Ok((pa, ram_off)) => {
+                if cpu.excl.valid
+                    && ((pa & !0x3F) == cpu.excl.pa_granule
+                        || (pa.wrapping_add(15) & !0x3F) == cpu.excl.pa_granule)
+                {
+                    cpu.excl.valid = false;
+                }
+                if ram_off != usize::MAX {
+                    let off = ram_off + page_off;
+                    bus.ram_mut()[off..off + 16].copy_from_slice(&val.to_le_bytes());
+                } else {
+                    bus.write_phys_u64(pa, val as u64);
+                    bus.write_phys_u64(pa.wrapping_add(8), (val >> 64) as u64);
+                }
+                true
+            }
+            Err(f) => {
+                take_data_abort(cpu, va, true, f.fsc);
+                false
+            }
+        }
+    } else {
+        // Pre-check upper half so a 16-byte store crossing pages faults cleanly before partial write.
         if let Err(f) = translate(cpu, bus, va.wrapping_add(15), el, AccessType::Write) {
             take_data_abort(cpu, va.wrapping_add(15), true, f.fsc);
             return false;
         }
+        store_u64(cpu, bus, va, val as u64)
+            && store_u64(cpu, bus, va.wrapping_add(8), (val >> 64) as u64)
     }
-    store_u64(cpu, bus, va, val as u64) && store_u64(cpu, bus, va.wrapping_add(8), (val >> 64) as u64)
 }
 
 /// Load with explicit privilege level (used by LDTR/LDTRB/LDTRH/LDTRSW/etc.).
-pub fn load_unpriv_u64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, size: usize) -> Option<u64> {
+pub fn load_unpriv_u64<B: SystemBus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    va: u64,
+    size: usize,
+) -> Option<u64> {
+    let page_mask = cpu.tlb_page_mask as usize;
     let mut val = 0u64;
     for i in 0..size {
         let addr = va.wrapping_add(i as u64);
         match translate(cpu, bus, addr, 0, AccessType::Read) {
             Ok((pa, ram_off)) => {
                 let b = if ram_off != usize::MAX {
-                    bus.ram()[ram_off + (pa & 0xFFF) as usize]
+                    bus.ram()[ram_off + ((pa as usize) & page_mask)]
                 } else {
                     bus.read_phys_u8(pa)
                 };
@@ -671,7 +982,14 @@ pub fn load_unpriv_u64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, size: 
 }
 
 /// Store with explicit privilege level (used by STTR/STTRB/STTRH).
-pub fn store_unpriv<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, size: usize, val: u64) -> bool {
+pub fn store_unpriv<B: SystemBus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    va: u64,
+    size: usize,
+    val: u64,
+) -> bool {
+    let page_mask = cpu.tlb_page_mask as usize;
     for i in 0..size {
         let addr = va.wrapping_add(i as u64);
         if let Err(f) = translate(cpu, bus, addr, 0, AccessType::Write) {
@@ -684,7 +1002,7 @@ pub fn store_unpriv<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, size: usi
         let b = ((val >> (i * 8)) & 0xFF) as u8;
         if let Ok((pa, ram_off)) = translate(cpu, bus, addr, 0, AccessType::Write) {
             if ram_off != usize::MAX {
-                bus.ram_mut()[ram_off + (pa & 0xFFF) as usize] = b;
+                bus.ram_mut()[ram_off + ((pa as usize) & page_mask)] = b;
             } else {
                 bus.write_phys_u8(pa, b);
             }

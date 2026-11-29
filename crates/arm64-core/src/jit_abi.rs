@@ -1,0 +1,210 @@
+//! Shared C-ABI structures between `kido-arm64-core`, `kido-wasm-entry`, and
+//! dynamically-compiled ARM64-to-Wasm JIT modules (`kido-arm64-jit`).
+//!
+//! Every struct layout and field offset is verified at compile time so Rust and
+//! emitted Wasm code agree byte-for-byte on `wasm32` and native test hosts.
+
+use core::mem::{align_of, offset_of, size_of};
+
+/// Bit 7 of `FastTlbEntry::meta`: set when any 4 KiB subpage within this TLB
+/// page currently has compiled JIT code (stores must trap to invalidate SMC).
+pub const FAST_TLB_FLAG_HAS_JIT_CODE: u32 = 1 << 7;
+
+/// Bit 6 of `FastTlbEntry::meta` (`perms_u7`): set when the page is NOT blocked
+/// by EL1 PAN (i.e. kernel-only page with AP[1] == 0). Cleared for EL0-accessible
+/// pages so a single `(meta & mask) == expected` check enforces `tlb_gen`, EL,
+/// R/W, PAN, and `!has_jit_code`.
+pub const FAST_TLB_PERM_PAN_OK: u8 = 1 << 6;
+
+/// Mask covering the 24-bit shifted TLB generation in `FastTlbEntry::meta`.
+pub const FAST_TLB_GEN_MASK: u32 = 0xFFFF_FF00;
+
+/// Maximum valid 24-bit TLB generation (wraps back to 1 on overflow).
+pub const FAST_TLB_MAX_GEN: u32 = 0x00FF_FFFF;
+
+/// Number of entries in the direct-mapped inter-page JIT chain table (32 KiB).
+pub const JIT_CHAIN_SIZE: usize = 2048;
+pub const JIT_CHAIN_MASK: u32 = (JIT_CHAIN_SIZE - 1) as u32;
+
+/// Default physical page granularity (4 KiB) used for PA-keyed JIT code cache
+/// and per-page SMC / `IC IVAU` dirty tracking.
+pub const JIT_CODE_PAGE_SHIFT: u32 = 12;
+pub const JIT_CODE_PAGE_SIZE: usize = 1 << JIT_CODE_PAGE_SHIFT;
+
+/// Default hot-page execution threshold before enqueuing a 4 KiB page for async
+/// JIT compilation.
+pub const JIT_DEFAULT_HOT_THRESHOLD: u32 = 64;
+
+/// Exit reasons written to `JitCpuState::exit_reason` and returned by JIT blocks.
+pub const JIT_EXIT_NONE: u32 = 0;
+pub const JIT_EXIT_BUDGET: u32 = 1;
+pub const JIT_EXIT_FALLBACK: u32 = 2;
+pub const JIT_EXIT_EXCEPTION: u32 = 3;
+pub const JIT_EXIT_WFI: u32 = 4;
+pub const JIT_EXIT_SMC: u32 = 5;
+pub const JIT_EXIT_CHAIN_MISS: u32 = 6;
+
+/// Function signature of compiled JIT page entrypoints stored in Wasm
+/// `__indirect_function_table`: `(cpu_state_ptr, entry_pc_offset) -> exit_reason`.
+pub type JitEntryFn = extern "C" fn(u32, u32) -> u32;
+
+/// 16-byte software TLB entry shared directly between Rust and inline Wasm JIT
+/// load/store fast paths (2048 entries = 32 KiB, fits in L1d).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastTlbEntry {
+    /// Page-aligned virtual address (`va & !((1 << tlb_page_shift) - 1)`).
+    pub va_page: u64,
+    /// Linear memory base pointer of the translated guest RAM page (`ram_base_ptr + ram_off`).
+    pub host_ram_ptr: u32,
+    /// Packed metadata: `(tlb_gen_24 << 8) | (has_jit_code << 7) | perms_u7`.
+    pub meta: u32,
+}
+
+impl FastTlbEntry {
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            va_page: u64::MAX,
+            host_ram_ptr: 0,
+            meta: 0,
+        }
+    }
+}
+
+/// 16-byte direct-mapped inter-page JIT chain cache entry for indirect branches
+/// and cross-page tail calls (`return_call_indirect`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JitChainEntry {
+    /// Target virtual address (page-aligned or exact entry VA).
+    pub va: u64,
+    /// Slot index in Wasm `__indirect_function_table` (0 = empty).
+    pub slot: u32,
+    /// `jit_epoch` when this entry was populated (must match `JitCpuState::jit_epoch`).
+    pub epoch: u32,
+}
+
+impl JitChainEntry {
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            va: u64::MAX,
+            slot: 0,
+            epoch: 0,
+        }
+    }
+}
+
+/// Flat 896-byte 16-byte-aligned CPU state struct passed by linear-memory pointer
+/// to compiled Wasm JIT modules.
+#[repr(C, align(16))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JitCpuState {
+    pub x: [u64; 31],
+    pub sp_el0: u64,
+    pub sp_el1: u64,
+    pub sp_active: u64,
+    pub pc: u64,
+    pub pstate: u64,
+    pub v: [u128; 32],
+    pub insn_count: u64,
+    pub insn_budget: i32,
+    pub tlb_gen_shifted: u32,
+    pub tlb_ptr: u32,
+    pub tlb_mask: u32,
+    pub tlb_page_shift: u32,
+    pub ram_base_ptr: u32,
+    pub el_perm_read: u32,
+    pub el_perm_write: u32,
+    pub exit_reason: u32,
+    pub _pad0: u32,
+    pub exit_arg: u64,
+    pub jit_chain_ptr: u32,
+    pub jit_epoch: u32,
+    pub fpcr: u32,
+    pub fpsr: u32,
+    pub excl_valid: u32,
+    pub _pad1: [u32; 5],
+}
+
+impl Default for JitCpuState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JitCpuState {
+    pub const fn new() -> Self {
+        Self {
+            x: [0; 31],
+            sp_el0: 0,
+            sp_el1: 0,
+            sp_active: 0,
+            pc: 0,
+            pstate: 0,
+            v: [0; 32],
+            insn_count: 0,
+            insn_budget: 0,
+            tlb_gen_shifted: 0,
+            tlb_ptr: 0,
+            tlb_mask: 0,
+            tlb_page_shift: 12,
+            ram_base_ptr: 0,
+            el_perm_read: 0,
+            el_perm_write: 0,
+            exit_reason: 0,
+            _pad0: 0,
+            exit_arg: 0,
+            jit_chain_ptr: 0,
+            jit_epoch: 1,
+            fpcr: 0,
+            fpsr: 0,
+            excl_valid: 0,
+            _pad1: [0; 5],
+        }
+    }
+}
+
+// Compile-time ABI layout assertions (exact byte-for-byte contract with arm64-jit).
+const _: () = {
+    assert!(size_of::<FastTlbEntry>() == 16);
+    assert!(align_of::<FastTlbEntry>() == 8);
+    assert!(offset_of!(FastTlbEntry, va_page) == 0);
+    assert!(offset_of!(FastTlbEntry, host_ram_ptr) == 8);
+    assert!(offset_of!(FastTlbEntry, meta) == 12);
+
+    assert!(size_of::<JitChainEntry>() == 16);
+    assert!(align_of::<JitChainEntry>() == 8);
+    assert!(offset_of!(JitChainEntry, va) == 0);
+    assert!(offset_of!(JitChainEntry, slot) == 8);
+    assert!(offset_of!(JitChainEntry, epoch) == 12);
+
+    assert!(size_of::<JitCpuState>() == 896);
+    assert!(align_of::<JitCpuState>() == 16);
+    assert!(offset_of!(JitCpuState, x) == 0);
+    assert!(offset_of!(JitCpuState, sp_el0) == 248);
+    assert!(offset_of!(JitCpuState, sp_el1) == 256);
+    assert!(offset_of!(JitCpuState, sp_active) == 264);
+    assert!(offset_of!(JitCpuState, pc) == 272);
+    assert!(offset_of!(JitCpuState, pstate) == 280);
+    assert!(offset_of!(JitCpuState, v) == 288);
+    assert!(offset_of!(JitCpuState, insn_count) == 800);
+    assert!(offset_of!(JitCpuState, insn_budget) == 808);
+    assert!(offset_of!(JitCpuState, tlb_gen_shifted) == 812);
+    assert!(offset_of!(JitCpuState, tlb_ptr) == 816);
+    assert!(offset_of!(JitCpuState, tlb_mask) == 820);
+    assert!(offset_of!(JitCpuState, tlb_page_shift) == 824);
+    assert!(offset_of!(JitCpuState, ram_base_ptr) == 828);
+    assert!(offset_of!(JitCpuState, el_perm_read) == 832);
+    assert!(offset_of!(JitCpuState, el_perm_write) == 836);
+    assert!(offset_of!(JitCpuState, exit_reason) == 840);
+    assert!(offset_of!(JitCpuState, _pad0) == 844);
+    assert!(offset_of!(JitCpuState, exit_arg) == 848);
+    assert!(offset_of!(JitCpuState, jit_chain_ptr) == 856);
+    assert!(offset_of!(JitCpuState, jit_epoch) == 860);
+    assert!(offset_of!(JitCpuState, fpcr) == 864);
+    assert!(offset_of!(JitCpuState, fpsr) == 868);
+    assert!(offset_of!(JitCpuState, excl_valid) == 872);
+    assert!(offset_of!(JitCpuState, _pad1) == 876);
+};

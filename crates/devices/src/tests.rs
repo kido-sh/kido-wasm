@@ -361,3 +361,39 @@ fn virtqueue_accepts_large_indirect_descriptor_table() {
     w16(&mut ram, avail_addr + 6, 0);
     assert_eq!(q.pop_avail(&ram), Err(QueueError::ChainTooLong));
 }
+
+#[test]
+fn pl011_rx_drain_triggers_early_tx_yield_without_throttling_bulk_tx() {
+    use crate::boot::PL011_BASE;
+    use kido_arm64_core::SystemBus;
+
+    let mut vm = Machine::new(64 * 1024 * 1024, 1_700_000_000).unwrap();
+
+    // Bulk TX without prior RX must NOT trigger early batch yield.
+    vm.bus.mmio_write(PL011_BASE, 4, b'A' as u64);
+    assert!(!vm.bus.should_yield_batch());
+    assert_eq!(vm.take_console_output(), b"A");
+
+    // Push interactive RX -> guest drains UARTDR -> guest echoes TX -> MUST trigger early yield!
+    vm.push_console_input(b"x");
+    assert!(vm.bus.has_pending_console_rx());
+    assert!(vm.cpu.console_rx_wake_budget >= 1);
+    assert!(!vm.bus.should_yield_batch());
+
+    let ch = vm.bus.mmio_read(PL011_BASE, 4);
+    assert_eq!(ch, b'x' as u64);
+    assert!(!vm.bus.has_pending_console_rx());
+    assert!(!vm.bus.should_yield_batch());
+
+    vm.bus.mmio_write(PL011_BASE, 4, b'x' as u64);
+    assert!(
+        vm.bus.should_yield_batch(),
+        "echo TX after RX drain must trigger early yield for <1 ms CLI latency"
+    );
+    assert_eq!(vm.take_console_output(), b"x");
+    assert!(!vm.bus.should_yield_batch());
+
+    // Subsequent bulk TX bytes after echo must not yield.
+    vm.bus.mmio_write(PL011_BASE, 4, b'y' as u64);
+    assert!(!vm.bus.should_yield_batch());
+}

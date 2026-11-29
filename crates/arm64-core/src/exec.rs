@@ -354,8 +354,9 @@ fn exec_branch_sys<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) {
             } else if bit25 == 0 && bit24 == 1 {
                 // System instructions (0xD500_0000..0xD5FF_FFFF)
                 exec_system(cpu, bus, insn);
-            } else if bit25 == 1 && bit24 == 0 {
+            } else if bit25 == 1 {
                 // Unconditional branch (register): BR / BLR / RET / ERET / DRPS and PAC variants
+                // Note: bit24 is opc[3] (1 for BRAA/BRAB/BLRAA/BLRAB, 0 for non-PAC and *Z/RETAA/ERETAA).
                 let opc = (insn >> 21) & 0xF;
                 let op2 = (insn >> 16) & 0x1F;
                 let op3 = (insn >> 10) & 0x3F;

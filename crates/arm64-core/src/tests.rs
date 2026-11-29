@@ -9,6 +9,7 @@ const TEST_RAM_BASE: u64 = 0x4000_0000;
 struct TestBus {
     ram: Vec<u8>,
     gic: GicV2,
+    pending_console_rx: bool,
 }
 
 impl TestBus {
@@ -16,6 +17,7 @@ impl TestBus {
         Self {
             ram: vec![0u8; size],
             gic: GicV2::new(),
+            pending_console_rx: false,
         }
     }
 
@@ -68,6 +70,9 @@ impl SystemBus for TestBus {
     }
     fn gic_mut(&mut self) -> &mut GicV2 {
         &mut self.gic
+    }
+    fn has_pending_console_rx(&self) -> bool {
+        self.pending_console_rx
     }
 }
 
@@ -966,4 +971,349 @@ fn test_pac_branch_and_return_passthrough() {
     let out = cpu.step_batch(&mut bus, 16);
     assert_eq!(out.reason, ExitReason::SystemOff);
     assert_eq!(cpu.pc, target + 4);
+}
+
+#[test]
+fn braa_blraa_pac_register_branches_do_not_trap() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = Cpu::new();
+    let entry = TEST_RAM_BASE + 0x1000;
+    let fn_a = TEST_RAM_BASE + 0x2000;
+    let fn_b = TEST_RAM_BASE + 0x3000;
+    let fn_c = TEST_RAM_BASE + 0x4000;
+    cpu.reset_boot(entry, 0);
+    cpu.stop_on_undef = true;
+
+    // X16 = fn_a, X17 = modifier, X18 = fn_b, X19 = fn_c
+    cpu.x[16] = fn_a;
+    cpu.x[17] = 0x1234_5678;
+    cpu.x[18] = fn_b;
+    cpu.x[19] = fn_c;
+
+    // entry: blraa x16, x17 (0xd73f0a11) -> sets X30 = entry+4, jumps to fn_a
+    // entry+4: mov x0, #0x8400_0008; hvc #0 (PSCI SYSTEM_OFF)
+    bus.write_insns(
+        entry,
+        &[
+            0xD73F_0A11, // blraa x16, x17 (bit24=1, opc=9, op3=2)
+            0xD280_0100,
+            0xF2B0_8000,
+            0xD400_0002,
+        ],
+    );
+    // fn_a: mov x1, #0x11; braa x18, x17 (0xd71f0a51) -> jumps to fn_b
+    bus.write_insns(
+        fn_a,
+        &[
+            0xD280_0221, // mov x1, #0x11
+            0xD71F_0A51, // braa x18, x17 (bit24=1, opc=8, op3=2)
+        ],
+    );
+    // fn_b: mov x2, #0x22; brab x19, x17 (0xd71f0e71) -> jumps to fn_c
+    bus.write_insns(
+        fn_b,
+        &[
+            0xD280_0442, // mov x2, #0x22
+            0xD71F_0E71, // brab x19, x17 (bit24=1, opc=8, op3=3)
+        ],
+    );
+    // fn_c: mov x3, #0x33; ret (returns to entry+4 via X30 from blraa)
+    bus.write_insns(
+        fn_c,
+        &[
+            0xD280_0663, // mov x3, #0x33
+            0xD65F_03C0, // ret
+        ],
+    );
+
+    let out = cpu.step_batch(&mut bus, 32);
+    assert_eq!(out.reason, ExitReason::SystemOff);
+    assert!(cpu.undef_log.is_empty(), "BRAA/BLRAA must not fire UndefExc");
+    assert_eq!(cpu.x[1], 0x11);
+    assert_eq!(cpu.x[2], 0x22);
+    assert_eq!(cpu.x[3], 0x33);
+    assert_eq!(cpu.x[30], entry + 4);
+
+    // Also verify the exact instruction encoding reported in the CPU profile: 0xd71f0a11 (BRAA X16, X17)
+    let mut cpu2 = Cpu::new();
+    cpu2.reset_boot(entry, 0);
+    cpu2.stop_on_undef = true;
+    cpu2.x[16] = fn_c;
+    cpu2.x[17] = 0xCAFE;
+    cpu2.x[30] = entry + 4;
+    bus.write_insns(entry, &[0xD71F_0A11, 0xD280_0100, 0xF2B0_8000, 0xD400_0002]);
+    let out2 = cpu2.step_batch(&mut bus, 16);
+    assert_eq!(out2.reason, ExitReason::SystemOff);
+    assert_eq!(cpu2.x[3], 0x33);
+}
+
+#[test]
+fn jit_cpu_state_and_fast_tlb_abi_offsets() {
+    use crate::jit_abi::{FastTlbEntry, JitChainEntry, JitCpuState};
+    use core::mem::{align_of, offset_of, size_of};
+
+    assert_eq!(size_of::<JitCpuState>(), 896);
+    assert_eq!(align_of::<JitCpuState>(), 16);
+    assert_eq!(offset_of!(JitCpuState, x), 0);
+    assert_eq!(offset_of!(JitCpuState, sp_el0), 248);
+    assert_eq!(offset_of!(JitCpuState, sp_el1), 256);
+    assert_eq!(offset_of!(JitCpuState, sp_active), 264);
+    assert_eq!(offset_of!(JitCpuState, pc), 272);
+    assert_eq!(offset_of!(JitCpuState, pstate), 280);
+    assert_eq!(offset_of!(JitCpuState, v), 288);
+    assert_eq!(offset_of!(JitCpuState, insn_count), 800);
+    assert_eq!(offset_of!(JitCpuState, insn_budget), 808);
+    assert_eq!(offset_of!(JitCpuState, tlb_gen_shifted), 812);
+    assert_eq!(offset_of!(JitCpuState, tlb_ptr), 816);
+    assert_eq!(offset_of!(JitCpuState, tlb_mask), 820);
+    assert_eq!(offset_of!(JitCpuState, tlb_page_shift), 824);
+    assert_eq!(offset_of!(JitCpuState, ram_base_ptr), 828);
+    assert_eq!(offset_of!(JitCpuState, el_perm_read), 832);
+    assert_eq!(offset_of!(JitCpuState, el_perm_write), 836);
+    assert_eq!(offset_of!(JitCpuState, exit_reason), 840);
+    assert_eq!(offset_of!(JitCpuState, _pad0), 844);
+    assert_eq!(offset_of!(JitCpuState, exit_arg), 848);
+    assert_eq!(offset_of!(JitCpuState, jit_chain_ptr), 856);
+    assert_eq!(offset_of!(JitCpuState, jit_epoch), 860);
+    assert_eq!(offset_of!(JitCpuState, fpcr), 864);
+    assert_eq!(offset_of!(JitCpuState, fpsr), 868);
+    assert_eq!(offset_of!(JitCpuState, excl_valid), 872);
+
+    assert_eq!(size_of::<FastTlbEntry>(), 16);
+    assert_eq!(offset_of!(FastTlbEntry, va_page), 0);
+    assert_eq!(offset_of!(FastTlbEntry, host_ram_ptr), 8);
+    assert_eq!(offset_of!(FastTlbEntry, meta), 12);
+
+    assert_eq!(size_of::<JitChainEntry>(), 16);
+    assert_eq!(offset_of!(JitChainEntry, va), 0);
+    assert_eq!(offset_of!(JitChainEntry, slot), 8);
+    assert_eq!(offset_of!(JitChainEntry, epoch), 12);
+}
+
+#[test]
+fn fast_tlb_16k_granule_targeted_tlbi_dc_zva_and_ic_ivau() {
+    let mut bus = TestBus::new(2 * 1024 * 1024);
+    let mut cpu = Cpu::new();
+    cpu.reset_boot(TEST_RAM_BASE, 0);
+
+    // 16 KiB granule for both TTBR0 (TG0=10) and TTBR1 (TG1=01), T0SZ=28, T1SZ=28 (36-bit VA -> L2+L3).
+    // L2 covers bits [35:25] (11 bits, 2048 entries), L3 covers bits [24:14] (11 bits, 2048 entries).
+    let ttbr0_l2 = TEST_RAM_BASE + 0x10000;
+    let ttbr0_l3 = TEST_RAM_BASE + 0x14000;
+    let ttbr1_l2 = TEST_RAM_BASE + 0x18000;
+    let ttbr1_l3 = TEST_RAM_BASE + 0x1C000;
+
+    let user_pa_0 = TEST_RAM_BASE + 0x40000; // 16 KiB aligned
+    let user_pa_1 = TEST_RAM_BASE + 0x44000;
+    let kern_pa_0 = TEST_RAM_BASE + 0x48000;
+
+    // L2[0] -> L3 table (valid + table = 0b11)
+    bus.write_u64(ttbr0_l2, ttbr0_l3 | 0b11);
+    bus.write_u64(ttbr1_l2, ttbr1_l3 | 0b11);
+
+    // Non-global (nG=bit 11) user pages at VA 0x0000_0000 and 0x0000_4000 (EL0/EL1 RW: AP1=1, AP2=0, AF=1)
+    let user_flags = (1u64 << 11) | (1u64 << 10) | (1u64 << 6) | 0b11;
+    bus.write_u64(ttbr0_l3, user_pa_0 | user_flags);
+    bus.write_u64(ttbr0_l3 + 8, user_pa_1 | user_flags);
+
+    // Global (nG=0) kernel page at VA 0xFFFF_FFF0_0000_8000 (L3[2], distinct TLB slot from VA 0x0 / 0x4000)
+    let kern_flags = (1u64 << 10) | 0b11;
+    bus.write_u64(ttbr1_l3 + 16, kern_pa_0 | kern_flags);
+
+    let tcr_16k = 28u64 | (0b10u64 << 14) | (28u64 << 16) | (0b01u64 << 30);
+    cpu.sys.tcr_el1 = tcr_16k;
+    cpu.sys.ttbr0_el1 = (1u64 << 48) | ttbr0_l2; // ASID = 1
+    cpu.sys.ttbr1_el1 = ttbr1_l2;
+    cpu.sys.sctlr_el1 |= 1; // MMU enable
+    cpu.update_tlb_granule();
+    cpu.flush_tlb_all();
+    assert_eq!(cpu.tlb_page_shift, 14, "expected 16 KiB Fast-TLB granule");
+
+    // 1. Accessing all four 4 KiB sub-pages inside a single 16 KiB page causes ONLY 1 TLB miss!
+    let kern_va = 0xFFFF_FFF0_0000_8000u64;
+    bus.write_u64(kern_pa_0, 0xAAAA);
+    bus.write_u64(kern_pa_0 + 0x1000, 0xBBBB);
+    bus.write_u64(kern_pa_0 + 0x2000, 0xCCCC);
+    bus.write_u64(kern_pa_0 + 0x3000, 0xDDDD);
+    assert_eq!(mmu::load_u64(&mut cpu, &mut bus, kern_va), Some(0xAAAA));
+    assert_eq!(cpu.tlb_misses, 1);
+    assert_eq!(mmu::load_u64(&mut cpu, &mut bus, kern_va + 0x1000), Some(0xBBBB));
+    assert_eq!(mmu::load_u64(&mut cpu, &mut bus, kern_va + 0x2000), Some(0xCCCC));
+    assert_eq!(mmu::load_u64(&mut cpu, &mut bus, kern_va + 0x3000), Some(0xDDDD));
+    assert_eq!(cpu.tlb_misses, 1, "16 KiB TLB must cover all 4x 4 KiB sub-pages with 1 miss");
+
+    // 2. Populate non-global user VA 0x0000_0000 (ASID 1) and VA 0x0000_4000 (ASID 1).
+    bus.write_u64(user_pa_0, 0x1111);
+    bus.write_u64(user_pa_1, 0x2222);
+    assert_eq!(mmu::load_u64(&mut cpu, &mut bus, 0x0000), Some(0x1111));
+    assert_eq!(mmu::load_u64(&mut cpu, &mut bus, 0x4000), Some(0x2222));
+    assert_eq!(cpu.tlb_misses, 3);
+
+    // 3. Targeted TLBI VAE1IS on VA 0x0000 (ASID 1): invalidates ONLY 0x0000, preserves kern_va and 0x4000!
+    cpu.flush_tlb_va(0x0000, Some(1));
+    assert_eq!(mmu::load_u64(&mut cpu, &mut bus, kern_va), Some(0xAAAA));
+    assert_eq!(mmu::load_u64(&mut cpu, &mut bus, 0x4000), Some(0x2222));
+    assert_eq!(cpu.tlb_misses, 3, "targeted TLBI VAE1IS must preserve kernel and sibling user TLB entries");
+    assert_eq!(mmu::load_u64(&mut cpu, &mut bus, 0x0000), Some(0x1111));
+    assert_eq!(cpu.tlb_misses, 4, "invalidated VA 0x0000 must re-walk");
+
+    // 4. Targeted TLBI ASIDE1IS on ASID 1: invalidates ONLY non-global ASID 1 entries, preserves global kern_va!
+    cpu.flush_tlb_asid(1);
+    assert_eq!(mmu::load_u64(&mut cpu, &mut bus, kern_va), Some(0xAAAA));
+    assert_eq!(cpu.tlb_misses, 4, "TLBI ASIDE1IS must keep global kernel TTBR1 entries hot");
+    assert_eq!(mmu::load_u64(&mut cpu, &mut bus, 0x0000), Some(0x1111));
+    assert_eq!(cpu.tlb_misses, 5);
+
+    // 5. Fast DC ZVA zeroes 64 bytes in a single TLB hit.
+    for i in 0..8u64 {
+        bus.write_u64(kern_pa_0 + 0x100 + i * 8, 0xDEAD_BEEF_CAFE_BABE);
+    }
+    let misses_before_zva = cpu.tlb_misses;
+    assert!(mmu::zero_line_64(&mut cpu, &mut bus, kern_va + 0x100));
+    assert_eq!(cpu.tlb_misses, misses_before_zva);
+    for i in 0..8u64 {
+        assert_eq!(bus.read_u64(kern_pa_0 + 0x100 + i * 8), 0);
+    }
+
+    // 6. Per-page IC IVAU + SMC bitmap invalidation (BEAM JIT-on-JIT safety).
+    cpu.init_jit_for_ram(bus.ram.len(), 64);
+    cpu.register_jit_page(user_pa_0, 0x0000, 100, TEST_RAM_BASE).unwrap();
+    cpu.register_jit_page(user_pa_1, 0x4000, 101, TEST_RAM_BASE).unwrap();
+    let epoch_before = cpu.jit_epoch;
+
+    // IC IVAU on non-JIT kernel page must be a no-op (no epoch bump, no invalidation queued).
+    cpu.invalidate_ic_va(&mut bus, kern_va);
+    assert_eq!(cpu.jit_epoch, epoch_before);
+    assert!(cpu.jit_invalidations.is_empty());
+
+    // IC IVAU on user_pa_0 must invalidate ONLY user_pa_0, keeping user_pa_1 compiled!
+    cpu.invalidate_ic_va(&mut bus, 0x0000);
+    assert_eq!(cpu.jit_epoch, epoch_before + 1);
+    assert_eq!(cpu.jit_invalidations.pop_front(), Some(user_pa_0));
+    assert!(!cpu.pa_page_has_jit_code(user_pa_0, 12, TEST_RAM_BASE));
+    assert!(cpu.pa_page_has_jit_code(user_pa_1, 12, TEST_RAM_BASE));
+
+    // Store to user_pa_1 (which still has FAST_TLB_FLAG_HAS_JIT_CODE) must trap SMC & invalidate user_pa_1!
+    assert!(mmu::store_u64(&mut cpu, &mut bus, 0x4000, 0x9999));
+    assert_eq!(cpu.jit_invalidations.pop_front(), Some(user_pa_1));
+    assert!(!cpu.pa_page_has_jit_code(user_pa_1, 12, TEST_RAM_BASE));
+}
+
+#[test]
+fn wall_clock_timer_true_wfi_idle_and_zero_ms_rx_wake() {
+    use crate::timer::TIMER_FREQ_HZ;
+
+    let mut bus = TestBus::new(1024 * 1024);
+    bus.gic = GicV2::new_v3();
+    let mut cpu = Cpu::new();
+    let entry = TEST_RAM_BASE + 0x1000;
+    let vbar = TEST_RAM_BASE + 0x4000;
+    cpu.reset_boot(entry, 0);
+    cpu.sys.vbar_el1 = vbar;
+
+    // Enable GICv3 Group 0 FIQ for virtual timer PPI 27.
+    bus.gic.write_dist(0x000, 4, 0x13);
+    bus.gic.write_redist(0x0014, 4, 0);
+    bus.gic.write_redist(0x10080, 4, 0);
+    bus.gic.write_redist(0x10100, 4, 1 << TIMER_PPI_VIRT);
+    bus.gic.write_redist(0x10400 + TIMER_PPI_VIRT as u64, 1, 0x00);
+    bus.gic.write_icc_pmr(0xFF);
+    bus.gic.write_icc_igrpen0(1);
+
+    // Arm virtual timer 16 ms ahead (384,000 ticks @ 24 MHz), matching XNU serial_keyboard_poll.
+    let poll_ticks = (TIMER_FREQ_HZ * 16) / 1000;
+    cpu.timer.write_virt_cval(poll_ticks);
+    cpu.timer.write_virt_ctl(1);
+    cpu.pstate &= !PSTATE_F;
+
+    // Guest loop: WFI; B -4
+    bus.write_insns(entry, &[0xD503_207F, 0x17FF_FFFF]);
+    // FIQ vector at VBAR + 0x300: ack IAR0, EOIR0, increment x20, re-arm timer +16ms, ERET
+    // Simpler: ack IAR0, EOIR0, mov x20, #1, PSCI SYSTEM_OFF
+    bus.write_insns(
+        vbar + 0x300,
+        &[
+            0xD538_C813, // mrs x19, ICC_IAR0_EL1
+            0xD518_C833, // msr ICC_EOIR0_EL1, x19
+            0xD280_0034, // mov x20, #1
+            0xD280_0100, // mov x0, #8
+            0xF2B0_8000, // movk x0, #0x8400, lsl #16
+            0xD400_0002, // hvc #0 (SYSTEM_OFF)
+        ],
+    );
+
+    // 1. In wall-clock mode at t=0, WFI MUST NOT warp; it must return WfiIdle with ~16 ms deadline!
+    let out1 = cpu.step_batch_with_time(&mut bus, 1000, 1_000_000_000);
+    assert_eq!(out1.reason, ExitReason::WfiIdle);
+    assert_eq!(cpu.wfi_idle_count, 1);
+    let dl_ns = cpu.next_timer_deadline_ns.expect("expected armed timer deadline");
+    assert!(
+        (15_000_000..=16_500_000).contains(&dl_ns),
+        "expected ~16 ms deadline, got {dl_ns} ns"
+    );
+    assert_eq!(cpu.x[20], 0, "FIQ must not have fired yet");
+
+    // 2. Advancing host time by 5 ms still sleeps in WfiIdle (~11 ms left).
+    let out2 = cpu.step_batch_with_time(&mut bus, 1000, 1_005_000_000);
+    assert_eq!(out2.reason, ExitReason::WfiIdle);
+    assert_eq!(cpu.wfi_idle_count, 2);
+    let dl2_ns = cpu.next_timer_deadline_ns.unwrap();
+    assert!((10_000_000..=11_500_000).contains(&dl2_ns), "got {dl2_ns} ns");
+
+    // 3. 0 ms CLI echo trick: console RX arrives at t=5 ms -> warps ONLY this WFI -> instant FIQ!
+    bus.pending_console_rx = true;
+    cpu.arm_console_wfi_wake(1);
+    let out3 = cpu.step_batch_with_time(&mut bus, 1000, 1_005_000_000);
+    assert_eq!(out3.reason, ExitReason::SystemOff);
+    assert_eq!(cpu.x[20], 1, "0 ms RX wakeup must deliver timer FIQ immediately");
+    assert_eq!(cpu.x[19], TIMER_PPI_VIRT as u64);
+}
+
+#[test]
+fn jit_hot_page_profiling_dispatch_and_smc_invalidation() {
+    use crate::jit_abi::JIT_EXIT_BUDGET;
+
+    let mut bus = TestBus::new(256 * 1024);
+    let mut cpu = Cpu::new();
+    let page_a = TEST_RAM_BASE + 0x1000;
+    let page_b = TEST_RAM_BASE + 0x2000;
+    cpu.reset_boot(page_a, 0);
+    cpu.init_jit_for_ram(bus.ram.len(), 3);
+
+    // Ping-pong between page_a and page_b so page_a crosses hot_threshold=3.
+    // page_a: add x1, x1, #1; b page_b
+    // page_b: b page_a
+    bus.write_insns(page_a, &[0x9100_0421, 0x1400_03FF]);
+    bus.write_insns(page_b, &[0x17FF_FC00]);
+
+    let out1 = cpu.step_batch(&mut bus, 20);
+    assert_eq!(out1.reason, ExitReason::StepLimit);
+    assert!(
+        cpu.jit_compile_queue.iter().any(|&(pa, _)| pa == page_a),
+        "hot page_a must be enqueued for JIT compilation"
+    );
+
+    // Register mock JIT slot 77 for page_a and dispatch through step_batch_with_time_and_jit.
+    cpu.register_jit_page(page_a, page_a, 77, TEST_RAM_BASE).unwrap();
+    cpu.pc = page_a;
+    let mut dispatched_slots = Vec::new();
+    let out2 = cpu.step_batch_with_time_and_jit(&mut bus, 100, None, &mut |c, _b, slot, pc_off| {
+        dispatched_slots.push((slot, pc_off));
+        // Simulate compiled Wasm block mutating JitCpuState directly.
+        c.jit_state.x[1] += 50;
+        c.jit_state.insn_count += 50;
+        c.jit_state.pc = page_b;
+        c.sync_from_jit_state();
+        JIT_EXIT_BUDGET
+    });
+    assert_eq!(out2.reason, ExitReason::StepLimit);
+    assert!(!dispatched_slots.is_empty());
+    assert_eq!(dispatched_slots[0], (77, 0));
+    assert!(cpu.jit_insns_executed >= 50);
+    assert!(cpu.x[1] >= 50);
+
+    // Writing to page_a must trigger SMC invalidation and enqueue page_a in jit_invalidations.
+    assert!(mmu::store_u32(&mut cpu, &mut bus, page_a, 0xD503_201F));
+    assert_eq!(cpu.jit_invalidations.pop_front(), Some(page_a));
+    assert_eq!(cpu.jit_page_slots[((page_a - TEST_RAM_BASE) >> 12) as usize], 0);
 }

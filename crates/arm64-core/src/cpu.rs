@@ -1,7 +1,15 @@
+use std::collections::VecDeque;
+
 use crate::exception::{self, ExceptionClass};
-use crate::mmu::{self, TlbEntry, TLB_SIZE};
+use crate::jit_abi::{
+    FastTlbEntry, JitChainEntry, JitCpuState, FAST_TLB_FLAG_HAS_JIT_CODE, FAST_TLB_MAX_GEN,
+    JIT_CHAIN_MASK, JIT_CHAIN_SIZE, JIT_CODE_PAGE_SHIFT, JIT_DEFAULT_HOT_THRESHOLD,
+    JIT_EXIT_BUDGET, JIT_EXIT_EXCEPTION, JIT_EXIT_FALLBACK, JIT_EXIT_NONE, JIT_EXIT_SMC,
+    JIT_EXIT_WFI,
+};
+use crate::mmu::{self, AccessType, TlbAux, TLB_MASK, TLB_SIZE};
 use crate::sysreg::SysRegs;
-use crate::timer::{GenericTimer, TimerSnapshot};
+use crate::timer::{GenericTimer, TimerSnapshot, TIMER_FREQ_HZ};
 use crate::SystemBus;
 
 pub const PSTATE_N: u64 = 1 << 31;
@@ -17,7 +25,17 @@ pub const PSTATE_EL_MASK: u64 = 0x3 << 2;
 pub const PSTATE_SP_SEL: u64 = 1 << 0;
 
 /// EL1h with DAIF all masked (standard Linux/Darwin ARM64 boot state).
-pub const PSTATE_EL1H_MASKED: u64 = PSTATE_D | PSTATE_A | PSTATE_I | PSTATE_F | (1 << 2) | PSTATE_SP_SEL;
+pub const PSTATE_EL1H_MASKED: u64 =
+    PSTATE_D | PSTATE_A | PSTATE_I | PSTATE_F | (1 << 2) | PSTATE_SP_SEL;
+
+/// Timer/IRQ check interval inside the interpreter hot loop (1024 insns -> +5% MIPS, ~6 us latency).
+const CHECK_COUNTDOWN_INTERVAL: u32 = 1024;
+/// Maximum JIT instruction budget per entry before returning to Rust for timer/IRQ/yield checks.
+const JIT_MAX_BUDGET_INSNS: u64 = 4096;
+/// Maximum timer warp (100 ms at 24 MHz) allowed for the 0 ms interactive console RX WFI wake trick.
+const CONSOLE_WFI_WAKE_MAX_TICKS: u64 = TIMER_FREQ_HZ / 10;
+/// Cap on queued hot-page compile requests awaiting JS/JIT compilation.
+const JIT_MAX_COMPILE_QUEUE: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitReason {
@@ -83,11 +101,27 @@ pub struct Cpu {
     pub timer: GenericTimer,
     /// Local exclusive monitor for LDXR/STXR/LDXP/STXP.
     pub excl: ExclusiveMonitor,
-    /// Direct-mapped software TLB (4 KiB granularity, supports 4 KiB / 16 KiB / 64 KiB walks).
-    pub tlb: Box<[TlbEntry; TLB_SIZE]>,
+    /// Direct-mapped 16-byte software Fast-TLB (2048 entries = 32 KiB, shared directly with JIT).
+    pub fast_tlb: Box<[FastTlbEntry; TLB_SIZE]>,
+    /// Companion cold TLB metadata (ASID, global, PA, MMIO cache, block flag).
+    pub tlb_aux: Box<[TlbAux; TLB_SIZE]>,
+    /// Compact 256-byte bitmap tracking which TLB slots hold non-global entries for O(popcount) ASID flushes.
+    pub non_global_tlb_mask: [u64; TLB_SIZE / 64],
+    /// 24-bit TLB generation counter (`1..=0x00FF_FFFF`).
     pub tlb_gen: u32,
-    /// Single-page instruction fetch cache.
+    /// Pre-shifted `tlb_gen << 8` matching `FastTlbEntry::meta[31:8]`.
+    pub tlb_gen_shifted: u32,
+    /// Dynamic TLB granule shift (`12` = 4 KiB, `14` = 16 KiB under XNU, `16` = 64 KiB).
+    pub tlb_page_shift: u32,
+    /// Precomputed `1usize << tlb_page_shift` and `(1u64 << tlb_page_shift) - 1`.
+    pub tlb_page_size: usize,
+    pub tlb_page_mask: u64,
+    /// Last observed guest RAM linear memory pointer (flushes Fast-TLB if RAM base ever changes).
+    pub last_ram_base_ptr: u32,
+    /// Single-page instruction fetch cache (16 KiB under XNU; clamped to 4 KiB if a sibling 4K page has JIT).
     pub fetch_va_page: u64,
+    pub fetch_pa_page: u64,
+    pub fetch_page_mask: u64,
     pub fetch_ram_off: usize,
     pub fetch_gen: u32,
     pub fetch_el: u8,
@@ -95,13 +129,42 @@ pub struct Cpu {
     pub insn_count: u64,
     /// Set by PSCI SYSTEM_OFF / SYSTEM_RESET / CPU_OFF.
     pub halt_reason: Option<ExitReason>,
-    /// Set when executing WFI with no pending IRQ and no armed timer.
+    /// Set when executing WFI with no pending IRQ.
     pub wfi_waiting: bool,
+    /// Remaining nanoseconds until next armed timer interrupt when exiting in `WfiIdle`.
+    pub next_timer_deadline_ns: Option<u64>,
+    /// Bounded budget of single-WFI warps granted when interactive console RX arrives while idle.
+    pub console_rx_wake_budget: u32,
     /// Optional trap-on-undefined mode (default false: delivers architectural undef exception).
     pub stop_on_undef: bool,
     /// Diagnostic counters for unknown sysregs / unimplemented opcodes.
     pub unknown_sysregs: Vec<(u32, bool, u64)>,
     pub undef_log: Vec<(u64, u32)>,
+
+    // --- JIT runtime bridge state (stable heap addresses for Wasm linear memory sharing) ---
+    pub jit_state: Box<JitCpuState>,
+    pub jit_chain: Box<[JitChainEntry; JIT_CHAIN_SIZE]>,
+    pub jit_enabled: bool,
+    pub jit_epoch: u32,
+    pub jit_hot_threshold: u16,
+    /// 1 bit per 4 KiB physical RAM page indicating compiled JIT code presence (for SMC & IC IVAU).
+    pub jit_code_bitmap: Vec<u64>,
+    /// Wasm `__indirect_function_table` slot per 4 KiB physical RAM page (0 = not compiled).
+    pub jit_page_slots: Vec<u32>,
+    /// Hotness execution counter per 4 KiB physical RAM page (`u16::MAX` = queued or compiled).
+    pub jit_hot_counts: Vec<u16>,
+    /// Queue of `(pa_4k, va_4k)` pages awaiting async JIT compilation.
+    pub jit_compile_queue: VecDeque<(u64, u64)>,
+    /// Queue of invalidated 4 KiB PAs (`u64::MAX` = flush all) to recycle table slots in JS.
+    pub jit_invalidations: VecDeque<u64>,
+
+    // --- Runtime telemetry counters ---
+    pub jit_blocks_compiled: u64,
+    pub jit_insns_executed: u64,
+    pub interp_insns_executed: u64,
+    pub tlb_misses: u64,
+    pub wfi_idle_count: u64,
+    pub jit_invalidations_total: u64,
 }
 
 impl Default for Cpu {
@@ -124,18 +187,45 @@ impl Cpu {
             sys: SysRegs::new(),
             timer: GenericTimer::new(),
             excl: ExclusiveMonitor::default(),
-            tlb: Box::new([TlbEntry::empty(); TLB_SIZE]),
+            fast_tlb: Box::new([FastTlbEntry::empty(); TLB_SIZE]),
+            tlb_aux: Box::new([TlbAux::empty(); TLB_SIZE]),
+            non_global_tlb_mask: [0; TLB_SIZE / 64],
             tlb_gen: 1,
+            tlb_gen_shifted: 1 << 8,
+            tlb_page_shift: 12,
+            tlb_page_size: 4096,
+            tlb_page_mask: 0xFFF,
+            last_ram_base_ptr: 0,
             fetch_va_page: u64::MAX,
+            fetch_pa_page: 0,
+            fetch_page_mask: 0xFFF,
             fetch_ram_off: usize::MAX,
             fetch_gen: 0,
             fetch_el: 0xFF,
             insn_count: 0,
             halt_reason: None,
             wfi_waiting: false,
+            next_timer_deadline_ns: None,
+            console_rx_wake_budget: 0,
             stop_on_undef: false,
             unknown_sysregs: Vec::new(),
             undef_log: Vec::new(),
+            jit_state: Box::new(JitCpuState::new()),
+            jit_chain: Box::new([JitChainEntry::empty(); JIT_CHAIN_SIZE]),
+            jit_enabled: false,
+            jit_epoch: 1,
+            jit_hot_threshold: JIT_DEFAULT_HOT_THRESHOLD as u16,
+            jit_code_bitmap: Vec::new(),
+            jit_page_slots: Vec::new(),
+            jit_hot_counts: Vec::new(),
+            jit_compile_queue: VecDeque::new(),
+            jit_invalidations: VecDeque::new(),
+            jit_blocks_compiled: 0,
+            jit_insns_executed: 0,
+            interp_insns_executed: 0,
+            tlb_misses: 0,
+            wfi_idle_count: 0,
+            jit_invalidations_total: 0,
         }
     }
 
@@ -153,10 +243,17 @@ impl Cpu {
         self.sys = SysRegs::new();
         self.timer = GenericTimer::new();
         self.excl = ExclusiveMonitor::default();
+        self.tlb_page_shift = 12;
+        self.tlb_page_size = 4096;
+        self.tlb_page_mask = 0xFFF;
+        self.fetch_page_mask = 0xFFF;
         self.flush_tlb_all();
+        self.invalidate_ic_all();
         self.insn_count = 0;
         self.halt_reason = None;
         self.wfi_waiting = false;
+        self.next_timer_deadline_ns = None;
+        self.console_rx_wake_budget = 0;
     }
 
     #[inline(always)]
@@ -259,14 +356,14 @@ impl Cpu {
     #[inline(always)]
     pub fn eval_cond(&self, cond: u32) -> bool {
         let base = match cond >> 1 {
-            0 => self.flag_z(),                                  // EQ / NE
-            1 => self.flag_c(),                                  // CS / CC
-            2 => self.flag_n(),                                  // MI / PL
-            3 => self.flag_v(),                                  // VS / VC
-            4 => self.flag_c() && !self.flag_z(),                // HI / LS
-            5 => self.flag_n() == self.flag_v(),                 // GE / LT
+            0 => self.flag_z(),                                      // EQ / NE
+            1 => self.flag_c(),                                      // CS / CC
+            2 => self.flag_n(),                                      // MI / PL
+            3 => self.flag_v(),                                      // VS / VC
+            4 => self.flag_c() && !self.flag_z(),                    // HI / LS
+            5 => self.flag_n() == self.flag_v(),                     // GE / LT
             6 => !self.flag_z() && (self.flag_n() == self.flag_v()), // GT / LE
-            _ => true,                                           // AL / NV
+            _ => true,                                               // AL / NV
         };
         if (cond & 1) != 0 && (cond & 0xE) != 0xE {
             !base
@@ -290,22 +387,396 @@ impl Cpu {
     }
 
     #[inline]
+    pub fn update_tlb_granule(&mut self) {
+        let shift = mmu::compute_tlb_page_shift(self.sys.tcr_el1);
+        self.tlb_page_shift = shift;
+        self.tlb_page_size = 1usize << shift;
+        self.tlb_page_mask = (self.tlb_page_size as u64) - 1;
+        self.fetch_page_mask = self.tlb_page_mask;
+    }
+
+    #[inline(always)]
+    pub fn set_non_global_tlb_slot(&mut self, idx: usize, is_non_global: bool) {
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        if is_non_global {
+            self.non_global_tlb_mask[word] |= bit;
+        } else {
+            self.non_global_tlb_mask[word] &= !bit;
+        }
+    }
+
+    #[inline]
+    pub fn bump_jit_epoch(&mut self) {
+        self.jit_epoch = self.jit_epoch.wrapping_add(1);
+        if self.jit_epoch == 0 {
+            for e in self.jit_chain.iter_mut() {
+                *e = JitChainEntry::empty();
+            }
+            self.jit_epoch = 1;
+        }
+    }
+
+    #[inline]
     pub fn invalidate_fetch_cache(&mut self) {
         self.fetch_gen = 0;
         self.fetch_va_page = u64::MAX;
+        self.fetch_pa_page = 0;
         self.fetch_ram_off = usize::MAX;
     }
 
     #[inline]
     pub fn flush_tlb_all(&mut self) {
         self.tlb_gen = self.tlb_gen.wrapping_add(1);
-        if self.tlb_gen == 0 {
-            for e in self.tlb.iter_mut() {
-                *e = TlbEntry::empty();
+        if self.tlb_gen == 0 || self.tlb_gen > FAST_TLB_MAX_GEN {
+            for e in self.fast_tlb.iter_mut() {
+                *e = FastTlbEntry::empty();
+            }
+            for a in self.tlb_aux.iter_mut() {
+                *a = TlbAux::empty();
             }
             self.tlb_gen = 1;
         }
+        self.tlb_gen_shifted = self.tlb_gen << 8;
+        self.non_global_tlb_mask = [0; TLB_SIZE / 64];
         self.invalidate_fetch_cache();
+        self.bump_jit_epoch();
+    }
+
+    /// Targeted VA invalidation (`TLBI VAE1*`, `VAAE1*`, `VALE1*`, `VAALE1*`).
+    /// Preserves all unrelated global kernel `TTBR1` and user `TTBR0` TLB entries.
+    #[inline]
+    pub fn flush_tlb_va(&mut self, raw_va: u64, asid: Option<u16>) {
+        let va = mmu::untag_va(self.sys.tcr_el1, raw_va, false);
+        let page_shift = self.tlb_page_shift;
+        let page_mask = (1u64 << page_shift) - 1;
+        let va_page = va & !page_mask;
+        let idx = ((va >> page_shift) as usize) & TLB_MASK;
+        let aux = self.tlb_aux[idx];
+
+        if aux.gen == self.tlb_gen && aux.va_page == va_page {
+            if aux.is_block {
+                // Multi-page block mapping unmap: safely flush all entries.
+                self.flush_tlb_all();
+                return;
+            }
+            let matches = match asid {
+                None => true,
+                Some(target_asid) => aux.global || aux.asid == target_asid,
+            };
+            if matches {
+                self.fast_tlb[idx] = FastTlbEntry::empty();
+                self.tlb_aux[idx] = TlbAux::empty();
+                self.set_non_global_tlb_slot(idx, false);
+                if self.jit_enabled {
+                    self.bump_jit_epoch();
+                }
+            }
+        }
+        if self.fetch_va_page == va_page {
+            self.invalidate_fetch_cache();
+        }
+    }
+
+    /// Targeted ASID invalidation (`TLBI ASIDE1*`).
+    /// Invalidates ONLY non-global entries matching `target_asid`, leaving global kernel entries hot.
+    pub fn flush_tlb_asid(&mut self, target_asid: u16) {
+        let mut invalidated_any = false;
+        for word_idx in 0..self.non_global_tlb_mask.len() {
+            let mut bits = self.non_global_tlb_mask[word_idx];
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (word_idx << 6) | bit;
+                let aux = self.tlb_aux[idx];
+                if aux.gen != self.tlb_gen {
+                    self.non_global_tlb_mask[word_idx] &= !(1u64 << bit);
+                    continue;
+                }
+                if !aux.global && aux.asid == target_asid {
+                    self.fast_tlb[idx] = FastTlbEntry::empty();
+                    self.tlb_aux[idx] = TlbAux::empty();
+                    self.non_global_tlb_mask[word_idx] &= !(1u64 << bit);
+                    invalidated_any = true;
+                }
+            }
+        }
+        self.invalidate_fetch_cache();
+        if invalidated_any && self.jit_enabled {
+            self.bump_jit_epoch();
+        }
+    }
+
+    /// Invalidate all non-global TLB entries on `TTBR0_EL1` ASID switch while keeping
+    /// global kernel `TTBR1` entries hot in `FastTlbEntry`.
+    pub fn flush_tlb_non_global(&mut self) {
+        let mut invalidated_any = false;
+        for word_idx in 0..self.non_global_tlb_mask.len() {
+            let mut bits = self.non_global_tlb_mask[word_idx];
+            if bits == 0 {
+                continue;
+            }
+            self.non_global_tlb_mask[word_idx] = 0;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (word_idx << 6) | bit;
+                self.fast_tlb[idx] = FastTlbEntry::empty();
+                self.tlb_aux[idx] = TlbAux::empty();
+                invalidated_any = true;
+            }
+        }
+        if invalidated_any && self.jit_enabled {
+            self.bump_jit_epoch();
+        }
+    }
+
+    // --- JIT code cache & SMC tracking ---
+
+    /// Initialize per-4K-physical-page JIT metadata tables for `ram_bytes` of guest RAM.
+    pub fn init_jit_for_ram(&mut self, ram_bytes: usize, hot_threshold: u32) {
+        let num_4k = ram_bytes >> JIT_CODE_PAGE_SHIFT;
+        self.jit_code_bitmap.clear();
+        self.jit_code_bitmap.resize(num_4k.div_ceil(64), 0);
+        self.jit_page_slots.clear();
+        self.jit_page_slots.resize(num_4k, 0);
+        self.jit_hot_counts.clear();
+        self.jit_hot_counts.resize(num_4k, 0);
+        self.jit_compile_queue.clear();
+        self.jit_invalidations.clear();
+        for e in self.jit_chain.iter_mut() {
+            *e = JitChainEntry::empty();
+        }
+        for e in self.fast_tlb.iter_mut() {
+            e.meta &= !FAST_TLB_FLAG_HAS_JIT_CODE;
+        }
+        let clamped = if hot_threshold == 0 {
+            JIT_DEFAULT_HOT_THRESHOLD
+        } else {
+            hot_threshold
+        };
+        self.jit_hot_threshold = clamped.clamp(1, (u16::MAX - 1) as u32) as u16;
+        self.jit_enabled = true;
+        self.bump_jit_epoch();
+        self.invalidate_fetch_cache();
+    }
+
+    /// Returns true if ANY 4 KiB subpage within the `1 << page_shift` physical page at `pa_page`
+    /// currently has compiled JIT code.
+    #[inline(always)]
+    pub fn pa_page_has_jit_code(&self, pa_page: u64, page_shift: u32, ram_base: u64) -> bool {
+        if self.jit_code_bitmap.is_empty() {
+            return false;
+        }
+        let Some(off) = pa_page.checked_sub(ram_base) else {
+            return false;
+        };
+        let start_4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
+        let word = start_4k >> 6;
+        if word >= self.jit_code_bitmap.len() {
+            return false;
+        }
+        let count_4k = 1usize << page_shift.saturating_sub(JIT_CODE_PAGE_SHIFT);
+        let mask = if count_4k >= 64 {
+            u64::MAX
+        } else {
+            ((1u64 << count_4k) - 1) << (start_4k & 63)
+        };
+        (self.jit_code_bitmap[word] & mask) != 0
+    }
+
+    /// Register a compiled Wasm JIT page at physical 4 KiB page `pa` (with virtual hint `va`)
+    /// mapped to `__indirect_function_table` index `table_slot`.
+    pub fn register_jit_page(
+        &mut self,
+        pa: u64,
+        va: u64,
+        table_slot: u32,
+        ram_base: u64,
+    ) -> Result<(), &'static str> {
+        if table_slot == 0 {
+            return Err("JIT table slot must be non-zero");
+        }
+        let Some(off) = pa.checked_sub(ram_base) else {
+            return Err("JIT page PA below RAM base");
+        };
+        let p4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
+        if p4k >= self.jit_page_slots.len() {
+            return Err("JIT page PA out of guest RAM range");
+        }
+
+        self.jit_page_slots[p4k] = table_slot;
+        self.jit_hot_counts[p4k] = u16::MAX;
+        self.jit_code_bitmap[p4k >> 6] |= 1u64 << (p4k & 63);
+        self.jit_blocks_compiled += 1;
+
+        let va_4k = va & !0xFFF;
+        let chain_idx = ((va_4k >> 12) as usize) & (JIT_CHAIN_SIZE - 1);
+        self.jit_chain[chain_idx] = JitChainEntry {
+            va: va_4k,
+            slot: table_slot,
+            epoch: self.jit_epoch,
+        };
+
+        // Mark FAST_TLB_FLAG_HAS_JIT_CODE on any active TLB entry covering this PA so future
+        // stores to this page (including aliased writable VAs) trap cleanly for SMC invalidation.
+        let page_mask = (1u64 << self.tlb_page_shift) - 1;
+        let tlb_pa_page = pa & !page_mask;
+        for i in 0..TLB_SIZE {
+            if self.tlb_aux[i].gen == self.tlb_gen
+                && self.tlb_aux[i].ram_off != usize::MAX
+                && self.tlb_aux[i].pa_page == tlb_pa_page
+            {
+                self.fast_tlb[i].meta |= FAST_TLB_FLAG_HAS_JIT_CODE;
+            }
+        }
+        self.invalidate_fetch_cache();
+        Ok(())
+    }
+
+    /// Invalidate compiled JIT code for the single 4 KiB physical page containing `pa`.
+    /// Returns `true` if the page actually had JIT code (zero-cost no-op for non-JIT pages!).
+    #[inline]
+    pub fn invalidate_jit_code_pa(&mut self, pa: u64, ram_base: u64) -> bool {
+        if self.jit_code_bitmap.is_empty() {
+            return false;
+        }
+        let Some(off) = pa.checked_sub(ram_base) else {
+            return false;
+        };
+        let p4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
+        let word = p4k >> 6;
+        let bit = 1u64 << (p4k & 63);
+        if word >= self.jit_code_bitmap.len() || (self.jit_code_bitmap[word] & bit) == 0 {
+            return false;
+        }
+        self.jit_code_bitmap[word] &= !bit;
+        self.jit_page_slots[p4k] = 0;
+        self.jit_hot_counts[p4k] = 0;
+        self.jit_invalidations.push_back(pa & !0xFFF);
+        self.jit_invalidations_total += 1;
+        self.bump_jit_epoch();
+        self.invalidate_fetch_cache();
+        true
+    }
+
+    /// Handle `IC IVAU, Xt`: translate VA -> PA without faulting and invalidate ONLY that
+    /// 4 KiB physical page if it has compiled JIT code (BEAM issues 30k+ `IC IVAU` across ~7 pages).
+    pub fn invalidate_ic_va<B: SystemBus>(&mut self, bus: &mut B, va: u64) {
+        self.invalidate_fetch_cache();
+        if self.jit_code_bitmap.is_empty() {
+            return;
+        }
+        if let Some(pa) = mmu::translate_va_to_pa_nofault(self, bus, va) {
+            let ram_base = bus.ram_base();
+            if self.invalidate_jit_code_pa(pa, ram_base) {
+                let page_shift = self.tlb_page_shift;
+                let page_mask = (1u64 << page_shift) - 1;
+                let tlb_pa_page = pa & !page_mask;
+                if !self.pa_page_has_jit_code(tlb_pa_page, page_shift, ram_base) {
+                    let va_untagged = mmu::untag_va(self.sys.tcr_el1, va, false);
+                    let idx = ((va_untagged >> page_shift) as usize) & TLB_MASK;
+                    if self.tlb_aux[idx].gen == self.tlb_gen
+                        && self.tlb_aux[idx].pa_page == tlb_pa_page
+                    {
+                        self.fast_tlb[idx].meta &= !FAST_TLB_FLAG_HAS_JIT_CODE;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handle `IC IALLU` / `IC IALLUIS`: invalidate fetch cache and flush all compiled JIT pages.
+    pub fn invalidate_ic_all(&mut self) {
+        self.invalidate_fetch_cache();
+        if self.jit_code_bitmap.iter().any(|&w| w != 0) {
+            self.jit_code_bitmap.fill(0);
+            self.jit_page_slots.fill(0);
+            self.jit_hot_counts.fill(0);
+            self.jit_compile_queue.clear();
+            self.jit_invalidations.clear();
+            self.jit_invalidations.push_back(u64::MAX);
+            self.jit_invalidations_total += 1;
+            self.bump_jit_epoch();
+            for e in self.fast_tlb.iter_mut() {
+                e.meta &= !FAST_TLB_FLAG_HAS_JIT_CODE;
+            }
+        }
+    }
+
+    /// Copy live architectural CPU registers and Fast-TLB pointers into `self.jit_state`
+    /// before entering a compiled Wasm JIT block.
+    pub fn sync_to_jit_state<B: SystemBus>(&mut self, bus: &B, insn_budget: i32) {
+        let ram_base_ptr = bus.ram().as_ptr() as usize as u32;
+        if self.last_ram_base_ptr != ram_base_ptr {
+            if self.last_ram_base_ptr != 0 {
+                self.flush_tlb_all();
+            }
+            self.last_ram_base_ptr = ram_base_ptr;
+        }
+        let el = self.current_el();
+        let pan_active = el == 1 && (self.pstate & PSTATE_PAN) != 0;
+        let tlb_ptr = self.fast_tlb.as_ptr() as usize as u32;
+        let chain_ptr = self.jit_chain.as_ptr() as usize as u32;
+        let sp_active = self.read_sp();
+        let tlb_gen_shifted = if self.mmu_enabled() {
+            self.tlb_gen << 8
+        } else {
+            0
+        };
+        let st = &mut *self.jit_state;
+        st.x = self.x;
+        st.sp_el0 = self.sp_el0;
+        st.sp_el1 = self.sp_el1;
+        st.sp_active = sp_active;
+        st.pc = self.pc;
+        st.pstate = self.pstate;
+        st.v = self.v;
+        st.insn_count = self.insn_count;
+        st.insn_budget = insn_budget;
+        st.tlb_gen_shifted = tlb_gen_shifted;
+        st.tlb_ptr = tlb_ptr;
+        st.tlb_mask = TLB_MASK as u32;
+        st.tlb_page_shift = self.tlb_page_shift;
+        st.ram_base_ptr = ram_base_ptr;
+        st.el_perm_read = mmu::fast_tlb_req_perm(el, AccessType::Read, pan_active);
+        st.el_perm_write = mmu::fast_tlb_req_perm(el, AccessType::Write, pan_active);
+        st.exit_reason = JIT_EXIT_NONE;
+        st.exit_arg = 0;
+        st.jit_chain_ptr = chain_ptr;
+        st.jit_epoch = self.jit_epoch;
+        st.fpcr = self.fpcr;
+        st.fpsr = self.fpsr;
+        st.excl_valid = u32::from(self.excl.valid);
+    }
+
+    /// Copy modified architectural state from `self.jit_state` back into `Cpu`
+    /// upon exiting a compiled Wasm JIT block or entering a slow helper.
+    pub fn sync_from_jit_state(&mut self) {
+        let sp_active = {
+            let st = &*self.jit_state;
+            self.x = st.x;
+            self.sp_el0 = st.sp_el0;
+            self.sp_el1 = st.sp_el1;
+            self.pc = st.pc;
+            self.pstate = st.pstate;
+            self.v = st.v;
+            self.insn_count = st.insn_count;
+            self.fpcr = st.fpcr;
+            self.fpsr = st.fpsr;
+            self.excl.valid = st.excl_valid != 0;
+            st.sp_active
+        };
+        self.write_sp(sp_active);
+    }
+
+    /// Arm the 0 ms interactive console RX WFI wakeup budget when host pushes console input.
+    #[inline]
+    pub fn arm_console_wfi_wake(&mut self, bytes_pushed: u32) {
+        if bytes_pushed > 0 {
+            self.console_rx_wake_budget =
+                self.console_rx_wake_budget.saturating_add(bytes_pushed).min(64);
+        }
     }
 
     #[inline]
@@ -349,8 +820,57 @@ impl Cpu {
         }
     }
 
-    /// Execute up to `max_steps` instructions, updating timer/GIC periodically.
+    /// Execute up to `max_steps` instructions using deterministic synthetic timer mode
+    /// (backwards-compatible default for CLI runner and unit tests).
     pub fn step_batch<B: SystemBus>(&mut self, bus: &mut B, max_steps: u64) -> StepOutcome {
+        self.step_batch_inner(bus, max_steps, None, &mut |_cpu, _bus, _slot, _pc_off| {
+            JIT_EXIT_FALLBACK
+        })
+    }
+
+    /// Execute up to `max_steps` instructions with monotonic host wall-clock time (`host_now_ns`)
+    /// and true `WfiIdle` sleeping (used by browser runtime and JIT).
+    pub fn step_batch_with_time<B: SystemBus>(
+        &mut self,
+        bus: &mut B,
+        max_steps: u64,
+        host_now_ns: u64,
+    ) -> StepOutcome {
+        self.step_batch_inner(
+            bus,
+            max_steps,
+            Some(host_now_ns),
+            &mut |_cpu, _bus, _slot, _pc_off| JIT_EXIT_FALLBACK,
+        )
+    }
+
+    /// Execute up to `max_steps` instructions with optional wall-clock time and a JIT block
+    /// dispatch callback (`(cpu, bus, table_slot, pc_offset_in_4k) -> exit_reason`).
+    pub fn step_batch_with_time_and_jit<B, F>(
+        &mut self,
+        bus: &mut B,
+        max_steps: u64,
+        host_now_ns: Option<u64>,
+        jit_invoke: &mut F,
+    ) -> StepOutcome
+    where
+        B: SystemBus,
+        F: FnMut(&mut Cpu, &mut B, u32, u32) -> u32,
+    {
+        self.step_batch_inner(bus, max_steps, host_now_ns, jit_invoke)
+    }
+
+    fn step_batch_inner<B, F>(
+        &mut self,
+        bus: &mut B,
+        max_steps: u64,
+        host_now_ns: Option<u64>,
+        jit_invoke: &mut F,
+    ) -> StepOutcome
+    where
+        B: SystemBus,
+        F: FnMut(&mut Cpu, &mut B, u32, u32) -> u32,
+    {
         if let Some(reason) = self.halt_reason.clone() {
             return StepOutcome {
                 executed: 0,
@@ -358,38 +878,81 @@ impl Cpu {
             };
         }
 
+        let ram_base_ptr = bus.ram().as_ptr() as usize as u32;
+        if self.last_ram_base_ptr != ram_base_ptr {
+            if self.last_ram_base_ptr != 0 {
+                self.flush_tlb_all();
+            }
+            self.last_ram_base_ptr = ram_base_ptr;
+        }
+
+        if let Some(now_ns) = host_now_ns {
+            self.timer.begin_wall_clock_batch(now_ns, self.insn_count);
+        }
+
         let start_count = self.insn_count;
         let target_count = start_count.saturating_add(max_steps);
         let mut check_countdown: u32 = 1;
+        let mut batch_jit_insns: u64 = 0;
 
-        while self.insn_count < target_count {
+        let finish_reason = loop {
+            if self.insn_count >= target_count {
+                break ExitReason::StepLimit;
+            }
             if let Some(reason) = self.halt_reason.clone() {
-                return StepOutcome {
-                    executed: self.insn_count - start_count,
-                    reason,
-                };
+                break reason;
             }
 
             check_countdown -= 1;
             if check_countdown == 0 {
-                check_countdown = 64;
+                check_countdown = CHECK_COUNTDOWN_INTERVAL;
                 self.timer.sync_to_gic(self.insn_count, bus.gic_mut());
                 if bus.should_yield_batch() {
-                    return StepOutcome {
-                        executed: self.insn_count - start_count,
-                        reason: ExitReason::StepLimit,
-                    };
+                    break ExitReason::StepLimit;
                 }
                 if self.wfi_waiting {
-                    if bus.gic().has_pending_any()
-                        || self.timer.fast_forward_wfi(self.insn_count, bus.gic_mut())
-                    {
+                    if bus.gic().has_pending_any() {
                         self.wfi_waiting = false;
+                        self.next_timer_deadline_ns = None;
+                        if !bus.has_pending_console_rx() {
+                            self.console_rx_wake_budget = 0;
+                        }
+                    } else if self.console_rx_wake_budget > 0 && bus.has_pending_console_rx() {
+                        // 0 ms CLI echo trick: warp ONLY this single WFI straight to XNU's
+                        // armed 16 ms serial_keyboard_poll timer deadline.
+                        self.console_rx_wake_budget -= 1;
+                        if self.timer.fast_forward_wfi_capped(
+                            self.insn_count,
+                            bus.gic_mut(),
+                            CONSOLE_WFI_WAKE_MAX_TICKS,
+                        ) {
+                            self.wfi_waiting = false;
+                            self.next_timer_deadline_ns = None;
+                        } else {
+                            self.next_timer_deadline_ns =
+                                self.timer.next_deadline_ns(self.insn_count, bus.gic());
+                            self.wfi_idle_count += 1;
+                            break ExitReason::WfiIdle;
+                        }
+                    } else if !self.timer.is_wall_clock_enabled() {
+                        // Deterministic synthetic mode (CLI / unit tests).
+                        if self.timer.fast_forward_wfi(self.insn_count, bus.gic_mut()) {
+                            self.wfi_waiting = false;
+                            self.next_timer_deadline_ns = None;
+                        } else {
+                            self.next_timer_deadline_ns = None;
+                            self.wfi_idle_count += 1;
+                            break ExitReason::WfiIdle;
+                        }
                     } else {
-                        return StepOutcome {
-                            executed: self.insn_count - start_count,
-                            reason: ExitReason::WfiIdle,
-                        };
+                        // Wall-clock mode: truly sleep until next timer deadline or async event!
+                        if !bus.has_pending_console_rx() {
+                            self.console_rx_wake_budget = 0;
+                        }
+                        self.next_timer_deadline_ns =
+                            self.timer.next_deadline_ns(self.insn_count, bus.gic());
+                        self.wfi_idle_count += 1;
+                        break ExitReason::WfiIdle;
                     }
                 }
                 if (self.pstate & PSTATE_F) == 0 && bus.gic().has_pending_fiq() {
@@ -404,41 +967,106 @@ impl Cpu {
                 continue;
             }
 
-            // Fast-path instruction fetch.
+            // Fast-path instruction fetch (16 KiB granule under XNU; zero JIT checks on fetch hit!).
             let pc = self.pc;
-            let insn = if (pc & !0xFFF) == self.fetch_va_page
+            let fmask = self.fetch_page_mask;
+            let insn = if (pc & !fmask) == self.fetch_va_page
                 && self.fetch_gen == self.tlb_gen
                 && self.fetch_el == self.current_el()
                 && (pc & 3) == 0
             {
-                let off = self.fetch_ram_off + (pc & 0xFFF) as usize;
+                let off = self.fetch_ram_off + (pc & fmask) as usize;
                 let r = bus.ram();
                 u32::from_le_bytes([r[off], r[off + 1], r[off + 2], r[off + 3]])
             } else {
-                match mmu::fetch_insn_slow(self, bus, pc) {
+                let fetched = match mmu::fetch_insn_slow(self, bus, pc) {
                     Some(w) => w,
                     None => {
                         self.insn_count += 1;
                         continue;
                     }
+                };
+
+                // Page-entry JIT dispatch & hot-page profiler (runs ONLY on page transition!).
+                if self.jit_enabled
+                    && !self.jit_page_slots.is_empty()
+                    && self.fetch_ram_off != usize::MAX
+                {
+                    let pa = self.fetch_pa_page.wrapping_add(pc & self.fetch_page_mask);
+                    let pa_4k = pa & !0xFFF;
+                    let ram_base = bus.ram_base();
+                    if let Some(off_4k) = pa_4k.checked_sub(ram_base) {
+                        let p4k = (off_4k >> JIT_CODE_PAGE_SHIFT) as usize;
+                        if p4k < self.jit_page_slots.len() {
+                            let slot = self.jit_page_slots[p4k];
+                            if slot != 0 {
+                                let remaining = target_count.saturating_sub(self.insn_count);
+                                let budget = remaining.min(JIT_MAX_BUDGET_INSNS) as i32;
+                                self.sync_to_jit_state(bus, budget);
+                                let pre_insns = self.insn_count;
+                                let pc_off = (pc & 0xFFF) as u32;
+                                let exit = jit_invoke(self, bus, slot, pc_off);
+                                let ran = self.insn_count.saturating_sub(pre_insns);
+                                batch_jit_insns += ran;
+                                // Invalidate fetch cache so next loop entry checks target page's JIT slot.
+                                self.invalidate_fetch_cache();
+                                if exit == JIT_EXIT_WFI {
+                                    self.wfi_waiting = true;
+                                    check_countdown = 1;
+                                    continue;
+                                }
+                                if exit != JIT_EXIT_FALLBACK && ran > 0 {
+                                    if matches!(
+                                        exit,
+                                        JIT_EXIT_BUDGET | JIT_EXIT_EXCEPTION | JIT_EXIT_SMC
+                                    ) || bus.should_yield_batch()
+                                    {
+                                        check_countdown = 1;
+                                    }
+                                    continue;
+                                }
+                                // Fallback or ran == 0: fall through and execute `fetched` once in interpreter.
+                            } else {
+                                let cnt = self.jit_hot_counts[p4k];
+                                if cnt != u16::MAX {
+                                    let next = cnt.saturating_add(1);
+                                    if next >= self.jit_hot_threshold
+                                        && self.jit_compile_queue.len() < JIT_MAX_COMPILE_QUEUE
+                                    {
+                                        self.jit_hot_counts[p4k] = u16::MAX;
+                                        self.jit_compile_queue.push_back((pa_4k, pc & !0xFFF));
+                                    } else {
+                                        self.jit_hot_counts[p4k] = next;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
+                fetched
             };
 
             self.insn_count += 1;
             crate::exec::execute_insn(self, bus, insn);
 
             if self.wfi_waiting {
-                // Immediately check whether WFI can wake or fast-forward.
                 check_countdown = 1;
             }
-        }
+        };
 
+        let total_batch_insns = self.insn_count - start_count;
+        self.jit_insns_executed += batch_jit_insns;
+        self.interp_insns_executed += total_batch_insns.saturating_sub(batch_jit_insns);
+
+        if host_now_ns.is_some() {
+            self.timer.end_wall_clock_batch(self.insn_count);
+        }
         // Sync timer at end of batch so callers observing GIC see up-to-date PPIs.
         self.timer.sync_to_gic(self.insn_count, bus.gic_mut());
 
         StepOutcome {
-            executed: self.insn_count - start_count,
-            reason: ExitReason::StepLimit,
+            executed: total_batch_insns,
+            reason: finish_reason,
         }
     }
 
@@ -477,9 +1105,18 @@ impl Cpu {
         self.insn_count = snap.insn_count;
         self.halt_reason = snap.halt_reason;
         self.wfi_waiting = snap.wfi_waiting;
+        self.next_timer_deadline_ns = None;
+        self.console_rx_wake_budget = 0;
         self.stop_on_undef = snap.stop_on_undef;
         self.unknown_sysregs.clear();
         self.undef_log.clear();
+        self.update_tlb_granule();
         self.flush_tlb_all();
+        self.invalidate_ic_all();
     }
+}
+
+/// Sentinel referencing `JIT_CHAIN_MASK` so shared ABI constants stay linked and verified.
+pub const fn jit_chain_index_for_va(va: u64) -> usize {
+    (((va >> 12) as u32) & JIT_CHAIN_MASK) as usize
 }

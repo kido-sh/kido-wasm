@@ -36,7 +36,6 @@ pub struct VirtioNet {
     mac: [u8; 6],
     config: [u8; 16],
     stack: NetStack,
-    tx_scratch: Vec<u8>,
 }
 
 impl VirtioNet {
@@ -50,7 +49,6 @@ impl VirtioNet {
             mac,
             config,
             stack: NetStack::new(mac),
-            tx_scratch: Vec::with_capacity(VIRTIO_NET_HDR_LEN + VIRTIO_NET_MAX_FRAME),
         }
     }
 
@@ -197,21 +195,26 @@ impl VirtioNet {
             }
 
             if valid && total_len > VIRTIO_NET_HDR_LEN {
-                self.tx_scratch.resize(total_len, 0);
-                let mut pos = 0usize;
+                let frame_len = total_len - VIRTIO_NET_HDR_LEN;
+                let mut frame = Vec::with_capacity(frame_len);
+                let mut skipped = 0usize;
                 for d in &chain.descriptors {
                     let len = d.len as usize;
-                    if mem
-                        .read_slice(d.addr, &mut self.tx_scratch[pos..pos + len])
-                        .is_err()
-                    {
+                    let Ok(src) = mem.slice(d.addr, len) else {
                         valid = false;
                         break;
+                    };
+                    if skipped < VIRTIO_NET_HDR_LEN {
+                        let hdr_part = (VIRTIO_NET_HDR_LEN - skipped).min(len);
+                        skipped += hdr_part;
+                        if hdr_part < len {
+                            frame.extend_from_slice(&src[hdr_part..]);
+                        }
+                    } else {
+                        frame.extend_from_slice(src);
                     }
-                    pos += len;
                 }
-                if valid {
-                    let frame = self.tx_scratch[VIRTIO_NET_HDR_LEN..].to_vec();
+                if valid && frame.len() == frame_len {
                     self.stack.ingest_guest_frame(frame);
                 }
             }
