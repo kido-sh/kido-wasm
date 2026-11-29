@@ -2734,4 +2734,69 @@ mod tests {
         vm_metal_unregister_library(lib_handle);
         vm_destroy();
     }
+
+    #[test]
+    fn metal_3d_demo_metallib_compiles_all_shaders() {
+        const DEMO3D_METALLIB: &[u8] = include_bytes!("../../../demos/metal-3d/demo3d.metallib");
+        vm_destroy();
+        let lib_handle = 0x3D01_u64;
+        let list_len = unsafe {
+            vm_metal_register_library(lib_handle, DEMO3D_METALLIB.as_ptr(), DEMO3D_METALLIB.len())
+        };
+        assert!(list_len > 0, "expected shader names from demo3d.metallib");
+
+        let fn_json_len = vm_metal_list_library_functions(lib_handle);
+        assert!(fn_json_len > 0);
+        let fn_json = std::str::from_utf8(unsafe {
+            slice::from_raw_parts(vm_metal_compile_out_ptr(), fn_json_len as usize)
+        })
+        .unwrap()
+        .to_string();
+        assert!(fn_json.contains("{\"name\":\"bg_vs\",\"stage\":1}"), "fn_json={fn_json}");
+        assert!(fn_json.contains("{\"name\":\"bg_fs\",\"stage\":2}"), "fn_json={fn_json}");
+        assert!(fn_json.contains("{\"name\":\"mesh_vs\",\"stage\":1}"), "fn_json={fn_json}");
+        assert!(fn_json.contains("{\"name\":\"mesh_fs\",\"stage\":2}"), "fn_json={fn_json}");
+
+        for (name, stage) in [
+            ("bg_vs", KMTL_FN_TYPE_VERTEX),
+            ("bg_fs", KMTL_FN_TYPE_FRAGMENT),
+            ("mesh_vs", KMTL_FN_TYPE_VERTEX),
+            ("mesh_fs", KMTL_FN_TYPE_FRAGMENT),
+        ] {
+            let nbytes = name.as_bytes();
+            let out_len = unsafe {
+                vm_metal_compile_library_shader(
+                    lib_handle,
+                    nbytes.as_ptr(),
+                    nbytes.len(),
+                    stage,
+                    std::ptr::null(),
+                    0,
+                    WEBGPU_MATRIX_TIER_BASELINE,
+                )
+            };
+            if out_len < 0 {
+                let err_len = vm_last_error_len();
+                let err = std::str::from_utf8(unsafe {
+                    slice::from_raw_parts(vm_last_error_ptr(), err_len)
+                })
+                .unwrap_or("<non-utf8>");
+                panic!("failed compiling demo3d shader {name}: {err}");
+            }
+            let out_json = std::str::from_utf8(unsafe {
+                slice::from_raw_parts(vm_metal_compile_out_ptr(), out_len as usize)
+            })
+            .unwrap()
+            .to_string();
+            assert!(out_json.contains(&format!("\"stage\":{stage}")));
+            if stage == KMTL_FN_TYPE_VERTEX {
+                assert!(out_json.contains("@vertex"));
+            } else {
+                assert!(out_json.contains("@fragment"));
+            }
+        }
+
+        vm_metal_unregister_library(lib_handle);
+        vm_destroy();
+    }
 }

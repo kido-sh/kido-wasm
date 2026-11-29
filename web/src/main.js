@@ -14,6 +14,7 @@ import {
   normalizePlaygroundProfile,
   resolveInitialUrlConfig,
   resolveTargetVmId,
+  shouldShowMetal3dChip,
 } from "./vm-ui-state.js";
 
 const KIDO_THEME = {
@@ -110,6 +111,7 @@ const elWgslFeed = document.getElementById("wgsl-feed");
 const elCmdbarLabel = document.getElementById("cmdbar-label");
 const elCmdChipsMinimal = document.getElementById("cmd-chips");
 const elCmdChipsEmlx = document.getElementById("cmd-chips-emlx");
+const btnChipMetal3d = document.getElementById("chip-metal-3d");
 
 const btnSnapshot = document.getElementById("btn-snapshot");
 const btnRestore = document.getElementById("btn-restore");
@@ -157,6 +159,7 @@ let wgslRecentKernels = [];
 const MAX_WGSL_FEED_ITEMS = 12;
 let gpuCanvasVisible = false;
 let gpuCanvasUserHidden = false;
+let hasMetal3dDemo = false;
 let gpuCanvasState = {
   hasFrames: false,
   width: 0,
@@ -278,11 +281,22 @@ function setGpuPopoverOpen(open) {
   }
 }
 
+function updateMetal3dChipVisibility() {
+  if (!btnChipMetal3d) return;
+  btnChipMetal3d.hidden = !shouldShowMetal3dChip({
+    profile: activeProfile,
+    gpuAvailable: Boolean(metalInfo?.available),
+    hasMetal3dDemo,
+    hasGpuFrames: gpuCanvasState.hasFrames,
+  });
+}
+
 function renderGpuTierBadge() {
   if (!elGpuTierWrap || !btnGpuTier) return;
   if (!metalInfo) {
     elGpuTierWrap.hidden = true;
     setGpuPopoverOpen(false);
+    updateMetal3dChipVisibility();
     return;
   }
   const pop = buildWebGpuTierPopover(metalInfo, browserFamily);
@@ -306,6 +320,7 @@ function renderGpuTierBadge() {
       elGpuPopoverCopy.hidden = true;
     }
   }
+  updateMetal3dChipVisibility();
 }
 
 function resetWgslFeed() {
@@ -339,6 +354,7 @@ function setGpuCanvasVisible(visible, { userAction = false } = {}) {
 
 function resetGpuCanvasUi() {
   gpuCanvasUserHidden = false;
+  hasMetal3dDemo = false;
   gpuCanvasState = {
     hasFrames: false,
     width: 0,
@@ -349,6 +365,7 @@ function resetGpuCanvasUi() {
   if (elGpuCanvasFps) elGpuCanvasFps.textContent = "-- fps";
   if (elGpuCanvasRes) elGpuCanvasRes.textContent = "0x0";
   setGpuCanvasVisible(false);
+  updateMetal3dChipVisibility();
 }
 
 function attachFreshOffscreenCanvas(targetWorker) {
@@ -395,6 +412,7 @@ function handleGpuFramePresented(msg) {
   } else if (btnShowGpuCanvas) {
     btnShowGpuCanvas.hidden = gpuCanvasVisible;
   }
+  updateMetal3dChipVisibility();
 }
 
 function recordWgslKernel(msg) {
@@ -459,6 +477,7 @@ function applyProfileUi(profile, { updateUrl = false } = {}) {
   if (elCmdChipsEmlx) elCmdChipsEmlx.hidden = !isEmlx;
   if (elCmdbarLabel) elCmdbarLabel.textContent = isEmlx ? "Demos" : "Try";
   renderWgslFeed();
+  updateMetal3dChipVisibility();
 
   if (updateUrl && typeof window.history?.replaceState === "function") {
     const url = new URL(window.location.href);
@@ -1734,8 +1753,9 @@ async function spawnBoot(mode) {
         latestStats.cached = Boolean(msg.cached);
         if (msg.metalInfo) {
           metalInfo = msg.metalInfo;
-          renderGpuTierBadge();
         }
+        hasMetal3dDemo = Boolean(msg.hasMetal3dDemo);
+        renderGpuTierBadge();
 
         primaryBootInfo = {
           diskManifest: msg.diskManifest || null,

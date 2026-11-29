@@ -829,6 +829,20 @@ button:focus-visible {
   color: var(--af);
 }
 
+.chip-metal3d {
+  border-color: var(--ab);
+  background: var(--as);
+  color: var(--a);
+  font-family: var(--sans);
+  font-weight: 600;
+}
+
+.chip-metal3d:hover:not(:disabled) {
+  background: var(--bb);
+  border-color: var(--bb);
+  color: var(--af);
+}
+
 .cmdbar {
   display: flex;
   align-items: center;

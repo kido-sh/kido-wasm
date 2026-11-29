@@ -38,6 +38,26 @@ export const EMLX_DEMO_CHIPS = Object.freeze([
   }),
 ]);
 
+export const METAL_3D_DEMO_CHIP = Object.freeze({
+  id: "metal-3d",
+  label: "Metal 3D",
+  cmd: "/usr/local/bin/kido-metal-3d --frames 180",
+  title: "Render a live 3D Darwin QuartzCore (CAMetalLayer) + Metal scene on WebGPU",
+});
+
+export function shouldShowMetal3dChip({
+  profile = PLAYGROUND_PROFILE.MINIMAL,
+  gpuAvailable = false,
+  hasMetal3dDemo = false,
+  hasGpuFrames = false,
+} = {}) {
+  return (
+    normalizePlaygroundProfile(profile) === PLAYGROUND_PROFILE.MINIMAL &&
+    Boolean(gpuAvailable) &&
+    Boolean(hasMetal3dDemo || hasGpuFrames)
+  );
+}
+
 export function normalizePlaygroundProfile(raw) {
   return String(raw || "").trim().toLowerCase() === PLAYGROUND_PROFILE.EMLX
     ? PLAYGROUND_PROFILE.EMLX

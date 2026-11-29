@@ -17,6 +17,7 @@ INPUT_WAIT=""
 INPUT_SEND=""
 CLEAN_HISTORY=1
 WISP_URL=""
+METAL3D_DEMO=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,6 +29,7 @@ while [[ $# -gt 0 ]]; do
     --boot-args) BOOT_ARGS="$2"; shift 2 ;;
     --gpu) ENABLE_GPU=1; shift ;;
     --gpu-shm-mib) GPU_SHM_MIB="$2"; shift 2 ;;
+    --metal3d) METAL3D_DEMO=1; shift ;;
     --snapshot-wait) SNAPSHOT_WAIT="$2"; shift 2 ;;
     --input-wait) INPUT_WAIT="$2"; shift 2 ;;
     --input-send) INPUT_SEND="$2"; shift 2 ;;
@@ -35,7 +37,7 @@ while [[ $# -gt 0 ]]; do
     --no-clean-history) CLEAN_HISTORY=0; shift ;;
     --wisp-url) WISP_URL="$2"; shift 2 ;;
     -h|--help)
-      echo "usage: $0 [--image-dir PATH] [--out-dir PATH] [--memory MIB] [--chunk-size BYTES] [--compression deflate|lz4] [--boot-args STR] [--gpu] [--gpu-shm-mib MIB] [--input-wait STR] [--input-send STR] [--clean-history|--no-clean-history] [--snapshot-wait STR] [--wisp-url URL]"
+      echo "usage: $0 [--image-dir PATH] [--out-dir PATH] [--memory MIB] [--chunk-size BYTES] [--compression deflate|lz4] [--boot-args STR] [--gpu] [--gpu-shm-mib MIB] [--metal3d] [--input-wait STR] [--input-send STR] [--clean-history|--no-clean-history] [--snapshot-wait STR] [--wisp-url URL]"
       exit 0
       ;;
     *)
@@ -101,8 +103,8 @@ fi
   --disk "${IMAGE_DIR}/disk.img" \
   --memory "${MEMORY_MIB}" \
   --boot-args "${BOOT_ARGS}" \
-  "${GPU_ARGS[@]}" \
-  "${INPUT_ARGS[@]}" \
+  ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
+  ${INPUT_ARGS[@]+"${INPUT_ARGS[@]}"} \
   --max-steps 5000000000 \
   --save-snapshot "${OUT_DIR}/snapshot.kwsn" \
   "${SNAPSHOT_WAIT_ARGS[@]}" \
@@ -119,9 +121,9 @@ KERN_BYTES=$(wc -c < "${OUT_DIR}/kernel" | tr -d ' ')
 INITRD_GZ_BYTES=$(wc -c < "${OUT_DIR}/initrd.cpio.gz" | tr -d ' ')
 INITRD_RAW_BYTES=$(wc -c < "${IMAGE_DIR}/initrd.cpio" | tr -d ' ')
 
-python3 - "${OUT_DIR}" "${MEMORY_MIB}" "${COMPRESSION}" "${BOOT_ARGS}" "${SNAP_BYTES}" "${KERN_BYTES}" "${INITRD_GZ_BYTES}" "${INITRD_RAW_BYTES}" "${WISP_URL}" <<'PY'
+python3 - "${OUT_DIR}" "${MEMORY_MIB}" "${COMPRESSION}" "${BOOT_ARGS}" "${SNAP_BYTES}" "${KERN_BYTES}" "${INITRD_GZ_BYTES}" "${INITRD_RAW_BYTES}" "${WISP_URL}" "${METAL3D_DEMO}" <<'PY'
 import json, os, sys
-out_dir, mem_mib, comp, boot_args, snap_b, kern_b, initrd_gz_b, initrd_raw_b, wisp_url = sys.argv[1:]
+out_dir, mem_mib, comp, boot_args, snap_b, kern_b, initrd_gz_b, initrd_raw_b, wisp_url, metal3d_demo = sys.argv[1:]
 with open(os.path.join(out_dir, "disk.manifest.json"), "r", encoding="utf-8") as f:
     disk = json.load(f)
 manifest = {
@@ -159,6 +161,8 @@ manifest = {
 }
 if wisp_url:
     manifest["wispUrl"] = wisp_url
+if metal3d_demo == "1":
+    manifest["demos"] = {"metal3d": True}
 with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")

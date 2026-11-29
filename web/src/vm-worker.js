@@ -1937,6 +1937,7 @@ async function bootVm(
   currentPrompt = manifest.snapshot?.prompt || "# ";
   currentEffectiveWispUrl = effectiveWispUrl;
   currentMirrorBaseUrl = mirrorBaseUrl.href;
+  const hasMetal3dDemo = Boolean(manifest?.demos?.metal3d);
 
   if (mode === "instant") {
     const snap = manifest.snapshot;
@@ -1999,6 +2000,7 @@ async function bootVm(
       wispUrl: effectiveWispUrl,
       klMirrorBase: mirrorBaseUrl.href,
       metalInfo: getMetalCapabilitySnapshot(),
+      hasMetal3dDemo,
     });
     startLoop(effectiveWispUrl, mirrorBaseUrl);
     return;
@@ -2092,6 +2094,8 @@ async function bootVm(
     assetsBase: baseUrl.href,
     wispUrl: effectiveWispUrl,
     klMirrorBase: mirrorBaseUrl.href,
+    metalInfo: getMetalCapabilitySnapshot(),
+    hasMetal3dDemo,
   });
   startLoop(effectiveWispUrl, mirrorBaseUrl);
 }
@@ -2235,6 +2239,7 @@ async function bootFromSnapshotBuffer(msg) {
   currentPrompt = msg.prompt || "# ";
   currentEffectiveWispUrl = effectiveWispUrl;
   currentMirrorBaseUrl = mirrorBaseUrl.href;
+  const hasMetal3dDemo = Boolean(msg.hasMetal3dDemo);
 
   self.postMessage({
     type: "status",
@@ -2278,6 +2283,8 @@ async function bootFromSnapshotBuffer(msg) {
     assetsBase: baseUrl.href,
     wispUrl: effectiveWispUrl,
     klMirrorBase: mirrorBaseUrl.href,
+    metalInfo: getMetalCapabilitySnapshot(),
+    hasMetal3dDemo,
   });
   startLoop(effectiveWispUrl, mirrorBaseUrl);
 }

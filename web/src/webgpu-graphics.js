@@ -1311,6 +1311,7 @@ export class WebGpuGraphicsEngine {
     this._frameCount = 0;
     this._fpsWindowStart = 0;
     this._fpsWindowFrames = 0;
+    this._lastFrameTime = 0;
     this._lastFps = 0;
   }
 
@@ -1515,19 +1516,25 @@ export class WebGpuGraphicsEngine {
 
     this._frameCount++;
     const now = performance.now();
-    if (this._fpsWindowStart === 0) {
+    if (
+      this._fpsWindowStart === 0 ||
+      (this._lastFrameTime > 0 && now - this._lastFrameTime > 1000)
+    ) {
       this._fpsWindowStart = now;
-      this._fpsWindowFrames = 1;
+      this._fpsWindowFrames = 0;
       this._lastFps = 60;
     } else {
       this._fpsWindowFrames++;
       const dt = now - this._fpsWindowStart;
+      if (dt >= 120 && this._fpsWindowFrames >= 2) {
+        this._lastFps = Math.max(1, Math.round((this._fpsWindowFrames * 1000) / dt));
+      }
       if (dt >= 500) {
-        this._lastFps = Math.round((this._fpsWindowFrames * 1000) / dt);
         this._fpsWindowStart = now;
         this._fpsWindowFrames = 0;
       }
     }
+    this._lastFrameTime = now;
     const info = {
       width: w,
       height: h,
@@ -2245,6 +2252,7 @@ export class WebGpuGraphicsEngine {
       };
     }
     if (typeof this.bridge._compileLibraryShader === "function") {
+      const t0 = performance.now();
       const compiled = this.bridge._compileLibraryShader(
         fnRec.libRec.handle,
         fnRec.name,
@@ -2253,8 +2261,12 @@ export class WebGpuGraphicsEngine {
         this.bridge.tier,
         varyingLocations,
       );
+      const compileMs = Math.max(0.1, performance.now() - t0);
       const reflected = reflectWgslModule(compiled.wgsl);
       const entryPoint = compiled.entryPoint || fnRec.name;
+      if (typeof this.bridge._recordCompiledShader === "function") {
+        this.bridge._recordCompiledShader(fnRec.name, entryPoint, compileMs);
+      }
       const hasTypedBindings =
         Array.isArray(compiled.bindings) &&
         compiled.bindings.length > 0 &&
@@ -3220,5 +3232,10 @@ export class WebGpuGraphicsEngine {
     this.samplers.clear();
     this.depthStencils.clear();
     this.renderPipelines.clear();
+    this._frameCount = 0;
+    this._fpsWindowStart = 0;
+    this._fpsWindowFrames = 0;
+    this._lastFrameTime = 0;
+    this._lastFps = 0;
   }
 }

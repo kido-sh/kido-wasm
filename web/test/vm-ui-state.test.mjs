@@ -6,6 +6,7 @@ import {
   EMLX_DEMO_CHIPS,
   FORK_TOOLTIP_CAP_REACHED,
   FORK_TOOLTIP_DEFAULT,
+  METAL_3D_DEMO_CHIP,
   PLAYGROUND_PROFILE,
   buildWebGpuTierPopover,
   canStartFork,
@@ -18,6 +19,7 @@ import {
   normalizePlaygroundProfile,
   resolveInitialUrlConfig,
   resolveTargetVmId,
+  shouldShowMetal3dChip,
 } from "../src/vm-ui-state.js";
 
 function makeState(overrides = {}) {
@@ -260,11 +262,61 @@ assert.equal(popT2Chrome.copyText, CHROME_WEBGPU_FLAG_URL);
 const popOff = buildWebGpuTierPopover(null, "chromium");
 assert.equal(popOff.pillText, "WebGPU | Unavailable");
 
+// 10b. Metal 3D demo chip gating: Minimal mode + WebGPU + manifest flag (or live GPU frames).
+assert.equal(
+  shouldShowMetal3dChip({
+    profile: PLAYGROUND_PROFILE.MINIMAL,
+    gpuAvailable: true,
+    hasMetal3dDemo: false,
+    hasGpuFrames: false,
+  }),
+  false,
+);
+assert.equal(
+  shouldShowMetal3dChip({
+    profile: PLAYGROUND_PROFILE.MINIMAL,
+    gpuAvailable: false,
+    hasMetal3dDemo: true,
+    hasGpuFrames: false,
+  }),
+  false,
+);
+assert.equal(
+  shouldShowMetal3dChip({
+    profile: PLAYGROUND_PROFILE.EMLX,
+    gpuAvailable: true,
+    hasMetal3dDemo: true,
+    hasGpuFrames: true,
+  }),
+  false,
+);
+assert.equal(
+  shouldShowMetal3dChip({
+    profile: PLAYGROUND_PROFILE.MINIMAL,
+    gpuAvailable: true,
+    hasMetal3dDemo: true,
+    hasGpuFrames: false,
+  }),
+  true,
+);
+assert.equal(
+  shouldShowMetal3dChip({
+    profile: PLAYGROUND_PROFILE.MINIMAL,
+    gpuAvailable: true,
+    hasMetal3dDemo: false,
+    hasGpuFrames: true,
+  }),
+  true,
+);
+
 // 11. Plain ASCII punctuation check on UI strings (no em-dash, en-dash, or middle dot).
 const forbiddenRe = /[\u2013\u2014\u00b7]/;
 for (const sample of [
   FORK_TOOLTIP_DEFAULT,
   FORK_TOOLTIP_CAP_REACHED,
+  METAL_3D_DEMO_CHIP.label,
+  METAL_3D_DEMO_CHIP.cmd,
+  METAL_3D_DEMO_CHIP.title,
   single.snapshot.title,
   single.restore.title,
   splitVm2.snapshot.label,

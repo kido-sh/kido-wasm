@@ -720,6 +720,7 @@ assert.equal(displayBridge.graphics.textures.size, 0);
 
 // 5. Stage G3-A binary .metallib vertex/fragment lowering + varyingLocations + constexpr sampler.
 const g3ShaderCalls = [];
+const metallibCompiledTelemetry = [];
 const g3Bridge = new WebGpuMetalBridge(
   mockDevice,
   "Mock G3-A Metallib WebGPU",
@@ -729,6 +730,7 @@ const g3Bridge = new WebGpuMetalBridge(
   },
   () => new Uint8Array(0),
   {
+    onKernelCompiled: (info) => metallibCompiledTelemetry.push(info),
     registerLibraryFn: () => new TextEncoder().encode("cube_vertex\0cube_fragment\0"),
     unregisterLibraryFn: () => {},
     listLibraryFunctionsFn: () => [
@@ -799,6 +801,11 @@ g3Bridge.createRenderPipeline(
 );
 const fragCall = g3ShaderCalls.findLast((c) => c.fnName === "cube_fragment");
 assert.deepEqual(fragCall.varyingLocations, { locn0: 0, locn1: 1 });
+assert.equal(g3Bridge.compiledKernelCount, 2);
+assert.deepEqual(
+  metallibCompiledTelemetry.map((e) => e.name),
+  ["cube_vertex", "cube_fragment"],
+);
 
 // Draw without manually binding fragment sampler slot 0: constexpr sampler fallback must succeed!
 const g3DrawsBefore = mockStats.draws.length;

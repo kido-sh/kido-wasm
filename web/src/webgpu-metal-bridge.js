@@ -1202,9 +1202,22 @@ export class WebGpuMetalBridge {
       pso.cache.delete(oldestKey);
     }
     pso.cache.set(key, entry);
+    this._recordCompiledShader(pso.name, compiled.entryPoint, compileMs, {
+      wgSize: entry.workgroupSize,
+      dynamicTgBytes,
+    });
+    return entry;
+  }
+
+  _recordCompiledShader(
+    name,
+    entryPoint,
+    compileMs,
+    { wgSize = [0, 0, 0], dynamicTgBytes = 0 } = {},
+  ) {
     this.compiledKernelCount++;
-    if (!this.compiledKernelNames.includes(pso.name)) {
-      this.compiledKernelNames.push(pso.name);
+    if (!this.compiledKernelNames.includes(name)) {
+      this.compiledKernelNames.push(name);
       if (this.compiledKernelNames.length > MAX_COMPILED_KERNEL_HISTORY) {
         this.compiledKernelNames.shift();
       }
@@ -1212,9 +1225,9 @@ export class WebGpuMetalBridge {
     if (this._onKernelCompiled) {
       try {
         this._onKernelCompiled({
-          name: pso.name,
-          entryPoint: compiled.entryPoint,
-          wgSize: entry.workgroupSize,
+          name,
+          entryPoint,
+          wgSize,
           dynamicTgBytes,
           compileMs,
           totalCompiled: this.compiledKernelCount,
@@ -1226,7 +1239,6 @@ export class WebGpuMetalBridge {
         // Telemetry callback must never fail GPU execution.
       }
     }
-    return entry;
   }
 
   commit(commands) {
