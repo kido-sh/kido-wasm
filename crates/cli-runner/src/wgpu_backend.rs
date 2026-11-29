@@ -473,6 +473,7 @@ impl MetalBackend for WgpuMetalBackend {
         Ok(FunctionInfo {
             binding_mask,
             readonly_mask,
+            function_type: 3,
         })
     }
 
@@ -957,6 +958,12 @@ impl MetalBackend for WgpuMetalBackend {
                     ));
                 }
                 KmtlCmd::MemoryBarrier { .. } => {}
+                _ => {
+                    return Err(BackendError::new(
+                        KmtlStatus::ErrUnsupp,
+                        "graphics commands are not supported in cli-runner wgpu backend",
+                    ));
+                }
             }
         }
 

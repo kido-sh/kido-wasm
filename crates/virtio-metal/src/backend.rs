@@ -4,9 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kido_devices::pci::SharedMemoryRegion;
 
+use crate::graphics_proto::{
+    KmtlDepthStencilDesc, KmtlRenderPipelineDesc, KmtlSamplerDesc, KmtlTexRegionReq,
+    KmtlTextureDesc, TextureInfo, KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL, KMTL_FN_TYPE_VERTEX,
+    KMTL_TEX_DESC_FLAG_VIEW,
+};
 use crate::proto::{
     KmtlCmd, KmtlMacro, KmtlStatus, KMTL_FAM_COMMON1, KMTL_FAM_COMMON2, KMTL_FAM_COMMON3,
-    KMTL_FAM_METAL3, KMTL_FEAT_NATIVE_METALLIB, KMTL_FEAT_UNIFIED_MEMORY,
+    KMTL_FAM_METAL3, KMTL_FEAT_GRAPHICS, KMTL_FEAT_NATIVE_METALLIB, KMTL_FEAT_UNIFIED_MEMORY,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +59,7 @@ impl Default for DeviceCaps {
             max_threads_per_threadgroup: [256, 256, 64],
             max_threadgroup_memory_length: 16384,
             host_page_size: 16384,
-            flags: KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_NATIVE_METALLIB,
+            flags: KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_NATIVE_METALLIB | KMTL_FEAT_GRAPHICS,
             subgroup_size: 32,
             min_buffer_offset_alignment: 256,
             max_workgroups_per_dimension: 65535,
@@ -77,10 +82,21 @@ pub struct FunctionConstant {
     pub value: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FunctionInfo {
     pub binding_mask: u32,
     pub readonly_mask: u32,
+    pub function_type: u32,
+}
+
+impl Default for FunctionInfo {
+    fn default() -> Self {
+        Self {
+            binding_mask: 0,
+            readonly_mask: 0,
+            function_type: KMTL_FN_TYPE_KERNEL,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +179,82 @@ pub trait MetalBackend: Send {
         shm: &SharedMemoryRegion,
     ) -> Result<CommitTiming, BackendError>;
 
+    // Stage G1 graphics methods (default ErrUnsupp for compute-only backends).
+    fn create_texture(
+        &mut self,
+        _handle: u64,
+        _desc: &KmtlTextureDesc,
+    ) -> Result<TextureInfo, BackendError> {
+        Err(BackendError::new(
+            KmtlStatus::ErrUnsupp,
+            "graphics textures not supported by this backend",
+        ))
+    }
+
+    fn destroy_texture(&mut self, _handle: u64) {}
+
+    fn texture_replace_region(
+        &mut self,
+        _handle: u64,
+        _req: &KmtlTexRegionReq,
+        _data: &[u8],
+    ) -> Result<(), BackendError> {
+        Err(BackendError::new(
+            KmtlStatus::ErrUnsupp,
+            "graphics textures not supported by this backend",
+        ))
+    }
+
+    fn texture_get_bytes(
+        &mut self,
+        _handle: u64,
+        _req: &KmtlTexRegionReq,
+    ) -> Result<Vec<u8>, BackendError> {
+        Err(BackendError::new(
+            KmtlStatus::ErrUnsupp,
+            "graphics textures not supported by this backend",
+        ))
+    }
+
+    fn create_sampler(
+        &mut self,
+        _handle: u64,
+        _desc: &KmtlSamplerDesc,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::new(
+            KmtlStatus::ErrUnsupp,
+            "graphics samplers not supported by this backend",
+        ))
+    }
+
+    fn destroy_sampler(&mut self, _handle: u64) {}
+
+    fn create_depth_stencil(
+        &mut self,
+        _handle: u64,
+        _desc: &KmtlDepthStencilDesc,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::new(
+            KmtlStatus::ErrUnsupp,
+            "graphics depth-stencil states not supported by this backend",
+        ))
+    }
+
+    fn destroy_depth_stencil(&mut self, _handle: u64) {}
+
+    fn create_render_pipeline(
+        &mut self,
+        _handle: u64,
+        _desc: &KmtlRenderPipelineDesc,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::new(
+            KmtlStatus::ErrUnsupp,
+            "graphics render pipelines not supported by this backend",
+        ))
+    }
+
+    fn destroy_render_pipeline(&mut self, _handle: u64) {}
+
     fn reset(&mut self);
 }
 
@@ -172,14 +264,24 @@ struct MockBuffer {
     aligned_len: u64,
 }
 
-/// Deterministic in-memory mock backend that records compute dispatches and executes blit ops on SHM.
+#[derive(Debug, Clone)]
+struct MockTexture {
+    desc: KmtlTextureDesc,
+    bytes: Vec<u8>,
+}
+
+/// Deterministic in-memory mock backend that records compute/render commands and executes blit ops on SHM.
 #[derive(Debug, Default)]
 pub struct MockMetalBackend {
     pub caps: DeviceCaps,
     buffers: BTreeMap<u64, MockBuffer>,
-    libraries: BTreeMap<u64, Vec<String>>,
-    functions: BTreeMap<u64, (String, Vec<FunctionConstant>)>,
+    libraries: BTreeMap<u64, BTreeMap<String, u32>>,
+    functions: BTreeMap<u64, (String, u32, Vec<FunctionConstant>)>,
     pipelines: BTreeMap<u64, u64>,
+    textures: BTreeMap<u64, MockTexture>,
+    samplers: BTreeSet<u64>,
+    depth_stencils: BTreeSet<u64>,
+    render_pipelines: BTreeSet<u64>,
     pub committed_batches: Vec<(u64, Vec<KmtlCmd>)>,
     clock_ns: u64,
 }
@@ -225,21 +327,56 @@ impl MetalBackend for MockMetalBackend {
         req: &CompileSourceRequest,
     ) -> Result<Vec<String>, BackendError> {
         const MAX_MOCK_KERNELS: usize = 1024;
-        let mut seen = BTreeSet::new();
+        let mut fn_types = BTreeMap::new();
         let mut names = Vec::new();
-        for token in req.source.split("kernel void ").skip(1) {
-            if names.len() >= MAX_MOCK_KERNELS {
-                break;
-            }
-            let name: String = token
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !name.is_empty() && seen.insert(name.clone()) {
+        let mut add_fn = |name: String, ftype: u32| {
+            if !name.is_empty() && names.len() < MAX_MOCK_KERNELS && !fn_types.contains_key(&name) {
+                fn_types.insert(name.clone(), ftype);
                 names.push(name);
             }
+        };
+        for (marker, ftype) in [
+            ("kernel void ", KMTL_FN_TYPE_KERNEL),
+            ("vertex ", KMTL_FN_TYPE_VERTEX),
+            ("fragment ", KMTL_FN_TYPE_FRAGMENT),
+        ] {
+            for token in req.source.split(marker).skip(1) {
+                // Skip return type for MSL vertex/fragment signatures if present (e.g. `vertex float4 vs_main(`).
+                let ident_src = if ftype == KMTL_FN_TYPE_KERNEL {
+                    token
+                } else if let Some(paren) = token.find('(') {
+                    token[..paren]
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
+                let name: String = ident_src
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                add_fn(name, ftype);
+            }
         }
-        self.libraries.insert(handle, names.clone());
+        // Also support WGSL `@vertex fn name`, `@fragment fn name`, `@compute ... fn name`.
+        for (attr, ftype) in [
+            ("@vertex", KMTL_FN_TYPE_VERTEX),
+            ("@fragment", KMTL_FN_TYPE_FRAGMENT),
+            ("@compute", KMTL_FN_TYPE_KERNEL),
+        ] {
+            for chunk in req.source.split(attr).skip(1) {
+                if let Some(after_fn) = chunk.split("fn ").nth(1) {
+                    let name: String = after_fn
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    add_fn(name, ftype);
+                }
+            }
+        }
+        self.libraries.insert(handle, fn_types);
         Ok(names)
     }
 
@@ -254,8 +391,10 @@ impl MetalBackend for MockMetalBackend {
                 "invalid metallib magic",
             ));
         }
+        let mut fn_types = BTreeMap::new();
+        fn_types.insert("mock_kernel".to_string(), KMTL_FN_TYPE_KERNEL);
         let names = vec!["mock_kernel".to_string()];
-        self.libraries.insert(handle, names.clone());
+        self.libraries.insert(handle, fn_types);
         Ok(names)
     }
 
@@ -276,17 +415,18 @@ impl MetalBackend for MockMetalBackend {
                 "unknown library handle",
             ));
         };
-        if !names.iter().any(|n| n == name) {
+        let Some(&ftype) = names.get(name) else {
             return Err(BackendError::new(
                 KmtlStatus::ErrNoent,
-                format!("kernel '{name}' not found in library"),
+                format!("function '{name}' not found in library"),
             ));
-        }
+        };
         self.functions
-            .insert(handle, (name.to_string(), constants.to_vec()));
+            .insert(handle, (name.to_string(), ftype, constants.to_vec()));
         Ok(FunctionInfo {
             binding_mask: 0b111,
             readonly_mask: 0b011,
+            function_type: ftype,
         })
     }
 
@@ -322,6 +462,149 @@ impl MetalBackend for MockMetalBackend {
 
     fn destroy_pipeline(&mut self, handle: u64) {
         self.pipelines.remove(&handle);
+    }
+
+    fn create_texture(
+        &mut self,
+        handle: u64,
+        desc: &KmtlTextureDesc,
+    ) -> Result<TextureInfo, BackendError> {
+        let effective = if (desc.flags & KMTL_TEX_DESC_FLAG_VIEW) != 0 {
+            let parent = self.textures.get(&desc.parent_handle).ok_or_else(|| {
+                BackendError::new(KmtlStatus::ErrNoent, "unknown parent texture handle")
+            })?;
+            let mut d = parent.desc;
+            d.texture_type = desc.texture_type;
+            d.pixel_format = desc.pixel_format;
+            d.mipmap_level_count = desc.level_count;
+            d
+        } else {
+            *desc
+        };
+        let bpp: usize = match effective.pixel_format {
+            1 | 10..=14 | 253 => 1,
+            20..=25 | 30..=34 | 250 => 2,
+            103..=105 | 110..=115 | 260 => 8,
+            123..=125 => 16,
+            _ => 4,
+        };
+        let alloc_size = (effective.width as usize)
+            .saturating_mul(effective.height as usize)
+            .saturating_mul(effective.depth as usize)
+            .saturating_mul(effective.array_length.max(1) as usize)
+            .saturating_mul(bpp);
+        let stored_len = alloc_size.min(4 * 1024 * 1024);
+        self.textures.insert(
+            handle,
+            MockTexture {
+                desc: effective,
+                bytes: vec![0u8; stored_len],
+            },
+        );
+        Ok(TextureInfo {
+            allocated_size: alloc_size as u64,
+            mipmap_level_count: effective.mipmap_level_count.max(1),
+            sample_count: effective.sample_count.max(1),
+        })
+    }
+
+    fn destroy_texture(&mut self, handle: u64) {
+        self.textures.remove(&handle);
+    }
+
+    fn texture_replace_region(
+        &mut self,
+        handle: u64,
+        req: &KmtlTexRegionReq,
+        data: &[u8],
+    ) -> Result<(), BackendError> {
+        let tex = self.textures.get_mut(&handle).ok_or_else(|| {
+            BackendError::new(KmtlStatus::ErrNoent, "unknown texture handle")
+        })?;
+        let copy_len = (req.data_len as usize).min(data.len()).min(tex.bytes.len());
+        tex.bytes[..copy_len].copy_from_slice(&data[..copy_len]);
+        Ok(())
+    }
+
+    fn texture_get_bytes(
+        &mut self,
+        handle: u64,
+        req: &KmtlTexRegionReq,
+    ) -> Result<Vec<u8>, BackendError> {
+        let tex = self.textures.get(&handle).ok_or_else(|| {
+            BackendError::new(KmtlStatus::ErrNoent, "unknown texture handle")
+        })?;
+        let need = usize::try_from(req.data_len)
+            .map_err(|_| BackendError::new(KmtlStatus::ErrInval, "getBytes size overflow"))?;
+        let mut out = vec![0u8; need];
+        let copy_len = need.min(tex.bytes.len());
+        out[..copy_len].copy_from_slice(&tex.bytes[..copy_len]);
+        Ok(out)
+    }
+
+    fn create_sampler(
+        &mut self,
+        handle: u64,
+        _desc: &KmtlSamplerDesc,
+    ) -> Result<(), BackendError> {
+        self.samplers.insert(handle);
+        Ok(())
+    }
+
+    fn destroy_sampler(&mut self, handle: u64) {
+        self.samplers.remove(&handle);
+    }
+
+    fn create_depth_stencil(
+        &mut self,
+        handle: u64,
+        _desc: &KmtlDepthStencilDesc,
+    ) -> Result<(), BackendError> {
+        self.depth_stencils.insert(handle);
+        Ok(())
+    }
+
+    fn destroy_depth_stencil(&mut self, handle: u64) {
+        self.depth_stencils.remove(&handle);
+    }
+
+    fn create_render_pipeline(
+        &mut self,
+        handle: u64,
+        desc: &KmtlRenderPipelineDesc,
+    ) -> Result<(), BackendError> {
+        let Some((_, vtype, _)) = self.functions.get(&desc.vertex_fn_handle) else {
+            return Err(BackendError::new(
+                KmtlStatus::ErrNoent,
+                "unknown vertex function handle",
+            ));
+        };
+        if *vtype != KMTL_FN_TYPE_VERTEX {
+            return Err(BackendError::new(
+                KmtlStatus::ErrInval,
+                "vertexFunction is not a vertex shader",
+            ));
+        }
+        if desc.fragment_fn_handle != 0 {
+            let Some((_, ftype, _)) = self.functions.get(&desc.fragment_fn_handle) else {
+                return Err(BackendError::new(
+                    KmtlStatus::ErrNoent,
+                    "unknown fragment function handle",
+                ));
+            };
+            if *ftype != KMTL_FN_TYPE_FRAGMENT {
+                return Err(BackendError::new(
+                    KmtlStatus::ErrInval,
+                    "fragmentFunction is not a fragment shader",
+                ));
+            }
+        }
+        self.render_pipelines.insert(handle);
+        Ok(())
+    }
+
+    fn destroy_render_pipeline(&mut self, handle: u64) {
+        self.render_pipelines.remove(&handle);
     }
 
     fn commit(
@@ -421,6 +704,10 @@ impl MetalBackend for MockMetalBackend {
         self.libraries.clear();
         self.functions.clear();
         self.pipelines.clear();
+        self.textures.clear();
+        self.samplers.clear();
+        self.depth_stencils.clear();
+        self.render_pipelines.clear();
         self.committed_batches.clear();
     }
 }
@@ -436,6 +723,7 @@ impl UnavailableMetalBackend {
     pub fn new(reason: impl Into<String>) -> Self {
         let caps = DeviceCaps {
             name: "WebGPU Unavailable".to_string(),
+            flags: KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_NATIVE_METALLIB,
             ..DeviceCaps::default()
         };
         Self {

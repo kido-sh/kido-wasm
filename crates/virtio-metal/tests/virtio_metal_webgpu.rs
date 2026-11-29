@@ -306,6 +306,7 @@ impl MetalBackend for WgpuMetalBackend {
         Ok(FunctionInfo {
             binding_mask,
             readonly_mask,
+            function_type: 3,
         })
     }
 

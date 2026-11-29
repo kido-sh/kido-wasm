@@ -591,3 +591,465 @@ fn virtio_metal_security_audit_regressions() {
     assert!(!alloc.free(a, 0x2000));
     assert!(!alloc.free(a + 0x1000, 0x1000));
 }
+
+#[test]
+fn virtio_metal_stage_g1_graphics_opcodes_and_command_stream() {
+    use crate::graphics_proto::{
+        KmtlBeginRenderPass, KmtlBlitBufTex, KmtlBlitTexTex, KmtlDepthStencilDesc,
+        KmtlRenderColorAttachDesc, KmtlRenderPipelineDesc, KmtlRpColorAttach, KmtlRpDepthAttach,
+        KmtlRpStencilAttach, KmtlSamplerDesc, KmtlScissorData, KmtlStencilDesc, KmtlTexRegionReq,
+        KmtlTextureDesc, KmtlVertexAttrDesc, KmtlVertexLayoutDesc, KmtlViewportData,
+        KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL, KMTL_FN_TYPE_VERTEX,
+        KMTL_RPSO_FLAG_RASTER_ENABLED,
+    };
+    use crate::proto::KMTL_FEAT_GRAPHICS;
+
+    let shm = SharedMemoryRegion::new(256 * 1024).unwrap();
+    let backend = MockMetalBackend::new(DeviceCaps::default());
+    let mut dev = VirtioMetal::new(shm, Box::new(backend));
+
+    // DeviceInfo advertises KMTL_FEAT_GRAPHICS.
+    let (r_info, info_bytes) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::GetDeviceInfo, 0, 0, 0, 0),
+        &[],
+        KMTL_DEV_INFO_LEN,
+    );
+    assert_eq!(r_info.status, KmtlStatus::Ok as i32);
+    let dev_info = KmtlDeviceInfo::decode(&info_bytes).unwrap();
+    assert_ne!(dev_info.flags & KMTL_FEAT_GRAPHICS, 0);
+
+    // Open client 9.
+    assert_eq!(
+        dev.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::ClientOpen, 9, 0, 0, 0), &[], 0)
+            .0
+            .status,
+        0
+    );
+
+    // Create WGSL shader source library with vertex, fragment, and compute functions.
+    let wgsl = "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+                @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\n\
+                @compute @workgroup_size(1) fn cs_main() {}\n";
+    let mut lib_payload = KmtlCompileOpts {
+        fast_math: 1,
+        language_version: 0,
+        source_len: wgsl.len() as u32,
+        num_macros: 0,
+    }
+    .encode()
+    .to_vec();
+    lib_payload.extend_from_slice(wgsl.as_bytes());
+    let (r_lib, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateLibrarySource, 9, 0, 0, 0),
+        &lib_payload,
+        256,
+    );
+    assert_eq!(r_lib.status, 0);
+    let lib_h = r_lib.handle;
+
+    let make_fn_req = |name: &str| {
+        let mut p = KmtlFunctionReq {
+            name_len: name.len() as u32,
+            num_constants: 0,
+        }
+        .encode()
+        .to_vec();
+        p.extend_from_slice(name.as_bytes());
+        while p.len() % 8 != 0 {
+            p.push(0);
+        }
+        p
+    };
+
+    // CreateFunction returns exact MTLFunctionType in resp.arg0 (1=vertex, 2=fragment, 3=compute).
+    let (r_vs, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateFunction, 9, lib_h, 0, 0),
+        &make_fn_req("vs_main"),
+        64,
+    );
+    assert_eq!(r_vs.status, 0);
+    assert_eq!(r_vs.arg0, KMTL_FN_TYPE_VERTEX as u64);
+
+    let (r_fs, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateFunction, 9, lib_h, 0, 0),
+        &make_fn_req("fs_main"),
+        64,
+    );
+    assert_eq!(r_fs.status, 0);
+    assert_eq!(r_fs.arg0, KMTL_FN_TYPE_FRAGMENT as u64);
+
+    let (r_cs, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateFunction, 9, lib_h, 0, 0),
+        &make_fn_req("cs_main"),
+        64,
+    );
+    assert_eq!(r_cs.status, 0);
+    assert_eq!(r_cs.arg0, KMTL_FN_TYPE_KERNEL as u64);
+
+    // Create color + depth textures (80-byte descriptor).
+    let tex_desc = KmtlTextureDesc {
+        texture_type: 2, // 2D
+        pixel_format: 70, // RGBA8Unorm
+        width: 8,
+        height: 8,
+        depth: 1,
+        mipmap_level_count: 4,
+        sample_count: 1,
+        array_length: 1,
+        resource_options: 0,
+        storage_mode: 0, // Shared
+        usage: 0x05,     // ShaderRead | RenderTarget
+        allow_gpu_optimized: 1,
+        parent_handle: 0,
+        base_level: 0,
+        level_count: 0,
+        base_slice: 0,
+        slice_count: 0,
+        swizzle: [0; 4],
+        flags: 0,
+    };
+    assert_eq!(tex_desc.encode().len(), 80);
+    let (r_tex, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateTexture, 9, 0, 0, 0),
+        &tex_desc.encode(),
+        64,
+    );
+    assert_eq!(r_tex.status, 0);
+    let color_tex = r_tex.handle;
+    assert_eq!(r_tex.arg0, 8 * 8 * 4);
+    assert_eq!(r_tex.arg1 & 0xFFFF_FFFF, 4);
+
+    let mut depth_desc = tex_desc;
+    depth_desc.pixel_format = 252; // Depth32Float
+    depth_desc.mipmap_level_count = 1;
+    let (r_dtex, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateTexture, 9, 0, 0, 0),
+        &depth_desc.encode(),
+        64,
+    );
+    assert_eq!(r_dtex.status, 0);
+    let depth_tex = r_dtex.handle;
+
+    // TextureReplaceRegion + TextureGetBytes roundtrip.
+    let pixels: Vec<u8> = (0u8..=255u8).collect();
+    let rr = KmtlTexRegionReq {
+        x: 0,
+        y: 0,
+        z: 0,
+        width: 8,
+        height: 8,
+        depth: 1,
+        mipmap_level: 0,
+        slice: 0,
+        bytes_per_row: 32,
+        bytes_per_image: 256,
+        data_len: 256,
+        flags: 0,
+    };
+    let mut rep_payload = rr.encode().to_vec();
+    rep_payload.extend_from_slice(&pixels);
+    let (r_rep, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::TextureReplaceRegion, 9, color_tex, 0, 0),
+        &rep_payload,
+        64,
+    );
+    assert_eq!(r_rep.status, 0);
+
+    let (r_get, got_pixels) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::TextureGetBytes, 9, color_tex, 0, 0),
+        &rr.encode(),
+        512,
+    );
+    assert_eq!(r_get.status, 0);
+    assert_eq!(got_pixels, pixels);
+
+    // Create sampler (64B) & depth-stencil (64B).
+    let samp_desc = KmtlSamplerDesc {
+        min_filter: 1,
+        mag_filter: 1,
+        mip_filter: 2,
+        max_anisotropy: 4,
+        s_address_mode: 2,
+        t_address_mode: 2,
+        r_address_mode: 0,
+        border_color: 0,
+        normalized_coordinates: 1,
+        compare_function: 0,
+        lod_min_clamp: 0.0,
+        lod_max_clamp: 32.0,
+        lod_average: 0,
+        support_argument_buffers: 0,
+    };
+    let (r_samp, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateSampler, 9, 0, 0, 0),
+        &samp_desc.encode(),
+        64,
+    );
+    assert_eq!(r_samp.status, 0);
+    let samp_h = r_samp.handle;
+
+    let ds_desc = KmtlDepthStencilDesc {
+        depth_compare_function: 1, // Less
+        depth_write_enabled: 1,
+        has_front_stencil: 0,
+        has_back_stencil: 0,
+        front_stencil: KmtlStencilDesc::default(),
+        back_stencil: KmtlStencilDesc::default(),
+    };
+    let (r_ds, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateDepthStencil, 9, 0, 0, 0),
+        &ds_desc.encode(),
+        64,
+    );
+    assert_eq!(r_ds.status, 0);
+    let ds_h = r_ds.handle;
+
+    // Create render pipeline (192B + attrs + layouts + label).
+    let mut color_attachments = [KmtlRenderColorAttachDesc::default(); 8];
+    color_attachments[0] = KmtlRenderColorAttachDesc {
+        pixel_format: 70,
+        write_mask: 0xf,
+        blending_enabled: 1,
+        rgb_blend_op: 0,
+        alpha_blend_op: 0,
+        src_rgb_blend: 4,
+        dst_rgb_blend: 5,
+        src_alpha_blend: 1,
+        dst_alpha_blend: 5,
+    };
+    let rpso_desc = KmtlRenderPipelineDesc {
+        vertex_fn_handle: r_vs.handle,
+        fragment_fn_handle: r_fs.handle,
+        raster_sample_count: 1,
+        depth_pixel_format: 252,
+        stencil_pixel_format: 0,
+        input_primitive_topology: 3,
+        flags: KMTL_RPSO_FLAG_RASTER_ENABLED,
+        color_attachments,
+        vertex_attrs: vec![KmtlVertexAttrDesc {
+            attr_index: 0,
+            format: 30, // Float3
+            offset: 0,
+            buffer_index: 0,
+        }],
+        vertex_layouts: vec![KmtlVertexLayoutDesc {
+            layout_index: 0,
+            stride: 12,
+            step_function: 1,
+            step_rate: 1,
+        }],
+        label: "g3-test-rpso".to_string(),
+    };
+    let (r_rpso, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateRenderPipeline, 9, 0, 0, 0),
+        &rpso_desc.encode(),
+        64,
+    );
+    assert_eq!(r_rpso.status, 0);
+    let rpso_h = r_rpso.handle;
+
+    // Wrong shader stage for vertex_fn_handle must be rejected with ErrInval.
+    let mut bad_rpso = rpso_desc.clone();
+    bad_rpso.vertex_fn_handle = r_fs.handle;
+    let (r_bad, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateRenderPipeline, 9, 0, 0, 0),
+        &bad_rpso.encode(),
+        64,
+    );
+    assert_eq!(r_bad.status, KmtlStatus::ErrInval as i32);
+
+    // Create buffer & queue, then commit full render pass + texture blit command stream.
+    let buf_h = dev
+        .handle_rpc(&KmtlReqHdr::new(KmtlOpcode::CreateBuffer, 9, 0, 4096, 0), &[], 0)
+        .0
+        .handle;
+    let q_h = dev
+        .handle_rpc(&KmtlReqHdr::new(KmtlOpcode::CreateQueue, 9, 0, 0, 0), &[], 0)
+        .0
+        .handle;
+
+    let cmds = vec![
+        KmtlCmd::BeginRenderPass(KmtlBeginRenderPass {
+            flags: 0,
+            rt_width: 8,
+            rt_height: 8,
+            rt_array_length: 1,
+            default_sample_count: 1,
+            depth: KmtlRpDepthAttach {
+                tex_handle: depth_tex,
+                load_action: 2,
+                store_action: 1,
+                clear_depth: 1.0,
+                ..KmtlRpDepthAttach::default()
+            },
+            stencil: KmtlRpStencilAttach::default(),
+            colors: vec![KmtlRpColorAttach {
+                tex_handle: color_tex,
+                resolve_tex_handle: 0,
+                level: 0,
+                slice: 0,
+                depth_plane: 0,
+                resolve_level: 0,
+                resolve_slice: 0,
+                resolve_depth_plane: 0,
+                load_action: 2,
+                store_action: 1,
+                store_action_options: 0,
+                clear_r: 0.1,
+                clear_g: 0.2,
+                clear_b: 0.3,
+                clear_a: 1.0,
+            }],
+        }),
+        KmtlCmd::SetRenderPipeline { pso_handle: rpso_h },
+        KmtlCmd::SetDepthStencilState { state_handle: ds_h },
+        KmtlCmd::SetViewport(KmtlViewportData {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 8.0,
+            height: 8.0,
+            znear: 0.0,
+            zfar: 1.0,
+        }),
+        KmtlCmd::SetScissorRect(KmtlScissorData {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        }),
+        KmtlCmd::SetCullMode { mode: 2 },
+        KmtlCmd::SetFrontFacingWinding { winding: 1 },
+        KmtlCmd::SetBlendColor {
+            r: 1.0,
+            g: 0.5,
+            b: 0.25,
+            a: 1.0,
+        },
+        KmtlCmd::SetStencilRef {
+            front: 1,
+            back: 2,
+            separate: true,
+        },
+        KmtlCmd::SetVertexBuffer {
+            index: 0,
+            buf_handle: buf_h,
+            offset: 0,
+        },
+        KmtlCmd::SetVertexBytes {
+            index: 1,
+            bytes: vec![1, 2, 3, 4],
+        },
+        KmtlCmd::SetFragmentTexture {
+            index: 0,
+            tex_handle: color_tex,
+        },
+        KmtlCmd::SetFragmentSampler {
+            index: 0,
+            flags: 0,
+            sampler_handle: samp_h,
+            lod_min: 0.0,
+            lod_max: 16.0,
+        },
+        KmtlCmd::DrawPrimitives {
+            primitive_type: 3,
+            vertex_start: 0,
+            vertex_count: 3,
+            instance_count: 1,
+            base_instance: 0,
+        },
+        KmtlCmd::DrawIndexedPrimitives {
+            primitive_type: 3,
+            index_type: 0,
+            index_count: 3,
+            index_buf_handle: buf_h,
+            index_buf_offset: 0,
+            instance_count: 1,
+            base_vertex: 0,
+            base_instance: 0,
+        },
+        KmtlCmd::EndEncoder,
+        KmtlCmd::BeginBlit,
+        KmtlCmd::BlitGenerateMipmaps {
+            tex_handle: color_tex,
+        },
+        KmtlCmd::BlitCopyBufferToTexture(KmtlBlitBufTex {
+            buf_handle: buf_h,
+            buf_offset: 0,
+            bytes_per_row: 32,
+            bytes_per_image: 256,
+            tex_handle: color_tex,
+            slice: 0,
+            level: 0,
+            ox: 0,
+            oy: 0,
+            oz: 0,
+            w: 8,
+            h: 8,
+            d: 1,
+            options: 0,
+        }),
+        KmtlCmd::BlitCopyTextureToBuffer(KmtlBlitBufTex {
+            buf_handle: buf_h,
+            buf_offset: 0,
+            bytes_per_row: 32,
+            bytes_per_image: 256,
+            tex_handle: color_tex,
+            slice: 0,
+            level: 0,
+            ox: 0,
+            oy: 0,
+            oz: 0,
+            w: 8,
+            h: 8,
+            d: 1,
+            options: 0,
+        }),
+        KmtlCmd::BlitCopyTextureToTexture(KmtlBlitTexTex {
+            src_handle: color_tex,
+            dst_handle: color_tex,
+            src_slice: 0,
+            src_level: 0,
+            src_x: 0,
+            src_y: 0,
+            src_z: 0,
+            w: 4,
+            h: 4,
+            d: 1,
+            dst_slice: 0,
+            dst_level: 0,
+            dst_x: 4,
+            dst_y: 4,
+            dst_z: 0,
+        }),
+        KmtlCmd::EndEncoder,
+    ];
+    let mut stream = Vec::new();
+    for c in &cmds {
+        stream.extend_from_slice(&c.encode());
+    }
+    let decoded = KmtlCmd::decode_stream(&stream).unwrap();
+    assert_eq!(decoded, cmds);
+
+    let (r_commit, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(
+            KmtlOpcode::CommitCommandBuffer,
+            9,
+            q_h,
+            KMTL_COMMIT_WAIT_COMPLETED,
+            0,
+        ),
+        &stream,
+        64,
+    );
+    assert_eq!(r_commit.status, 0);
+
+    // ClientClose cleans up all graphics resources so snapshot idle check passes!
+    assert!(dev.check_idle_for_snapshot().is_err());
+    assert_eq!(
+        dev.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::ClientClose, 9, 0, 0, 0), &[], 0)
+            .0
+            .status,
+        0
+    );
+    assert!(dev.check_idle_for_snapshot().is_ok());
+}

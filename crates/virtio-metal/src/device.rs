@@ -14,16 +14,24 @@ use crate::backend::{
     CommitTiming, CompileSourceRequest, DeviceCaps, FunctionConstant, MetalBackend,
     UnavailableMetalBackend,
 };
+use crate::graphics_proto::{
+    validate_depth_stencil_desc, validate_sampler_desc, validate_texture_desc,
+    KmtlDepthStencilDesc, KmtlRenderPipelineDesc, KmtlSamplerDesc, KmtlTexRegionReq,
+    KmtlTextureDesc, KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL, KMTL_FN_TYPE_VERTEX,
+    KMTL_MAX_DEPTH_STENCILS_PER_CLIENT, KMTL_MAX_RENDER_PSOS_PER_CLIENT,
+    KMTL_MAX_SAMPLERS_PER_CLIENT, KMTL_MAX_TEXTURES_PER_CLIENT, KMTL_TEX_DESC_FLAG_VIEW,
+};
 use crate::proto::{
     align_up_u64, align_up_usize, KmtlCmd, KmtlCompileOpts, KmtlDeviceConfig, KmtlDeviceInfo,
     KmtlFuncConst, KmtlFunctionReq, KmtlMacro, KmtlOpcode, KmtlReqHdr, KmtlRespHdr, KmtlStatus,
-    KMTL_COMMIT_WAIT_COMPLETED, KMTL_COMMIT_WAIT_SCHEDULED, KMTL_DEV_CFG_LEN, KMTL_MAGIC,
-    KMTL_MAX_BUFFERS_PER_CLIENT, KMTL_MAX_BUFFER_SLOTS, KMTL_MAX_CLIENTS, KMTL_MAX_CMD_PAYLOAD,
-    KMTL_MAX_DISPATCHES_PER_COMMIT, KMTL_MAX_FNS_PER_CLIENT, KMTL_MAX_FUNC_CONSTANTS,
-    KMTL_MAX_IN_PAYLOAD, KMTL_MAX_LIBS_PER_CLIENT, KMTL_MAX_LIB_BINARY_BYTES,
-    KMTL_MAX_LIB_SOURCE_BYTES, KMTL_MAX_MACROS, KMTL_MAX_OUT_PAYLOAD, KMTL_MAX_PSOS_PER_CLIENT,
-    KMTL_MAX_QUEUES_PER_CLIENT, KMTL_PCI_CLASS_CODE, KMTL_PCI_DEVICE_ID, KMTL_PROTO_VERSION,
-    KMTL_REQ_HDR_LEN, KMTL_RESP_HDR_LEN, KMTL_VIRTIO_DEVICE_ID,
+    KMTL_COMMIT_WAIT_COMPLETED, KMTL_COMMIT_WAIT_SCHEDULED, KMTL_DEV_CFG_LEN, KMTL_FEAT_GRAPHICS,
+    KMTL_MAGIC, KMTL_MAX_BUFFERS_PER_CLIENT, KMTL_MAX_BUFFER_SLOTS, KMTL_MAX_CLIENTS,
+    KMTL_MAX_CMD_PAYLOAD, KMTL_MAX_DISPATCHES_PER_COMMIT, KMTL_MAX_FNS_PER_CLIENT,
+    KMTL_MAX_FUNC_CONSTANTS, KMTL_MAX_IN_PAYLOAD, KMTL_MAX_LIBS_PER_CLIENT,
+    KMTL_MAX_LIB_BINARY_BYTES, KMTL_MAX_LIB_SOURCE_BYTES, KMTL_MAX_MACROS, KMTL_MAX_OUT_PAYLOAD,
+    KMTL_MAX_PSOS_PER_CLIENT, KMTL_MAX_QUEUES_PER_CLIENT, KMTL_PCI_CLASS_CODE,
+    KMTL_PCI_DEVICE_ID, KMTL_PROTO_VERSION, KMTL_REQ_HDR_LEN, KMTL_RESP_HDR_LEN,
+    KMTL_VIRTIO_DEVICE_ID,
 };
 use crate::shm_alloc::ShmAllocator;
 
@@ -36,6 +44,7 @@ const MAX_MACRO_VAL_LEN: usize = 4096;
 const MAX_FUNC_NAME_LEN: usize = 256;
 const MAX_CREATE_FUNC_PAYLOAD: usize = 64 * 1024;
 const MAX_CREATE_LIB_SRC_PAYLOAD: usize = KMTL_MAX_LIB_SOURCE_BYTES + 4 * 1024 * 1024;
+const MAX_CREATE_RENDER_PSO_PAYLOAD: usize = 65536;
 
 /// Binary host-delegated operation opcodes sent from Wasm `VirtioMetal` to browser WebGPU worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +61,18 @@ pub enum HostMetalOp {
     Commit = 9,
     WaitQueue = 10,
     ClientClose = 11,
+    // Stage G1 graphics host operations.
+    CreateTexture = 12,
+    DestroyTexture = 13,
+    TextureReplaceRegion = 14,
+    TextureGetBytes = 15,
+    CreateSampler = 16,
+    DestroySampler = 17,
+    CreateDepthStencil = 18,
+    DestroyDepthStencil = 19,
+    CreateRenderPipeline = 20,
+    DestroyRenderPipeline = 21,
+    CreateLibrarySource = 22,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -70,12 +91,24 @@ struct LibraryMeta {
 #[derive(Debug, Clone, Copy)]
 struct FunctionMeta {
     client_id: u32,
+    function_type: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct PipelineMeta {
     client_id: u32,
     max_total_threads: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TextureMeta {
+    client_id: u32,
+    storage_mode: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClientObjMeta {
+    client_id: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +157,45 @@ enum PendingMetalAction {
     DestroyPipeline {
         client_id: u32,
     },
+    CreateTexture {
+        client_id: u32,
+        session_gen: u64,
+        handle: u64,
+        storage_mode: u32,
+    },
+    DestroyTexture {
+        client_id: u32,
+    },
+    TextureReplaceRegion {
+        client_id: u32,
+    },
+    TextureGetBytes {
+        client_id: u32,
+    },
+    CreateSampler {
+        client_id: u32,
+        session_gen: u64,
+        handle: u64,
+    },
+    DestroySampler {
+        client_id: u32,
+    },
+    CreateDepthStencil {
+        client_id: u32,
+        session_gen: u64,
+        handle: u64,
+    },
+    DestroyDepthStencil {
+        client_id: u32,
+    },
+    CreateRenderPipeline {
+        client_id: u32,
+        session_gen: u64,
+        handle: u64,
+    },
+    DestroyRenderPipeline {
+        client_id: u32,
+    },
     Commit {
         client_id: u32,
         session_gen: u64,
@@ -158,6 +230,16 @@ impl PendingMetalAction {
             | Self::DestroyFunction { client_id }
             | Self::CreateComputePipeline { client_id, .. }
             | Self::DestroyPipeline { client_id }
+            | Self::CreateTexture { client_id, .. }
+            | Self::DestroyTexture { client_id }
+            | Self::TextureReplaceRegion { client_id }
+            | Self::TextureGetBytes { client_id }
+            | Self::CreateSampler { client_id, .. }
+            | Self::DestroySampler { client_id }
+            | Self::CreateDepthStencil { client_id, .. }
+            | Self::DestroyDepthStencil { client_id }
+            | Self::CreateRenderPipeline { client_id, .. }
+            | Self::DestroyRenderPipeline { client_id }
             | Self::Commit { client_id, .. }
             | Self::WaitQueue { client_id, .. }
             | Self::DestroyQueue { client_id }
@@ -275,6 +357,10 @@ pub struct VirtioMetal {
     functions: BTreeMap<u64, FunctionMeta>,
     pipelines: BTreeMap<u64, PipelineMeta>,
     queues: BTreeMap<u64, QueueMeta>,
+    textures: BTreeMap<u64, TextureMeta>,
+    samplers: BTreeMap<u64, ClientObjMeta>,
+    depth_stencils: BTreeMap<u64, ClientObjMeta>,
+    render_pipelines: BTreeMap<u64, ClientObjMeta>,
 }
 
 impl VirtioMetal {
@@ -299,6 +385,10 @@ impl VirtioMetal {
             functions: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             queues: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            depth_stencils: BTreeMap::new(),
+            render_pipelines: BTreeMap::new(),
         }
     }
 
@@ -325,6 +415,10 @@ impl VirtioMetal {
             functions: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             queues: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            depth_stencils: BTreeMap::new(),
+            render_pipelines: BTreeMap::new(),
         }
     }
 
@@ -356,6 +450,10 @@ impl VirtioMetal {
             functions: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             queues: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            depth_stencils: BTreeMap::new(),
+            render_pipelines: BTreeMap::new(),
         })
     }
 
@@ -406,6 +504,10 @@ impl VirtioMetal {
             || !self.functions.is_empty()
             || !self.pipelines.is_empty()
             || !self.queues.is_empty()
+            || !self.textures.is_empty()
+            || !self.samplers.is_empty()
+            || !self.depth_stencils.is_empty()
+            || !self.render_pipelines.is_empty()
             || self.shm_alloc.used_bytes() != 0
             || self.total_lib_bytes != 0
             || self.pending_lib_bytes != 0
@@ -527,6 +629,58 @@ impl VirtioMetal {
                 if let MetalMode::Sync(ref mut backend) = self.mode {
                     backend.destroy_library(h);
                 }
+            }
+        }
+
+        let rp_handles: Vec<u64> = self
+            .render_pipelines
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in rp_handles {
+            self.render_pipelines.remove(&h);
+            if let MetalMode::Sync(ref mut backend) = self.mode {
+                backend.destroy_render_pipeline(h);
+            }
+        }
+
+        let ds_handles: Vec<u64> = self
+            .depth_stencils
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in ds_handles {
+            self.depth_stencils.remove(&h);
+            if let MetalMode::Sync(ref mut backend) = self.mode {
+                backend.destroy_depth_stencil(h);
+            }
+        }
+
+        let s_handles: Vec<u64> = self
+            .samplers
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in s_handles {
+            self.samplers.remove(&h);
+            if let MetalMode::Sync(ref mut backend) = self.mode {
+                backend.destroy_sampler(h);
+            }
+        }
+
+        let t_handles: Vec<u64> = self
+            .textures
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in t_handles {
+            self.textures.remove(&h);
+            if let MetalMode::Sync(ref mut backend) = self.mode {
+                backend.destroy_texture(h);
             }
         }
 
@@ -679,6 +833,53 @@ impl VirtioMetal {
                 self.handle_commit(req, in_payload, out_cap)
             }
             KmtlOpcode::WaitQueue => self.handle_wait_queue(req, out_cap),
+            KmtlOpcode::CreateTexture
+            | KmtlOpcode::DestroyTexture
+            | KmtlOpcode::TextureReplaceRegion
+            | KmtlOpcode::TextureGetBytes
+            | KmtlOpcode::CreateSampler
+            | KmtlOpcode::DestroySampler
+            | KmtlOpcode::CreateDepthStencil
+            | KmtlOpcode::DestroyDepthStencil
+            | KmtlOpcode::CreateRenderPipeline
+            | KmtlOpcode::DestroyRenderPipeline => {
+                if (self.caps.flags & KMTL_FEAT_GRAPHICS) == 0 {
+                    return Self::err_response(
+                        KmtlStatus::ErrUnsupp,
+                        "graphics opcodes disabled on compute-only GPU",
+                        out_cap,
+                    );
+                }
+                match op {
+                    KmtlOpcode::CreateTexture => {
+                        self.handle_create_texture(req, in_payload, out_cap)
+                    }
+                    KmtlOpcode::DestroyTexture => self.handle_destroy_texture(req, out_cap),
+                    KmtlOpcode::TextureReplaceRegion => {
+                        self.handle_texture_replace_region(req, in_payload, out_cap)
+                    }
+                    KmtlOpcode::TextureGetBytes => {
+                        self.handle_texture_get_bytes(req, in_payload, out_cap)
+                    }
+                    KmtlOpcode::CreateSampler => {
+                        self.handle_create_sampler(req, in_payload, out_cap)
+                    }
+                    KmtlOpcode::DestroySampler => self.handle_destroy_sampler(req, out_cap),
+                    KmtlOpcode::CreateDepthStencil => {
+                        self.handle_create_depth_stencil(req, in_payload, out_cap)
+                    }
+                    KmtlOpcode::DestroyDepthStencil => {
+                        self.handle_destroy_depth_stencil(req, out_cap)
+                    }
+                    KmtlOpcode::CreateRenderPipeline => {
+                        self.handle_create_render_pipeline(req, in_payload, out_cap)
+                    }
+                    KmtlOpcode::DestroyRenderPipeline => {
+                        self.handle_destroy_render_pipeline(req, out_cap)
+                    }
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 
@@ -1122,17 +1323,24 @@ impl VirtioMetal {
         let MetalMode::Sync(ref mut backend) = self.mode else {
             return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
         };
-        if let Err(e) = backend.create_function(handle, req.handle, name, &constants) {
-            return Self::err_response(e.status, &e.message, out_cap);
-        }
+        let fn_info = match backend.create_function(handle, req.handle, name, &constants) {
+            Ok(info) => info,
+            Err(e) => return Self::err_response(e.status, &e.message, out_cap),
+        };
+        let fn_type = if fn_info.function_type == 0 {
+            KMTL_FN_TYPE_KERNEL
+        } else {
+            fn_info.function_type
+        };
         self.commit_handle();
         self.functions.insert(
             handle,
             FunctionMeta {
                 client_id: req.client_id,
+                function_type: fn_type,
             },
         );
-        Self::ok_response(handle, 0, 0, Vec::new(), out_cap)
+        Self::ok_response(handle, fn_type as u64, 0, Vec::new(), out_cap)
     }
 
     fn handle_destroy_function(
@@ -1283,6 +1491,457 @@ impl VirtioMetal {
         Self::ok_response(0, 0, 0, Vec::new(), out_cap)
     }
 
+    fn handle_create_texture(
+        &mut self,
+        req: &KmtlReqHdr,
+        in_payload: &[u8],
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        if !self.clients.contains_key(&req.client_id) {
+            return Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+        }
+        let client_texs = self
+            .textures
+            .values()
+            .filter(|t| t.client_id == req.client_id)
+            .count();
+        if client_texs >= KMTL_MAX_TEXTURES_PER_CLIENT {
+            return Self::err_response(KmtlStatus::ErrNomem, "texture limit reached", out_cap);
+        }
+        if in_payload.len() != KmtlTextureDesc::WIRE_LEN {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "invalid texture descriptor size",
+                out_cap,
+            );
+        }
+        let Some(td) = KmtlTextureDesc::decode(in_payload) else {
+            return Self::err_response(KmtlStatus::ErrInval, "malformed texture descriptor", out_cap);
+        };
+        if let Err(msg) = validate_texture_desc(&td) {
+            return Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
+        }
+        let storage_mode = if (td.flags & KMTL_TEX_DESC_FLAG_VIEW) != 0 {
+            let Some(&parent) = self.textures.get(&td.parent_handle) else {
+                return Self::err_response(
+                    KmtlStatus::ErrNoent,
+                    "unknown parent texture handle",
+                    out_cap,
+                );
+            };
+            if parent.client_id != req.client_id {
+                return Self::err_response(
+                    KmtlStatus::ErrNoent,
+                    "unknown parent texture handle",
+                    out_cap,
+                );
+            }
+            parent.storage_mode
+        } else {
+            td.storage_mode
+        };
+        let handle = match self.peek_handle() {
+            Ok(h) => h,
+            Err((st, msg)) => return Self::err_response(st, msg, out_cap),
+        };
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        let info = match backend.create_texture(handle, &td) {
+            Ok(i) => i,
+            Err(e) => return Self::err_response(e.status, &e.message, out_cap),
+        };
+        self.commit_handle();
+        self.textures.insert(
+            handle,
+            TextureMeta {
+                client_id: req.client_id,
+                storage_mode,
+            },
+        );
+        let arg1 = (info.mipmap_level_count as u64) | ((info.sample_count as u64) << 32);
+        Self::ok_response(handle, info.allocated_size, arg1, Vec::new(), out_cap)
+    }
+
+    fn handle_destroy_texture(
+        &mut self,
+        req: &KmtlReqHdr,
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        let Some(&meta) = self.textures.get(&req.handle) else {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown texture handle", out_cap);
+        };
+        if meta.client_id != req.client_id {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown texture handle", out_cap);
+        }
+        self.textures.remove(&req.handle);
+        if let MetalMode::Sync(ref mut backend) = self.mode {
+            backend.destroy_texture(req.handle);
+        }
+        Self::ok_response(0, 0, 0, Vec::new(), out_cap)
+    }
+
+    fn handle_texture_replace_region(
+        &mut self,
+        req: &KmtlReqHdr,
+        in_payload: &[u8],
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        let Some(&meta) = self.textures.get(&req.handle) else {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown texture handle", out_cap);
+        };
+        if meta.client_id != req.client_id {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown texture handle", out_cap);
+        }
+        if meta.storage_mode >= 2 {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "replaceRegion is not permitted on private or memoryless textures",
+                out_cap,
+            );
+        }
+        if in_payload.len() < KmtlTexRegionReq::WIRE_LEN {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "invalid replaceRegion payload size",
+                out_cap,
+            );
+        }
+        let Some(rr) = KmtlTexRegionReq::decode(in_payload) else {
+            return Self::err_response(KmtlStatus::ErrInval, "malformed replaceRegion header", out_cap);
+        };
+        let avail = (in_payload.len() - KmtlTexRegionReq::WIRE_LEN) as u64;
+        if rr.width == 0 || rr.height == 0 || rr.depth == 0 || rr.data_len > avail {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "replaceRegion bounds exceed payload",
+                out_cap,
+            );
+        }
+        let data = &in_payload[KmtlTexRegionReq::WIRE_LEN..KmtlTexRegionReq::WIRE_LEN + rr.data_len as usize];
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        if let Err(e) = backend.texture_replace_region(req.handle, &rr, data) {
+            return Self::err_response(e.status, &e.message, out_cap);
+        }
+        Self::ok_response(0, 0, 0, Vec::new(), out_cap)
+    }
+
+    fn handle_texture_get_bytes(
+        &mut self,
+        req: &KmtlReqHdr,
+        in_payload: &[u8],
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        let Some(&meta) = self.textures.get(&req.handle) else {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown texture handle", out_cap);
+        };
+        if meta.client_id != req.client_id {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown texture handle", out_cap);
+        }
+        if meta.storage_mode >= 2 {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "getBytes is not permitted on private or memoryless textures",
+                out_cap,
+            );
+        }
+        if in_payload.len() != KmtlTexRegionReq::WIRE_LEN {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "invalid getBytes request size",
+                out_cap,
+            );
+        }
+        let Some(rr) = KmtlTexRegionReq::decode(in_payload) else {
+            return Self::err_response(KmtlStatus::ErrInval, "malformed getBytes header", out_cap);
+        };
+        let cap = out_cap.min(KMTL_MAX_OUT_PAYLOAD) as u64;
+        if rr.width == 0 || rr.height == 0 || rr.depth == 0 || rr.data_len == 0 || rr.data_len > cap {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "getBytes region or output buffer invalid",
+                out_cap,
+            );
+        }
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        let bytes = match backend.texture_get_bytes(req.handle, &rr) {
+            Ok(b) => b,
+            Err(e) => return Self::err_response(e.status, &e.message, out_cap),
+        };
+        Self::ok_response(0, 0, 0, bytes, out_cap)
+    }
+
+    fn handle_create_sampler(
+        &mut self,
+        req: &KmtlReqHdr,
+        in_payload: &[u8],
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        if !self.clients.contains_key(&req.client_id) {
+            return Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+        }
+        let count = self
+            .samplers
+            .values()
+            .filter(|s| s.client_id == req.client_id)
+            .count();
+        if count >= KMTL_MAX_SAMPLERS_PER_CLIENT {
+            return Self::err_response(KmtlStatus::ErrNomem, "sampler limit reached", out_cap);
+        }
+        if in_payload.len() != KmtlSamplerDesc::WIRE_LEN {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "invalid sampler descriptor size",
+                out_cap,
+            );
+        }
+        let Some(sd) = KmtlSamplerDesc::decode(in_payload) else {
+            return Self::err_response(KmtlStatus::ErrInval, "malformed sampler descriptor", out_cap);
+        };
+        if let Err(msg) = validate_sampler_desc(&sd) {
+            return Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
+        }
+        let handle = match self.peek_handle() {
+            Ok(h) => h,
+            Err((st, msg)) => return Self::err_response(st, msg, out_cap),
+        };
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        if let Err(e) = backend.create_sampler(handle, &sd) {
+            return Self::err_response(e.status, &e.message, out_cap);
+        }
+        self.commit_handle();
+        self.samplers.insert(
+            handle,
+            ClientObjMeta {
+                client_id: req.client_id,
+            },
+        );
+        Self::ok_response(handle, 0, 0, Vec::new(), out_cap)
+    }
+
+    fn handle_destroy_sampler(
+        &mut self,
+        req: &KmtlReqHdr,
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        let Some(&meta) = self.samplers.get(&req.handle) else {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown sampler handle", out_cap);
+        };
+        if meta.client_id != req.client_id {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown sampler handle", out_cap);
+        }
+        self.samplers.remove(&req.handle);
+        if let MetalMode::Sync(ref mut backend) = self.mode {
+            backend.destroy_sampler(req.handle);
+        }
+        Self::ok_response(0, 0, 0, Vec::new(), out_cap)
+    }
+
+    fn handle_create_depth_stencil(
+        &mut self,
+        req: &KmtlReqHdr,
+        in_payload: &[u8],
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        if !self.clients.contains_key(&req.client_id) {
+            return Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+        }
+        let count = self
+            .depth_stencils
+            .values()
+            .filter(|d| d.client_id == req.client_id)
+            .count();
+        if count >= KMTL_MAX_DEPTH_STENCILS_PER_CLIENT {
+            return Self::err_response(
+                KmtlStatus::ErrNomem,
+                "depth-stencil state limit reached",
+                out_cap,
+            );
+        }
+        if in_payload.len() != KmtlDepthStencilDesc::WIRE_LEN {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "invalid depth-stencil descriptor size",
+                out_cap,
+            );
+        }
+        let Some(dsd) = KmtlDepthStencilDesc::decode(in_payload) else {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "malformed depth-stencil descriptor",
+                out_cap,
+            );
+        };
+        if let Err(msg) = validate_depth_stencil_desc(&dsd) {
+            return Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
+        }
+        let handle = match self.peek_handle() {
+            Ok(h) => h,
+            Err((st, msg)) => return Self::err_response(st, msg, out_cap),
+        };
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        if let Err(e) = backend.create_depth_stencil(handle, &dsd) {
+            return Self::err_response(e.status, &e.message, out_cap);
+        }
+        self.commit_handle();
+        self.depth_stencils.insert(
+            handle,
+            ClientObjMeta {
+                client_id: req.client_id,
+            },
+        );
+        Self::ok_response(handle, 0, 0, Vec::new(), out_cap)
+    }
+
+    fn handle_destroy_depth_stencil(
+        &mut self,
+        req: &KmtlReqHdr,
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        let Some(&meta) = self.depth_stencils.get(&req.handle) else {
+            return Self::err_response(
+                KmtlStatus::ErrNoent,
+                "unknown depth-stencil handle",
+                out_cap,
+            );
+        };
+        if meta.client_id != req.client_id {
+            return Self::err_response(
+                KmtlStatus::ErrNoent,
+                "unknown depth-stencil handle",
+                out_cap,
+            );
+        }
+        self.depth_stencils.remove(&req.handle);
+        if let MetalMode::Sync(ref mut backend) = self.mode {
+            backend.destroy_depth_stencil(req.handle);
+        }
+        Self::ok_response(0, 0, 0, Vec::new(), out_cap)
+    }
+
+    fn handle_create_render_pipeline(
+        &mut self,
+        req: &KmtlReqHdr,
+        in_payload: &[u8],
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        if !self.clients.contains_key(&req.client_id) {
+            return Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+        }
+        let count = self
+            .render_pipelines
+            .values()
+            .filter(|r| r.client_id == req.client_id)
+            .count();
+        if count >= KMTL_MAX_RENDER_PSOS_PER_CLIENT {
+            return Self::err_response(
+                KmtlStatus::ErrNomem,
+                "render pipeline limit reached",
+                out_cap,
+            );
+        }
+        let rpd = match KmtlRenderPipelineDesc::decode(in_payload) {
+            Ok(d) => d,
+            Err(msg) => return Self::err_response(KmtlStatus::ErrInval, msg, out_cap),
+        };
+        let Some(&vfn) = self.functions.get(&rpd.vertex_fn_handle) else {
+            return Self::err_response(
+                KmtlStatus::ErrNoent,
+                "unknown vertex function handle",
+                out_cap,
+            );
+        };
+        if vfn.client_id != req.client_id {
+            return Self::err_response(
+                KmtlStatus::ErrNoent,
+                "unknown vertex function handle",
+                out_cap,
+            );
+        }
+        if vfn.function_type != KMTL_FN_TYPE_VERTEX {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "vertexFunction is not a vertex shader",
+                out_cap,
+            );
+        }
+        if rpd.fragment_fn_handle != 0 {
+            let Some(&ffn) = self.functions.get(&rpd.fragment_fn_handle) else {
+                return Self::err_response(
+                    KmtlStatus::ErrNoent,
+                    "unknown fragment function handle",
+                    out_cap,
+                );
+            };
+            if ffn.client_id != req.client_id {
+                return Self::err_response(
+                    KmtlStatus::ErrNoent,
+                    "unknown fragment function handle",
+                    out_cap,
+                );
+            }
+            if ffn.function_type != KMTL_FN_TYPE_FRAGMENT {
+                return Self::err_response(
+                    KmtlStatus::ErrInval,
+                    "fragmentFunction is not a fragment shader",
+                    out_cap,
+                );
+            }
+        }
+        let handle = match self.peek_handle() {
+            Ok(h) => h,
+            Err((st, msg)) => return Self::err_response(st, msg, out_cap),
+        };
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        if let Err(e) = backend.create_render_pipeline(handle, &rpd) {
+            return Self::err_response(e.status, &e.message, out_cap);
+        }
+        self.commit_handle();
+        self.render_pipelines.insert(
+            handle,
+            ClientObjMeta {
+                client_id: req.client_id,
+            },
+        );
+        Self::ok_response(handle, 0, 0, Vec::new(), out_cap)
+    }
+
+    fn handle_destroy_render_pipeline(
+        &mut self,
+        req: &KmtlReqHdr,
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        let Some(&meta) = self.render_pipelines.get(&req.handle) else {
+            return Self::err_response(
+                KmtlStatus::ErrNoent,
+                "unknown render pipeline handle",
+                out_cap,
+            );
+        };
+        if meta.client_id != req.client_id {
+            return Self::err_response(
+                KmtlStatus::ErrNoent,
+                "unknown render pipeline handle",
+                out_cap,
+            );
+        }
+        self.render_pipelines.remove(&req.handle);
+        if let MetalMode::Sync(ref mut backend) = self.mode {
+            backend.destroy_render_pipeline(req.handle);
+        }
+        Self::ok_response(0, 0, 0, Vec::new(), out_cap)
+    }
+
     fn validate_tg_dims(&self, pso: &PipelineMeta, threads: [u64; 3]) -> bool {
         let [tx, ty, tz] = threads;
         if tx == 0 || ty == 0 || tz == 0 {
@@ -1307,18 +1966,25 @@ impl VirtioMetal {
     ) -> Result<(), &'static str> {
         let mut in_compute = false;
         let mut in_blit = false;
+        let mut in_render = false;
         let mut cur_pso: Option<PipelineMeta> = None;
+        let mut cur_rpso = false;
         let mut bound_buf: [Option<BufferMeta>; KMTL_MAX_BUFFER_SLOTS as usize] =
+            [None; KMTL_MAX_BUFFER_SLOTS as usize];
+        let mut vtx_buf: [Option<BufferMeta>; KMTL_MAX_BUFFER_SLOTS as usize] =
+            [None; KMTL_MAX_BUFFER_SLOTS as usize];
+        let mut frag_buf: [Option<BufferMeta>; KMTL_MAX_BUFFER_SLOTS as usize] =
             [None; KMTL_MAX_BUFFER_SLOTS as usize];
         let mut tg_mem = [0u32; KMTL_MAX_BUFFER_SLOTS as usize];
         let align = self.caps.min_buffer_offset_alignment;
         let max_groups = self.caps.max_workgroups_per_dimension as u64;
         let mut dispatch_count = 0usize;
+        let gfx_enabled = (self.caps.flags & KMTL_FEAT_GRAPHICS) != 0;
 
         for cmd in cmds {
             match cmd {
                 KmtlCmd::BeginCompute => {
-                    if in_compute || in_blit {
+                    if in_compute || in_blit || in_render {
                         return Err("nested command encoder");
                     }
                     in_compute = true;
@@ -1327,18 +1993,86 @@ impl VirtioMetal {
                     tg_mem = [0u32; KMTL_MAX_BUFFER_SLOTS as usize];
                 }
                 KmtlCmd::BeginBlit => {
-                    if in_compute || in_blit {
+                    if in_compute || in_blit || in_render {
                         return Err("nested command encoder");
                     }
                     in_blit = true;
                 }
+                KmtlCmd::BeginRenderPass(rp) => {
+                    if !gfx_enabled {
+                        return Err("graphics commands disabled on compute-only GPU");
+                    }
+                    if in_compute || in_blit || in_render {
+                        return Err("nested command encoder");
+                    }
+                    for ca in &rp.colors {
+                        if ca.tex_handle == 0 {
+                            continue;
+                        }
+                        if ca.load_action > 2 || ca.store_action > 5 {
+                            return Err("invalid color attachment load/store action");
+                        }
+                        self.textures
+                            .get(&ca.tex_handle)
+                            .filter(|t| t.client_id == client_id)
+                            .ok_or("unknown color attachment texture handle")?;
+                        if ca.resolve_tex_handle != 0 {
+                            self.textures
+                                .get(&ca.resolve_tex_handle)
+                                .filter(|t| t.client_id == client_id)
+                                .ok_or("unknown resolve texture handle")?;
+                        }
+                    }
+                    if rp.depth.tex_handle != 0 {
+                        if rp.depth.load_action > 2
+                            || rp.depth.store_action > 5
+                            || rp.depth.resolve_filter > 2
+                        {
+                            return Err("invalid depth attachment load/store action");
+                        }
+                        self.textures
+                            .get(&rp.depth.tex_handle)
+                            .filter(|t| t.client_id == client_id)
+                            .ok_or("unknown depth attachment texture handle")?;
+                        if rp.depth.resolve_tex_handle != 0 {
+                            self.textures
+                                .get(&rp.depth.resolve_tex_handle)
+                                .filter(|t| t.client_id == client_id)
+                                .ok_or("unknown depth resolve texture handle")?;
+                        }
+                    }
+                    if rp.stencil.tex_handle != 0 {
+                        if rp.stencil.load_action > 2
+                            || rp.stencil.store_action > 5
+                            || rp.stencil.resolve_filter > 1
+                        {
+                            return Err("invalid stencil attachment load/store action");
+                        }
+                        self.textures
+                            .get(&rp.stencil.tex_handle)
+                            .filter(|t| t.client_id == client_id)
+                            .ok_or("unknown stencil attachment texture handle")?;
+                        if rp.stencil.resolve_tex_handle != 0 {
+                            self.textures
+                                .get(&rp.stencil.resolve_tex_handle)
+                                .filter(|t| t.client_id == client_id)
+                                .ok_or("unknown stencil resolve texture handle")?;
+                        }
+                    }
+                    in_render = true;
+                    cur_rpso = false;
+                    vtx_buf = [None; KMTL_MAX_BUFFER_SLOTS as usize];
+                    frag_buf = [None; KMTL_MAX_BUFFER_SLOTS as usize];
+                }
                 KmtlCmd::EndEncoder => {
-                    if !in_compute && !in_blit {
+                    if !in_compute && !in_blit && !in_render {
                         return Err("EndEncoder without active encoder");
                     }
                     in_compute = false;
                     in_blit = false;
+                    in_render = false;
                     cur_pso = None;
+                    cur_rpso = false;
                 }
                 KmtlCmd::SetPipeline { pso_handle } => {
                     if !in_compute {
@@ -1524,9 +2258,330 @@ impl VirtioMetal {
                         return Err("blit fill out of bounds");
                     }
                 }
+                KmtlCmd::SetComputeTexture { tex_handle, .. } => {
+                    if !gfx_enabled {
+                        return Err("graphics commands disabled on compute-only GPU");
+                    }
+                    if !in_compute {
+                        return Err("SetComputeTexture outside compute encoder");
+                    }
+                    if *tex_handle != 0 {
+                        self.textures
+                            .get(tex_handle)
+                            .filter(|t| t.client_id == client_id)
+                            .ok_or("unknown texture handle")?;
+                    }
+                }
+                KmtlCmd::SetComputeSampler { sampler_handle, .. } => {
+                    if !gfx_enabled {
+                        return Err("graphics commands disabled on compute-only GPU");
+                    }
+                    if !in_compute {
+                        return Err("SetComputeSampler outside compute encoder");
+                    }
+                    if *sampler_handle != 0 {
+                        self.samplers
+                            .get(sampler_handle)
+                            .filter(|s| s.client_id == client_id)
+                            .ok_or("unknown sampler handle")?;
+                    }
+                }
+                KmtlCmd::BlitCopyBufferToTexture(c) | KmtlCmd::BlitCopyTextureToBuffer(c) => {
+                    if !gfx_enabled {
+                        return Err("graphics commands disabled on compute-only GPU");
+                    }
+                    if !in_blit {
+                        return Err("texture blit outside blit encoder");
+                    }
+                    let buf = self
+                        .buffers
+                        .get(&c.buf_handle)
+                        .filter(|b| b.client_id == client_id)
+                        .ok_or("unknown blit buffer handle")?;
+                    self.textures
+                        .get(&c.tex_handle)
+                        .filter(|t| t.client_id == client_id)
+                        .ok_or("unknown blit texture handle")?;
+                    if c.buf_offset > buf.aligned_len || c.w == 0 || c.h == 0 || c.d == 0 {
+                        return Err("invalid texture blit parameters");
+                    }
+                }
+                KmtlCmd::BlitCopyTextureToTexture(c) => {
+                    if !gfx_enabled {
+                        return Err("graphics commands disabled on compute-only GPU");
+                    }
+                    if !in_blit {
+                        return Err("BlitCopyTextureToTexture outside blit encoder");
+                    }
+                    self.textures
+                        .get(&c.src_handle)
+                        .filter(|t| t.client_id == client_id)
+                        .ok_or("unknown blit source texture")?;
+                    self.textures
+                        .get(&c.dst_handle)
+                        .filter(|t| t.client_id == client_id)
+                        .ok_or("unknown blit destination texture")?;
+                    if c.w == 0 || c.h == 0 || c.d == 0 {
+                        return Err("zero-sized texture blit");
+                    }
+                }
+                KmtlCmd::BlitGenerateMipmaps { tex_handle } => {
+                    if !gfx_enabled {
+                        return Err("graphics commands disabled on compute-only GPU");
+                    }
+                    if !in_blit {
+                        return Err("BlitGenerateMipmaps outside blit encoder");
+                    }
+                    self.textures
+                        .get(tex_handle)
+                        .filter(|t| t.client_id == client_id)
+                        .ok_or("unknown mipmap texture handle")?;
+                }
+                KmtlCmd::SetRenderPipeline { pso_handle } => {
+                    if !in_render {
+                        return Err("SetRenderPipeline outside render pass");
+                    }
+                    self.render_pipelines
+                        .get(pso_handle)
+                        .filter(|p| p.client_id == client_id)
+                        .ok_or("unknown render pipeline handle")?;
+                    cur_rpso = true;
+                }
+                KmtlCmd::SetDepthStencilState { state_handle } => {
+                    if !in_render {
+                        return Err("SetDepthStencilState outside render pass");
+                    }
+                    if *state_handle != 0 {
+                        self.depth_stencils
+                            .get(state_handle)
+                            .filter(|d| d.client_id == client_id)
+                            .ok_or("unknown depth-stencil handle")?;
+                    }
+                }
+                KmtlCmd::SetViewport(_)
+                | KmtlCmd::SetViewports(_)
+                | KmtlCmd::SetScissorRect(_)
+                | KmtlCmd::SetScissorRects(_)
+                | KmtlCmd::SetCullMode { .. }
+                | KmtlCmd::SetFrontFacingWinding { .. }
+                | KmtlCmd::SetTriangleFillMode { .. }
+                | KmtlCmd::SetDepthBias { .. }
+                | KmtlCmd::SetDepthClipMode { .. }
+                | KmtlCmd::SetStencilRef { .. }
+                | KmtlCmd::SetBlendColor { .. } => {
+                    if !in_render {
+                        return Err("render state command outside render pass");
+                    }
+                }
+                KmtlCmd::SetVertexBuffer {
+                    index,
+                    buf_handle,
+                    offset,
+                } => {
+                    if !in_render {
+                        return Err("SetVertexBuffer outside render pass");
+                    }
+                    let slot = vtx_buf
+                        .get_mut(*index as usize)
+                        .ok_or("buffer slot out of range")?;
+                    if *buf_handle == 0 {
+                        *slot = None;
+                    } else {
+                        let buf = self
+                            .buffers
+                            .get(buf_handle)
+                            .filter(|b| b.client_id == client_id)
+                            .copied()
+                            .ok_or("unknown vertex buffer handle")?;
+                        if *offset > buf.aligned_len {
+                            return Err("vertex buffer offset out of bounds");
+                        }
+                        *slot = Some(buf);
+                    }
+                }
+                KmtlCmd::SetVertexBufferOffset { index, offset } => {
+                    if !in_render {
+                        return Err("SetVertexBufferOffset outside render pass");
+                    }
+                    let buf = vtx_buf
+                        .get(*index as usize)
+                        .and_then(|b| *b)
+                        .ok_or("vertex buffer slot not bound")?;
+                    if *offset > buf.aligned_len {
+                        return Err("vertex buffer offset out of bounds");
+                    }
+                }
+                KmtlCmd::SetVertexBytes { index, .. } => {
+                    if !in_render {
+                        return Err("SetVertexBytes outside render pass");
+                    }
+                    let slot = vtx_buf
+                        .get_mut(*index as usize)
+                        .ok_or("buffer slot out of range")?;
+                    *slot = None;
+                }
+                KmtlCmd::SetVertexTexture { tex_handle, .. }
+                | KmtlCmd::SetFragmentTexture { tex_handle, .. } => {
+                    if !in_render {
+                        return Err("SetTexture outside render pass");
+                    }
+                    if *tex_handle != 0 {
+                        self.textures
+                            .get(tex_handle)
+                            .filter(|t| t.client_id == client_id)
+                            .ok_or("unknown texture handle")?;
+                    }
+                }
+                KmtlCmd::SetVertexSampler { sampler_handle, .. }
+                | KmtlCmd::SetFragmentSampler { sampler_handle, .. } => {
+                    if !in_render {
+                        return Err("SetSampler outside render pass");
+                    }
+                    if *sampler_handle != 0 {
+                        self.samplers
+                            .get(sampler_handle)
+                            .filter(|s| s.client_id == client_id)
+                            .ok_or("unknown sampler handle")?;
+                    }
+                }
+                KmtlCmd::SetFragmentBuffer {
+                    index,
+                    buf_handle,
+                    offset,
+                } => {
+                    if !in_render {
+                        return Err("SetFragmentBuffer outside render pass");
+                    }
+                    let slot = frag_buf
+                        .get_mut(*index as usize)
+                        .ok_or("buffer slot out of range")?;
+                    if *buf_handle == 0 {
+                        *slot = None;
+                    } else {
+                        let buf = self
+                            .buffers
+                            .get(buf_handle)
+                            .filter(|b| b.client_id == client_id)
+                            .copied()
+                            .ok_or("unknown fragment buffer handle")?;
+                        if *offset > buf.aligned_len {
+                            return Err("fragment buffer offset out of bounds");
+                        }
+                        *slot = Some(buf);
+                    }
+                }
+                KmtlCmd::SetFragmentBufferOffset { index, offset } => {
+                    if !in_render {
+                        return Err("SetFragmentBufferOffset outside render pass");
+                    }
+                    let buf = frag_buf
+                        .get(*index as usize)
+                        .and_then(|b| *b)
+                        .ok_or("fragment buffer slot not bound")?;
+                    if *offset > buf.aligned_len {
+                        return Err("fragment buffer offset out of bounds");
+                    }
+                }
+                KmtlCmd::SetFragmentBytes { index, .. } => {
+                    if !in_render {
+                        return Err("SetFragmentBytes outside render pass");
+                    }
+                    let slot = frag_buf
+                        .get_mut(*index as usize)
+                        .ok_or("buffer slot out of range")?;
+                    *slot = None;
+                }
+                KmtlCmd::DrawPrimitives { instance_count, .. } => {
+                    if !in_render || !cur_rpso {
+                        return Err("DrawPrimitives requires active render pass and pipeline");
+                    }
+                    if *instance_count == 0 {
+                        return Err("DrawPrimitives instance_count must be > 0");
+                    }
+                }
+                KmtlCmd::DrawIndexedPrimitives {
+                    index_type,
+                    index_count,
+                    index_buf_handle,
+                    index_buf_offset,
+                    instance_count,
+                    ..
+                } => {
+                    if !in_render || !cur_rpso {
+                        return Err("DrawIndexedPrimitives requires active render pass and pipeline");
+                    }
+                    if *instance_count == 0 {
+                        return Err("DrawIndexedPrimitives instance_count must be > 0");
+                    }
+                    let idx_buf = self
+                        .buffers
+                        .get(index_buf_handle)
+                        .filter(|b| b.client_id == client_id)
+                        .ok_or("unknown index buffer handle")?;
+                    let elem_size: u64 = if *index_type == 0 { 2 } else { 4 };
+                    if (*index_buf_offset & (elem_size - 1)) != 0
+                        || *index_buf_offset > idx_buf.aligned_len
+                        || *index_count > (idx_buf.aligned_len - *index_buf_offset) / elem_size
+                    {
+                        return Err("index buffer offset or count out of bounds");
+                    }
+                }
+                KmtlCmd::DrawPrimitivesIndirect {
+                    buf_handle,
+                    buf_offset,
+                    ..
+                } => {
+                    if !in_render || !cur_rpso {
+                        return Err("DrawPrimitivesIndirect requires active render pass and pipeline");
+                    }
+                    let ind_buf = self
+                        .buffers
+                        .get(buf_handle)
+                        .filter(|b| b.client_id == client_id)
+                        .ok_or("unknown indirect draw buffer")?;
+                    if (*buf_offset & 3) != 0
+                        || *buf_offset > ind_buf.aligned_len
+                        || ind_buf.aligned_len - *buf_offset < 16
+                    {
+                        return Err("indirect draw buffer offset out of bounds");
+                    }
+                }
+                KmtlCmd::DrawIndexedPrimitivesIndirect {
+                    index_type,
+                    index_buf_handle,
+                    index_buf_offset,
+                    indirect_buf_handle,
+                    indirect_buf_offset,
+                    ..
+                } => {
+                    if !in_render || !cur_rpso {
+                        return Err(
+                            "DrawIndexedPrimitivesIndirect requires active render pass and pipeline",
+                        );
+                    }
+                    let idx_buf = self
+                        .buffers
+                        .get(index_buf_handle)
+                        .filter(|b| b.client_id == client_id)
+                        .ok_or("unknown index buffer handle")?;
+                    let ind_buf = self
+                        .buffers
+                        .get(indirect_buf_handle)
+                        .filter(|b| b.client_id == client_id)
+                        .ok_or("unknown indirect draw buffer")?;
+                    let elem_size: u64 = if *index_type == 0 { 2 } else { 4 };
+                    if (*index_buf_offset & (elem_size - 1)) != 0
+                        || *index_buf_offset > idx_buf.aligned_len
+                        || (*indirect_buf_offset & 3) != 0
+                        || *indirect_buf_offset > ind_buf.aligned_len
+                        || ind_buf.aligned_len - *indirect_buf_offset < 20
+                    {
+                        return Err("indexed indirect draw buffer offset out of bounds");
+                    }
+                }
             }
         }
-        if in_compute || in_blit {
+        if in_compute || in_blit || in_render {
             return Err("unclosed command encoder");
         }
         Ok(())
@@ -1754,11 +2809,48 @@ impl VirtioMetal {
         (bufs, libs, lib_bytes, fns, psos)
     }
 
+    fn inflight_graphics_quotas(&self, client_id: u32) -> (usize, usize, usize, usize) {
+        let MetalMode::AsyncHost(ref a) = self.mode else {
+            return (0, 0, 0, 0);
+        };
+        let (mut texs, mut samps, mut dss, mut rpsos) = (0, 0, 0, 0);
+        for j in a.in_flight.values() {
+            match j.action {
+                PendingMetalAction::CreateTexture { client_id: c, .. } if c == client_id => {
+                    texs += 1;
+                }
+                PendingMetalAction::CreateSampler { client_id: c, .. } if c == client_id => {
+                    samps += 1;
+                }
+                PendingMetalAction::CreateDepthStencil { client_id: c, .. } if c == client_id => {
+                    dss += 1;
+                }
+                PendingMetalAction::CreateRenderPipeline { client_id: c, .. }
+                    if c == client_id =>
+                {
+                    rpsos += 1;
+                }
+                _ => {}
+            }
+        }
+        (texs, samps, dss, rpsos)
+    }
+
     #[allow(clippy::type_complexity)]
     fn collect_client_close_for_async(
         &mut self,
         client_id: u32,
-    ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<(u64, u64)>) {
+    ) -> (
+        Vec<u64>,
+        Vec<u64>,
+        Vec<u64>,
+        Vec<u64>,
+        Vec<u64>,
+        Vec<u64>,
+        Vec<u64>,
+        Vec<u64>,
+        Vec<(u64, u64)>,
+    ) {
         self.clients.remove(&client_id);
 
         let q_handles: Vec<u64> = self
@@ -1803,6 +2895,46 @@ impl VirtioMetal {
             }
         }
 
+        let rp_handles: Vec<u64> = self
+            .render_pipelines
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in &rp_handles {
+            self.render_pipelines.remove(h);
+        }
+
+        let ds_handles: Vec<u64> = self
+            .depth_stencils
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in &ds_handles {
+            self.depth_stencils.remove(h);
+        }
+
+        let s_handles: Vec<u64> = self
+            .samplers
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in &s_handles {
+            self.samplers.remove(h);
+        }
+
+        let t_handles: Vec<u64> = self
+            .textures
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in &t_handles {
+            self.textures.remove(h);
+        }
+
         let b_handles: Vec<u64> = self
             .buffers
             .iter()
@@ -1815,7 +2947,17 @@ impl VirtioMetal {
                 shm_spans.push((meta.shm_offset, meta.aligned_len));
             }
         }
-        (p_handles, f_handles, l_handles, b_handles, shm_spans)
+        (
+            p_handles,
+            f_handles,
+            l_handles,
+            b_handles,
+            rp_handles,
+            ds_handles,
+            s_handles,
+            t_handles,
+            shm_spans,
+        )
     }
 
     fn dispatch_async_rpc(
@@ -1875,13 +3017,17 @@ impl VirtioMetal {
                     return AsyncDispatchOutcome::Immediate(h, e);
                 }
                 if self.clients.contains_key(&req.client_id) {
-                    let (ps, fs, ls, bs, spans) =
+                    let (ps, fs, ls, bs, rps, dss, samps, texs, spans) =
                         self.collect_client_close_for_async(req.client_id);
                     let has_inflight = self.has_inflight_for_client(req.client_id);
                     if ps.is_empty()
                         && fs.is_empty()
                         && ls.is_empty()
                         && bs.is_empty()
+                        && rps.is_empty()
+                        && dss.is_empty()
+                        && samps.is_empty()
+                        && texs.is_empty()
                         && !has_inflight
                     {
                         let gen = self.alloc_client_gen();
@@ -1898,7 +3044,7 @@ impl VirtioMetal {
                         HostMetalOp::ClientClose,
                         req.client_id as u64,
                         |buf| {
-                            for list in [&ps, &fs, &ls, &bs] {
+                            for list in [&ps, &fs, &ls, &bs, &rps, &dss, &samps, &texs] {
                                 buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
                                 for &h in list {
                                     buf.extend_from_slice(&h.to_le_bytes());
@@ -1927,12 +3073,17 @@ impl VirtioMetal {
             }
 
             KmtlOpcode::ClientClose => {
-                let (ps, fs, ls, bs, spans) = self.collect_client_close_for_async(req.client_id);
+                let (ps, fs, ls, bs, rps, dss, samps, texs, spans) =
+                    self.collect_client_close_for_async(req.client_id);
                 let has_inflight = self.has_inflight_for_client(req.client_id);
                 if ps.is_empty()
                     && fs.is_empty()
                     && ls.is_empty()
                     && bs.is_empty()
+                    && rps.is_empty()
+                    && dss.is_empty()
+                    && samps.is_empty()
+                    && texs.is_empty()
                     && !has_inflight
                 {
                     let (h, e) = Self::ok_response(0, 0, 0, Vec::new(), out_cap);
@@ -1946,7 +3097,7 @@ impl VirtioMetal {
                     HostMetalOp::ClientClose,
                     req.client_id as u64,
                     |buf| {
-                        for list in [&ps, &fs, &ls, &bs] {
+                        for list in [&ps, &fs, &ls, &bs, &rps, &dss, &samps, &texs] {
                             buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
                             for &h in list {
                                 buf.extend_from_slice(&h.to_le_bytes());
@@ -2089,12 +3240,99 @@ impl VirtioMetal {
             }
 
             KmtlOpcode::CreateLibrarySource => {
-                let (h, e) = Self::err_response(
-                    KmtlStatus::ErrUnsupp,
-                    "runtime MSL source compilation not supported; use .metallib",
+                let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                let (_, inflight_libs, inflight_lib_bytes, _, _) =
+                    self.inflight_client_quotas(req.client_id);
+                let client_libs = self
+                    .libraries
+                    .values()
+                    .filter(|l| l.client_id == req.client_id)
+                    .count()
+                    .saturating_add(inflight_libs);
+                if client_libs >= KMTL_MAX_LIBS_PER_CLIENT {
+                    let (h, e) =
+                        Self::err_response(KmtlStatus::ErrNomem, "library limit reached", out_cap);
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let Some(opts) = KmtlCompileOpts::decode(in_payload) else {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrInval,
+                        "truncated compile options",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                };
+                let src_off = KmtlCompileOpts::WIRE_LEN;
+                let src_len = opts.source_len as usize;
+                if src_len == 0
+                    || src_len > in_payload.len().saturating_sub(src_off)
+                    || src_len > KMTL_MAX_LIB_SOURCE_BYTES
+                {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrInval,
+                        "malformed or oversized source library",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let src_bytes = &in_payload[src_off..src_off + src_len];
+                if src_bytes.contains(&0) || std::str::from_utf8(src_bytes).is_err() {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrInval,
+                        "shader source must be valid UTF-8 without NUL",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let client_lib_bytes: usize = self
+                    .libraries
+                    .values()
+                    .filter(|l| l.client_id == req.client_id)
+                    .map(|l| l.byte_len)
+                    .sum::<usize>()
+                    .saturating_add(inflight_lib_bytes);
+                let used_global = self.total_lib_bytes.saturating_add(self.pending_lib_bytes);
+                if used_global > MAX_TOTAL_LIB_BYTES.saturating_sub(src_len)
+                    || client_lib_bytes > MAX_LIB_BYTES_PER_CLIENT.saturating_sub(src_len)
+                {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrNomem,
+                        "source library quota exhausted",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                let handle = match self.peek_handle() {
+                    Ok(h) => h,
+                    Err((st, msg)) => {
+                        let (h, e) = Self::err_response(st, msg, out_cap);
+                        return AsyncDispatchOutcome::Immediate(h, e);
+                    }
+                };
+                self.commit_handle();
+                self.pending_lib_bytes = self.pending_lib_bytes.saturating_add(src_len);
+                self.enqueue_async_job(
+                    head_index,
+                    out_segs,
                     out_cap,
+                    HostMetalOp::CreateLibrarySource,
+                    handle,
+                    |buf| {
+                        buf.extend_from_slice(&(src_len as u32).to_le_bytes());
+                        buf.extend_from_slice(src_bytes);
+                    },
+                    PendingMetalAction::CreateLibraryData {
+                        client_id: req.client_id,
+                        session_gen,
+                        handle,
+                        byte_len: src_len,
+                    },
                 );
-                AsyncDispatchOutcome::Immediate(h, e)
+                AsyncDispatchOutcome::Deferred
             }
 
             KmtlOpcode::CreateLibraryData => {
@@ -2598,6 +3836,613 @@ impl VirtioMetal {
                 );
                 AsyncDispatchOutcome::Deferred
             }
+
+            KmtlOpcode::CreateTexture
+            | KmtlOpcode::DestroyTexture
+            | KmtlOpcode::TextureReplaceRegion
+            | KmtlOpcode::TextureGetBytes
+            | KmtlOpcode::CreateSampler
+            | KmtlOpcode::DestroySampler
+            | KmtlOpcode::CreateDepthStencil
+            | KmtlOpcode::DestroyDepthStencil
+            | KmtlOpcode::CreateRenderPipeline
+            | KmtlOpcode::DestroyRenderPipeline => {
+                if (self.caps.flags & KMTL_FEAT_GRAPHICS) == 0 {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrUnsupp,
+                        "graphics opcodes disabled on compute-only GPU",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                match op {
+                    KmtlOpcode::CreateTexture => {
+                        let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                            let (h, e) =
+                                Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let (inf_tex, _, _, _) = self.inflight_graphics_quotas(req.client_id);
+                        let count = self
+                            .textures
+                            .values()
+                            .filter(|t| t.client_id == req.client_id)
+                            .count()
+                            .saturating_add(inf_tex);
+                        if count >= KMTL_MAX_TEXTURES_PER_CLIENT {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNomem,
+                                "texture limit reached",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if in_payload.len() != KmtlTextureDesc::WIRE_LEN {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "invalid texture descriptor size",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let Some(td) = KmtlTextureDesc::decode(in_payload) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "malformed texture descriptor",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if let Err(msg) = validate_texture_desc(&td) {
+                            let (h, e) = Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let storage_mode = if (td.flags & KMTL_TEX_DESC_FLAG_VIEW) != 0 {
+                            let Some(&parent) = self.textures.get(&td.parent_handle) else {
+                                let (h, e) = Self::err_response(
+                                    KmtlStatus::ErrNoent,
+                                    "unknown parent texture handle",
+                                    out_cap,
+                                );
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            };
+                            if parent.client_id != req.client_id {
+                                let (h, e) = Self::err_response(
+                                    KmtlStatus::ErrNoent,
+                                    "unknown parent texture handle",
+                                    out_cap,
+                                );
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            }
+                            parent.storage_mode
+                        } else {
+                            td.storage_mode
+                        };
+                        let handle = match self.peek_handle() {
+                            Ok(h) => h,
+                            Err((st, msg)) => {
+                                let (h, e) = Self::err_response(st, msg, out_cap);
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            }
+                        };
+                        self.commit_handle();
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::CreateTexture,
+                            handle,
+                            |buf| {
+                                buf.extend_from_slice(in_payload);
+                            },
+                            PendingMetalAction::CreateTexture {
+                                client_id: req.client_id,
+                                session_gen,
+                                handle,
+                                storage_mode,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::DestroyTexture => {
+                        let Some(&meta) = self.textures.get(&req.handle) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown texture handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if meta.client_id != req.client_id {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown texture handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        self.textures.remove(&req.handle);
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::DestroyTexture,
+                            req.handle,
+                            |_| {},
+                            PendingMetalAction::DestroyTexture {
+                                client_id: req.client_id,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::TextureReplaceRegion => {
+                        let Some(&meta) = self.textures.get(&req.handle) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown texture handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if meta.client_id != req.client_id {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown texture handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if meta.storage_mode >= 2 {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "replaceRegion is not permitted on private or memoryless textures",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if in_payload.len() < KmtlTexRegionReq::WIRE_LEN {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "invalid replaceRegion payload size",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let Some(rr) = KmtlTexRegionReq::decode(in_payload) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "malformed replaceRegion header",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let avail = (in_payload.len() - KmtlTexRegionReq::WIRE_LEN) as u64;
+                        if rr.width == 0 || rr.height == 0 || rr.depth == 0 || rr.data_len > avail {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "replaceRegion bounds exceed payload",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::TextureReplaceRegion,
+                            req.handle,
+                            |buf| {
+                                buf.extend_from_slice(&(in_payload.len() as u32).to_le_bytes());
+                                buf.extend_from_slice(in_payload);
+                            },
+                            PendingMetalAction::TextureReplaceRegion {
+                                client_id: req.client_id,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::TextureGetBytes => {
+                        let Some(&meta) = self.textures.get(&req.handle) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown texture handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if meta.client_id != req.client_id {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown texture handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if meta.storage_mode >= 2 {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "getBytes is not permitted on private or memoryless textures",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if in_payload.len() != KmtlTexRegionReq::WIRE_LEN {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "invalid getBytes request size",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let Some(rr) = KmtlTexRegionReq::decode(in_payload) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "malformed getBytes header",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let cap = out_cap.min(KMTL_MAX_OUT_PAYLOAD) as u64;
+                        if rr.width == 0
+                            || rr.height == 0
+                            || rr.depth == 0
+                            || rr.data_len == 0
+                            || rr.data_len > cap
+                        {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "getBytes region or output buffer invalid",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::TextureGetBytes,
+                            req.handle,
+                            |buf| {
+                                buf.extend_from_slice(in_payload);
+                            },
+                            PendingMetalAction::TextureGetBytes {
+                                client_id: req.client_id,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::CreateSampler => {
+                        let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                            let (h, e) =
+                                Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let (_, inf_s, _, _) = self.inflight_graphics_quotas(req.client_id);
+                        let count = self
+                            .samplers
+                            .values()
+                            .filter(|s| s.client_id == req.client_id)
+                            .count()
+                            .saturating_add(inf_s);
+                        if count >= KMTL_MAX_SAMPLERS_PER_CLIENT {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNomem,
+                                "sampler limit reached",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if in_payload.len() != KmtlSamplerDesc::WIRE_LEN {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "invalid sampler descriptor size",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let Some(sd) = KmtlSamplerDesc::decode(in_payload) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "malformed sampler descriptor",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if let Err(msg) = validate_sampler_desc(&sd) {
+                            let (h, e) = Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let handle = match self.peek_handle() {
+                            Ok(h) => h,
+                            Err((st, msg)) => {
+                                let (h, e) = Self::err_response(st, msg, out_cap);
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            }
+                        };
+                        self.commit_handle();
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::CreateSampler,
+                            handle,
+                            |buf| {
+                                buf.extend_from_slice(in_payload);
+                            },
+                            PendingMetalAction::CreateSampler {
+                                client_id: req.client_id,
+                                session_gen,
+                                handle,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::DestroySampler => {
+                        let Some(&meta) = self.samplers.get(&req.handle) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown sampler handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if meta.client_id != req.client_id {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown sampler handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        self.samplers.remove(&req.handle);
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::DestroySampler,
+                            req.handle,
+                            |_| {},
+                            PendingMetalAction::DestroySampler {
+                                client_id: req.client_id,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::CreateDepthStencil => {
+                        let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                            let (h, e) =
+                                Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let (_, _, inf_ds, _) = self.inflight_graphics_quotas(req.client_id);
+                        let count = self
+                            .depth_stencils
+                            .values()
+                            .filter(|d| d.client_id == req.client_id)
+                            .count()
+                            .saturating_add(inf_ds);
+                        if count >= KMTL_MAX_DEPTH_STENCILS_PER_CLIENT {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNomem,
+                                "depth-stencil state limit reached",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if in_payload.len() != KmtlDepthStencilDesc::WIRE_LEN {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "invalid depth-stencil descriptor size",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let Some(dsd) = KmtlDepthStencilDesc::decode(in_payload) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "malformed depth-stencil descriptor",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if let Err(msg) = validate_depth_stencil_desc(&dsd) {
+                            let (h, e) = Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let handle = match self.peek_handle() {
+                            Ok(h) => h,
+                            Err((st, msg)) => {
+                                let (h, e) = Self::err_response(st, msg, out_cap);
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            }
+                        };
+                        self.commit_handle();
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::CreateDepthStencil,
+                            handle,
+                            |buf| {
+                                buf.extend_from_slice(in_payload);
+                            },
+                            PendingMetalAction::CreateDepthStencil {
+                                client_id: req.client_id,
+                                session_gen,
+                                handle,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::DestroyDepthStencil => {
+                        let Some(&meta) = self.depth_stencils.get(&req.handle) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown depth-stencil handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if meta.client_id != req.client_id {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown depth-stencil handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        self.depth_stencils.remove(&req.handle);
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::DestroyDepthStencil,
+                            req.handle,
+                            |_| {},
+                            PendingMetalAction::DestroyDepthStencil {
+                                client_id: req.client_id,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::CreateRenderPipeline => {
+                        let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                            let (h, e) =
+                                Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let (_, _, _, inf_rp) = self.inflight_graphics_quotas(req.client_id);
+                        let count = self
+                            .render_pipelines
+                            .values()
+                            .filter(|r| r.client_id == req.client_id)
+                            .count()
+                            .saturating_add(inf_rp);
+                        if count >= KMTL_MAX_RENDER_PSOS_PER_CLIENT {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNomem,
+                                "render pipeline limit reached",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let rpd = match KmtlRenderPipelineDesc::decode(in_payload) {
+                            Ok(d) => d,
+                            Err(msg) => {
+                                let (h, e) = Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            }
+                        };
+                        let Some(&vfn) = self.functions.get(&rpd.vertex_fn_handle) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown vertex function handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if vfn.client_id != req.client_id {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown vertex function handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if vfn.function_type != KMTL_FN_TYPE_VERTEX {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "vertexFunction is not a vertex shader",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if rpd.fragment_fn_handle != 0 {
+                            let Some(&ffn) = self.functions.get(&rpd.fragment_fn_handle) else {
+                                let (h, e) = Self::err_response(
+                                    KmtlStatus::ErrNoent,
+                                    "unknown fragment function handle",
+                                    out_cap,
+                                );
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            };
+                            if ffn.client_id != req.client_id {
+                                let (h, e) = Self::err_response(
+                                    KmtlStatus::ErrNoent,
+                                    "unknown fragment function handle",
+                                    out_cap,
+                                );
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            }
+                            if ffn.function_type != KMTL_FN_TYPE_FRAGMENT {
+                                let (h, e) = Self::err_response(
+                                    KmtlStatus::ErrInval,
+                                    "fragmentFunction is not a fragment shader",
+                                    out_cap,
+                                );
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            }
+                        }
+                        let handle = match self.peek_handle() {
+                            Ok(h) => h,
+                            Err((st, msg)) => {
+                                let (h, e) = Self::err_response(st, msg, out_cap);
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            }
+                        };
+                        self.commit_handle();
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::CreateRenderPipeline,
+                            handle,
+                            |buf| {
+                                buf.extend_from_slice(&(in_payload.len() as u32).to_le_bytes());
+                                buf.extend_from_slice(in_payload);
+                            },
+                            PendingMetalAction::CreateRenderPipeline {
+                                client_id: req.client_id,
+                                session_gen,
+                                handle,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::DestroyRenderPipeline => {
+                        let Some(&meta) = self.render_pipelines.get(&req.handle) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown render pipeline handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if meta.client_id != req.client_id {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown render pipeline handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        self.render_pipelines.remove(&req.handle);
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::DestroyRenderPipeline,
+                            req.handle,
+                            |_| {},
+                            PendingMetalAction::DestroyRenderPipeline {
+                                client_id: req.client_id,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 
@@ -2622,6 +4467,12 @@ fn max_payload_for_opcode(op: KmtlOpcode) -> usize {
         KmtlOpcode::CreateLibrarySource => MAX_CREATE_LIB_SRC_PAYLOAD,
         KmtlOpcode::CreateFunction => MAX_CREATE_FUNC_PAYLOAD,
         KmtlOpcode::CommitCommandBuffer => KMTL_MAX_CMD_PAYLOAD,
+        KmtlOpcode::CreateTexture => KmtlTextureDesc::WIRE_LEN,
+        KmtlOpcode::TextureReplaceRegion => KMTL_MAX_IN_PAYLOAD,
+        KmtlOpcode::TextureGetBytes => KmtlTexRegionReq::WIRE_LEN,
+        KmtlOpcode::CreateSampler => KmtlSamplerDesc::WIRE_LEN,
+        KmtlOpcode::CreateDepthStencil => KmtlDepthStencilDesc::WIRE_LEN,
+        KmtlOpcode::CreateRenderPipeline => MAX_CREATE_RENDER_PSO_PAYLOAD,
         _ => 0,
     }
 }
@@ -2901,6 +4752,10 @@ impl VirtioDevice for VirtioMetal {
         self.functions.clear();
         self.pipelines.clear();
         self.queues.clear();
+        self.textures.clear();
+        self.samplers.clear();
+        self.depth_stencils.clear();
+        self.render_pipelines.clear();
         self.next_handle = 1;
         self.total_lib_bytes = 0;
         self.pending_lib_bytes = 0;
@@ -3072,8 +4927,155 @@ impl VirtioDevice for VirtioMetal {
             PendingMetalAction::DestroyLibrary { .. }
             | PendingMetalAction::DestroyFunction { .. }
             | PendingMetalAction::DestroyPipeline { .. }
-            | PendingMetalAction::DestroyQueue { .. } => {
+            | PendingMetalAction::DestroyQueue { .. }
+            | PendingMetalAction::DestroyTexture { .. }
+            | PendingMetalAction::DestroySampler { .. }
+            | PendingMetalAction::DestroyDepthStencil { .. }
+            | PendingMetalAction::DestroyRenderPipeline { .. } => {
                 Self::ok_response(0, 0, 0, Vec::new(), cap)
+            }
+
+            PendingMetalAction::TextureReplaceRegion { .. } => {
+                if is_ok {
+                    Self::ok_response(0, 0, 0, Vec::new(), cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::TextureGetBytes { .. } => {
+                if is_ok {
+                    Self::ok_response(0, 0, 0, extra_clamped.to_vec(), cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::CreateTexture {
+                client_id,
+                session_gen,
+                handle,
+                storage_mode,
+            } => {
+                if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
+                    self.textures.insert(
+                        handle,
+                        TextureMeta {
+                            client_id,
+                            storage_mode,
+                        },
+                    );
+                    Self::ok_response(handle, arg0, arg1, Vec::new(), cap)
+                } else if is_ok {
+                    orphan_cleanup = Some((HostMetalOp::DestroyTexture, handle));
+                    Self::err_response(KmtlStatus::ErrPerm, "client closed", cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::CreateSampler {
+                client_id,
+                session_gen,
+                handle,
+            } => {
+                if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
+                    self.samplers.insert(handle, ClientObjMeta { client_id });
+                    Self::ok_response(handle, 0, 0, Vec::new(), cap)
+                } else if is_ok {
+                    orphan_cleanup = Some((HostMetalOp::DestroySampler, handle));
+                    Self::err_response(KmtlStatus::ErrPerm, "client closed", cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::CreateDepthStencil {
+                client_id,
+                session_gen,
+                handle,
+            } => {
+                if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
+                    self.depth_stencils
+                        .insert(handle, ClientObjMeta { client_id });
+                    Self::ok_response(handle, 0, 0, Vec::new(), cap)
+                } else if is_ok {
+                    orphan_cleanup = Some((HostMetalOp::DestroyDepthStencil, handle));
+                    Self::err_response(KmtlStatus::ErrPerm, "client closed", cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::CreateRenderPipeline {
+                client_id,
+                session_gen,
+                handle,
+            } => {
+                if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
+                    self.render_pipelines
+                        .insert(handle, ClientObjMeta { client_id });
+                    Self::ok_response(handle, 0, 0, Vec::new(), cap)
+                } else if is_ok {
+                    orphan_cleanup = Some((HostMetalOp::DestroyRenderPipeline, handle));
+                    Self::err_response(KmtlStatus::ErrPerm, "client closed", cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
             }
 
             PendingMetalAction::CreateFunction {
@@ -3082,8 +5084,19 @@ impl VirtioDevice for VirtioMetal {
                 handle,
             } => {
                 if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
-                    self.functions.insert(handle, FunctionMeta { client_id });
-                    Self::ok_response(handle, 0, 0, Vec::new(), cap)
+                    let fn_type = if arg0 == 0 {
+                        KMTL_FN_TYPE_KERNEL
+                    } else {
+                        arg0 as u32
+                    };
+                    self.functions.insert(
+                        handle,
+                        FunctionMeta {
+                            client_id,
+                            function_type: fn_type,
+                        },
+                    );
+                    Self::ok_response(handle, fn_type as u64, 0, Vec::new(), cap)
                 } else if is_ok {
                     orphan_cleanup = Some((HostMetalOp::DestroyFunction, handle));
                     Self::err_response(KmtlStatus::ErrPerm, "client closed", cap)

@@ -17,11 +17,11 @@ pub const KMTL_DEV_CFG_LEN: usize = 64;
 pub const KMTL_DEV_INFO_LEN: usize = 256;
 
 pub const KMTL_MAX_IN_PAYLOAD: usize = 32 * 1024 * 1024;
-pub const KMTL_MAX_CMD_PAYLOAD: usize = 4 * 1024 * 1024;
+pub const KMTL_MAX_CMD_PAYLOAD: usize = 16 * 1024 * 1024;
 pub const KMTL_MAX_CMDS_PER_COMMIT: usize = 8192;
 pub const KMTL_MAX_DISPATCHES_PER_COMMIT: usize = 1024;
 pub const KMTL_MAX_SET_BYTES_PER_COMMIT: usize = 256 * 1024;
-pub const KMTL_MAX_OUT_PAYLOAD: usize = 1024 * 1024;
+pub const KMTL_MAX_OUT_PAYLOAD: usize = 8 * 1024 * 1024;
 pub const KMTL_MAX_SET_BYTES: u32 = 4096;
 pub const KMTL_MAX_BUFFER_SLOTS: u32 = 31;
 pub const KMTL_MAX_LIB_SOURCE_BYTES: usize = 4 * 1024 * 1024;
@@ -41,6 +41,9 @@ pub const KMTL_FEAT_NATIVE_METALLIB: u32 = 1 << 1;
 pub const KMTL_FEAT_BFLOAT16: u32 = 1 << 2;
 pub const KMTL_FEAT_SIMDGROUP_MATRIX: u32 = 1 << 3;
 pub const KMTL_FEAT_DMA_COHERENT: u32 = 1 << 4;
+pub const KMTL_FEAT_MULTI_DEVICE: u32 = 1 << 5;
+pub const KMTL_FEAT_GRAPHICS: u32 = 1 << 6;
+pub const KMTL_FEAT_COMPLETION_PAGE: u32 = 1 << 7;
 
 pub const KMTL_COMMIT_WAIT_COMPLETED: u64 = 1 << 0;
 pub const KMTL_COMMIT_WAIT_SCHEDULED: u64 = 1 << 1;
@@ -62,6 +65,12 @@ pub const KMTL_FAM_MAC2: u64 = 1 << 20;
 pub const KMTL_FAM_METAL3: u64 = 1 << 24;
 pub const KMTL_FAM_METAL4: u64 = 1 << 25;
 
+use crate::graphics_proto::{
+    KmtlBeginRenderPass, KmtlBlitBufTex, KmtlBlitTexTex, KmtlRpColorAttach, KmtlRpDepthAttach,
+    KmtlRpStencilAttach, KmtlScissorData, KmtlViewportData, KMTL_MAX_COLOR_ATTACHMENTS,
+    KMTL_MAX_SAMPLER_SLOTS, KMTL_MAX_SCISSORS, KMTL_MAX_TEXTURE_SLOTS, KMTL_MAX_VIEWPORTS,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum KmtlOpcode {
@@ -81,6 +90,17 @@ pub enum KmtlOpcode {
     DestroyQueue = 31,
     CommitCommandBuffer = 40,
     WaitQueue = 41,
+    // Stage G1 graphics opcodes (gated by KMTL_FEAT_GRAPHICS).
+    CreateTexture = 50,
+    DestroyTexture = 51,
+    TextureReplaceRegion = 52,
+    TextureGetBytes = 53,
+    CreateSampler = 54,
+    DestroySampler = 55,
+    CreateDepthStencil = 56,
+    DestroyDepthStencil = 57,
+    CreateRenderPipeline = 58,
+    DestroyRenderPipeline = 59,
 }
 
 impl KmtlOpcode {
@@ -102,8 +122,34 @@ impl KmtlOpcode {
             31 => Some(Self::DestroyQueue),
             40 => Some(Self::CommitCommandBuffer),
             41 => Some(Self::WaitQueue),
+            50 => Some(Self::CreateTexture),
+            51 => Some(Self::DestroyTexture),
+            52 => Some(Self::TextureReplaceRegion),
+            53 => Some(Self::TextureGetBytes),
+            54 => Some(Self::CreateSampler),
+            55 => Some(Self::DestroySampler),
+            56 => Some(Self::CreateDepthStencil),
+            57 => Some(Self::DestroyDepthStencil),
+            58 => Some(Self::CreateRenderPipeline),
+            59 => Some(Self::DestroyRenderPipeline),
             _ => None,
         }
+    }
+
+    pub fn is_graphics(self) -> bool {
+        matches!(
+            self,
+            Self::CreateTexture
+                | Self::DestroyTexture
+                | Self::TextureReplaceRegion
+                | Self::TextureGetBytes
+                | Self::CreateSampler
+                | Self::DestroySampler
+                | Self::CreateDepthStencil
+                | Self::DestroyDepthStencil
+                | Self::CreateRenderPipeline
+                | Self::DestroyRenderPipeline
+        )
     }
 }
 
@@ -115,11 +161,13 @@ pub enum KmtlStatus {
     ErrNoent = -2,
     ErrIo = -5,
     ErrNomem = -12,
+    ErrBusy = -16,
     ErrInval = -22,
     ErrNospc = -28,
     ErrUnsupp = -95,
     ErrCompile = -100,
     ErrGpu = -101,
+    ErrDevRemoved = -102,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,9 +184,47 @@ pub enum KmtlCmdOp {
     DispatchThreads = 9,
     DispatchIndirect = 10,
     MemoryBarrier = 11,
+    SetComputeTexture = 12,
+    SetComputeSampler = 13,
+
     BeginBlit = 20,
     BlitCopyBuffer = 21,
     BlitFillBuffer = 22,
+    BlitCopyBufferToTexture = 23,
+    BlitCopyTextureToBuffer = 24,
+    BlitCopyTextureToTexture = 25,
+    BlitGenerateMipmaps = 26,
+
+    BeginRenderPass = 40,
+    SetRenderPipeline = 41,
+    SetViewport = 42,
+    SetViewports = 43,
+    SetScissorRect = 44,
+    SetScissorRects = 45,
+    SetCullMode = 46,
+    SetFrontFacingWinding = 47,
+    SetTriangleFillMode = 48,
+    SetDepthStencilState = 49,
+    SetDepthBias = 50,
+    SetDepthClipMode = 51,
+    SetStencilRef = 52,
+    SetBlendColor = 53,
+
+    SetVertexBuffer = 60,
+    SetVertexBufferOffset = 61,
+    SetVertexBytes = 62,
+    SetVertexTexture = 63,
+    SetVertexSampler = 64,
+    SetFragmentBuffer = 65,
+    SetFragmentBufferOffset = 66,
+    SetFragmentBytes = 67,
+    SetFragmentTexture = 68,
+    SetFragmentSampler = 69,
+
+    DrawPrimitives = 70,
+    DrawIndexedPrimitives = 71,
+    DrawPrimitivesIndirect = 72,
+    DrawIndexedPrimitivesIndirect = 73,
 }
 
 impl KmtlCmdOp {
@@ -155,9 +241,43 @@ impl KmtlCmdOp {
             9 => Some(Self::DispatchThreads),
             10 => Some(Self::DispatchIndirect),
             11 => Some(Self::MemoryBarrier),
+            12 => Some(Self::SetComputeTexture),
+            13 => Some(Self::SetComputeSampler),
             20 => Some(Self::BeginBlit),
             21 => Some(Self::BlitCopyBuffer),
             22 => Some(Self::BlitFillBuffer),
+            23 => Some(Self::BlitCopyBufferToTexture),
+            24 => Some(Self::BlitCopyTextureToBuffer),
+            25 => Some(Self::BlitCopyTextureToTexture),
+            26 => Some(Self::BlitGenerateMipmaps),
+            40 => Some(Self::BeginRenderPass),
+            41 => Some(Self::SetRenderPipeline),
+            42 => Some(Self::SetViewport),
+            43 => Some(Self::SetViewports),
+            44 => Some(Self::SetScissorRect),
+            45 => Some(Self::SetScissorRects),
+            46 => Some(Self::SetCullMode),
+            47 => Some(Self::SetFrontFacingWinding),
+            48 => Some(Self::SetTriangleFillMode),
+            49 => Some(Self::SetDepthStencilState),
+            50 => Some(Self::SetDepthBias),
+            51 => Some(Self::SetDepthClipMode),
+            52 => Some(Self::SetStencilRef),
+            53 => Some(Self::SetBlendColor),
+            60 => Some(Self::SetVertexBuffer),
+            61 => Some(Self::SetVertexBufferOffset),
+            62 => Some(Self::SetVertexBytes),
+            63 => Some(Self::SetVertexTexture),
+            64 => Some(Self::SetVertexSampler),
+            65 => Some(Self::SetFragmentBuffer),
+            66 => Some(Self::SetFragmentBufferOffset),
+            67 => Some(Self::SetFragmentBytes),
+            68 => Some(Self::SetFragmentTexture),
+            69 => Some(Self::SetFragmentSampler),
+            70 => Some(Self::DrawPrimitives),
+            71 => Some(Self::DrawIndexedPrimitives),
+            72 => Some(Self::DrawPrimitivesIndirect),
+            73 => Some(Self::DrawIndexedPrimitivesIndirect),
             _ => None,
         }
     }
@@ -178,6 +298,11 @@ fn read_u32_le(b: &[u8], off: usize) -> Option<u32> {
 }
 
 #[inline]
+fn read_f32_le(b: &[u8], off: usize) -> Option<f32> {
+    Some(f32::from_bits(read_u32_le(b, off)?))
+}
+
+#[inline]
 fn read_i32_le(b: &[u8], off: usize) -> Option<i32> {
     let end = off.checked_add(4)?;
     let slice: [u8; 4] = b.get(off..end)?.try_into().ok()?;
@@ -189,6 +314,13 @@ fn read_u64_le(b: &[u8], off: usize) -> Option<u64> {
     let end = off.checked_add(8)?;
     let slice: [u8; 8] = b.get(off..end)?.try_into().ok()?;
     Some(u64::from_le_bytes(slice))
+}
+
+#[inline]
+fn read_i64_le(b: &[u8], off: usize) -> Option<i64> {
+    let end = off.checked_add(8)?;
+    let slice: [u8; 8] = b.get(off..end)?.try_into().ok()?;
+    Some(i64::from_le_bytes(slice))
 }
 
 #[inline]
@@ -560,7 +692,7 @@ impl KmtlFuncConst {
 }
 
 /// Decoded command from a `KMTL_OP_COMMIT_COMMAND_BUFFER` byte stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum KmtlCmd {
     BeginCompute,
     EndEncoder,
@@ -600,6 +732,17 @@ pub enum KmtlCmd {
     MemoryBarrier {
         scope: u32,
     },
+    SetComputeTexture {
+        index: u32,
+        tex_handle: u64,
+    },
+    SetComputeSampler {
+        index: u32,
+        flags: u32,
+        sampler_handle: u64,
+        lod_min: f32,
+        lod_max: f32,
+    },
     BeginBlit,
     BlitCopyBuffer {
         src_handle: u64,
@@ -614,15 +757,181 @@ pub enum KmtlCmd {
         size: u64,
         value: u8,
     },
+    BlitCopyBufferToTexture(KmtlBlitBufTex),
+    BlitCopyTextureToBuffer(KmtlBlitBufTex),
+    BlitCopyTextureToTexture(KmtlBlitTexTex),
+    BlitGenerateMipmaps {
+        tex_handle: u64,
+    },
+    BeginRenderPass(KmtlBeginRenderPass),
+    SetRenderPipeline {
+        pso_handle: u64,
+    },
+    SetViewport(KmtlViewportData),
+    SetViewports(Vec<KmtlViewportData>),
+    SetScissorRect(KmtlScissorData),
+    SetScissorRects(Vec<KmtlScissorData>),
+    SetCullMode {
+        mode: u32,
+    },
+    SetFrontFacingWinding {
+        winding: u32,
+    },
+    SetTriangleFillMode {
+        mode: u32,
+    },
+    SetDepthStencilState {
+        state_handle: u64,
+    },
+    SetDepthBias {
+        depth_bias: f32,
+        slope_scale: f32,
+        clamp: f32,
+    },
+    SetDepthClipMode {
+        mode: u32,
+    },
+    SetStencilRef {
+        front: u32,
+        back: u32,
+        separate: bool,
+    },
+    SetBlendColor {
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    },
+    SetVertexBuffer {
+        index: u32,
+        buf_handle: u64,
+        offset: u64,
+    },
+    SetVertexBufferOffset {
+        index: u32,
+        offset: u64,
+    },
+    SetVertexBytes {
+        index: u32,
+        bytes: Vec<u8>,
+    },
+    SetVertexTexture {
+        index: u32,
+        tex_handle: u64,
+    },
+    SetVertexSampler {
+        index: u32,
+        flags: u32,
+        sampler_handle: u64,
+        lod_min: f32,
+        lod_max: f32,
+    },
+    SetFragmentBuffer {
+        index: u32,
+        buf_handle: u64,
+        offset: u64,
+    },
+    SetFragmentBufferOffset {
+        index: u32,
+        offset: u64,
+    },
+    SetFragmentBytes {
+        index: u32,
+        bytes: Vec<u8>,
+    },
+    SetFragmentTexture {
+        index: u32,
+        tex_handle: u64,
+    },
+    SetFragmentSampler {
+        index: u32,
+        flags: u32,
+        sampler_handle: u64,
+        lod_min: f32,
+        lod_max: f32,
+    },
+    DrawPrimitives {
+        primitive_type: u32,
+        vertex_start: u64,
+        vertex_count: u64,
+        instance_count: u64,
+        base_instance: u64,
+    },
+    DrawIndexedPrimitives {
+        primitive_type: u32,
+        index_type: u32,
+        index_count: u64,
+        index_buf_handle: u64,
+        index_buf_offset: u64,
+        instance_count: u64,
+        base_vertex: i64,
+        base_instance: u64,
+    },
+    DrawPrimitivesIndirect {
+        primitive_type: u32,
+        buf_handle: u64,
+        buf_offset: u64,
+    },
+    DrawIndexedPrimitivesIndirect {
+        primitive_type: u32,
+        index_type: u32,
+        index_buf_handle: u64,
+        index_buf_offset: u64,
+        indirect_buf_handle: u64,
+        indirect_buf_offset: u64,
+    },
+}
+
+fn encode_blit_buf_tex(out: &mut Vec<u8>, c: &KmtlBlitBufTex) {
+    out.extend_from_slice(&c.buf_handle.to_le_bytes());
+    out.extend_from_slice(&c.buf_offset.to_le_bytes());
+    out.extend_from_slice(&c.bytes_per_row.to_le_bytes());
+    out.extend_from_slice(&c.bytes_per_image.to_le_bytes());
+    out.extend_from_slice(&c.tex_handle.to_le_bytes());
+    out.extend_from_slice(&c.slice.to_le_bytes());
+    out.extend_from_slice(&c.level.to_le_bytes());
+    out.extend_from_slice(&c.ox.to_le_bytes());
+    out.extend_from_slice(&c.oy.to_le_bytes());
+    out.extend_from_slice(&c.oz.to_le_bytes());
+    out.extend_from_slice(&c.w.to_le_bytes());
+    out.extend_from_slice(&c.h.to_le_bytes());
+    out.extend_from_slice(&c.d.to_le_bytes());
+    out.extend_from_slice(&c.options.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+}
+
+fn decode_blit_buf_tex(rec: &[u8]) -> Option<KmtlBlitBufTex> {
+    if rec.len() < 88 {
+        return None;
+    }
+    Some(KmtlBlitBufTex {
+        buf_handle: read_u64_le(rec, 8)?,
+        buf_offset: read_u64_le(rec, 16)?,
+        bytes_per_row: read_u64_le(rec, 24)?,
+        bytes_per_image: read_u64_le(rec, 32)?,
+        tex_handle: read_u64_le(rec, 40)?,
+        slice: read_u32_le(rec, 48)?,
+        level: read_u32_le(rec, 52)?,
+        ox: read_u32_le(rec, 56)?,
+        oy: read_u32_le(rec, 60)?,
+        oz: read_u32_le(rec, 64)?,
+        w: read_u32_le(rec, 68)?,
+        h: read_u32_le(rec, 72)?,
+        d: read_u32_le(rec, 76)?,
+        options: read_u32_le(rec, 80)?,
+    })
 }
 
 impl KmtlCmd {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        let push_hdr = |buf: &mut Vec<u8>, op: KmtlCmdOp, size: u32| {
+        let push_hdr_flags = |buf: &mut Vec<u8>, op: KmtlCmdOp, flags: u16, size: u32| {
             buf.extend_from_slice(&(op as u16).to_le_bytes());
-            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&flags.to_le_bytes());
             buf.extend_from_slice(&size.to_le_bytes());
+        };
+        let push_hdr = |buf: &mut Vec<u8>, op: KmtlCmdOp, size: u32| {
+            push_hdr_flags(buf, op, 0, size);
         };
         match self {
             Self::BeginCompute => push_hdr(&mut out, KmtlCmdOp::BeginCompute, 8),
@@ -698,6 +1007,26 @@ impl KmtlCmd {
                 out.extend_from_slice(&scope.to_le_bytes());
                 out.extend_from_slice(&0u32.to_le_bytes());
             }
+            Self::SetComputeTexture { index, tex_handle } => {
+                push_hdr(&mut out, KmtlCmdOp::SetComputeTexture, 24);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&tex_handle.to_le_bytes());
+            }
+            Self::SetComputeSampler {
+                index,
+                flags,
+                sampler_handle,
+                lod_min,
+                lod_max,
+            } => {
+                push_hdr(&mut out, KmtlCmdOp::SetComputeSampler, 32);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&flags.to_le_bytes());
+                out.extend_from_slice(&sampler_handle.to_le_bytes());
+                out.extend_from_slice(&lod_min.to_bits().to_le_bytes());
+                out.extend_from_slice(&lod_max.to_bits().to_le_bytes());
+            }
             Self::BlitCopyBuffer {
                 src_handle,
                 src_offset,
@@ -725,6 +1054,287 @@ impl KmtlCmd {
                 out.push(*value);
                 out.extend_from_slice(&[0u8; 7]);
             }
+            Self::BlitCopyBufferToTexture(c) => {
+                push_hdr(&mut out, KmtlCmdOp::BlitCopyBufferToTexture, 88);
+                encode_blit_buf_tex(&mut out, c);
+            }
+            Self::BlitCopyTextureToBuffer(c) => {
+                push_hdr(&mut out, KmtlCmdOp::BlitCopyTextureToBuffer, 88);
+                encode_blit_buf_tex(&mut out, c);
+            }
+            Self::BlitCopyTextureToTexture(c) => {
+                push_hdr(&mut out, KmtlCmdOp::BlitCopyTextureToTexture, 80);
+                out.extend_from_slice(&c.src_handle.to_le_bytes());
+                out.extend_from_slice(&c.dst_handle.to_le_bytes());
+                out.extend_from_slice(&c.src_slice.to_le_bytes());
+                out.extend_from_slice(&c.src_level.to_le_bytes());
+                out.extend_from_slice(&c.src_x.to_le_bytes());
+                out.extend_from_slice(&c.src_y.to_le_bytes());
+                out.extend_from_slice(&c.src_z.to_le_bytes());
+                out.extend_from_slice(&c.w.to_le_bytes());
+                out.extend_from_slice(&c.h.to_le_bytes());
+                out.extend_from_slice(&c.d.to_le_bytes());
+                out.extend_from_slice(&c.dst_slice.to_le_bytes());
+                out.extend_from_slice(&c.dst_level.to_le_bytes());
+                out.extend_from_slice(&c.dst_x.to_le_bytes());
+                out.extend_from_slice(&c.dst_y.to_le_bytes());
+                out.extend_from_slice(&c.dst_z.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Self::BlitGenerateMipmaps { tex_handle } => {
+                push_hdr(&mut out, KmtlCmdOp::BlitGenerateMipmaps, 16);
+                out.extend_from_slice(&tex_handle.to_le_bytes());
+            }
+            Self::BeginRenderPass(rp) => {
+                let total = 144 + rp.colors.len() * KmtlRpColorAttach::WIRE_LEN;
+                push_hdr(&mut out, KmtlCmdOp::BeginRenderPass, total as u32);
+                out.extend_from_slice(&(rp.colors.len() as u32).to_le_bytes());
+                out.extend_from_slice(&rp.flags.to_le_bytes());
+                out.extend_from_slice(&rp.rt_width.to_le_bytes());
+                out.extend_from_slice(&rp.rt_height.to_le_bytes());
+                out.extend_from_slice(&rp.rt_array_length.to_le_bytes());
+                out.extend_from_slice(&rp.default_sample_count.to_le_bytes());
+                out.extend_from_slice(&rp.depth.encode());
+                out.extend_from_slice(&rp.stencil.encode());
+                for ca in &rp.colors {
+                    out.extend_from_slice(&ca.encode());
+                }
+            }
+            Self::SetRenderPipeline { pso_handle } => {
+                push_hdr(&mut out, KmtlCmdOp::SetRenderPipeline, 16);
+                out.extend_from_slice(&pso_handle.to_le_bytes());
+            }
+            Self::SetViewport(vp) => {
+                push_hdr(&mut out, KmtlCmdOp::SetViewport, 56);
+                out.extend_from_slice(&vp.encode());
+            }
+            Self::SetViewports(vps) => {
+                let total = 16 + vps.len() * KmtlViewportData::WIRE_LEN;
+                push_hdr(&mut out, KmtlCmdOp::SetViewports, total as u32);
+                out.extend_from_slice(&(vps.len() as u32).to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                for vp in vps {
+                    out.extend_from_slice(&vp.encode());
+                }
+            }
+            Self::SetScissorRect(sr) => {
+                push_hdr(&mut out, KmtlCmdOp::SetScissorRect, 40);
+                out.extend_from_slice(&sr.encode());
+            }
+            Self::SetScissorRects(srs) => {
+                let total = 16 + srs.len() * KmtlScissorData::WIRE_LEN;
+                push_hdr(&mut out, KmtlCmdOp::SetScissorRects, total as u32);
+                out.extend_from_slice(&(srs.len() as u32).to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                for sr in srs {
+                    out.extend_from_slice(&sr.encode());
+                }
+            }
+            Self::SetCullMode { mode } => {
+                push_hdr(&mut out, KmtlCmdOp::SetCullMode, 16);
+                out.extend_from_slice(&mode.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Self::SetFrontFacingWinding { winding } => {
+                push_hdr(&mut out, KmtlCmdOp::SetFrontFacingWinding, 16);
+                out.extend_from_slice(&winding.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Self::SetTriangleFillMode { mode } => {
+                push_hdr(&mut out, KmtlCmdOp::SetTriangleFillMode, 16);
+                out.extend_from_slice(&mode.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Self::SetDepthStencilState { state_handle } => {
+                push_hdr(&mut out, KmtlCmdOp::SetDepthStencilState, 16);
+                out.extend_from_slice(&state_handle.to_le_bytes());
+            }
+            Self::SetDepthBias {
+                depth_bias,
+                slope_scale,
+                clamp,
+            } => {
+                push_hdr(&mut out, KmtlCmdOp::SetDepthBias, 24);
+                out.extend_from_slice(&depth_bias.to_bits().to_le_bytes());
+                out.extend_from_slice(&slope_scale.to_bits().to_le_bytes());
+                out.extend_from_slice(&clamp.to_bits().to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Self::SetDepthClipMode { mode } => {
+                push_hdr(&mut out, KmtlCmdOp::SetDepthClipMode, 16);
+                out.extend_from_slice(&mode.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            Self::SetStencilRef {
+                front,
+                back,
+                separate,
+            } => {
+                push_hdr_flags(&mut out, KmtlCmdOp::SetStencilRef, u16::from(*separate), 16);
+                out.extend_from_slice(&front.to_le_bytes());
+                out.extend_from_slice(&back.to_le_bytes());
+            }
+            Self::SetBlendColor { r, g, b, a } => {
+                push_hdr(&mut out, KmtlCmdOp::SetBlendColor, 24);
+                out.extend_from_slice(&r.to_bits().to_le_bytes());
+                out.extend_from_slice(&g.to_bits().to_le_bytes());
+                out.extend_from_slice(&b.to_bits().to_le_bytes());
+                out.extend_from_slice(&a.to_bits().to_le_bytes());
+            }
+            Self::SetVertexBuffer {
+                index,
+                buf_handle,
+                offset,
+            } => {
+                push_hdr(&mut out, KmtlCmdOp::SetVertexBuffer, 32);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&buf_handle.to_le_bytes());
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
+            Self::SetVertexBufferOffset { index, offset } => {
+                push_hdr(&mut out, KmtlCmdOp::SetVertexBufferOffset, 24);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
+            Self::SetVertexBytes { index, bytes } => {
+                let raw_len = 16usize.saturating_add(bytes.len());
+                let padded = align_up_usize(raw_len, 8).unwrap_or(raw_len);
+                push_hdr(&mut out, KmtlCmdOp::SetVertexBytes, padded as u32);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
+                out.resize(padded, 0);
+            }
+            Self::SetVertexTexture { index, tex_handle } => {
+                push_hdr(&mut out, KmtlCmdOp::SetVertexTexture, 24);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&tex_handle.to_le_bytes());
+            }
+            Self::SetVertexSampler {
+                index,
+                flags,
+                sampler_handle,
+                lod_min,
+                lod_max,
+            } => {
+                push_hdr(&mut out, KmtlCmdOp::SetVertexSampler, 32);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&flags.to_le_bytes());
+                out.extend_from_slice(&sampler_handle.to_le_bytes());
+                out.extend_from_slice(&lod_min.to_bits().to_le_bytes());
+                out.extend_from_slice(&lod_max.to_bits().to_le_bytes());
+            }
+            Self::SetFragmentBuffer {
+                index,
+                buf_handle,
+                offset,
+            } => {
+                push_hdr(&mut out, KmtlCmdOp::SetFragmentBuffer, 32);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&buf_handle.to_le_bytes());
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
+            Self::SetFragmentBufferOffset { index, offset } => {
+                push_hdr(&mut out, KmtlCmdOp::SetFragmentBufferOffset, 24);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
+            Self::SetFragmentBytes { index, bytes } => {
+                let raw_len = 16usize.saturating_add(bytes.len());
+                let padded = align_up_usize(raw_len, 8).unwrap_or(raw_len);
+                push_hdr(&mut out, KmtlCmdOp::SetFragmentBytes, padded as u32);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
+                out.resize(padded, 0);
+            }
+            Self::SetFragmentTexture { index, tex_handle } => {
+                push_hdr(&mut out, KmtlCmdOp::SetFragmentTexture, 24);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&tex_handle.to_le_bytes());
+            }
+            Self::SetFragmentSampler {
+                index,
+                flags,
+                sampler_handle,
+                lod_min,
+                lod_max,
+            } => {
+                push_hdr(&mut out, KmtlCmdOp::SetFragmentSampler, 32);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&flags.to_le_bytes());
+                out.extend_from_slice(&sampler_handle.to_le_bytes());
+                out.extend_from_slice(&lod_min.to_bits().to_le_bytes());
+                out.extend_from_slice(&lod_max.to_bits().to_le_bytes());
+            }
+            Self::DrawPrimitives {
+                primitive_type,
+                vertex_start,
+                vertex_count,
+                instance_count,
+                base_instance,
+            } => {
+                push_hdr(&mut out, KmtlCmdOp::DrawPrimitives, 48);
+                out.extend_from_slice(&primitive_type.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&vertex_start.to_le_bytes());
+                out.extend_from_slice(&vertex_count.to_le_bytes());
+                out.extend_from_slice(&instance_count.to_le_bytes());
+                out.extend_from_slice(&base_instance.to_le_bytes());
+            }
+            Self::DrawIndexedPrimitives {
+                primitive_type,
+                index_type,
+                index_count,
+                index_buf_handle,
+                index_buf_offset,
+                instance_count,
+                base_vertex,
+                base_instance,
+            } => {
+                push_hdr(&mut out, KmtlCmdOp::DrawIndexedPrimitives, 64);
+                out.extend_from_slice(&primitive_type.to_le_bytes());
+                out.extend_from_slice(&index_type.to_le_bytes());
+                out.extend_from_slice(&index_count.to_le_bytes());
+                out.extend_from_slice(&index_buf_handle.to_le_bytes());
+                out.extend_from_slice(&index_buf_offset.to_le_bytes());
+                out.extend_from_slice(&instance_count.to_le_bytes());
+                out.extend_from_slice(&base_vertex.to_le_bytes());
+                out.extend_from_slice(&base_instance.to_le_bytes());
+            }
+            Self::DrawPrimitivesIndirect {
+                primitive_type,
+                buf_handle,
+                buf_offset,
+            } => {
+                push_hdr(&mut out, KmtlCmdOp::DrawPrimitivesIndirect, 32);
+                out.extend_from_slice(&primitive_type.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&buf_handle.to_le_bytes());
+                out.extend_from_slice(&buf_offset.to_le_bytes());
+            }
+            Self::DrawIndexedPrimitivesIndirect {
+                primitive_type,
+                index_type,
+                index_buf_handle,
+                index_buf_offset,
+                indirect_buf_handle,
+                indirect_buf_offset,
+            } => {
+                push_hdr(&mut out, KmtlCmdOp::DrawIndexedPrimitivesIndirect, 48);
+                out.extend_from_slice(&primitive_type.to_le_bytes());
+                out.extend_from_slice(&index_type.to_le_bytes());
+                out.extend_from_slice(&index_buf_handle.to_le_bytes());
+                out.extend_from_slice(&index_buf_offset.to_le_bytes());
+                out.extend_from_slice(&indirect_buf_handle.to_le_bytes());
+                out.extend_from_slice(&indirect_buf_offset.to_le_bytes());
+            }
         }
         out
     }
@@ -746,7 +1356,8 @@ impl KmtlCmd {
             let op_raw = read_u16_le(stream, pos).ok_or("truncated command opcode")?;
             let flags = read_u16_le(stream, pos + 2).ok_or("truncated command flags")?;
             let flags_ok = flags == 0
-                || (op_raw == KmtlCmdOp::BeginCompute as u16 && flags == 1);
+                || (op_raw == KmtlCmdOp::BeginCompute as u16 && flags == 1)
+                || (op_raw == KmtlCmdOp::SetStencilRef as u16 && flags == 1);
             if !flags_ok {
                 return Err("non-zero reserved command flags");
             }
@@ -770,7 +1381,7 @@ impl KmtlCmd {
                         pso_handle: read_u64_le(rec, 8).ok_or("bad SetPipeline")?,
                     }
                 }
-                KmtlCmdOp::SetBuffer => {
+                KmtlCmdOp::SetBuffer | KmtlCmdOp::SetVertexBuffer | KmtlCmdOp::SetFragmentBuffer => {
                     if size < 32 {
                         return Err("truncated SetBuffer command");
                     }
@@ -778,13 +1389,29 @@ impl KmtlCmd {
                     if index >= KMTL_MAX_BUFFER_SLOTS {
                         return Err("buffer slot out of range");
                     }
-                    Self::SetBuffer {
-                        index,
-                        buf_handle: read_u64_le(rec, 16).ok_or("bad SetBuffer")?,
-                        offset: read_u64_le(rec, 24).ok_or("bad SetBuffer")?,
+                    let buf_handle = read_u64_le(rec, 16).ok_or("bad SetBuffer")?;
+                    let offset = read_u64_le(rec, 24).ok_or("bad SetBuffer")?;
+                    match op {
+                        KmtlCmdOp::SetBuffer => Self::SetBuffer {
+                            index,
+                            buf_handle,
+                            offset,
+                        },
+                        KmtlCmdOp::SetVertexBuffer => Self::SetVertexBuffer {
+                            index,
+                            buf_handle,
+                            offset,
+                        },
+                        _ => Self::SetFragmentBuffer {
+                            index,
+                            buf_handle,
+                            offset,
+                        },
                     }
                 }
-                KmtlCmdOp::SetBufferOffset => {
+                KmtlCmdOp::SetBufferOffset
+                | KmtlCmdOp::SetVertexBufferOffset
+                | KmtlCmdOp::SetFragmentBufferOffset => {
                     if size < 24 {
                         return Err("truncated SetBufferOffset command");
                     }
@@ -792,12 +1419,16 @@ impl KmtlCmd {
                     if index >= KMTL_MAX_BUFFER_SLOTS {
                         return Err("buffer slot out of range");
                     }
-                    Self::SetBufferOffset {
-                        index,
-                        offset: read_u64_le(rec, 16).ok_or("bad SetBufferOffset")?,
+                    let offset = read_u64_le(rec, 16).ok_or("bad SetBufferOffset")?;
+                    match op {
+                        KmtlCmdOp::SetBufferOffset => Self::SetBufferOffset { index, offset },
+                        KmtlCmdOp::SetVertexBufferOffset => {
+                            Self::SetVertexBufferOffset { index, offset }
+                        }
+                        _ => Self::SetFragmentBufferOffset { index, offset },
                     }
                 }
-                KmtlCmdOp::SetBytes => {
+                KmtlCmdOp::SetBytes | KmtlCmdOp::SetVertexBytes | KmtlCmdOp::SetFragmentBytes => {
                     if size < 16 {
                         return Err("truncated SetBytes command");
                     }
@@ -814,9 +1445,11 @@ impl KmtlCmd {
                     if set_bytes_total > KMTL_MAX_SET_BYTES_PER_COMMIT {
                         return Err("cumulative SetBytes payload exceeds limit");
                     }
-                    Self::SetBytes {
-                        index,
-                        bytes: rec[16..16 + len as usize].to_vec(),
+                    let bytes = rec[16..16 + len as usize].to_vec();
+                    match op {
+                        KmtlCmdOp::SetBytes => Self::SetBytes { index, bytes },
+                        KmtlCmdOp::SetVertexBytes => Self::SetVertexBytes { index, bytes },
+                        _ => Self::SetFragmentBytes { index, bytes },
                     }
                 }
                 KmtlCmdOp::SetTgMem => {
@@ -888,6 +1521,63 @@ impl KmtlCmd {
                     }
                     Self::MemoryBarrier { scope }
                 }
+                KmtlCmdOp::SetComputeTexture
+                | KmtlCmdOp::SetVertexTexture
+                | KmtlCmdOp::SetFragmentTexture => {
+                    if size < 24 {
+                        return Err("truncated SetTexture command");
+                    }
+                    let index = read_u32_le(rec, 8).ok_or("bad SetTexture")?;
+                    if index >= KMTL_MAX_TEXTURE_SLOTS {
+                        return Err("texture slot out of range");
+                    }
+                    let tex_handle = read_u64_le(rec, 16).ok_or("bad SetTexture")?;
+                    match op {
+                        KmtlCmdOp::SetComputeTexture => {
+                            Self::SetComputeTexture { index, tex_handle }
+                        }
+                        KmtlCmdOp::SetVertexTexture => Self::SetVertexTexture { index, tex_handle },
+                        _ => Self::SetFragmentTexture { index, tex_handle },
+                    }
+                }
+                KmtlCmdOp::SetComputeSampler
+                | KmtlCmdOp::SetVertexSampler
+                | KmtlCmdOp::SetFragmentSampler => {
+                    if size < 32 {
+                        return Err("truncated SetSampler command");
+                    }
+                    let index = read_u32_le(rec, 8).ok_or("bad SetSampler")?;
+                    if index >= KMTL_MAX_SAMPLER_SLOTS {
+                        return Err("sampler slot out of range");
+                    }
+                    let sflags = read_u32_le(rec, 12).ok_or("bad SetSampler")?;
+                    let sampler_handle = read_u64_le(rec, 16).ok_or("bad SetSampler")?;
+                    let lod_min = read_f32_le(rec, 24).ok_or("bad SetSampler")?;
+                    let lod_max = read_f32_le(rec, 28).ok_or("bad SetSampler")?;
+                    match op {
+                        KmtlCmdOp::SetComputeSampler => Self::SetComputeSampler {
+                            index,
+                            flags: sflags,
+                            sampler_handle,
+                            lod_min,
+                            lod_max,
+                        },
+                        KmtlCmdOp::SetVertexSampler => Self::SetVertexSampler {
+                            index,
+                            flags: sflags,
+                            sampler_handle,
+                            lod_min,
+                            lod_max,
+                        },
+                        _ => Self::SetFragmentSampler {
+                            index,
+                            flags: sflags,
+                            sampler_handle,
+                            lod_min,
+                            lod_max,
+                        },
+                    }
+                }
                 KmtlCmdOp::BlitCopyBuffer => {
                     if size < 48 {
                         return Err("truncated BlitCopyBuffer command");
@@ -909,6 +1599,301 @@ impl KmtlCmd {
                         offset: read_u64_le(rec, 16).ok_or("bad blit fill")?,
                         size: read_u64_le(rec, 24).ok_or("bad blit fill")?,
                         value: *rec.get(32).ok_or("bad blit fill")?,
+                    }
+                }
+                KmtlCmdOp::BlitCopyBufferToTexture => {
+                    Self::BlitCopyBufferToTexture(
+                        decode_blit_buf_tex(rec).ok_or("truncated BlitCopyBufferToTexture")?,
+                    )
+                }
+                KmtlCmdOp::BlitCopyTextureToBuffer => {
+                    Self::BlitCopyTextureToBuffer(
+                        decode_blit_buf_tex(rec).ok_or("truncated BlitCopyTextureToBuffer")?,
+                    )
+                }
+                KmtlCmdOp::BlitCopyTextureToTexture => {
+                    if size < 80 {
+                        return Err("truncated BlitCopyTextureToTexture command");
+                    }
+                    Self::BlitCopyTextureToTexture(KmtlBlitTexTex {
+                        src_handle: read_u64_le(rec, 8).ok_or("bad blit tex-tex")?,
+                        dst_handle: read_u64_le(rec, 16).ok_or("bad blit tex-tex")?,
+                        src_slice: read_u32_le(rec, 24).ok_or("bad blit tex-tex")?,
+                        src_level: read_u32_le(rec, 28).ok_or("bad blit tex-tex")?,
+                        src_x: read_u32_le(rec, 32).ok_or("bad blit tex-tex")?,
+                        src_y: read_u32_le(rec, 36).ok_or("bad blit tex-tex")?,
+                        src_z: read_u32_le(rec, 40).ok_or("bad blit tex-tex")?,
+                        w: read_u32_le(rec, 44).ok_or("bad blit tex-tex")?,
+                        h: read_u32_le(rec, 48).ok_or("bad blit tex-tex")?,
+                        d: read_u32_le(rec, 52).ok_or("bad blit tex-tex")?,
+                        dst_slice: read_u32_le(rec, 56).ok_or("bad blit tex-tex")?,
+                        dst_level: read_u32_le(rec, 60).ok_or("bad blit tex-tex")?,
+                        dst_x: read_u32_le(rec, 64).ok_or("bad blit tex-tex")?,
+                        dst_y: read_u32_le(rec, 68).ok_or("bad blit tex-tex")?,
+                        dst_z: read_u32_le(rec, 72).ok_or("bad blit tex-tex")?,
+                    })
+                }
+                KmtlCmdOp::BlitGenerateMipmaps => {
+                    if size < 16 {
+                        return Err("truncated BlitGenerateMipmaps command");
+                    }
+                    Self::BlitGenerateMipmaps {
+                        tex_handle: read_u64_le(rec, 8).ok_or("bad generate mipmaps")?,
+                    }
+                }
+                KmtlCmdOp::BeginRenderPass => {
+                    if size < 144 {
+                        return Err("truncated BeginRenderPass command");
+                    }
+                    let color_count = read_u32_le(rec, 8).ok_or("bad BeginRenderPass")? as usize;
+                    if color_count > KMTL_MAX_COLOR_ATTACHMENTS {
+                        return Err("color attachment count out of range");
+                    }
+                    let need = 144 + color_count * KmtlRpColorAttach::WIRE_LEN;
+                    if size < need {
+                        return Err("truncated BeginRenderPass color attachments");
+                    }
+                    let rp_flags = read_u32_le(rec, 12).ok_or("bad BeginRenderPass")?;
+                    let rt_width = read_u32_le(rec, 16).ok_or("bad BeginRenderPass")?;
+                    let rt_height = read_u32_le(rec, 20).ok_or("bad BeginRenderPass")?;
+                    let rt_array_length = read_u32_le(rec, 24).ok_or("bad BeginRenderPass")?;
+                    let default_sample_count = read_u32_le(rec, 28).ok_or("bad BeginRenderPass")?;
+                    let depth =
+                        KmtlRpDepthAttach::decode(&rec[32..88]).ok_or("bad depth attachment")?;
+                    let stencil = KmtlRpStencilAttach::decode(&rec[88..144])
+                        .ok_or("bad stencil attachment")?;
+                    let mut colors = Vec::with_capacity(color_count);
+                    for i in 0..color_count {
+                        let off = 144 + i * KmtlRpColorAttach::WIRE_LEN;
+                        colors.push(
+                            KmtlRpColorAttach::decode(&rec[off..off + 80])
+                                .ok_or("bad color attachment")?,
+                        );
+                    }
+                    Self::BeginRenderPass(KmtlBeginRenderPass {
+                        flags: rp_flags,
+                        rt_width,
+                        rt_height,
+                        rt_array_length,
+                        default_sample_count,
+                        depth,
+                        stencil,
+                        colors,
+                    })
+                }
+                KmtlCmdOp::SetRenderPipeline => {
+                    if size < 16 {
+                        return Err("truncated SetRenderPipeline command");
+                    }
+                    Self::SetRenderPipeline {
+                        pso_handle: read_u64_le(rec, 8).ok_or("bad SetRenderPipeline")?,
+                    }
+                }
+                KmtlCmdOp::SetViewport => {
+                    if size < 56 {
+                        return Err("truncated SetViewport command");
+                    }
+                    Self::SetViewport(KmtlViewportData::decode(&rec[8..56]).ok_or("bad viewport")?)
+                }
+                KmtlCmdOp::SetViewports => {
+                    if size < 16 {
+                        return Err("truncated SetViewports command");
+                    }
+                    let count = read_u32_le(rec, 8).ok_or("bad SetViewports")?;
+                    if count == 0
+                        || count > KMTL_MAX_VIEWPORTS
+                        || size < 16 + (count as usize) * KmtlViewportData::WIRE_LEN
+                    {
+                        return Err("invalid SetViewports count");
+                    }
+                    let mut vps = Vec::with_capacity(count as usize);
+                    for i in 0..count as usize {
+                        let off = 16 + i * KmtlViewportData::WIRE_LEN;
+                        vps.push(
+                            KmtlViewportData::decode(&rec[off..off + 48]).ok_or("bad viewport")?,
+                        );
+                    }
+                    Self::SetViewports(vps)
+                }
+                KmtlCmdOp::SetScissorRect => {
+                    if size < 40 {
+                        return Err("truncated SetScissorRect command");
+                    }
+                    Self::SetScissorRect(KmtlScissorData::decode(&rec[8..40]).ok_or("bad scissor")?)
+                }
+                KmtlCmdOp::SetScissorRects => {
+                    if size < 16 {
+                        return Err("truncated SetScissorRects command");
+                    }
+                    let count = read_u32_le(rec, 8).ok_or("bad SetScissorRects")?;
+                    if count == 0
+                        || count > KMTL_MAX_SCISSORS
+                        || size < 16 + (count as usize) * KmtlScissorData::WIRE_LEN
+                    {
+                        return Err("invalid SetScissorRects count");
+                    }
+                    let mut srs = Vec::with_capacity(count as usize);
+                    for i in 0..count as usize {
+                        let off = 16 + i * KmtlScissorData::WIRE_LEN;
+                        srs.push(
+                            KmtlScissorData::decode(&rec[off..off + 32]).ok_or("bad scissor")?,
+                        );
+                    }
+                    Self::SetScissorRects(srs)
+                }
+                KmtlCmdOp::SetCullMode => {
+                    if size < 16 {
+                        return Err("truncated SetCullMode command");
+                    }
+                    let mode = read_u32_le(rec, 8).ok_or("bad SetCullMode")?;
+                    if mode > 2 {
+                        return Err("invalid cull mode");
+                    }
+                    Self::SetCullMode { mode }
+                }
+                KmtlCmdOp::SetFrontFacingWinding => {
+                    if size < 16 {
+                        return Err("truncated SetFrontFacingWinding command");
+                    }
+                    let winding = read_u32_le(rec, 8).ok_or("bad SetFrontFacingWinding")?;
+                    if winding > 1 {
+                        return Err("invalid front facing winding");
+                    }
+                    Self::SetFrontFacingWinding { winding }
+                }
+                KmtlCmdOp::SetTriangleFillMode => {
+                    if size < 16 {
+                        return Err("truncated SetTriangleFillMode command");
+                    }
+                    let mode = read_u32_le(rec, 8).ok_or("bad SetTriangleFillMode")?;
+                    if mode > 1 {
+                        return Err("invalid triangle fill mode");
+                    }
+                    Self::SetTriangleFillMode { mode }
+                }
+                KmtlCmdOp::SetDepthStencilState => {
+                    if size < 16 {
+                        return Err("truncated SetDepthStencilState command");
+                    }
+                    Self::SetDepthStencilState {
+                        state_handle: read_u64_le(rec, 8).ok_or("bad SetDepthStencilState")?,
+                    }
+                }
+                KmtlCmdOp::SetDepthBias => {
+                    if size < 24 {
+                        return Err("truncated SetDepthBias command");
+                    }
+                    Self::SetDepthBias {
+                        depth_bias: read_f32_le(rec, 8).ok_or("bad SetDepthBias")?,
+                        slope_scale: read_f32_le(rec, 12).ok_or("bad SetDepthBias")?,
+                        clamp: read_f32_le(rec, 16).ok_or("bad SetDepthBias")?,
+                    }
+                }
+                KmtlCmdOp::SetDepthClipMode => {
+                    if size < 16 {
+                        return Err("truncated SetDepthClipMode command");
+                    }
+                    let mode = read_u32_le(rec, 8).ok_or("bad SetDepthClipMode")?;
+                    if mode > 1 {
+                        return Err("invalid depth clip mode");
+                    }
+                    Self::SetDepthClipMode { mode }
+                }
+                KmtlCmdOp::SetStencilRef => {
+                    if size < 16 {
+                        return Err("truncated SetStencilRef command");
+                    }
+                    let front = read_u32_le(rec, 8).ok_or("bad SetStencilRef")?;
+                    let back = if (flags & 1) != 0 {
+                        read_u32_le(rec, 12).ok_or("bad SetStencilRef")?
+                    } else {
+                        front
+                    };
+                    Self::SetStencilRef {
+                        front,
+                        back,
+                        separate: (flags & 1) != 0,
+                    }
+                }
+                KmtlCmdOp::SetBlendColor => {
+                    if size < 24 {
+                        return Err("truncated SetBlendColor command");
+                    }
+                    Self::SetBlendColor {
+                        r: read_f32_le(rec, 8).ok_or("bad SetBlendColor")?,
+                        g: read_f32_le(rec, 12).ok_or("bad SetBlendColor")?,
+                        b: read_f32_le(rec, 16).ok_or("bad SetBlendColor")?,
+                        a: read_f32_le(rec, 20).ok_or("bad SetBlendColor")?,
+                    }
+                }
+                KmtlCmdOp::DrawPrimitives => {
+                    if size < 48 {
+                        return Err("truncated DrawPrimitives command");
+                    }
+                    let primitive_type = read_u32_le(rec, 8).ok_or("bad DrawPrimitives")?;
+                    if primitive_type > 4 {
+                        return Err("invalid primitive type");
+                    }
+                    Self::DrawPrimitives {
+                        primitive_type,
+                        vertex_start: read_u64_le(rec, 16).ok_or("bad DrawPrimitives")?,
+                        vertex_count: read_u64_le(rec, 24).ok_or("bad DrawPrimitives")?,
+                        instance_count: read_u64_le(rec, 32).ok_or("bad DrawPrimitives")?,
+                        base_instance: read_u64_le(rec, 40).ok_or("bad DrawPrimitives")?,
+                    }
+                }
+                KmtlCmdOp::DrawIndexedPrimitives => {
+                    if size < 64 {
+                        return Err("truncated DrawIndexedPrimitives command");
+                    }
+                    let primitive_type = read_u32_le(rec, 8).ok_or("bad DrawIndexed")?;
+                    let index_type = read_u32_le(rec, 12).ok_or("bad DrawIndexed")?;
+                    if primitive_type > 4 || index_type > 1 {
+                        return Err("invalid primitive or index type");
+                    }
+                    Self::DrawIndexedPrimitives {
+                        primitive_type,
+                        index_type,
+                        index_count: read_u64_le(rec, 16).ok_or("bad DrawIndexed")?,
+                        index_buf_handle: read_u64_le(rec, 24).ok_or("bad DrawIndexed")?,
+                        index_buf_offset: read_u64_le(rec, 32).ok_or("bad DrawIndexed")?,
+                        instance_count: read_u64_le(rec, 40).ok_or("bad DrawIndexed")?,
+                        base_vertex: read_i64_le(rec, 48).ok_or("bad DrawIndexed")?,
+                        base_instance: read_u64_le(rec, 56).ok_or("bad DrawIndexed")?,
+                    }
+                }
+                KmtlCmdOp::DrawPrimitivesIndirect => {
+                    if size < 32 {
+                        return Err("truncated DrawPrimitivesIndirect command");
+                    }
+                    let primitive_type = read_u32_le(rec, 8).ok_or("bad DrawIndirect")?;
+                    if primitive_type > 4 {
+                        return Err("invalid primitive type");
+                    }
+                    Self::DrawPrimitivesIndirect {
+                        primitive_type,
+                        buf_handle: read_u64_le(rec, 16).ok_or("bad DrawIndirect")?,
+                        buf_offset: read_u64_le(rec, 24).ok_or("bad DrawIndirect")?,
+                    }
+                }
+                KmtlCmdOp::DrawIndexedPrimitivesIndirect => {
+                    if size < 48 {
+                        return Err("truncated DrawIndexedPrimitivesIndirect command");
+                    }
+                    let primitive_type = read_u32_le(rec, 8).ok_or("bad DrawIndexedIndirect")?;
+                    let index_type = read_u32_le(rec, 12).ok_or("bad DrawIndexedIndirect")?;
+                    if primitive_type > 4 || index_type > 1 {
+                        return Err("invalid primitive or index type");
+                    }
+                    Self::DrawIndexedPrimitivesIndirect {
+                        primitive_type,
+                        index_type,
+                        index_buf_handle: read_u64_le(rec, 16).ok_or("bad DrawIndexedIndirect")?,
+                        index_buf_offset: read_u64_le(rec, 24).ok_or("bad DrawIndexedIndirect")?,
+                        indirect_buf_handle: read_u64_le(rec, 32)
+                            .ok_or("bad DrawIndexedIndirect")?,
+                        indirect_buf_offset: read_u64_le(rec, 40)
+                            .ok_or("bad DrawIndexedIndirect")?,
                     }
                 }
             };

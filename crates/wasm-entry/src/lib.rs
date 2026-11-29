@@ -23,7 +23,8 @@ use kido_snapshot::{
     decompress_gzip_bounded, restore_snapshot_with_metal, save_snapshot, SnapshotCompression,
 };
 use kido_virtio_metal::{
-    DeviceCaps, VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB, KMTL_MAX_OUT_PAYLOAD,
+    DeviceCaps, VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB, KMTL_FEAT_GRAPHICS,
+    KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL, KMTL_FN_TYPE_VERTEX, KMTL_MAX_OUT_PAYLOAD,
 };
 use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
 
@@ -300,9 +301,11 @@ pub unsafe extern "C" fn vm_configure_metal(
     try_with_state(-1, |st| {
         st.last_error.clear();
         if enabled == 0 {
+            let mut caps = DeviceCaps::default();
+            caps.flags &= !KMTL_FEAT_GRAPHICS;
             st.metal_cfg = Some(MetalConfig {
                 enabled: false,
-                caps: DeviceCaps::default(),
+                caps,
                 shm_bytes: DEFAULT_METAL_SHM_MIB * 1024 * 1024,
             });
             return 0;
@@ -312,6 +315,7 @@ pub unsafe extern "C" fn vm_configure_metal(
             Err(e) => return st.set_error(e.to_string()),
         };
         let mut caps = DeviceCaps::default();
+        caps.flags |= KMTL_FEAT_GRAPHICS;
         if !name_bytes.is_empty() {
             let Ok(name_str) = std::str::from_utf8(name_bytes) else {
                 return st.set_error("metal device name is not valid UTF-8".to_string());
@@ -1221,6 +1225,103 @@ pub unsafe extern "C" fn vm_metal_compile_library_kernel_grid(
         };
         st.metal_compile_out = bytes;
         len_i32
+    })
+}
+
+/// Compile a vertex (`stage=1`), fragment (`stage=2`), or compute (`stage=3`) shader
+/// from a cached library registered under `lib_handle`.
+///
+/// Direct WGSL libraries pass through with metadata; `.metallib` compute kernels compile
+/// via `air2-naga`, and `.metallib` vertex/fragment lowering hooks into `air2-naga` once
+/// Stage G3-A graphics AIR support is pinned in `Cargo.toml`.
+///
+/// Extensible Display / Present note: once Stage G2 adds `KMTL_OP_CREATE_SURFACE` and
+/// `KMTL_CMD_PRESENT_DRAWABLE`, `VirtioMetal` forwards present requests to the worker's
+/// `OffscreenCanvas` presenter (`WebGpuGraphicsEngine.presentTexture`) with zero ABI break.
+///
+/// # Safety
+/// All non-zero-length pointer/length pairs must point to valid readable linear memory.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vm_metal_compile_library_shader(
+    lib_handle: u64,
+    name_ptr: *const u8,
+    name_len: usize,
+    stage: u32,
+    consts_ptr: *const u8,
+    consts_len: usize,
+    matrix_tier: u32,
+) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        st.metal_compile_out.clear();
+        if name_len == 0 {
+            return st.set_error("empty shader entry point name".to_string());
+        }
+        let name_bytes = match unsafe { checked_slice(name_ptr, name_len, 256) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let Ok(name) = std::str::from_utf8(name_bytes) else {
+            return st.set_error("shader name is not valid UTF-8".to_string());
+        };
+        let consts_raw =
+            match unsafe { checked_slice(consts_ptr, consts_len, MAX_METAL_CONSTS_FFI_BYTES) } {
+                Ok(s) => s,
+                Err(e) => return st.set_error(e.to_string()),
+            };
+        let Some(data) = st.metal_libraries.get(&lib_handle) else {
+            return st.set_error(format!("unknown cached library handle {lib_handle}"));
+        };
+        if stage == KMTL_FN_TYPE_KERNEL {
+            let bytes = match compile_metallib_slice_to_json(
+                data,
+                name,
+                64,
+                1,
+                1,
+                consts_raw,
+                0,
+                matrix_tier,
+                None,
+            ) {
+                Ok(b) => b,
+                Err(e) => return st.set_error(e),
+            };
+            let Ok(len_i32) = i32::try_from(bytes.len()) else {
+                return st.set_error("compiled JSON exceeds i32".to_string());
+            };
+            st.metal_compile_out = bytes;
+            return len_i32;
+        }
+        if stage == KMTL_FN_TYPE_VERTEX || stage == KMTL_FN_TYPE_FRAGMENT {
+            if data.len() >= 4 && &data[..4] == b"MTLB" {
+                let stage_label = if stage == KMTL_FN_TYPE_VERTEX {
+                    "vertex"
+                } else {
+                    "fragment"
+                };
+                return st.set_error(format!(
+                    "metallib {stage_label} shader '{name}' requires air2-naga Stage G3-A vertex/fragment lowering (pinned air2 supports compute only; direct WGSL source libraries are supported)"
+                ));
+            }
+            if let Ok(wgsl_src) = std::str::from_utf8(data) {
+                let mut json = String::with_capacity(wgsl_src.len() + 128);
+                json.push_str("{\"entryPoint\":");
+                push_json_escaped(&mut json, name);
+                let _ = write!(json, ",\"stage\":{stage},\"bindings\":[],\"wgsl\":");
+                push_json_escaped(&mut json, wgsl_src);
+                json.push('}');
+                let bytes = json.into_bytes();
+                let Ok(len_i32) = i32::try_from(bytes.len()) else {
+                    return st.set_error("WGSL JSON exceeds i32".to_string());
+                };
+                st.metal_compile_out = bytes;
+                return len_i32;
+            }
+            return st.set_error("unsupported binary graphics library payload".to_string());
+        }
+        st.set_error(format!("unsupported shader stage {stage}"))
     })
 }
 

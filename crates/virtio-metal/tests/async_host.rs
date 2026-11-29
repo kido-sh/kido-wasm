@@ -594,3 +594,305 @@ fn async_host_audit_regressions_session_gen_pipelined_wait_and_bus_master() {
     assert_eq!(read_resp(&vm, c_resp_gpa, c_total).0.arg0, 1);
     assert_eq!(read_resp(&vm, w_resp_gpa, w_total).0.arg1, 200);
 }
+
+#[test]
+fn async_host_stage_g1_graphics_opcodes_and_cleanup() {
+    use kido_virtio_metal::{
+        KmtlCompileOpts, KmtlDepthStencilDesc, KmtlRenderColorAttachDesc, KmtlRenderPipelineDesc,
+        KmtlSamplerDesc, KmtlStencilDesc, KmtlTexRegionReq, KmtlTextureDesc, KMTL_FEAT_GRAPHICS,
+        KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_VERTEX, KMTL_RPSO_FLAG_RASTER_ENABLED,
+    };
+
+    let shm = SharedMemoryRegion::new(4 * 1024 * 1024).unwrap();
+    let shm_cfg = ShmBarConfig::from_region(&shm).unwrap();
+    let caps = test_caps("Chrome WebGPU Graphics Test");
+    assert_ne!(caps.flags & KMTL_FEAT_GRAPHICS, 0);
+    let vdev = VirtioMetal::new_async(shm.clone(), caps);
+    let mut vm = setup_machine_with_metal(vdev, shm_cfg);
+    let mut avail = 0u16;
+
+    // ClientOpen
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        0,
+        &KmtlReqHdr::new(KmtlOpcode::ClientOpen, 3, 0, 0, 0),
+        &[],
+        0,
+    );
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.status, 0);
+
+    // CreateTexture
+    let td = KmtlTextureDesc {
+        texture_type: 2,
+        pixel_format: 70,
+        width: 4,
+        height: 4,
+        depth: 1,
+        mipmap_level_count: 1,
+        sample_count: 1,
+        array_length: 1,
+        resource_options: 0,
+        storage_mode: 0,
+        usage: 5,
+        allow_gpu_optimized: 1,
+        parent_handle: 0,
+        base_level: 0,
+        level_count: 0,
+        base_slice: 0,
+        slice_count: 0,
+        swizzle: [0; 4],
+        flags: 0,
+    };
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        1,
+        &KmtlReqHdr::new(KmtlOpcode::CreateTexture, 3, 0, 0, 0),
+        &td.encode(),
+        0,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, tex_h) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::CreateTexture as u32);
+    assert_eq!(pkt.len(), 24 + 80);
+    vm.complete_metal_req(req_id, 0, 64, 1 | (1u64 << 32), &[])
+        .unwrap();
+    let (hdr, _) = read_resp(&vm, r_gpa, r_tot);
+    assert_eq!(hdr.status, 0);
+    assert_eq!(hdr.handle, tex_h);
+    assert_eq!(hdr.arg0, 64);
+
+    // TextureReplaceRegion + TextureGetBytes
+    let rr = KmtlTexRegionReq {
+        x: 0,
+        y: 0,
+        z: 0,
+        width: 2,
+        height: 2,
+        depth: 1,
+        mipmap_level: 0,
+        slice: 0,
+        bytes_per_row: 8,
+        bytes_per_image: 16,
+        data_len: 16,
+        flags: 0,
+    };
+    let mut rep = rr.encode().to_vec();
+    rep.extend_from_slice(&[0xABu8; 16]);
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        2,
+        &KmtlReqHdr::new(KmtlOpcode::TextureReplaceRegion, 3, tex_h, 0, 0),
+        &rep,
+        0,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, h) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::TextureReplaceRegion as u32);
+    assert_eq!(h, tex_h);
+    vm.complete_metal_req(req_id, 0, 0, 0, &[]).unwrap();
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.status, 0);
+
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        3,
+        &KmtlReqHdr::new(KmtlOpcode::TextureGetBytes, 3, tex_h, 0, 0),
+        &rr.encode(),
+        64,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, _) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::TextureGetBytes as u32);
+    vm.complete_metal_req(req_id, 0, 0, 0, &[0xABu8; 16]).unwrap();
+    let (hdr, extra) = read_resp(&vm, r_gpa, r_tot);
+    assert_eq!(hdr.status, 0);
+    assert_eq!(extra, vec![0xABu8; 16]);
+
+    // CreateSampler & CreateDepthStencil
+    let sd = KmtlSamplerDesc {
+        min_filter: 1,
+        mag_filter: 1,
+        mip_filter: 2,
+        max_anisotropy: 1,
+        s_address_mode: 0,
+        t_address_mode: 0,
+        r_address_mode: 0,
+        border_color: 0,
+        normalized_coordinates: 1,
+        compare_function: 0,
+        lod_min_clamp: 0.0,
+        lod_max_clamp: 32.0,
+        lod_average: 0,
+        support_argument_buffers: 0,
+    };
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        4,
+        &KmtlReqHdr::new(KmtlOpcode::CreateSampler, 3, 0, 0, 0),
+        &sd.encode(),
+        0,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, samp_h) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::CreateSampler as u32);
+    vm.complete_metal_req(req_id, 0, 0, 0, &[]).unwrap();
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.handle, samp_h);
+
+    let dsd = KmtlDepthStencilDesc {
+        depth_compare_function: 1,
+        depth_write_enabled: 1,
+        has_front_stencil: 0,
+        has_back_stencil: 0,
+        front_stencil: KmtlStencilDesc::default(),
+        back_stencil: KmtlStencilDesc::default(),
+    };
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        5,
+        &KmtlReqHdr::new(KmtlOpcode::CreateDepthStencil, 3, 0, 0, 0),
+        &dsd.encode(),
+        0,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, ds_h) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::CreateDepthStencil as u32);
+    vm.complete_metal_req(req_id, 0, 0, 0, &[]).unwrap();
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.handle, ds_h);
+
+    // CreateLibrarySource -> CreateFunction (vertex + fragment) -> CreateRenderPipeline
+    let src = b"@vertex fn vs() {}\n@fragment fn fs() {}\n";
+    let mut lib_in = KmtlCompileOpts {
+        fast_math: 1,
+        language_version: 0,
+        source_len: src.len() as u32,
+        num_macros: 0,
+    }
+    .encode()
+    .to_vec();
+    lib_in.extend_from_slice(src);
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        6,
+        &KmtlReqHdr::new(KmtlOpcode::CreateLibrarySource, 3, 0, 0, 0),
+        &lib_in,
+        64,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, lib_h) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::CreateLibrarySource as u32);
+    vm.complete_metal_req(req_id, 0, 0, 0, b"vs\0fs\0").unwrap();
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.handle, lib_h);
+
+    let enc_fn = |name: &[u8]| {
+        let mut p = KmtlFunctionReq {
+            name_len: name.len() as u32,
+            num_constants: 0,
+        }
+        .encode()
+        .to_vec();
+        p.extend_from_slice(name);
+        while p.len() % 8 != 0 {
+            p.push(0);
+        }
+        p
+    };
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        7,
+        &KmtlReqHdr::new(KmtlOpcode::CreateFunction, 3, lib_h, 0, 0),
+        &enc_fn(b"vs"),
+        0,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, _, vs_h) = decode_host_hdr(&pkt);
+    vm.complete_metal_req(req_id, 0, KMTL_FN_TYPE_VERTEX as u64, 0, &[])
+        .unwrap();
+    let (hdr, _) = read_resp(&vm, r_gpa, r_tot);
+    assert_eq!(hdr.handle, vs_h);
+    assert_eq!(hdr.arg0, KMTL_FN_TYPE_VERTEX as u64);
+
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        8,
+        &KmtlReqHdr::new(KmtlOpcode::CreateFunction, 3, lib_h, 0, 0),
+        &enc_fn(b"fs"),
+        0,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, _, fs_h) = decode_host_hdr(&pkt);
+    vm.complete_metal_req(req_id, 0, KMTL_FN_TYPE_FRAGMENT as u64, 0, &[])
+        .unwrap();
+    let (hdr, _) = read_resp(&vm, r_gpa, r_tot);
+    assert_eq!(hdr.handle, fs_h);
+    assert_eq!(hdr.arg0, KMTL_FN_TYPE_FRAGMENT as u64);
+
+    let mut cas = [KmtlRenderColorAttachDesc::default(); 8];
+    cas[0].pixel_format = 70;
+    cas[0].write_mask = 0xf;
+    let rpd = KmtlRenderPipelineDesc {
+        vertex_fn_handle: vs_h,
+        fragment_fn_handle: fs_h,
+        raster_sample_count: 1,
+        depth_pixel_format: 0,
+        stencil_pixel_format: 0,
+        input_primitive_topology: 3,
+        flags: KMTL_RPSO_FLAG_RASTER_ENABLED,
+        color_attachments: cas,
+        vertex_attrs: vec![],
+        vertex_layouts: vec![],
+        label: String::new(),
+    };
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        9,
+        &KmtlReqHdr::new(KmtlOpcode::CreateRenderPipeline, 3, 0, 0, 0),
+        &rpd.encode(),
+        0,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, rpso_h) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::CreateRenderPipeline as u32);
+    vm.complete_metal_req(req_id, 0, 0, 0, &[]).unwrap();
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.handle, rpso_h);
+
+    // ClientClose sends all 8 handle lists (compute + graphics) to host!
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        10,
+        &KmtlReqHdr::new(KmtlOpcode::ClientClose, 3, 0, 0, 0),
+        &[],
+        0,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, _) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::ClientClose as u32);
+    // Decode all 8 handle lists after 24-byte header.
+    let mut pos = 24usize;
+    let mut lists = Vec::new();
+    for _ in 0..8 {
+        let count = u32::from_le_bytes(pkt[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(u64::from_le_bytes(pkt[pos..pos + 8].try_into().unwrap()));
+            pos += 8;
+        }
+        lists.push(items);
+    }
+    assert_eq!(lists[4], vec![rpso_h]);
+    assert_eq!(lists[5], vec![ds_h]);
+    assert_eq!(lists[6], vec![samp_h]);
+    assert_eq!(lists[7], vec![tex_h]);
+    vm.complete_metal_req(req_id, 0, 0, 0, &[]).unwrap();
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.status, 0);
+}
