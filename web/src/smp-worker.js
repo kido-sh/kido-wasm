@@ -2,7 +2,7 @@
 
 const BATCH_INSNS_INITIAL = 2_000_000;
 const BATCH_INSNS_MIN = 250_000;
-const BATCH_INSNS_MAX = 16_000_000;
+const BATCH_INSNS_MAX = 32_000_000;
 const TARGET_SLICE_MS = 4.0;
 const IDLE_WAIT_MS = 40;
 const JIT_MAX_ENTRIES_PER_PAGE = 512;
@@ -205,10 +205,16 @@ function runSlice() {
       if (rc === 0) {
         break;
       }
-      if (rc >= budget * 0.9 && dt >= 0.05) {
-        const ideal = Math.round((budget * TARGET_SLICE_MS) / dt);
-        const smoothed = Math.round(currentBatchInsns * 0.7 + ideal * 0.3);
-        currentBatchInsns = Math.max(BATCH_INSNS_MIN, Math.min(BATCH_INSNS_MAX, smoothed));
+      if (rc >= budget * 0.9) {
+        const effDt = Math.max(dt, 0.02);
+        const insnsPerMs = rc / effDt;
+        const cap = insnsPerMs >= 500_000 ? BATCH_INSNS_MAX : 1_000_000;
+        const ideal = Math.round((budget * TARGET_SLICE_MS) / effDt);
+        const smoothed =
+          dt < 0.25
+            ? Math.max(currentBatchInsns * 2, Math.round(currentBatchInsns * 0.5 + ideal * 0.5))
+            : Math.round(currentBatchInsns * 0.7 + ideal * 0.3);
+        currentBatchInsns = Math.max(BATCH_INSNS_MIN, Math.min(cap, smoothed));
       }
       if (dt >= TARGET_SLICE_MS * 2) {
         break;

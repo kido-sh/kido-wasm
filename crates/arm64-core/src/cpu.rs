@@ -34,11 +34,11 @@ pub const PSTATE_EL1H_MASKED: u64 =
 const CHECK_COUNTDOWN_INTERVAL: u32 = 1024;
 /// Maximum JIT instruction budget per entry before returning to Rust for timer/IRQ/yield checks.
 const JIT_MAX_BUDGET_INSNS_SINGLE: u64 = 65_536;
-const JIT_MAX_BUDGET_INSNS_SMP: u64 = 65_536;
+const JIT_MAX_BUDGET_INSNS_SMP: u64 = 131_072;
 /// Maximum timer warp (100 ms at 24 MHz) allowed for the 0 ms interactive console RX WFI wake trick.
 const CONSOLE_WFI_WAKE_MAX_TICKS: u64 = TIMER_FREQ_HZ / 10;
 /// Cap on queued hot-page compile requests awaiting JS/JIT compilation.
-const JIT_MAX_COMPILE_QUEUE: usize = 256;
+const JIT_MAX_COMPILE_QUEUE: usize = 1024;
 /// Maximum ASLR VA rebinds per 4 KiB physical page (allows repeat `execve`, stops alias ping-pong).
 const JIT_MAX_VA_REBINDS: u8 = 64;
 /// Byte offset mask within a 4 KiB JIT code page.
@@ -1421,6 +1421,10 @@ impl Cpu {
                                             if q.len() < JIT_MAX_COMPILE_QUEUE && !q.contains(&req) {
                                                 self.jit_page_recompiles[p4k] += 1;
                                                 q.push_back(req);
+                                                shared.jit_compile_yield_hint.store(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Release,
+                                                );
                                             }
                                         } else if self.jit_compile_queue.len()
                                             < JIT_MAX_COMPILE_QUEUE
@@ -1511,6 +1515,10 @@ impl Cpu {
                                                 self.jit_va_rebinds[p4k] =
                                                     self.jit_va_rebinds[p4k].saturating_add(1);
                                                 q.push_back(req);
+                                                shared.jit_compile_yield_hint.store(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Release,
+                                                );
                                             }
                                         } else if self.jit_compile_queue.contains(&req) {
                                             self.jit_hot_counts[p4k] = u16::MAX;
@@ -1532,10 +1540,11 @@ impl Cpu {
                                     let next = cnt.saturating_add(1);
                                     if next >= self.jit_hot_threshold {
                                         if let Some(shared) = bus.smp_shared() {
-                                            self.jit_hot_counts[p4k] = u16::MAX;
-                                            shared.enqueue_jit_compile(
+                                            if shared.enqueue_jit_compile(
                                                 pa_4k, va_4k, pc_off, ram_base,
-                                            );
+                                            ) {
+                                                self.jit_hot_counts[p4k] = u16::MAX;
+                                            }
                                         } else if self.jit_compile_queue.len()
                                             < JIT_MAX_COMPILE_QUEUE
                                         {

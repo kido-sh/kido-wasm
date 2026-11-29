@@ -626,7 +626,10 @@ impl SystemBus for SmpVcpuBus {
     fn should_yield_batch(&self) -> bool {
         self.shared.pause_requested.load(Ordering::Acquire) != 0
             || self.shared.halt_requested.load(Ordering::Acquire) != 0
-            || (self.vcpu_id == 0 && self.metal_yield_hint.load(Ordering::Acquire) != 0)
+            || (self.vcpu_id == 0
+                && (self.metal_yield_hint.load(Ordering::Acquire) != 0
+                    || (self.shared.jit_compile_yield_hint.load(Ordering::Relaxed) != 0
+                        && self.shared.jit_compile_yield_hint.swap(0, Ordering::AcqRel) != 0)))
     }
 
     #[inline(always)]

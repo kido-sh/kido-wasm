@@ -41,6 +41,8 @@ const SMP_IDLE_MIN_NS: u64 = 1_000;
 const SMP_WFE_WAIT_NS: u64 = 20_000;
 /// Bounded ring capacity for cross-core SMP JIT SMC invalidation events.
 const JIT_SMC_LOG_CAP: usize = 1024;
+/// Maximum queued hot-page compile requests across all SMP vCPUs.
+const JIT_SMP_COMPILE_QUEUE_CAP: usize = 1024;
 
 /// Architectural / scheduler power state of a vCPU.
 pub const VCPU_STATE_OFF: u32 = 0;
@@ -295,6 +297,9 @@ impl GicRedistCpu {
             return false;
         }
         let bit = 1u32 << intid;
+        if ((self.level0.load(Ordering::Relaxed) & bit) != 0) == asserted {
+            return false;
+        }
         if asserted {
             let prev = self.level0.fetch_or(bit, Ordering::Release);
             if (prev & bit) == 0 {
@@ -1684,6 +1689,8 @@ pub struct SmpShared {
     pub jit_host_invalidations: Mutex<VecDeque<u64>>,
     /// Deduplicated hot-page compile requests `(pa_4k, va_4k, entry_off)` from ANY vCPU.
     pub jit_compile_queue: Mutex<VecDeque<(u64, u64, u32)>>,
+    /// Edge-triggered wakeup hint telling vCPU 0 to yield its current batch for `pollJitRuntime()`.
+    pub jit_compile_yield_hint: AtomicU32,
     /// Aggregate SMP JIT telemetry counters.
     pub jit_blocks_compiled: AtomicU64,
     pub jit_insns_executed: AtomicU64,
@@ -1729,6 +1736,7 @@ impl SmpShared {
             jit_smc_events: Mutex::new(VecDeque::new()),
             jit_host_invalidations: Mutex::new(VecDeque::new()),
             jit_compile_queue: Mutex::new(VecDeque::new()),
+            jit_compile_yield_hint: AtomicU32::new(0),
             jit_blocks_compiled: AtomicU64::new(0),
             jit_insns_executed: AtomicU64::new(0),
             interp_insns_executed: AtomicU64::new(0),
@@ -1781,6 +1789,7 @@ impl SmpShared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.jit_compile_yield_hint.store(0, Ordering::Release);
         self.jit_blocks_compiled.store(0, Ordering::Relaxed);
         self.jit_insns_executed.store(0, Ordering::Relaxed);
         self.interp_insns_executed.store(0, Ordering::Relaxed);
@@ -1832,30 +1841,34 @@ impl SmpShared {
     }
 
     /// Deduplicated hot-page compile enqueue from any vCPU (`0..num_vcpus`).
-    pub fn enqueue_jit_compile(&self, pa_4k: u64, va_4k: u64, entry_off: u32, ram_base: u64) {
+    /// Returns `true` if queued (or already queued/compiled), `false` if queue is temporarily full.
+    pub fn enqueue_jit_compile(&self, pa_4k: u64, va_4k: u64, entry_off: u32, ram_base: u64) -> bool {
         let Some(qb) = self.jit_queued_bitmap.get() else {
-            return;
+            return false;
         };
         let Some(off) = pa_4k.checked_sub(ram_base) else {
-            return;
+            return false;
         };
         let p4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
         let word = p4k >> 6;
         let bit = 1u64 << (p4k & 63);
         if word >= qb.len() {
-            return;
+            return false;
         }
         if (qb[word].fetch_or(bit, Ordering::AcqRel) & bit) != 0 {
-            return;
+            return true;
         }
         let mut q = self
             .jit_compile_queue
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if q.len() < 256 {
+        if q.len() < JIT_SMP_COMPILE_QUEUE_CAP {
             q.push_back((pa_4k, va_4k, entry_off & 0xFFC));
+            self.jit_compile_yield_hint.store(1, Ordering::Release);
+            true
         } else {
             qb[word].fetch_and(!bit, Ordering::Release);
+            false
         }
     }
 
@@ -1952,6 +1965,7 @@ impl SmpShared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.jit_compile_yield_hint.store(0, Ordering::Release);
         let new_epoch = self.jit_smc_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         {
             let mut ev = self

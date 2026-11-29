@@ -106,10 +106,11 @@ const COMPRESSION_ID = {
 const EXIT_WFI_IDLE = 1;
 const SNAPSHOT_ERR_METAL_BUSY = -2;
 const METAL_IDLE_WAIT_MS = 1_500;
+const METAL_HOT_POLL_MS = 250;
 const BATCH_INSNS_INITIAL = 50_000;
 const BATCH_INSNS_MIN = 25_000;
-const BATCH_INSNS_MAX = 16_000_000;
-const TARGET_BATCH_MS = 3.0;
+const BATCH_INSNS_MAX = 32_000_000;
+const TARGET_BATCH_MS = 4.0;
 const INTERACTIVE_BURST_BATCHES = 8;
 const JIT_TABLE_GROW_PRIMARY = 16_384;
 const JIT_TABLE_GROW_FALLBACK = 4_096;
@@ -198,6 +199,7 @@ let activeTimeMs = 0;
 let lastMips = 0;
 let lastIdle = false;
 let lastIdleDelayMs = 16;
+let lastMetalRpcMs = 0;
 let currentBatchInsns = BATCH_INSNS_INITIAL;
 let interactiveBurstRemaining = 0;
 let lastFetchedChunksCount = 0;
@@ -2943,6 +2945,7 @@ async function processPendingMetalRequests(gen) {
       wasmExports.vm_metal_has_pending_req() !== 0
     ) {
       await syncMetalResetGen();
+      lastMetalRpcMs = performance.now();
       if (!running || gen !== metalBootGen || !wasmExports) {
         return;
       }
@@ -3058,6 +3061,7 @@ function stopLoop() {
   lastPerCpuStates = [0];
   metalBootGen++;
   metalPumping = false;
+  lastMetalRpcMs = 0;
   notifyMetalIdleWaiters();
   metalLastResetGen = 0n;
   metalBridge?.reset();
@@ -3086,8 +3090,10 @@ function wakeFromIdle() {
 function pumpStep() {
   if (!running || pausedForSnapshot || !wasmExports || metalPumping) return;
   const t0 = performance.now();
-  const batchBudget =
+  const baseBudget =
     interactiveBurstRemaining > 0 ? BATCH_INSNS_INITIAL : currentBatchInsns;
+  const batchBudget =
+    jitInFlightPages.size > 0 ? Math.min(baseBudget, 250_000) : baseBudget;
   if (interactiveBurstRemaining > 0) {
     interactiveBurstRemaining--;
   }
@@ -3124,11 +3130,14 @@ function pumpStep() {
     !lastIdle &&
     !diskFetchedDuringBatch &&
     interactiveBurstRemaining === 0 &&
-    executed >= batchBudget * 0.9 &&
-    dt >= 0.05
+    executed >= batchBudget * 0.9
   ) {
-    const ideal = Math.round((batchBudget * TARGET_BATCH_MS) / dt);
-    const smoothed = Math.round(currentBatchInsns * 0.7 + ideal * 0.3);
+    const effDt = Math.max(dt, 0.02);
+    const ideal = Math.round((batchBudget * TARGET_BATCH_MS) / effDt);
+    const smoothed =
+      dt < 0.25
+        ? Math.max(currentBatchInsns * 2, Math.round(currentBatchInsns * 0.5 + ideal * 0.5))
+        : Math.round(currentBatchInsns * 0.7 + ideal * 0.3);
     currentBatchInsns = Math.max(BATCH_INSNS_MIN, Math.min(BATCH_INSNS_MAX, smoothed));
   }
 
@@ -3158,17 +3167,23 @@ function pumpStep() {
   }
 
   if (lastIdle) {
-    const deadlineNs = wasmExports.vm_next_timer_deadline_ns
-      ? wasmExports.vm_next_timer_deadline_ns()
-      : -1;
     const isSmpActive = wasmIsSmp && activeVcpus > 1;
-    lastIdleDelayMs =
-      deadlineNs >= 0
-        ? Math.max(1, Math.min(50, Math.ceil(deadlineNs / 1e6)))
-        : isSmpActive
-          ? 4
-          : 25;
-    scheduleNextStep(true, lastIdleDelayMs);
+    const metalHot =
+      isSmpActive && lastMetalRpcMs > 0 && t1 - lastMetalRpcMs < METAL_HOT_POLL_MS;
+    if (metalHot) {
+      scheduleNextStep(false);
+    } else {
+      const deadlineNs = wasmExports.vm_next_timer_deadline_ns
+        ? wasmExports.vm_next_timer_deadline_ns()
+        : -1;
+      lastIdleDelayMs =
+        deadlineNs >= 0
+          ? Math.max(1, Math.min(50, Math.ceil(deadlineNs / 1e6)))
+          : isSmpActive
+            ? 4
+            : 25;
+      scheduleNextStep(true, lastIdleDelayMs);
+    }
   } else {
     scheduleNextStep(false);
   }
@@ -3181,6 +3196,7 @@ function startLoop(targetWispUrl, mirrorBaseUrl) {
   lastMips = 0;
   lastIdle = false;
   lastIdleDelayMs = 16;
+  lastMetalRpcMs = 0;
   currentBatchInsns = BATCH_INSNS_INITIAL;
   interactiveBurstRemaining = 0;
   lastFetchedChunksCount = 0;
