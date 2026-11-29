@@ -352,7 +352,8 @@ pub fn build_fdt(cfg: &FdtConfig<'_>) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("intc phandle: {e}"))?;
     match cfg.gic_version {
         GicVersion::V3 => {
-            fdt.property_array_u64("reg", &[GICD_BASE, GICD_SIZE, GICR_BASE, GICR_SIZE])
+            let gicr_total_size = (cfg.cpu_mpidrs.len() as u64) * GICR_SIZE;
+            fdt.property_array_u64("reg", &[GICD_BASE, GICD_SIZE, GICR_BASE, gicr_total_size])
                 .map_err(|e| format!("intc reg: {e}"))?;
         }
         GicVersion::V2 => {

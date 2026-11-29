@@ -1,4 +1,5 @@
 mod jit_bridge;
+pub mod smp;
 pub use jit_bridge::*;
 
 use std::alloc::{alloc, dealloc, Layout};
@@ -15,16 +16,19 @@ use air2_naga::{
     ShaderStageKind, SubgroupMatrixTier, TextureAccess, TextureDim, TextureSampleKind,
     METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX,
 };
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+use kido_arm64_core::MAX_VCPUS;
 use kido_arm64_core::ExitReason;
 use kido_devices::memory::PLATFORM_MAX_RAM_SIZE;
 use kido_devices::pci::{NullShmBarBackend, SharedMemoryRegion, ShmBarConfig};
 use kido_devices::virtio::blk::{BlockBackend, BlockError};
-use kido_devices::Machine;
+use kido_devices::{Machine, SmpMachine};
 use kido_snapshot::disk_pack::{
     validate_chunked_disk_params, ChunkCompression, ChunkFetcher, ChunkedDisk, ChunkedDiskCounters,
 };
 use kido_snapshot::{
-    decompress_gzip_bounded, restore_snapshot_with_metal, save_snapshot, SnapshotCompression,
+    decompress_gzip_bounded, inspect_snapshot_header, restore_smp_snapshot_with_metal,
+    restore_snapshot_with_metal, SnapshotCompression, SNAPSHOT_VERSION_V2,
 };
 use kido_virtio_metal::{
     DeviceCaps, VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB, KMTL_FEAT_DISPLAY,
@@ -32,6 +36,8 @@ use kido_virtio_metal::{
     KMTL_MAX_OUT_PAYLOAD,
 };
 use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
+
+use smp::{clear_smp_machine, register_smp_machine, ActiveMachine};
 
 const MAX_COLD_INITRD_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FFI_SLICE_LEN: usize = 640 * 1024 * 1024;
@@ -124,8 +130,9 @@ struct MetalConfig {
 pub(crate) struct RuntimeState {
     disk_cfg: Option<DiskConfig>,
     metal_cfg: Option<MetalConfig>,
+    configured_cpus: usize,
     counters: Option<Arc<ChunkedDiskCounters>>,
-    pub(crate) machine: Option<Machine>,
+    pub(crate) machine: Option<ActiveMachine>,
     metal_shm: Option<SharedMemoryRegion>,
     last_exit_code: u64,
     halted: bool,
@@ -145,6 +152,7 @@ impl RuntimeState {
         Self {
             disk_cfg: None,
             metal_cfg: None,
+            configured_cpus: 1,
             counters: None,
             machine: None,
             metal_shm: None,
@@ -209,14 +217,14 @@ fn exit_reason_code(reason: &ExitReason) -> u64 {
     }
 }
 
-/// Allocate `size` bytes with 8-byte alignment in Wasm linear memory.
+/// Allocate `size` bytes with 16-byte alignment in Wasm linear memory.
 #[no_mangle]
 pub extern "C" fn wasm_alloc(size: usize) -> *mut u8 {
     let alloc_size = size.max(1);
     if alloc_size > isize::MAX as usize {
         return std::ptr::null_mut();
     }
-    let Ok(layout) = Layout::from_size_align(alloc_size, 8) else {
+    let Ok(layout) = Layout::from_size_align(alloc_size, 16) else {
         return std::ptr::null_mut();
     };
     unsafe { alloc(layout) }
@@ -235,8 +243,44 @@ pub unsafe extern "C" fn wasm_dealloc(ptr: *mut u8, size: usize) {
     if alloc_size > isize::MAX as usize {
         return;
     }
-    if let Ok(layout) = Layout::from_size_align(alloc_size, 8) {
+    if let Ok(layout) = Layout::from_size_align(alloc_size, 16) {
         unsafe { dealloc(ptr, layout) };
+    }
+}
+
+/// Configure the number of vCPUs (`1..=16`) for future `vm_cold_boot` / `vm_restore_snapshot` calls.
+/// On single-threaded Wasm builds (without `+atomics`), clamps automatically to `1`.
+#[no_mangle]
+pub extern "C" fn vm_configure_cpus(cpus: u32) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        let effective = {
+            let _ = cpus;
+            1usize
+        };
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        let effective = (cpus as usize).clamp(1, MAX_VCPUS);
+        st.configured_cpus = effective;
+        effective as i32
+    })
+}
+
+/// Inspect a `KWSN` snapshot header and return its format version (`1` or `2`), or `-1` on error.
+///
+/// # Safety
+/// `snapshot_ptr` must be valid for `snapshot_len` readable bytes when `snapshot_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vm_snapshot_inspect_version(
+    snapshot_ptr: *const u8,
+    snapshot_len: usize,
+) -> i32 {
+    let Ok(bytes) = (unsafe { checked_slice(snapshot_ptr, snapshot_len, MAX_FFI_SLICE_LEN) }) else {
+        return -1;
+    };
+    match inspect_snapshot_header(bytes) {
+        Ok(hdr) => hdr.version as i32,
+        Err(_) => -1,
     }
 }
 
@@ -412,6 +456,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
 ) -> i32 {
     try_with_state(-1, |st| {
         st.last_error.clear();
+        clear_smp_machine();
         st.machine = None;
         st.metal_shm = None;
         st.console_staging.clear();
@@ -430,6 +475,11 @@ pub unsafe extern "C" fn vm_restore_snapshot(
             Err(e) => return st.set_error(e.to_string()),
         };
 
+        let hdr = match inspect_snapshot_header(bytes) {
+            Ok(h) => h,
+            Err(e) => return st.set_error(e),
+        };
+
         let mut backends = Vec::new();
         match st.build_disk_backend() {
             Ok(Some(b)) => backends.push(b),
@@ -445,7 +495,8 @@ pub unsafe extern "C" fn vm_restore_snapshot(
             .unwrap_or_default();
         let mut restored_shm: Option<SharedMemoryRegion> = None;
 
-        match restore_snapshot_with_metal(bytes, backends, |metal_snap| {
+        let use_smp = hdr.version == SNAPSHOT_VERSION_V2 || st.configured_cpus > 1;
+        let mut metal_factory = |metal_snap: &kido_devices::virtio::VirtioMetalSnapshot| {
             if metal_enabled {
                 let shm_len = usize::try_from(metal_snap.shm_size)
                     .map_err(|_| "snapshot Metal SHM size overflows usize".to_string())?;
@@ -453,7 +504,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                 let shm_cfg = ShmBarConfig::from_region(&shm)?;
                 let dev = VirtioMetal::new_async(shm.clone(), metal_caps.clone());
                 restored_shm = Some(shm);
-                Ok((Box::new(dev), shm_cfg))
+                Ok((Box::new(dev) as Box<dyn kido_devices::virtio::VirtioDevice>, shm_cfg))
             } else {
                 let dev = VirtioMetal::new_unavailable(
                     metal_snap.shm_size,
@@ -461,15 +512,35 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                 )?;
                 let shm_cfg =
                     ShmBarConfig::new(metal_snap.shm_size, Arc::new(NullShmBarBackend))?;
-                Ok((Box::new(dev), shm_cfg))
+                Ok((Box::new(dev) as Box<dyn kido_devices::virtio::VirtioDevice>, shm_cfg))
             }
-        }) {
-            Ok((machine, _hdr)) => {
-                st.machine = Some(machine);
-                st.metal_shm = restored_shm;
-                0
+        };
+
+        if use_smp {
+            match restore_smp_snapshot_with_metal(
+                bytes,
+                st.configured_cpus,
+                backends,
+                &mut metal_factory,
+            ) {
+                Ok((smp_machine, _hdr)) => {
+                    let arc = Arc::new(smp_machine);
+                    let _ = register_smp_machine(Arc::clone(&arc));
+                    st.machine = Some(ActiveMachine::Smp(arc));
+                    st.metal_shm = restored_shm;
+                    0
+                }
+                Err(e) => st.set_error(e),
             }
-            Err(e) => st.set_error(e),
+        } else {
+            match restore_snapshot_with_metal(bytes, backends, &mut metal_factory) {
+                Ok((machine, _hdr)) => {
+                    st.machine = Some(ActiveMachine::Single(machine));
+                    st.metal_shm = restored_shm;
+                    0
+                }
+                Err(e) => st.set_error(e),
+            }
         }
     })
 }
@@ -495,6 +566,7 @@ pub unsafe extern "C" fn vm_cold_boot(
 ) -> i32 {
     try_with_state(-1, |st| {
         st.last_error.clear();
+        clear_smp_machine();
         st.machine = None;
         st.metal_shm = None;
         st.console_staging.clear();
@@ -558,6 +630,57 @@ pub unsafe extern "C" fn vm_cold_boot(
         let n = seed_raw.len().min(32);
         seed[..n].copy_from_slice(&seed_raw[..n]);
 
+        if st.configured_cpus > 1 {
+            let smp = match SmpMachine::new(st.configured_cpus, ram_bytes, epoch_secs as i64) {
+                Ok(m) => Arc::new(m),
+                Err(e) => return st.set_error(e),
+            };
+            match st.build_disk_backend() {
+                Ok(Some(b)) => {
+                    if let Err(e) = smp.attach_blk(b) {
+                        return st.set_error(e);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return st.set_error(e),
+            }
+            if let Err(e) = smp.attach_virtio_device(
+                DEFAULT_NET_PCI_SLOT,
+                Box::new(VirtioNet::new(DEFAULT_GUEST_MAC)),
+            ) {
+                return st.set_error(e);
+            }
+            let mut attached_shm: Option<SharedMemoryRegion> = None;
+            if let Some(ref mcfg) = st.metal_cfg {
+                if mcfg.enabled {
+                    let shm = match SharedMemoryRegion::new(mcfg.shm_bytes) {
+                        Ok(s) => s,
+                        Err(e) => return st.set_error(e),
+                    };
+                    let shm_cfg = match ShmBarConfig::from_region(&shm) {
+                        Ok(c) => c,
+                        Err(e) => return st.set_error(e),
+                    };
+                    let metal = VirtioMetal::new_async(shm.clone(), mcfg.caps.clone());
+                    if let Err(e) = smp.attach_virtio_device_at_with_shm(
+                        DEFAULT_METAL_PCI_SLOT,
+                        Box::new(metal),
+                        Some(shm_cfg),
+                    ) {
+                        return st.set_error(e);
+                    }
+                    attached_shm = Some(shm);
+                }
+            }
+            if let Err(e) = smp.load_images(kernel, initrd, boot_args, seed) {
+                return st.set_error(e);
+            }
+            let _ = register_smp_machine(Arc::clone(&smp));
+            st.machine = Some(ActiveMachine::Smp(smp));
+            st.metal_shm = attached_shm;
+            return 0;
+        }
+
         let mut machine = match Machine::new(ram_bytes, epoch_secs as i64) {
             Ok(m) => m,
             Err(e) => return st.set_error(e),
@@ -602,7 +725,7 @@ pub unsafe extern "C" fn vm_cold_boot(
         if let Err(e) = machine.load_images(kernel, initrd, boot_args, seed) {
             return st.set_error(e);
         }
-        st.machine = Some(machine);
+        st.machine = Some(ActiveMachine::Single(machine));
         st.metal_shm = attached_shm;
         0
     })
@@ -657,7 +780,7 @@ pub extern "C" fn vm_next_timer_deadline_ns() -> f64 {
         let Some(ref machine) = st.machine else {
             return -1.0;
         };
-        match machine.cpu.next_timer_deadline_ns {
+        match machine.next_timer_deadline_ns() {
             Some(ns) => ns as f64,
             None => -1.0,
         }
@@ -714,7 +837,7 @@ pub unsafe extern "C" fn vm_stats(out_ptr: *mut u64) {
     }
     let vals = try_with_state([0u64; 8], |st| {
         let (pc, insn_count, ram_size) = match st.machine {
-            Some(ref m) => (m.cpu.pc, m.cpu.insn_count, m.bus.ram.len() as u64),
+            Some(ref m) => (m.pc(), m.insn_count(), m.ram_len() as u64),
             None => (0, 0, 0),
         };
         let (fetched_chunks, fetched_bytes, dirty_blocks) = match st.counters {
@@ -853,7 +976,7 @@ pub extern "C" fn vm_metal_shm_len() -> usize {
 #[no_mangle]
 pub extern "C" fn vm_metal_reset_gen() -> u64 {
     try_with_state(0, |st| {
-        st.machine.as_ref().map_or(0, Machine::metal_reset_gen)
+        st.machine.as_ref().map_or(0, ActiveMachine::metal_reset_gen)
     })
 }
 
@@ -861,7 +984,11 @@ pub extern "C" fn vm_metal_reset_gen() -> u64 {
 #[no_mangle]
 pub extern "C" fn vm_metal_has_pending_req() -> u32 {
     try_with_state(0, |st| {
-        u32::from(st.machine.as_ref().is_some_and(Machine::has_pending_metal_req))
+        u32::from(
+            st.machine
+                .as_ref()
+                .is_some_and(ActiveMachine::has_pending_metal_req),
+        )
     })
 }
 
@@ -1829,7 +1956,7 @@ pub extern "C" fn vm_save_snapshot(compression: u32) -> i32 {
             Ok(c) => c,
             Err(e) => return st.set_error(e),
         };
-        match save_snapshot(machine, comp) {
+        match machine.save_snapshot_bytes(comp) {
             Ok((bytes, _stats)) => {
                 st.snapshot_staging = bytes;
                 0
@@ -1864,6 +1991,7 @@ pub extern "C" fn vm_snapshot_clear() {
 /// Destroy the current VM instance and release guest RAM.
 #[no_mangle]
 pub extern "C" fn vm_destroy() {
+    clear_smp_machine();
     try_with_state((), |st| {
         st.machine = None;
         st.metal_shm = None;
@@ -2186,7 +2314,9 @@ mod tests {
 
         let mut out = [0u8; 512];
         try_with_state((), |st| {
-            let vm = st.machine.as_mut().unwrap();
+            let Some(ActiveMachine::Single(vm)) = st.machine.as_mut() else {
+                panic!("expected single-vCPU machine");
+            };
             let hdr_gpa = RAM_BASE + 0x1_5000;
             let buf_gpa = RAM_BASE + 0x1_6000;
             let status_gpa = RAM_BASE + 0x1_5100;
@@ -2264,7 +2394,7 @@ mod tests {
 
         let (vm, shm) = make_test_vm_for_wasm_entry(true);
         try_with_state((), |st| {
-            st.machine = Some(vm);
+            st.machine = Some(ActiveMachine::Single(vm));
             st.metal_shm = shm;
         });
 
@@ -2281,7 +2411,9 @@ mod tests {
 
         // Mutate live VM RAM, CPU, and dirty disk sector 8.
         try_with_state((), |st| {
-            let vm = st.machine.as_mut().unwrap();
+            let Some(ActiveMachine::Single(vm)) = st.machine.as_mut() else {
+                panic!("expected single-vCPU machine");
+            };
             vm.cpu.x[0] = 0xDEAD_9999;
             vm.bus.ram.write_slice(RAM_BASE + 0x8000, b"RAM_V2_MUTATE").unwrap();
 
@@ -2325,7 +2457,9 @@ mod tests {
         // Restore saved snapshot in-place and confirm exact rollback.
         assert_eq!(unsafe { vm_restore_snapshot(saved.as_ptr(), saved.len()) }, 0);
         try_with_state((), |st| {
-            let vm = st.machine.as_ref().unwrap();
+            let Some(ActiveMachine::Single(vm)) = st.machine.as_ref() else {
+                panic!("expected single-vCPU machine");
+            };
             assert_eq!(vm.cpu.x[0], 0xCAFE_0001);
             let mut ram_got = [0u8; 13];
             vm.bus.ram.read_slice(RAM_BASE + 0x8000, &mut ram_got).unwrap();
@@ -2351,7 +2485,7 @@ mod tests {
 
         let (vm, shm) = make_test_vm_for_wasm_entry(true);
         try_with_state((), |st| {
-            st.machine = Some(vm);
+            st.machine = Some(ActiveMachine::Single(vm));
             st.metal_shm = shm;
         });
 
@@ -2364,7 +2498,9 @@ mod tests {
         // Open a Metal client via VQ0 so VirtioMetal becomes busy.
         let send_metal_op = |avail_idx: u16, op: KmtlOpcode| {
             try_with_state((), |st| {
-                let vm = st.machine.as_mut().unwrap();
+                let Some(ActiveMachine::Single(vm)) = st.machine.as_mut() else {
+                    panic!("expected single-vCPU machine");
+                };
                 let req = KmtlReqHdr::new(op, 7, 0, 0, 0).encode();
                 let req_gpa = RAM_BASE + 0x5_0000;
                 let resp_gpa = RAM_BASE + 0x5_1000;
@@ -2454,7 +2590,7 @@ mod tests {
 
         let (vm, shm) = make_test_vm_for_wasm_entry(true);
         try_with_state((), |st| {
-            st.machine = Some(vm);
+            st.machine = Some(ActiveMachine::Single(vm));
             st.metal_shm = shm;
         });
 
@@ -2471,7 +2607,9 @@ mod tests {
 
         // Mutate CPU and RAM, then restore from Raw snapshot and confirm exact rollback.
         try_with_state((), |st| {
-            let vm = st.machine.as_mut().unwrap();
+            let Some(ActiveMachine::Single(vm)) = st.machine.as_mut() else {
+                panic!("expected single-vCPU machine");
+            };
             vm.cpu.x[0] = 0xBEEF_1234;
             vm.bus
                 .ram
@@ -2484,7 +2622,9 @@ mod tests {
             0
         );
         try_with_state((), |st| {
-            let vm = st.machine.as_ref().unwrap();
+            let Some(ActiveMachine::Single(vm)) = st.machine.as_ref() else {
+                panic!("expected single-vCPU machine");
+            };
             assert_eq!(vm.cpu.x[0], 0xCAFE_0001);
             let mut ram_got = [0u8; 13];
             vm.bus
@@ -2880,7 +3020,7 @@ mod tests {
             .unwrap();
 
         try_with_state((), |st| {
-            st.machine = Some(machine);
+            st.machine = Some(ActiveMachine::Single(machine));
         });
 
         assert_eq!(vm_jit_init(100, 1024, 3), 0);
@@ -2932,7 +3072,9 @@ mod tests {
 
         // Reset PC to page_a and verify mock_jit_page executes via dispatch + slow helpers.
         try_with_state((), |st| {
-            let m = st.machine.as_mut().unwrap();
+            let Some(ActiveMachine::Single(m)) = st.machine.as_mut() else {
+                panic!("expected Single machine");
+            };
             m.cpu.pc = page_a;
             m.bus.ram.write_slice(data_pa + 0x40, &[0xAA; 64]).unwrap();
         });
@@ -2941,7 +3083,9 @@ mod tests {
 
         // Verify slow store, v128 copy, and dc_zva effects in guest RAM.
         try_with_state((), |st| {
-            let m = st.machine.as_ref().unwrap();
+            let Some(ActiveMachine::Single(m)) = st.machine.as_ref() else {
+                panic!("expected Single machine");
+            };
             let mut b8 = [0u8; 8];
             m.bus.ram.read_slice(data_pa + 8, &mut b8).unwrap();
             assert_eq!(u64::from_le_bytes(b8), 0x1122_3344_5566_7788 ^ 0xFF);

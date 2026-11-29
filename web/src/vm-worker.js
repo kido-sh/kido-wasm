@@ -1,5 +1,6 @@
 /* Dedicated Web Worker driving the kido-wasm AArch64 Wasm runtime. */
 
+import { canUseSharedMemory, toUnsharedBytes } from "./mips-hud.js";
 import {
   KMTL_STATUS,
   WEBGPU_MATRIX_TIER,
@@ -93,10 +94,17 @@ const CHUNK_TEMPLATE_RE = /^[a-zA-Z0-9._/-]*\{idx\}[a-zA-Z0-9._/-]*$/;
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 
+const SMP_STATS_U64_COUNT = 36;
+const SMP_WORKER_STACK_BYTES = 512 * 1024;
+const SMP_MAX_MEMORY_PAGES = 16384; // 1 GiB (Safari-safe tight SharedArrayBuffer bound)
+
+let wasmModule = null;
 let wasmExports = null;
 let wasmMemory = null;
 let wasmTable = null;
+let wasmIsSmp = false;
 let statsPtr = 0;
+let smpStatsPtr = 0;
 let jitStatsPtr = 0;
 let jitPollPtr = 0;
 let jitInvPtr = 0;
@@ -110,6 +118,17 @@ const jitInFlightPages = new Set();
 let jitEnvImports = null;
 let jitPageCompiler = null;
 let jitHotPagesObserved = 0;
+
+let requestedVcpus = 1;
+let activeVcpus = 1;
+let secondaryWorkers = [];
+let prevPerCpuInsns = new BigUint64Array(16);
+let prevSmpStatsTimeMs = 0;
+let lastPerCpuMips = [0];
+let lastPerCpuStates = [0];
+const smpSharedOriginMs =
+  (typeof performance.timeOrigin === "number" ? performance.timeOrigin : 0) +
+  performance.now();
 
 let diskBaseUrl = null;
 let chunkPathTemplate = "chunks/{idx}.bin";
@@ -245,7 +264,7 @@ function readLastError() {
   const len = wasmExports.vm_last_error_len() >>> 0;
   if (!ptr || !len) return "unknown wasm error";
   const slice = new Uint8Array(wasmMemory.buffer, ptr, len);
-  return textDecoder.decode(slice);
+  return textDecoder.decode(toUnsharedBytes(slice));
 }
 
 function copyIntoWasm(bytes) {
@@ -667,12 +686,13 @@ async function writeOpfsAsset(key, bytes) {
   try {
     const dir = await openOpfsRoot();
     if (!dir) return;
+    const safeBytes = toUnsharedBytes(bytes);
     const fh = await dir.getFileHandle(key, { create: true });
     if (typeof fh.createSyncAccessHandle === "function") {
       const access = await fh.createSyncAccessHandle();
       try {
         access.truncate(0);
-        access.write(bytes, { at: 0 });
+        access.write(safeBytes, { at: 0 });
         access.flush();
       } finally {
         access.close();
@@ -681,7 +701,7 @@ async function writeOpfsAsset(key, bytes) {
     }
     if (typeof fh.createWritable === "function") {
       const w = await fh.createWritable();
-      await w.write(bytes);
+      await w.write(safeBytes);
       await w.close();
     }
   } catch {
@@ -1154,43 +1174,106 @@ async function runJitTableSelfTest(requestId) {
   }
 }
 
-async function ensureWasm(wasmUrl, precompiledModule) {
-  if (wasmExports) return;
-  const imports = {
-    env: {
-      host_fetch_disk_chunk: hostFetchDiskChunk,
-    },
-  };
-  let instance = null;
-  if (precompiledModule instanceof WebAssembly.Module) {
+function hostNowMs() {
+  const now =
+    (typeof performance.timeOrigin === "number" ? performance.timeOrigin : 0) +
+    performance.now();
+  return Math.max(0, now - smpSharedOriginMs);
+}
+
+async function compileWasmFromUrl(urlStr) {
+  const validatedWasm = assertSameOriginHttpUrl(urlStr, false);
+  const res = await fetch(validatedWasm.href);
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} fetching ${validatedWasm.href}`);
+  }
+  if (typeof WebAssembly.compileStreaming === "function") {
     try {
-      instance = await WebAssembly.instantiate(precompiledModule, imports);
+      return await WebAssembly.compileStreaming(res.clone());
     } catch {
-      instance = null;
+      // Fall through to ArrayBuffer compile.
     }
   }
-  if (!instance) {
-    const validatedWasm = assertSameOriginHttpUrl(wasmUrl, false);
-    const res = await fetch(validatedWasm.href);
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} fetching ${validatedWasm.href}`);
-    }
-    let result;
-    if (WebAssembly.instantiateStreaming) {
-      try {
-        result = await WebAssembly.instantiateStreaming(res.clone(), imports);
-      } catch {
-        const buf = await res.arrayBuffer();
-        result = await WebAssembly.instantiate(buf, imports);
+  const buf = await res.arrayBuffer();
+  return await WebAssembly.compile(buf);
+}
+
+function initWorker0TlsIfNeeded(exportsObj) {
+  if (typeof exportsObj.__wasm_init_tls !== "function") return;
+  const tlsSize = Number(exportsObj.__tls_size?.value || 0);
+  const tlsAlign = Math.max(16, Number(exportsObj.__tls_align?.value || 16));
+  if (tlsSize <= 0) return;
+  const rawPtr = exportsObj.wasm_alloc(tlsSize + tlsAlign) >>> 0;
+  if (!rawPtr) {
+    throw new Error("wasm_alloc failed for worker 0 TLS");
+  }
+  const alignedPtr = ((rawPtr + tlsAlign - 1) & ~(tlsAlign - 1)) >>> 0;
+  exportsObj.__wasm_init_tls(alignedPtr);
+}
+
+async function ensureWasm(wasmUrl, precompiledModule, wantSmp = false, smpWasmUrl = null, precompiledSmpModule = null) {
+  if (wasmExports) return;
+
+  if (wantSmp && canUseSharedMemory() && (smpWasmUrl || precompiledSmpModule)) {
+    try {
+      const mod =
+        precompiledSmpModule instanceof WebAssembly.Module
+          ? precompiledSmpModule
+          : await compileWasmFromUrl(smpWasmUrl);
+      const sharedMemory = new WebAssembly.Memory({
+        initial: 256,
+        maximum: SMP_MAX_MEMORY_PAGES,
+        shared: true,
+      });
+      const smpImports = {
+        env: {
+          memory: sharedMemory,
+          host_fetch_disk_chunk: hostFetchDiskChunk,
+          host_now_ms: hostNowMs,
+        },
+      };
+      const instance = await WebAssembly.instantiate(mod, smpImports);
+      if (instance.exports.vm_is_smp_build && instance.exports.vm_is_smp_build() === 1) {
+        wasmModule = mod;
+        wasmExports = instance.exports;
+        wasmMemory = sharedMemory;
+        wasmIsSmp = true;
+        initWorker0TlsIfNeeded(wasmExports);
       }
-    } else {
-      const buf = await res.arrayBuffer();
-      result = await WebAssembly.instantiate(buf, imports);
+    } catch {
+      // Gracefully fall back to stable single-threaded Wasm when SMP build or SAB fails.
+      wasmModule = null;
+      wasmExports = null;
+      wasmMemory = null;
+      wasmIsSmp = false;
     }
-    instance = result.instance;
   }
-  wasmExports = instance.exports;
-  wasmMemory = wasmExports.memory;
+
+  if (!wasmExports) {
+    const imports = {
+      env: {
+        host_fetch_disk_chunk: hostFetchDiskChunk,
+      },
+    };
+    let instance = null;
+    if (precompiledModule instanceof WebAssembly.Module) {
+      try {
+        instance = await WebAssembly.instantiate(precompiledModule, imports);
+        wasmModule = precompiledModule;
+      } catch {
+        instance = null;
+      }
+    }
+    if (!instance) {
+      const mod = await compileWasmFromUrl(wasmUrl);
+      instance = await WebAssembly.instantiate(mod, imports);
+      wasmModule = mod;
+    }
+    wasmExports = instance.exports;
+    wasmMemory = wasmExports.memory;
+    wasmIsSmp = false;
+  }
+
   statsPtr = wasmExports.wasm_alloc(64) >>> 0;
   jitStatsPtr = wasmExports.wasm_alloc(64) >>> 0;
   jitPollPtr = wasmExports.wasm_alloc(32) >>> 0;
@@ -1199,6 +1282,161 @@ async function ensureWasm(wasmUrl, precompiledModule) {
     throw new Error("wasm_alloc failed for telemetry/JIT buffers");
   }
   initJitTablePool();
+  if (wasmExports.vm_smp_stats) {
+    smpStatsPtr = wasmExports.wasm_alloc(SMP_STATS_U64_COUNT * 8) >>> 0;
+  }
+}
+
+function teardownSecondaryWorkers(stopActiveVm = true) {
+  const existing = secondaryWorkers.splice(0);
+  if (stopActiveVm && existing.length > 0 && wasmExports && wasmExports.vm_smp_stop) {
+    try {
+      wasmExports.vm_smp_stop();
+    } catch {
+      // Ignore stop error during teardown.
+    }
+  }
+  for (const entry of existing) {
+    try {
+      entry.worker.terminate();
+    } catch {
+      // Ignore worker terminate errors.
+    }
+  }
+  if (wasmExports && wasmExports.wasm_dealloc) {
+    for (const entry of existing) {
+      if (entry.stackPtr) {
+        try {
+          wasmExports.wasm_dealloc(entry.stackPtr, entry.stackSize);
+        } catch {
+          // Ignore dealloc errors during teardown.
+        }
+      }
+      if (entry.tlsPtr && entry.tlsAllocSize > 0) {
+        try {
+          wasmExports.wasm_dealloc(entry.tlsPtr, entry.tlsAllocSize);
+        } catch {
+          // Ignore dealloc errors during teardown.
+        }
+      }
+    }
+  }
+}
+
+function spawnSecondaryWorkers(numVcpus) {
+  teardownSecondaryWorkers(false);
+  if (!wasmIsSmp || !wasmModule || !wasmMemory || !wasmExports || numVcpus <= 1) {
+    return;
+  }
+  const generation = wasmExports.vm_smp_generation ? (wasmExports.vm_smp_generation() >>> 0) : 0;
+  const tlsSize = Number(wasmExports.__tls_size?.value || 0);
+  const tlsAlign = Math.max(16, Number(wasmExports.__tls_align?.value || 16));
+
+  for (let vcpuId = 1; vcpuId < numVcpus; vcpuId++) {
+    const stackPtr = wasmExports.wasm_alloc(SMP_WORKER_STACK_BYTES) >>> 0;
+    if (!stackPtr) {
+      throw new Error(`wasm_alloc failed for vCPU ${vcpuId} stack`);
+    }
+    const stackTop = ((stackPtr + SMP_WORKER_STACK_BYTES) & ~15) >>> 0;
+    let tlsPtr = 0;
+    let alignedTlsPtr = 0;
+    const tlsAllocSize = tlsSize > 0 ? tlsSize + tlsAlign : 0;
+    if (tlsAllocSize > 0) {
+      tlsPtr = wasmExports.wasm_alloc(tlsAllocSize) >>> 0;
+      if (!tlsPtr) {
+        wasmExports.wasm_dealloc(stackPtr, SMP_WORKER_STACK_BYTES);
+        throw new Error(`wasm_alloc failed for vCPU ${vcpuId} TLS`);
+      }
+      alignedTlsPtr = ((tlsPtr + tlsAlign - 1) & ~(tlsAlign - 1)) >>> 0;
+    }
+
+    const w = new Worker(new URL("./smp-worker.js", import.meta.url), {
+      type: "module",
+    });
+    w.onmessage = (ev) => {
+      const m = ev.data;
+      if (m && m.type === "error") {
+        self.postMessage({
+          type: "error",
+          message: `vCPU ${vcpuId} worker error: ${m.message}`,
+        });
+      }
+    };
+    w.onerror = (err) => {
+      self.postMessage({
+        type: "error",
+        message: `vCPU ${vcpuId} worker crashed: ${err.message || "unknown error"}`,
+      });
+    };
+    w.postMessage({
+      type: "init",
+      vcpuId,
+      generation,
+      wasmModule,
+      memory: wasmMemory,
+      stackTop,
+      tlsPtr: alignedTlsPtr,
+      diskBaseUrl: diskBaseUrl ? diskBaseUrl.href : null,
+      chunkPathTemplate,
+      originMs: smpSharedOriginMs,
+    });
+    secondaryWorkers.push({
+      vcpuId,
+      worker: w,
+      stackPtr,
+      stackSize: SMP_WORKER_STACK_BYTES,
+      tlsPtr,
+      tlsAllocSize,
+    });
+  }
+}
+
+function readSmpTelemetry(nowMs) {
+  if (!wasmExports || !wasmMemory || !wasmExports.vm_smp_stats || !smpStatsPtr) {
+    return null;
+  }
+  wasmExports.vm_smp_stats(smpStatsPtr);
+  const view = new BigUint64Array(wasmMemory.buffer, smpStatsPtr, SMP_STATS_U64_COUNT);
+  const rawNumVcpus = Number(view[0]);
+  if (rawNumVcpus === 0) return null;
+  const numVcpus = Math.max(1, Math.min(16, rawNumVcpus));
+  const onlineMask = Number(view[1]) >>> 0;
+  const runningMask = Number(view[2]) >>> 0;
+  const totalInsns = Number(view[3]);
+
+  const dtMs = prevSmpStatsTimeMs > 0 ? nowMs - prevSmpStatsTimeMs : 0;
+  const perCpuMips = new Array(numVcpus).fill(0);
+  const perCpuStates = new Array(numVcpus).fill(0);
+  let sumMips = 0;
+
+  for (let i = 0; i < numVcpus; i++) {
+    const curInsns = view[4 + i];
+    const prevInsns = prevPerCpuInsns[i];
+    const delta = curInsns >= prevInsns ? Number(curInsns - prevInsns) : 0;
+    prevPerCpuInsns[i] = curInsns;
+    perCpuStates[i] = Number(view[20 + i]);
+    if (dtMs >= 20 && delta > 0) {
+      const m = delta / (dtMs * 1000);
+      perCpuMips[i] = m;
+      sumMips += m;
+    } else if (i < lastPerCpuMips.length && dtMs < 20) {
+      perCpuMips[i] = lastPerCpuMips[i];
+      sumMips += lastPerCpuMips[i];
+    }
+  }
+  prevSmpStatsTimeMs = nowMs;
+  lastPerCpuMips = perCpuMips;
+  lastPerCpuStates = perCpuStates;
+
+  return {
+    numVcpus,
+    onlineMask,
+    runningMask,
+    totalInsns,
+    totalMips: sumMips,
+    perCpuMips,
+    perCpuStates,
+  };
 }
 
 async function configureDiskFromManifest(diskManifest, baseUrl, manifestEtag = "") {
@@ -1367,7 +1605,7 @@ function flushPendingRemoteFrames() {
       continue;
     }
     try {
-      wispSocket.send(item.bytes);
+      wispSocket.send(toUnsharedBytes(item.bytes));
     } catch {
       failAllRemoteStreams(WISP_CLOSE_NETWORK_ERROR);
       break;
@@ -2488,6 +2726,11 @@ function scheduleNextStep(idle, delayOverrideMs) {
 function stopLoop() {
   running = false;
   pausedForSnapshot = false;
+  teardownSecondaryWorkers();
+  prevPerCpuInsns.fill(0n);
+  prevSmpStatsTimeMs = 0;
+  lastPerCpuMips = [0];
+  lastPerCpuStates = [0];
   metalBootGen++;
   metalPumping = false;
   notifyMetalIdleWaiters();
@@ -2641,6 +2884,11 @@ function startLoop(targetWispUrl, mirrorBaseUrl) {
     connectWisp(targetWispUrl);
   }
 
+  prevPerCpuInsns.fill(0n);
+  prevSmpStatsTimeMs = 0;
+  // Seed initial per-vCPU instruction counters so the first 250ms sample computes a clean delta.
+  readSmpTelemetry(performance.now());
+
   statsTimer = setInterval(() => {
     if (!running || !wasmExports) return;
     if (activeTimeMs >= 10 && activeInsnsDelta > 0) {
@@ -2652,12 +2900,30 @@ function startLoop(targetWispUrl, mirrorBaseUrl) {
     }
     const st = readStats();
     const jst = readJitStats();
+    const smp = readSmpTelemetry(performance.now());
+    const numVcpus = smp ? smp.numVcpus : activeVcpus;
+    const isSmpActive = Boolean(wasmIsSmp && numVcpus > 1);
+    const singleMips = lastIdle ? 0 : lastMips;
+    const totalMips = smp && isSmpActive ? smp.totalMips : singleMips;
+    const perCpuMips = smp && isSmpActive ? smp.perCpuMips : [singleMips];
+    const perCpuStates = smp && isSmpActive ? smp.perCpuStates : [lastIdle ? 3 : 2];
+    const onlineMask = smp && isSmpActive ? smp.onlineMask : 1;
+    const runningMask = smp && isSmpActive ? smp.runningMask : lastIdle ? 0 : 1;
+    const allIdle = isSmpActive ? runningMask === 0 && totalMips < 0.05 : lastIdle;
+
     self.postMessage({
       type: "stats",
       mode: bootMode,
-      mips: lastMips,
-      idle: lastIdle,
+      mips: totalMips,
+      totalMips,
+      idle: allIdle,
       batchInsns: currentBatchInsns,
+      numVcpus,
+      onlineMask,
+      runningMask,
+      smpMode: isSmpActive,
+      perCpuMips,
+      perCpuStates,
       opfsDiskEnabled: Boolean(opfsDiskCache),
       opfsDiskHits,
       opfsDiskMisses,
@@ -2680,10 +2946,14 @@ async function bootVm(
   explicitWispUrl,
   rawKlMirrorBase,
   precompiledWasm,
+  rawCpus = 1,
+  rawSmpWasmUrl = null,
+  precompiledSmpWasm = null,
 ) {
   stopLoop();
   const myBootGen = metalBootGen;
   bootMode = mode;
+  requestedVcpus = Math.max(1, Math.min(16, Math.floor(Number(rawCpus) || 1)));
 
   const baseUrl = assertTrustedAssetsBaseUrl(rawAssetsBase);
   const mirrorBaseUrl = assertTrustedKlMirrorBaseUrl(
@@ -2694,7 +2964,7 @@ async function bootVm(
   self.postMessage({
     type: "status",
     state: "loading",
-    message: mode === "instant" ? "Fetching Darwin manifest..." : "Preparing cold boot...",
+    message: mode === "instant" ? "Fetching Darwin manifest..." : `Preparing ${requestedVcpus}-vCPU cold boot...`,
   });
 
   const [manifestRes, diskRes] = await Promise.all([
@@ -2718,8 +2988,13 @@ async function bootVm(
   ]);
   if (myBootGen !== metalBootGen) return;
 
-  await ensureWasm(rawWasmUrl, precompiledWasm);
+  const wantSmp = requestedVcpus > 1 && canUseSharedMemory();
+  await ensureWasm(rawWasmUrl, precompiledWasm, wantSmp, rawSmpWasmUrl, precompiledSmpWasm);
   if (myBootGen !== metalBootGen) return;
+  const effectiveCpus = wasmIsSmp ? requestedVcpus : 1;
+  if (wasmExports.vm_configure_cpus) {
+    wasmExports.vm_configure_cpus(effectiveCpus >>> 0);
+  }
   await configureDiskFromManifest(diskManifest, baseUrl, diskManifestEtag);
   if (myBootGen !== metalBootGen) return;
   await initWebGpuMetal();
@@ -2785,6 +3060,10 @@ async function bootVm(
     const totalMs = performance.now() - tTotal0;
     resetJitPoolForNewVm();
     metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
+    activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
+    if (activeVcpus > 1) {
+      spawnSecondaryWorkers(activeVcpus);
+    }
     const st = readStats();
 
     self.postMessage({
@@ -2799,6 +3078,8 @@ async function bootVm(
       cached,
       snapshotBytes: snapBytes.byteLength,
       ramMib: st.ramMib,
+      numVcpus: activeVcpus,
+      smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
       diskPresentChunks: diskManifest.presentCount || 0,
       diskTotalChunks: diskManifest.totalChunks || 0,
       diskManifest,
@@ -2882,6 +3163,10 @@ async function bootVm(
   const totalMs = performance.now() - tTotal0;
   resetJitPoolForNewVm();
   metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
+  activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
+  if (activeVcpus > 1) {
+    spawnSecondaryWorkers(activeVcpus);
+  }
   const st = readStats();
 
   self.postMessage({
@@ -2895,6 +3180,8 @@ async function bootVm(
     totalMs,
     cached: initrdResult.cached,
     ramMib: st.ramMib,
+    numVcpus: activeVcpus,
+    smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
     diskPresentChunks: diskManifest.presentCount || 0,
     diskTotalChunks: diskManifest.totalChunks || 0,
     diskManifest,
@@ -2924,8 +3211,13 @@ async function prepareForkWorker(msg) {
   const effectiveWispUrl =
     msg.wispUrl && msg.wispUrl !== "off" ? validateWispUrl(msg.wispUrl, true) : null;
 
-  await ensureWasm(msg.wasmUrl, msg.wasmModule);
+  requestedVcpus = Math.max(1, Math.min(16, Math.floor(Number(msg.cpus) || 1)));
+  const wantSmp = requestedVcpus > 1 && canUseSharedMemory();
+  await ensureWasm(msg.wasmUrl, msg.wasmModule, wantSmp, msg.smpWasmUrl, msg.smpWasmModule);
   if (myBootGen !== metalBootGen) return null;
+  if (wasmExports.vm_configure_cpus) {
+    wasmExports.vm_configure_cpus((wasmIsSmp ? requestedVcpus : 1) >>> 0);
+  }
   await configureDiskFromManifest(msg.diskManifest, baseUrl);
   if (myBootGen !== metalBootGen) return null;
   await initWebGpuMetal();
@@ -2980,6 +3272,10 @@ async function finishForkWithSnapshot(msg) {
   const restoreMs = performance.now() - tRestore0;
   resetJitPoolForNewVm();
   metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
+  activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
+  if (activeVcpus > 1) {
+    spawnSecondaryWorkers(activeVcpus);
+  }
   const st = readStats();
 
   self.postMessage({
@@ -2994,6 +3290,8 @@ async function finishForkWithSnapshot(msg) {
     cached: false,
     snapshotBytes: snapBytes.byteLength,
     ramMib: st.ramMib,
+    numVcpus: activeVcpus,
+    smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
     diskPresentChunks: prep.diskManifest.presentCount || 0,
     diskTotalChunks: prep.diskManifest.totalChunks || 0,
     diskManifest: prep.diskManifest,
@@ -3034,8 +3332,13 @@ async function bootFromSnapshotBuffer(msg) {
     message: "Starting isolated VM 2 worker...",
   });
 
-  await ensureWasm(msg.wasmUrl, msg.wasmModule);
+  requestedVcpus = Math.max(1, Math.min(16, Math.floor(Number(msg.cpus) || 1)));
+  const wantSmp = requestedVcpus > 1 && canUseSharedMemory();
+  await ensureWasm(msg.wasmUrl, msg.wasmModule, wantSmp, msg.smpWasmUrl, msg.smpWasmModule);
   if (myBootGen !== metalBootGen) return;
+  if (wasmExports.vm_configure_cpus) {
+    wasmExports.vm_configure_cpus((wasmIsSmp ? requestedVcpus : 1) >>> 0);
+  }
   await configureDiskFromManifest(msg.diskManifest, baseUrl);
   if (myBootGen !== metalBootGen) return;
   await initWebGpuMetal();
@@ -3074,6 +3377,10 @@ async function bootFromSnapshotBuffer(msg) {
   const totalMs = performance.now() - tTotal0;
   resetJitPoolForNewVm();
   metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
+  activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
+  if (activeVcpus > 1) {
+    spawnSecondaryWorkers(activeVcpus);
+  }
   const st = readStats();
 
   self.postMessage({
@@ -3084,10 +3391,12 @@ async function bootFromSnapshotBuffer(msg) {
     prompt: currentPrompt,
     restoreMs,
     downloadMs: 0,
-    totalMs,
+    totalMs: totalMs,
     cached: false,
     snapshotBytes: snapBytes.byteLength,
     ramMib: st.ramMib,
+    numVcpus: activeVcpus,
+    smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
     diskPresentChunks: msg.diskManifest.presentCount || 0,
     diskTotalChunks: msg.diskManifest.totalChunks || 0,
     diskManifest: msg.diskManifest,
@@ -3150,7 +3459,20 @@ async function captureLiveSnapshot(msg) {
 
     drainConsole();
     const t0 = performance.now();
-    const rc = wasmExports.vm_save_snapshot(compId >>> 0) | 0;
+    let pausedSecondaries = false;
+    if (activeVcpus > 1 && wasmExports.vm_smp_pause_secondaries) {
+      const expectedSecondaryMask = (((1 << activeVcpus) - 1) & ~1) >>> 0;
+      wasmExports.vm_smp_pause_secondaries(expectedSecondaryMask, 2000);
+      pausedSecondaries = true;
+    }
+    let rc;
+    try {
+      rc = wasmExports.vm_save_snapshot(compId >>> 0) | 0;
+    } finally {
+      if (pausedSecondaries && wasmExports.vm_smp_resume_secondaries) {
+        wasmExports.vm_smp_resume_secondaries();
+      }
+    }
     if (rc === SNAPSHOT_ERR_METAL_BUSY) {
       self.postMessage({
         type: "snapshot-error",
@@ -3270,6 +3592,10 @@ async function restoreSnapshotInPlace(msg) {
     const restoreMs = performance.now() - t0;
     resetJitPoolForNewVm();
     metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
+    activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
+    if (activeVcpus > 1) {
+      spawnSecondaryWorkers(activeVcpus);
+    }
     const st = readStats();
 
     self.postMessage({
@@ -3278,6 +3604,8 @@ async function restoreSnapshotInPlace(msg) {
       restoreMs,
       snapshotBytes: snapBytes.byteLength,
       ramMib: st.ramMib,
+      numVcpus: activeVcpus,
+      smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
       fetchedChunks: st.fetchedChunks,
       fetchedBytes: st.fetchedBytes,
       dirtyBlocks: st.dirtyBlocks,
@@ -3399,6 +3727,9 @@ self.onmessage = async (event) => {
         msg.wispUrl,
         msg.klMirrorBase,
         msg.wasmModule,
+        msg.cpus,
+        msg.smpWasmUrl,
+        msg.smpWasmModule,
       );
     } catch (err) {
       stopLoop();

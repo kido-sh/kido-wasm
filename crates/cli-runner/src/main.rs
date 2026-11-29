@@ -1,4 +1,5 @@
 mod cow_file;
+mod smp;
 mod wgpu_backend;
 mod wisp_client;
 
@@ -10,55 +11,59 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cow_file::CowFileDisk;
-use kido_arm64_core::{ExitReason, GicVersion};
+use kido_arm64_core::{ExitReason, GicVersion, MAX_VCPUS};
 use kido_devices::pci::{NullShmBarBackend, SharedMemoryRegion, ShmBarConfig};
 use kido_devices::virtio::blk::BlockBackend;
 use kido_devices::Machine;
 use kido_snapshot::disk_pack::native::{open_packed_disk_dir, pack_disk_file};
 use kido_snapshot::disk_pack::{ChunkCompression, DEFAULT_CHUNK_SIZE};
-use kido_snapshot::{restore_snapshot_with_metal, save_snapshot, SnapshotCompression};
+use kido_snapshot::{
+    decompress_gzip_bounded, inspect_snapshot_header, restore_snapshot_with_metal, save_snapshot,
+    SnapshotCompression, SNAPSHOT_VERSION_V2,
+};
 use kido_virtio_metal::{VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB};
 use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
 use wgpu_backend::WgpuMetalBackend;
 use wisp_client::WispWsClient;
 
-struct CliArgs {
-    kernel: Option<PathBuf>,
-    initrd: Option<PathBuf>,
-    disk: Option<PathBuf>,
-    packed_disk: Option<PathBuf>,
-    memory_mib: usize,
-    gic_version: GicVersion,
-    boot_args: String,
-    max_steps: u64,
-    batch_size: u64,
-    batch_explicit: bool,
-    stop_on_undef: bool,
-    quiet_stats: bool,
-    no_net: bool,
-    gpu: bool,
-    no_gpu: bool,
-    gpu_shm_mib: usize,
-    wisp_url: Option<String>,
-    wisp_origin: Option<String>,
-    input_wait: Option<String>,
-    input_send: Option<String>,
-    exit_wait: Option<String>,
-    save_snapshot: Option<PathBuf>,
-    snapshot_waits: Vec<String>,
-    snapshot_settle: u64,
-    snapshot_compression: SnapshotCompression,
-    restore_snapshot: Option<PathBuf>,
-    pack_disk_out: Option<PathBuf>,
-    chunk_size: usize,
-    chunk_compression: ChunkCompression,
+pub(crate) struct CliArgs {
+    pub(crate) kernel: Option<PathBuf>,
+    pub(crate) initrd: Option<PathBuf>,
+    pub(crate) disk: Option<PathBuf>,
+    pub(crate) packed_disk: Option<PathBuf>,
+    pub(crate) cpus: usize,
+    pub(crate) memory_mib: usize,
+    pub(crate) gic_version: GicVersion,
+    pub(crate) boot_args: String,
+    pub(crate) max_steps: u64,
+    pub(crate) batch_size: u64,
+    pub(crate) batch_explicit: bool,
+    pub(crate) stop_on_undef: bool,
+    pub(crate) quiet_stats: bool,
+    pub(crate) no_net: bool,
+    pub(crate) gpu: bool,
+    pub(crate) no_gpu: bool,
+    pub(crate) gpu_shm_mib: usize,
+    pub(crate) wisp_url: Option<String>,
+    pub(crate) wisp_origin: Option<String>,
+    pub(crate) input_wait: Option<String>,
+    pub(crate) input_send: Option<String>,
+    pub(crate) exit_wait: Option<String>,
+    pub(crate) save_snapshot: Option<PathBuf>,
+    pub(crate) snapshot_waits: Vec<String>,
+    pub(crate) snapshot_settle: u64,
+    pub(crate) snapshot_compression: SnapshotCompression,
+    pub(crate) restore_snapshot: Option<PathBuf>,
+    pub(crate) pack_disk_out: Option<PathBuf>,
+    pub(crate) chunk_size: usize,
+    pub(crate) chunk_compression: ChunkCompression,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage:\n  \
          kido-wasm-run --kernel PATH [--initrd PATH] [--disk PATH | --packed-disk DIR]\n    \
-           [--memory MIB] [--gic v2|v3] [--boot-args STR] [--max-steps N] [--batch N]\n    \
+           [--cpus 1..=16] [--memory MIB] [--gic v2|v3] [--boot-args STR] [--max-steps N] [--batch N]\n    \
            [--wisp ws://HOST:PORT/PATH [--wisp-origin ORIGIN]] [--no-net] [--gpu [--gpu-shm-mib N] | --no-gpu]\n    \
            [--input-wait SUBSTR --input-send TEXT] [--exit-wait SUBSTR] [--stop-on-undef] [--quiet-stats]\n    \
            [--save-snapshot PATH [--snapshot-wait SUBSTR]... [--snapshot-settle N] [--snapshot-compression deflate|lz4|raw]]\n  \
@@ -76,6 +81,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut initrd: Option<PathBuf> = None;
     let mut disk: Option<PathBuf> = None;
     let mut packed_disk: Option<PathBuf> = None;
+    let mut cpus: usize = 1;
     let mut memory_mib: usize = 512;
     let mut gic_version = GicVersion::V3;
     let mut boot_args = String::from("serial=3");
@@ -140,6 +146,11 @@ fn parse_args() -> Result<CliArgs, String> {
             "--initrd" => initrd = Some(PathBuf::from(val)),
             "--disk" => disk = Some(PathBuf::from(val)),
             "--packed-disk" => packed_disk = Some(PathBuf::from(val)),
+            "--cpus" => {
+                cpus = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --cpus '{val}'"))?;
+            }
             "--memory" => {
                 memory_mib = val
                     .parse::<usize>()
@@ -209,6 +220,9 @@ fn parse_args() -> Result<CliArgs, String> {
     if pack_disk_out.is_none() && restore_snapshot_path.is_none() && kernel.is_none() {
         return Err("--kernel, --restore-snapshot, or --pack-disk is required".to_string());
     }
+    if !(1..=MAX_VCPUS).contains(&cpus) {
+        return Err(format!("--cpus {cpus} out of range 1..={MAX_VCPUS}"));
+    }
     if !(64..=2048).contains(&memory_mib) {
         return Err(format!("--memory {memory_mib} MiB out of range 64..=2048"));
     }
@@ -229,6 +243,7 @@ fn parse_args() -> Result<CliArgs, String> {
         initrd,
         disk,
         packed_disk,
+        cpus,
         memory_mib,
         gic_version,
         boot_args,
@@ -257,14 +272,14 @@ fn parse_args() -> Result<CliArgs, String> {
     })
 }
 
-fn host_epoch_secs() -> i64 {
+pub(crate) fn host_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(1_750_000_000)
 }
 
-fn deterministic_rng_seed(epoch: i64) -> [u8; 32] {
+pub(crate) fn deterministic_rng_seed(epoch: i64) -> [u8; 32] {
     let mut seed = [0u8; 32];
     let mut state = (epoch as u64) ^ 0x9E37_79B9_7F4A_7C15;
     for chunk in seed.as_chunks_mut::<8>().0 {
@@ -276,7 +291,7 @@ fn deterministic_rng_seed(epoch: i64) -> [u8; 32] {
     seed
 }
 
-fn open_disk_backend(cfg: &CliArgs) -> Result<Option<Box<dyn BlockBackend>>, String> {
+pub(crate) fn open_disk_backend(cfg: &CliArgs) -> Result<Option<Box<dyn BlockBackend>>, String> {
     if let Some(ref disk_path) = cfg.disk {
         let cow = CowFileDisk::open_readonly(disk_path)?;
         return Ok(Some(Box::new(cow)));
@@ -330,6 +345,18 @@ fn run(cfg: CliArgs) -> Result<(), String> {
             packed_mib,
         );
         return Ok(());
+    }
+
+    // Route multi-vCPU runs (and v2 SMP snapshots) to the multi-threaded SMP runner.
+    let use_smp = cfg.cpus > 1
+        || cfg
+            .restore_snapshot
+            .as_ref()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|b| inspect_snapshot_header(&b).ok())
+            .is_some_and(|hdr| hdr.version == SNAPSHOT_VERSION_V2);
+    if use_smp && cfg.pack_disk_out.is_none() {
+        return smp::run_smp(cfg);
     }
 
     // Mode 2: Restore warm snapshot OR Mode 3: Cold boot
@@ -390,7 +417,14 @@ fn run(cfg: CliArgs) -> Result<(), String> {
         let kernel_bytes = fs::read(kernel_path)
             .map_err(|e| format!("read kernel '{}': {e}", kernel_path.display()))?;
         let initrd_bytes = match &cfg.initrd {
-            Some(p) => fs::read(p).map_err(|e| format!("read initrd '{}': {e}", p.display()))?,
+            Some(p) => {
+                let raw = fs::read(p).map_err(|e| format!("read initrd '{}': {e}", p.display()))?;
+                if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+                    decompress_gzip_bounded(&raw, 128 * 1024 * 1024)?
+                } else {
+                    raw
+                }
+            }
             None => Vec::new(),
         };
 

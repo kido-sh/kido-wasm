@@ -8,6 +8,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { toUnsharedBytes } from "./mips-hud.js";
 import {
   KMTL_GFX_CMD,
   MTL_FUNCTION_TYPE,
@@ -797,11 +798,7 @@ export class WebGpuMetalBridge {
     const source =
       typeof sourceOrBytes === "string"
         ? sourceOrBytes
-        : new TextDecoder().decode(
-            sourceOrBytes instanceof Uint8Array
-              ? sourceOrBytes
-              : new Uint8Array(sourceOrBytes),
-          );
+        : new TextDecoder().decode(toUnsharedBytes(sourceOrBytes));
     const reflected = reflectWgslModule(source);
     if (reflected.entryPoints.size === 0) {
       const err = new Error(
@@ -1290,7 +1287,7 @@ export class WebGpuMetalBridge {
       this.device.queue.writeBuffer(
         brec.gpuBuffer,
         0,
-        shm.subarray(brec.shmOffset, brec.shmOffset + brec.size),
+        toUnsharedBytes(shm.subarray(brec.shmOffset, brec.shmOffset + brec.size)),
       );
       uploadedInBatch.add(handle);
     };
@@ -1655,7 +1652,7 @@ export class WebGpuMetalBridge {
                   this.device.queue.writeBuffer(
                     brec.gpuBuffer,
                     0,
-                    shm.subarray(brec.shmOffset, brec.shmOffset + brec.size),
+                    toUnsharedBytes(shm.subarray(brec.shmOffset, brec.shmOffset + brec.size)),
                   );
                   uploadedInBatch.add(bound.handle);
                 }

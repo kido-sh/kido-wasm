@@ -11,6 +11,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { toUnsharedBytes } from "./mips-hud.js";
+
 export const KMTL_GFX_CMD = Object.freeze({
   SET_COMPUTE_TEXTURE: 12,
   SET_COMPUTE_SAMPLER: 13,
@@ -601,7 +603,7 @@ export function decodeRenderPipelineDesc(bytes) {
   }
   const label =
     labelLen > 0
-      ? new TextDecoder().decode(bytes.subarray(pos, pos + labelLen))
+      ? new TextDecoder().decode(toUnsharedBytes(bytes.subarray(pos, pos + labelLen)))
       : "";
   return {
     vertexFnHandle,
@@ -2092,7 +2094,7 @@ export class WebGpuGraphicsEngine {
         mipLevel: rr.mipmapLevel + (rec.baseLevel || 0),
         origin: { x: rr.x, y: rr.y, z: originZ },
       },
-      pixelBytes,
+      toUnsharedBytes(pixelBytes),
       {
         offset: 0,
         bytesPerRow: bpr,

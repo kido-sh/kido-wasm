@@ -201,6 +201,56 @@ impl GenericTimer {
         }
     }
 
+    #[inline(always)]
+    pub fn virt_enabled(&self) -> bool {
+        self.virt.enabled()
+    }
+
+    #[inline(always)]
+    pub fn virt_masked(&self) -> bool {
+        self.virt.masked()
+    }
+
+    #[inline(always)]
+    pub fn phys_enabled(&self) -> bool {
+        self.phys.enabled()
+    }
+
+    #[inline(always)]
+    pub fn phys_masked(&self) -> bool {
+        self.phys.masked()
+    }
+
+    #[inline(always)]
+    pub fn virt_ctl_at(&self, now: u64) -> u64 {
+        self.virt.read_ctl(now)
+    }
+
+    #[inline(always)]
+    pub fn virt_tval_at(&self, now: u64) -> u64 {
+        self.virt.read_tval(now)
+    }
+
+    #[inline(always)]
+    pub fn write_virt_tval_at(&mut self, now: u64, val: u64) {
+        self.virt.write_tval(now, val);
+    }
+
+    #[inline(always)]
+    pub fn phys_ctl_at(&self, now: u64) -> u64 {
+        self.phys.read_ctl(now)
+    }
+
+    #[inline(always)]
+    pub fn phys_tval_at(&self, now: u64) -> u64 {
+        self.phys.read_tval(now)
+    }
+
+    #[inline(always)]
+    pub fn write_phys_tval_at(&mut self, now: u64, val: u64) {
+        self.phys.write_tval(now, val);
+    }
+
     pub fn virt_ctl(&self, insn_count: u64) -> u64 {
         self.virt.read_ctl(self.counter(insn_count))
     }

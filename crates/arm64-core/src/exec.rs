@@ -335,11 +335,11 @@ fn exec_branch_sys<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) {
                     }
                     (0, 2) => {
                         // HVC #imm16 -> PSCI 1.0 handler
-                        psci::handle_hvc(cpu);
+                        psci::handle_hvc(cpu, bus);
                     }
                     (0, 3) => {
                         // SMC #imm16 -> route as PSCI/SMCCC
-                        psci::handle_hvc(cpu);
+                        psci::handle_hvc(cpu, bus);
                     }
                     (1, 0) => {
                         // BRK #imm16
@@ -445,17 +445,27 @@ fn exec_system<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) {
                     cpu.wfi_waiting = true;
                 }
                 (0, 2) => {
-                    // WFE: nudge virtual timer when spinning with interrupts masked (e.g. XNU cpu_idle)
-                    if (cpu.pstate & (crate::cpu::PSTATE_I | crate::cpu::PSTATE_F)) != 0
+                    // WFE: in single-vCPU mode nudge virtual timer; in SMP yield cleanly so
+                    // spinlock waiters never starve the lock holder on contended hosts.
+                    cpu.pc = cpu.pc.wrapping_add(4);
+                    if bus.is_smp() {
+                        bus.smp_wfe(cpu);
+                    } else if (cpu.pstate & (crate::cpu::PSTATE_I | crate::cpu::PSTATE_F)) != 0
                         && !bus.gic().has_pending_any()
                     {
                         cpu.timer.nudge_wfe();
                         cpu.timer.sync_to_gic(cpu.insn_count, bus.gic_mut());
                     }
+                }
+                (0, 4) => {
+                    // SEV
+                    if bus.is_smp() {
+                        bus.smp_sev();
+                    }
                     cpu.pc = cpu.pc.wrapping_add(4);
                 }
                 _ => {
-                    // NOP / YIELD / SEV / SEVL / BTI / XPACLRI / CSDB / etc.
+                    // NOP / YIELD / SEVL / BTI / XPACLRI / CSDB / etc.
                     cpu.pc = cpu.pc.wrapping_add(4);
                 }
             }
@@ -465,8 +475,23 @@ fn exec_system<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) {
             // Barriers: CLREX, DSB, DMB, ISB, SB
             match op2 {
                 2 => cpu.clear_exclusive(), // CLREX
+                4 => {
+                    // DSB
+                    if bus.is_smp() {
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                        if cpu.pending_tlbi_ish {
+                            bus.smp_dsb_ish(cpu);
+                        }
+                    }
+                }
+                5 => {
+                    // DMB
+                    if bus.is_smp() {
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
                 6 => cpu.invalidate_fetch_cache(), // ISB
-                _ => {} // DSB / DMB / SB
+                _ => {} // SB / other
             }
             cpu.pc = cpu.pc.wrapping_add(4);
             return;
@@ -1295,6 +1320,10 @@ fn exec_ldst_reg<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) {
     // Check LDAPR (ARMv8.3-RCPC: size 111000 101 11111 110000 Rn Rt) BEFORE LSE atomics!
     if !is_simd && !is_unsigned_imm && (insn & 0x3FFF_FC00) == 0x38BF_C000 {
         let addr = cpu.reg_sp(rn);
+        if bus.is_smp() {
+            crate::smp::exec_ldar_stlr_smp(cpu, bus, size, true, rt, addr);
+            return;
+        }
         let val = match size {
             0 => mmu::load_u8(cpu, bus, addr).map(|v| v as u64),
             1 => mmu::load_u16(cpu, bus, addr).map(|v| v as u64),
@@ -1505,6 +1534,15 @@ fn exec_lse_atomic<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) {
     let rt = insn & 0x1F;
     let addr = cpu.reg_sp(rn);
 
+    if bus.is_smp() {
+        if !(o3 == 0 || (o3 == 1 && opc == 0)) {
+            undefined_insn(cpu, insn);
+            return;
+        }
+        crate::smp::exec_lse_atomic_smp(cpu, bus, size, o3, opc, rs, rt, addr);
+        return;
+    }
+
     let old = match size {
         0 => match mmu::load_u8(cpu, bus, addr) {
             Some(v) => v as u64,
@@ -1587,6 +1625,10 @@ fn exec_ldst_exclusive_cas<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) 
     // CASP: bit31 == 0, o2 == 0, o1 == 1
     if (size & 2) == 0 && o2 == 0 && o1 == 1 {
         let is_64 = (size & 1) != 0;
+        if bus.is_smp() {
+            crate::smp::exec_casp_smp(cpu, bus, is_64, rs, rt, addr);
+            return;
+        }
         if is_64 {
             let Some(m0) = mmu::load_u64(cpu, bus, addr) else { return };
             let Some(m1) = mmu::load_u64(cpu, bus, addr.wrapping_add(8)) else { return };
@@ -1622,6 +1664,10 @@ fn exec_ldst_exclusive_cas<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) 
 
     // CAS / CASA / CASL / CASAL: o2 == 1, o1 == 1
     if o2 == 1 && o1 == 1 {
+        if bus.is_smp() {
+            crate::smp::exec_cas_smp(cpu, bus, size, rs, rt, addr);
+            return;
+        }
         let old = match size {
             0 => match mmu::load_u8(cpu, bus, addr) {
                 Some(v) => v as u64,
@@ -1666,6 +1712,10 @@ fn exec_ldst_exclusive_cas<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) 
     // Non-exclusive Load-Acquire / Store-Release: o2 == 1, o1 == 0
     if o2 == 1 && o1 == 0 {
         let _ = o0;
+        if bus.is_smp() {
+            crate::smp::exec_ldar_stlr_smp(cpu, bus, size, l == 1, rt, addr);
+            return;
+        }
         if l == 1 {
             // LDAR / LDLAR
             let val = match size {
@@ -1696,6 +1746,10 @@ fn exec_ldst_exclusive_cas<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) 
     // Exclusive Load/Store (o2 == 0)
     if o1 == 0 {
         // Single exclusive: LDXR / LDAXR / STXR / STLXR
+        if bus.is_smp() {
+            crate::smp::exec_excl_single_smp(cpu, bus, size, l == 1, rs, rt, addr);
+            return;
+        }
         if l == 1 {
             let el = cpu.current_el();
             let Ok((pa, _)) = mmu::translate(cpu, bus, addr, el, AccessType::Read) else {
@@ -1743,6 +1797,10 @@ fn exec_ldst_exclusive_cas<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) 
     } else {
         // Pair exclusive: LDXP / LDAXP / STXP / STLXP (size = 10 or 11)
         let is_64 = size == 3;
+        if bus.is_smp() {
+            crate::smp::exec_excl_pair_smp(cpu, bus, is_64, l == 1, rs, rt, rt2, addr);
+            return;
+        }
         if l == 1 {
             let el = cpu.current_el();
             let Ok((pa, _)) = mmu::translate(cpu, bus, addr, el, AccessType::Read) else {

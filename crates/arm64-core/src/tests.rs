@@ -1317,3 +1317,68 @@ fn jit_hot_page_profiling_dispatch_and_smc_invalidation() {
     assert_eq!(cpu.jit_invalidations.pop_front(), Some(page_a));
     assert_eq!(cpu.jit_page_slots[((page_a - TEST_RAM_BASE) >> 12) as usize], 0);
 }
+
+#[test]
+fn smp_gicr_typer_last_bit_sgi_and_psci_lifecycle() {
+    use crate::smp::{
+        GicCpuInterface, SmpShared, GICR_VCPU_STRIDE, PSCI_AFFINITY_OFF, PSCI_AFFINITY_ON,
+        PSCI_AFFINITY_ON_PENDING, PSCI_RET_ALREADY_ON, PSCI_RET_INVALID_PARAMETERS,
+        PSCI_RET_SUCCESS, VCPU_STATE_RUNNING,
+    };
+    use std::sync::atomic::Ordering;
+
+    let smp = SmpShared::new(16);
+    assert_eq!(smp.gic.gicr_region_size(), 16 * GICR_VCPU_STRIDE);
+
+    // GICR_TYPER: Aff0 = cpu, Processor_Number = cpu, Last (bit 4) set ONLY on vcpu == 15.
+    for cpu in 0..16u64 {
+        let typer = smp.gic.read_redist(cpu * GICR_VCPU_STRIDE + 0x0008, 8);
+        assert_eq!((typer >> 32) as u32, cpu as u32);
+        assert_eq!(((typer >> 8) & 0xFFFF) as u32, cpu as u32);
+        let is_last = (typer & (1 << 4)) != 0;
+        assert_eq!(is_last, cpu == 15);
+    }
+
+    // PSCI_CPU_ON + PSCI_AFFINITY_INFO lifecycle for vCPUs 0..15.
+    assert_eq!(smp.psci_affinity_info(0), PSCI_AFFINITY_ON);
+    assert_eq!(smp.psci_affinity_info(15), PSCI_AFFINITY_OFF);
+    assert_eq!(smp.psci_affinity_info(16), PSCI_RET_INVALID_PARAMETERS);
+    assert_eq!(smp.psci_cpu_on(0, 0x4100_0000, 0), PSCI_RET_ALREADY_ON);
+    assert_eq!(smp.psci_cpu_on(16, 0x4100_0000, 0), PSCI_RET_INVALID_PARAMETERS);
+
+    assert_eq!(smp.psci_cpu_on(7, 0x4200_1000, 77), PSCI_RET_SUCCESS);
+    assert_eq!(smp.psci_affinity_info(7), PSCI_AFFINITY_ON_PENDING);
+    assert_eq!(smp.vcpus[7].boot_pc.load(Ordering::Acquire), 0x4200_1000);
+    assert_eq!(smp.vcpus[7].boot_x0.load(Ordering::Acquire), 77);
+    smp.vcpus[7].state.store(VCPU_STATE_RUNNING, Ordering::Release);
+    assert_eq!(smp.psci_affinity_info(7), PSCI_AFFINITY_ON);
+    assert_eq!(smp.psci_cpu_on(7, 0x4200_1000, 77), PSCI_RET_ALREADY_ON);
+
+    // ICC_SGI0R_EL1: Group 0 FIQ delivery for cross-CPU IPI + self-IPI (PDArmCPU.cpp:419-428).
+    smp.gic.write_dist(0, 0x000, 4, 0x13); // ARE | ENGRP0 | ENGRP1
+    let mut cpu0_if = GicCpuInterface::new();
+    let mut cpu7_if = GicCpuInterface::new();
+    cpu0_if.pmr = 0xFF;
+    cpu0_if.cpu_ctlr |= 0x3;
+    cpu7_if.pmr = 0xFF;
+    cpu7_if.cpu_ctlr |= 0x3;
+    // Enable SGI 0 on vCPU 0 and vCPU 7 in Group 0.
+    smp.gic.write_redist(0x10100, 4, 1);
+    smp.gic.write_redist(7 * GICR_VCPU_STRIDE + 0x10100, 4, 1);
+
+    // Self-IPI from vCPU 0 to vCPU 0 (SGI 0, TargetList bit 0).
+    let mask_self = smp.gic.write_icc_sgir(0, 1u64 << 0);
+    assert_eq!(mask_self, 1);
+    assert!(smp.gic.has_pending_fiq(0, &cpu0_if));
+    assert_eq!(smp.gic.icc_iar(0, &mut cpu0_if, false), 0);
+    smp.gic.icc_eoir(0, &mut cpu0_if, 0);
+    assert!(!smp.gic.has_pending_fiq(0, &cpu0_if));
+
+    // Cross-IPI from vCPU 0 to vCPU 7 (SGI 0, TargetList bit 7).
+    let mask_cross = smp.gic.write_icc_sgir(0, 1u64 << 7);
+    assert_eq!(mask_cross, 1 << 7);
+    assert!(smp.gic.has_pending_fiq(7, &cpu7_if));
+    assert_eq!(smp.gic.icc_iar(7, &mut cpu7_if, false), 0);
+    smp.gic.icc_eoir(7, &mut cpu7_if, 0);
+    assert!(!smp.gic.has_pending_fiq(7, &cpu7_if));
+}

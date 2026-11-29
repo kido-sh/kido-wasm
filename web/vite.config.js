@@ -10,12 +10,37 @@ const kidoWasmSrc = path.join(
   "release",
   "kido_wasm_entry.wasm",
 );
+const kidoWasmPublicSrc = path.join(
+  import.meta.dirname,
+  "public",
+  "kido_wasm_entry.wasm",
+);
+const kidoWasmSmpSrc = path.join(
+  repoRoot,
+  "target",
+  "wasm32-smp",
+  "wasm32-unknown-unknown",
+  "release",
+  "kido_wasm_entry.wasm",
+);
+const kidoWasmSmpPublicSrc = path.join(
+  import.meta.dirname,
+  "public",
+  "kido_wasm_entry_smp.wasm",
+);
 const ghosttyWasmSrc = path.join(
   import.meta.dirname,
   "node_modules",
   "ghostty-web",
   "ghostty-vt.wasm",
 );
+
+function pickFirstExisting(...paths) {
+  for (const p of paths) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
 
 const isolationHeaders = {
   "Cross-Origin-Opener-Policy": "same-origin",
@@ -40,9 +65,19 @@ function kidoWasmPlugin() {
           });
           stream.pipe(res);
         };
-        if (pathname === "/kido_wasm_entry.wasm" && fs.existsSync(kidoWasmSrc)) {
-          serveWasm(kidoWasmSrc);
-          return;
+        if (pathname === "/kido_wasm_entry.wasm") {
+          const found = pickFirstExisting(kidoWasmSrc, kidoWasmPublicSrc);
+          if (found) {
+            serveWasm(found);
+            return;
+          }
+        }
+        if (pathname === "/kido_wasm_entry_smp.wasm") {
+          const found = pickFirstExisting(kidoWasmSmpSrc, kidoWasmSmpPublicSrc);
+          if (found) {
+            serveWasm(found);
+            return;
+          }
         }
         if (pathname === "/ghostty-vt.wasm" && fs.existsSync(ghosttyWasmSrc)) {
           serveWasm(ghosttyWasmSrc);
@@ -56,8 +91,13 @@ function kidoWasmPlugin() {
       if (!fs.existsSync(distDir)) {
         return;
       }
-      if (fs.existsSync(kidoWasmSrc)) {
-        fs.copyFileSync(kidoWasmSrc, path.join(distDir, "kido_wasm_entry.wasm"));
+      const singleWasm = pickFirstExisting(kidoWasmSrc, kidoWasmPublicSrc);
+      if (singleWasm) {
+        fs.copyFileSync(singleWasm, path.join(distDir, "kido_wasm_entry.wasm"));
+      }
+      const smpWasm = pickFirstExisting(kidoWasmSmpSrc, kidoWasmSmpPublicSrc);
+      if (smpWasm) {
+        fs.copyFileSync(smpWasm, path.join(distDir, "kido_wasm_entry_smp.wasm"));
       }
       if (fs.existsSync(ghosttyWasmSrc)) {
         fs.copyFileSync(ghosttyWasmSrc, path.join(distDir, "ghostty-vt.wasm"));

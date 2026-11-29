@@ -1,4 +1,5 @@
 pub mod disk_pack;
+pub mod v2;
 
 #[cfg(test)]
 mod tests;
@@ -28,6 +29,10 @@ use kido_devices::virtio::{
 };
 use kido_devices::{Machine, MachineStateSnapshot};
 use kido_virtio_net::VirtioNet;
+
+pub use v2::{
+    restore_smp_snapshot, restore_smp_snapshot_with_metal, save_smp_snapshot, SNAPSHOT_VERSION_V2,
+};
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"KWSN";
 pub const SNAPSHOT_VERSION: u32 = 1;
@@ -113,14 +118,14 @@ fn is_zero_page(page: &[u8]) -> bool {
     chunks.iter().all(|&c| u64::from_ne_bytes(c) == 0) && rem.iter().all(|&b| b == 0)
 }
 
-struct CrcCountingWriter<W: Write> {
+pub(crate) struct CrcCountingWriter<W: Write> {
     inner: W,
     crc: Crc32,
     written: u64,
 }
 
 impl<W: Write> CrcCountingWriter<W> {
-    fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         Self {
             inner,
             crc: Crc32::new(),
@@ -128,35 +133,35 @@ impl<W: Write> CrcCountingWriter<W> {
         }
     }
 
-    fn write_u8(&mut self, v: u8) -> Result<(), String> {
+    pub(crate) fn write_u8(&mut self, v: u8) -> Result<(), String> {
         self.write_bytes(&[v])
     }
 
-    fn write_bool(&mut self, v: bool) -> Result<(), String> {
+    pub(crate) fn write_bool(&mut self, v: bool) -> Result<(), String> {
         self.write_u8(u8::from(v))
     }
 
-    fn write_u16(&mut self, v: u16) -> Result<(), String> {
+    pub(crate) fn write_u16(&mut self, v: u16) -> Result<(), String> {
         self.write_bytes(&v.to_le_bytes())
     }
 
-    fn write_u32(&mut self, v: u32) -> Result<(), String> {
+    pub(crate) fn write_u32(&mut self, v: u32) -> Result<(), String> {
         self.write_bytes(&v.to_le_bytes())
     }
 
-    fn write_u64(&mut self, v: u64) -> Result<(), String> {
+    pub(crate) fn write_u64(&mut self, v: u64) -> Result<(), String> {
         self.write_bytes(&v.to_le_bytes())
     }
 
-    fn write_i64(&mut self, v: i64) -> Result<(), String> {
+    pub(crate) fn write_i64(&mut self, v: i64) -> Result<(), String> {
         self.write_bytes(&v.to_le_bytes())
     }
 
-    fn write_u128(&mut self, v: u128) -> Result<(), String> {
+    pub(crate) fn write_u128(&mut self, v: u128) -> Result<(), String> {
         self.write_bytes(&v.to_le_bytes())
     }
 
-    fn write_bytes(&mut self, buf: &[u8]) -> Result<(), String> {
+    pub(crate) fn write_bytes(&mut self, buf: &[u8]) -> Result<(), String> {
         self.inner
             .write_all(buf)
             .map_err(|e| format!("snapshot write error: {e}"))?;
@@ -168,7 +173,7 @@ impl<W: Write> CrcCountingWriter<W> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(W, u64, u32), String> {
+    pub(crate) fn finish(mut self) -> Result<(W, u64, u32), String> {
         self.inner
             .flush()
             .map_err(|e| format!("snapshot flush error: {e}"))?;
@@ -176,7 +181,7 @@ impl<W: Write> CrcCountingWriter<W> {
     }
 }
 
-struct BoundedCrcReader<R: Read> {
+pub(crate) struct BoundedCrcReader<R: Read> {
     inner: R,
     crc: Crc32,
     read_bytes: u64,
@@ -184,7 +189,7 @@ struct BoundedCrcReader<R: Read> {
 }
 
 impl<R: Read> BoundedCrcReader<R> {
-    fn new(inner: R, limit: u64) -> Self {
+    pub(crate) fn new(inner: R, limit: u64) -> Self {
         Self {
             inner,
             crc: Crc32::new(),
@@ -194,11 +199,11 @@ impl<R: Read> BoundedCrcReader<R> {
     }
 
     #[inline]
-    fn remaining(&self) -> u64 {
+    pub(crate) fn remaining(&self) -> u64 {
         self.limit.saturating_sub(self.read_bytes)
     }
 
-    fn read_exact_checked(&mut self, mut buf: &mut [u8]) -> Result<(), String> {
+    pub(crate) fn read_exact_checked(&mut self, mut buf: &mut [u8]) -> Result<(), String> {
         let next_total = self
             .read_bytes
             .checked_add(buf.len() as u64)
@@ -223,13 +228,13 @@ impl<R: Read> BoundedCrcReader<R> {
         Ok(())
     }
 
-    fn read_u8(&mut self) -> Result<u8, String> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, String> {
         let mut b = [0u8; 1];
         self.read_exact_checked(&mut b)?;
         Ok(b[0])
     }
 
-    fn read_bool(&mut self) -> Result<bool, String> {
+    pub(crate) fn read_bool(&mut self) -> Result<bool, String> {
         match self.read_u8()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -237,37 +242,37 @@ impl<R: Read> BoundedCrcReader<R> {
         }
     }
 
-    fn read_u16(&mut self) -> Result<u16, String> {
+    pub(crate) fn read_u16(&mut self) -> Result<u16, String> {
         let mut b = [0u8; 2];
         self.read_exact_checked(&mut b)?;
         Ok(u16::from_le_bytes(b))
     }
 
-    fn read_u32(&mut self) -> Result<u32, String> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32, String> {
         let mut b = [0u8; 4];
         self.read_exact_checked(&mut b)?;
         Ok(u32::from_le_bytes(b))
     }
 
-    fn read_u64(&mut self) -> Result<u64, String> {
+    pub(crate) fn read_u64(&mut self) -> Result<u64, String> {
         let mut b = [0u8; 8];
         self.read_exact_checked(&mut b)?;
         Ok(u64::from_le_bytes(b))
     }
 
-    fn read_i64(&mut self) -> Result<i64, String> {
+    pub(crate) fn read_i64(&mut self) -> Result<i64, String> {
         let mut b = [0u8; 8];
         self.read_exact_checked(&mut b)?;
         Ok(i64::from_le_bytes(b))
     }
 
-    fn read_u128(&mut self) -> Result<u128, String> {
+    pub(crate) fn read_u128(&mut self) -> Result<u128, String> {
         let mut b = [0u8; 16];
         self.read_exact_checked(&mut b)?;
         Ok(u128::from_le_bytes(b))
     }
 
-    fn read_vec(&mut self, max_len: usize) -> Result<Vec<u8>, String> {
+    pub(crate) fn read_vec(&mut self, max_len: usize) -> Result<Vec<u8>, String> {
         let len = self.read_u32()? as usize;
         if len > max_len {
             return Err(format!(
@@ -279,7 +284,7 @@ impl<R: Read> BoundedCrcReader<R> {
         Ok(v)
     }
 
-    fn finish_and_verify(mut self, expected_crc: u32) -> Result<R, String> {
+    pub(crate) fn finish_and_verify(mut self, expected_crc: u32) -> Result<R, String> {
         if self.read_bytes != self.limit {
             return Err(format!(
                 "snapshot uncompressed size mismatch: read {} bytes, header declared {}",
@@ -354,7 +359,7 @@ fn read_exit_reason<R: Read>(r: &mut BoundedCrcReader<R>) -> Result<Option<ExitR
     }
 }
 
-fn scan_ram_bitmap(ram: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+pub(crate) fn scan_ram_bitmap(ram: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     if !ram.len().is_multiple_of(PAGE_SIZE) {
         return Err("guest RAM size is not 4 KiB aligned".to_string());
     }
@@ -372,22 +377,10 @@ fn scan_ram_bitmap(ram: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     Ok((total_pages, present_pages, bitmap))
 }
 
-fn write_payload<W: Write>(
+pub(crate) fn write_cpu_snapshot<W: Write>(
     w: &mut CrcCountingWriter<W>,
-    state: &MachineStateSnapshot,
-    ram: &[u8],
-    total_pages: usize,
-    present_pages: usize,
-    bitmap: &[u8],
-) -> Result<(usize, usize, usize), String> {
-    // Section 1: Machine metadata & CPU
-    w.write_u64(state.ecam.base)?;
-    w.write_u64(state.ecam.size)?;
-    w.write_u32(state.ecam.max_bus)?;
-    w.write_u64(state.elapsed_secs)?;
-    w.write_u8(state.next_pci_slot)?;
-
-    let cpu = &state.cpu;
+    cpu: &CpuSnapshot,
+) -> Result<(), String> {
     for &reg in &cpu.x {
         w.write_u64(reg)?;
     }
@@ -464,70 +457,51 @@ fn write_payload<W: Write>(
     write_exit_reason(w, &cpu.halt_reason)?;
     w.write_bool(cpu.wfi_waiting)?;
     w.write_bool(cpu.stop_on_undef)?;
+    Ok(())
+}
 
-    // Section 2: GIC
-    let gic = &state.gic;
-    w.write_u8(match gic.version {
-        GicVersion::V2 => 2,
-        GicVersion::V3 => 3,
-    })?;
-    for &v in &[
-        gic.dist_ctlr,
-        gic.cpu_ctlr,
-        gic.pmr,
-        gic.bpr,
-        gic.bpr1,
-        gic.icc_ctlr,
-        gic.gicr_waker,
-        gic.igrpmod0,
-    ] {
-        w.write_u32(v)?;
-    }
-    for arr in [&gic.igroup, &gic.enabled, &gic.pending, &gic.level, &gic.active] {
-        for &v in arr {
-            w.write_u32(v)?;
-        }
-    }
-    w.write_bytes(&gic.priority)?;
-    w.write_bytes(&gic.target)?;
-    for &v in &gic.irouter {
-        w.write_u64(v)?;
-    }
-    for &v in &gic.icfgr {
-        w.write_u32(v)?;
-    }
-    let prio_len = u32::try_from(gic.active_prios.len())
-        .map_err(|_| "active_prios length overflow".to_string())?;
-    w.write_u32(prio_len)?;
-    for &(intid, prio) in &gic.active_prios {
-        w.write_u32(intid)?;
-        w.write_u8(prio)?;
-    }
-
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_devices_and_ram<W: Write>(
+    w: &mut CrcCountingWriter<W>,
+    pl011: &Pl011Snapshot,
+    pl031: &Pl031Snapshot,
+    pci: &PciBusSnapshot,
+    ram: &[u8],
+    total_pages: usize,
+    present_pages: usize,
+    bitmap: &[u8],
+) -> Result<usize, String> {
     // Section 3: PL011 + PL031
-    let u = &state.pl011;
-    w.write_u32(u.rx_fifo.len() as u32)?;
-    w.write_bytes(&u.rx_fifo)?;
-    w.write_u32(u.tx_buf.len() as u32)?;
-    w.write_bytes(&u.tx_buf)?;
+    w.write_u32(pl011.rx_fifo.len() as u32)?;
+    w.write_bytes(&pl011.rx_fifo)?;
+    w.write_u32(pl011.tx_buf.len() as u32)?;
+    w.write_bytes(&pl011.tx_buf)?;
     for &v in &[
-        u.rsr, u.ilpr, u.ibrd, u.fbrd, u.lcr_h, u.cr, u.ifls, u.imsc, u.ris, u.dmacr,
+        pl011.rsr,
+        pl011.ilpr,
+        pl011.ibrd,
+        pl011.fbrd,
+        pl011.lcr_h,
+        pl011.cr,
+        pl011.ifls,
+        pl011.imsc,
+        pl011.ris,
+        pl011.dmacr,
     ] {
         w.write_u32(v)?;
     }
 
-    let r = &state.pl031;
-    w.write_i64(r.base_epoch_secs)?;
-    w.write_i64(r.offset_secs)?;
-    for &v in &[r.mr, r.lr, r.cr, r.imsc, r.ris] {
+    w.write_i64(pl031.base_epoch_secs)?;
+    w.write_i64(pl031.offset_secs)?;
+    for &v in &[pl031.mr, pl031.lr, pl031.cr, pl031.imsc, pl031.ris] {
         w.write_u32(v)?;
     }
 
     // Section 4: PCI + VirtIO-PCI + VirtIO-Blk + Dirty CoW Blocks
-    w.write_bytes(&state.pci.host_bridge_config)?;
-    w.write_u32(state.pci.slots.len() as u32)?;
+    w.write_bytes(&pci.host_bridge_config)?;
+    w.write_u32(pci.slots.len() as u32)?;
     let mut dirty_blocks_total = 0usize;
-    for slot in &state.pci.slots {
+    for slot in &pci.slots {
         w.write_u8(slot.dev_num)?;
         w.write_bytes(&slot.config)?;
         w.write_u64(slot.active_bar0)?;
@@ -597,23 +571,79 @@ fn write_payload<W: Write>(
         }
     }
 
+    Ok(dirty_blocks_total)
+}
+
+fn write_payload<W: Write>(
+    w: &mut CrcCountingWriter<W>,
+    state: &MachineStateSnapshot,
+    ram: &[u8],
+    total_pages: usize,
+    present_pages: usize,
+    bitmap: &[u8],
+) -> Result<(usize, usize, usize), String> {
+    // Section 1: Machine metadata & CPU
+    w.write_u64(state.ecam.base)?;
+    w.write_u64(state.ecam.size)?;
+    w.write_u32(state.ecam.max_bus)?;
+    w.write_u64(state.elapsed_secs)?;
+    w.write_u8(state.next_pci_slot)?;
+    write_cpu_snapshot(w, &state.cpu)?;
+
+    // Section 2: GIC
+    let gic = &state.gic;
+    w.write_u8(match gic.version {
+        GicVersion::V2 => 2,
+        GicVersion::V3 => 3,
+    })?;
+    for &v in &[
+        gic.dist_ctlr,
+        gic.cpu_ctlr,
+        gic.pmr,
+        gic.bpr,
+        gic.bpr1,
+        gic.icc_ctlr,
+        gic.gicr_waker,
+        gic.igrpmod0,
+    ] {
+        w.write_u32(v)?;
+    }
+    for arr in [&gic.igroup, &gic.enabled, &gic.pending, &gic.level, &gic.active] {
+        for &v in arr {
+            w.write_u32(v)?;
+        }
+    }
+    w.write_bytes(&gic.priority)?;
+    w.write_bytes(&gic.target)?;
+    for &v in &gic.irouter {
+        w.write_u64(v)?;
+    }
+    for &v in &gic.icfgr {
+        w.write_u32(v)?;
+    }
+    let prio_len = u32::try_from(gic.active_prios.len())
+        .map_err(|_| "active_prios length overflow".to_string())?;
+    w.write_u32(prio_len)?;
+    for &(intid, prio) in &gic.active_prios {
+        w.write_u32(intid)?;
+        w.write_u8(prio)?;
+    }
+
+    let dirty_blocks_total = write_devices_and_ram(
+        w,
+        &state.pl011,
+        &state.pl031,
+        &state.pci,
+        ram,
+        total_pages,
+        present_pages,
+        bitmap,
+    )?;
+
     Ok((total_pages, present_pages, dirty_blocks_total))
 }
 
-fn read_payload<R: Read>(
-    r: &mut BoundedCrcReader<R>,
-    ram_base: u64,
-    ram_size: usize,
-) -> Result<(MachineStateSnapshot, GuestRam), String> {
-    // Section 1: Machine metadata & CPU
-    let ecam = EcamLayout {
-        base: r.read_u64()?,
-        size: r.read_u64()?,
-        max_bus: r.read_u32()?,
-    };
-    let elapsed_secs = r.read_u64()?;
-    let next_pci_slot = r.read_u8()?;
-
+pub(crate) fn read_cpu_snapshot<R: Read>(r: &mut BoundedCrcReader<R>) -> Result<CpuSnapshot, String> {
     let mut x = [0u64; 31];
     for slot in &mut x {
         *slot = r.read_u64()?;
@@ -699,7 +729,7 @@ fn read_payload<R: Read>(
     let wfi_waiting = r.read_bool()?;
     let stop_on_undef = r.read_bool()?;
 
-    let cpu = CpuSnapshot {
+    Ok(CpuSnapshot {
         x,
         sp_el0,
         sp_el1,
@@ -715,81 +745,14 @@ fn read_payload<R: Read>(
         halt_reason,
         wfi_waiting,
         stop_on_undef,
-    };
+    })
+}
 
-    // Section 2: GIC
-    let gic_version = match r.read_u8()? {
-        2 => GicVersion::V2,
-        3 => GicVersion::V3,
-        other => return Err(format!("invalid GIC version {other} in snapshot")),
-    };
-    let dist_ctlr = r.read_u32()?;
-    let cpu_ctlr = r.read_u32()?;
-    let pmr = r.read_u32()?;
-    let bpr = r.read_u32()?;
-    let bpr1 = r.read_u32()?;
-    let icc_ctlr = r.read_u32()?;
-    let gicr_waker = r.read_u32()?;
-    let igrpmod0 = r.read_u32()?;
-
-    let mut read_u32_4 = || -> Result<[u32; 4], String> {
-        Ok([r.read_u32()?, r.read_u32()?, r.read_u32()?, r.read_u32()?])
-    };
-    let igroup = read_u32_4()?;
-    let enabled = read_u32_4()?;
-    let pending = read_u32_4()?;
-    let level = read_u32_4()?;
-    let active = read_u32_4()?;
-
-    let mut priority = [0u8; GIC_NUM_IRQS];
-    r.read_exact_checked(&mut priority)?;
-    let mut target = [0u8; GIC_NUM_IRQS];
-    r.read_exact_checked(&mut target)?;
-    let mut irouter = [0u64; GIC_NUM_IRQS];
-    for slot in &mut irouter {
-        *slot = r.read_u64()?;
-    }
-    let mut icfgr = [0u32; GIC_NUM_IRQS / 16];
-    for slot in &mut icfgr {
-        *slot = r.read_u32()?;
-    }
-    let prio_len = r.read_u32()? as usize;
-    if prio_len > GIC_NUM_IRQS {
-        return Err(format!(
-            "snapshot GIC active_prios length {prio_len} exceeds {GIC_NUM_IRQS}"
-        ));
-    }
-    let mut active_prios = Vec::with_capacity(prio_len);
-    for _ in 0..prio_len {
-        let intid = r.read_u32()?;
-        let prio = r.read_u8()?;
-        if (intid as usize) >= GIC_NUM_IRQS {
-            return Err(format!("invalid GIC INTID {intid} in active_prios"));
-        }
-        active_prios.push((intid, prio));
-    }
-    let gic = GicSnapshot {
-        version: gic_version,
-        dist_ctlr,
-        cpu_ctlr,
-        pmr,
-        bpr,
-        bpr1,
-        icc_ctlr,
-        gicr_waker,
-        igrpmod0,
-        igroup,
-        enabled,
-        pending,
-        level,
-        active,
-        priority,
-        target,
-        irouter,
-        icfgr,
-        active_prios,
-    };
-
+pub(crate) fn read_devices_and_ram<R: Read>(
+    r: &mut BoundedCrcReader<R>,
+    ram_base: u64,
+    ram_size: usize,
+) -> Result<(Pl011Snapshot, Pl031Snapshot, PciBusSnapshot, GuestRam), String> {
     // Section 3: PL011 + PL031
     let rx_fifo = r.read_vec(MAX_PL011_RX)?;
     let tx_buf = r.read_vec(MAX_PL011_TX)?;
@@ -1011,7 +974,6 @@ fn read_payload<R: Read>(
     let mut bitmap = vec![0u8; bitmap_len];
     r.read_exact_checked(&mut bitmap)?;
 
-    // Reject set padding bits past total_pages and verify exact popcount.
     let rem_bits = total_pages % 8;
     if rem_bits != 0 {
         let mask = !((1u8 << rem_bits) - 1);
@@ -1034,6 +996,99 @@ fn read_payload<R: Read>(
             r.read_exact_checked(&mut ram_slice[off..off + PAGE_SIZE])?;
         }
     }
+
+    Ok((pl011, pl031, pci, ram))
+}
+
+pub(crate) fn read_payload<R: Read>(
+    r: &mut BoundedCrcReader<R>,
+    ram_base: u64,
+    ram_size: usize,
+) -> Result<(MachineStateSnapshot, GuestRam), String> {
+    // Section 1: Machine metadata & CPU
+    let ecam = EcamLayout {
+        base: r.read_u64()?,
+        size: r.read_u64()?,
+        max_bus: r.read_u32()?,
+    };
+    let elapsed_secs = r.read_u64()?;
+    let next_pci_slot = r.read_u8()?;
+    let cpu = read_cpu_snapshot(r)?;
+
+    // Section 2: GIC
+    let gic_version = match r.read_u8()? {
+        2 => GicVersion::V2,
+        3 => GicVersion::V3,
+        other => return Err(format!("invalid GIC version {other} in snapshot")),
+    };
+    let dist_ctlr = r.read_u32()?;
+    let cpu_ctlr = r.read_u32()?;
+    let pmr = r.read_u32()?;
+    let bpr = r.read_u32()?;
+    let bpr1 = r.read_u32()?;
+    let icc_ctlr = r.read_u32()?;
+    let gicr_waker = r.read_u32()?;
+    let igrpmod0 = r.read_u32()?;
+
+    let mut read_u32_4 = || -> Result<[u32; 4], String> {
+        Ok([r.read_u32()?, r.read_u32()?, r.read_u32()?, r.read_u32()?])
+    };
+    let igroup = read_u32_4()?;
+    let enabled = read_u32_4()?;
+    let pending = read_u32_4()?;
+    let level = read_u32_4()?;
+    let active = read_u32_4()?;
+
+    let mut priority = [0u8; GIC_NUM_IRQS];
+    r.read_exact_checked(&mut priority)?;
+    let mut target = [0u8; GIC_NUM_IRQS];
+    r.read_exact_checked(&mut target)?;
+    let mut irouter = [0u64; GIC_NUM_IRQS];
+    for slot in &mut irouter {
+        *slot = r.read_u64()?;
+    }
+    let mut icfgr = [0u32; GIC_NUM_IRQS / 16];
+    for slot in &mut icfgr {
+        *slot = r.read_u32()?;
+    }
+    let prio_len = r.read_u32()? as usize;
+    if prio_len > GIC_NUM_IRQS {
+        return Err(format!(
+            "snapshot GIC active_prios length {prio_len} exceeds {GIC_NUM_IRQS}"
+        ));
+    }
+    let mut active_prios = Vec::with_capacity(prio_len);
+    for _ in 0..prio_len {
+        let intid = r.read_u32()?;
+        let prio = r.read_u8()?;
+        if (intid as usize) >= GIC_NUM_IRQS {
+            return Err(format!("invalid GIC INTID {intid} in active_prios"));
+        }
+        active_prios.push((intid, prio));
+    }
+    let gic = GicSnapshot {
+        version: gic_version,
+        dist_ctlr,
+        cpu_ctlr,
+        pmr,
+        bpr,
+        bpr1,
+        icc_ctlr,
+        gicr_waker,
+        igrpmod0,
+        igroup,
+        enabled,
+        pending,
+        level,
+        active,
+        priority,
+        target,
+        irouter,
+        icfgr,
+        active_prios,
+    };
+
+    let (pl011, pl031, pci, ram) = read_devices_and_ram(r, ram_base, ram_size)?;
 
     let state = MachineStateSnapshot {
         cpu,
@@ -1059,9 +1114,9 @@ pub fn inspect_snapshot_header(bytes: &[u8]) -> Result<SnapshotHeader, String> {
         return Err("invalid snapshot magic (expected KWSN)".to_string());
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if version != SNAPSHOT_VERSION {
+    if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_V2 {
         return Err(format!(
-            "unsupported snapshot version {version} (expected {SNAPSHOT_VERSION})"
+            "unsupported snapshot version {version} (expected {SNAPSHOT_VERSION} or {SNAPSHOT_VERSION_V2})"
         ));
     }
     let flags = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -1258,33 +1313,39 @@ where
     let ram_size =
         usize::try_from(hdr.ram_size).map_err(|_| "snapshot ram_size overflows usize".to_string())?;
 
-    let (state, ram) = match hdr.compression {
-        SnapshotCompression::Raw => {
-            let mut reader = BoundedCrcReader::new(compressed_payload, hdr.uncompressed_len);
-            let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
-            reader.finish_and_verify(hdr.uncompressed_crc32)?;
-            res
-        }
-        SnapshotCompression::Lz4 => {
-            let dec = lz4_flex::frame::FrameDecoder::new(compressed_payload);
-            let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-            let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
-            reader.finish_and_verify(hdr.uncompressed_crc32)?;
-            res
-        }
-        SnapshotCompression::Deflate => {
-            let dec = DeflateDecoder::new(compressed_payload);
-            let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-            let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
-            let dec = reader.finish_and_verify(hdr.uncompressed_crc32)?;
-            if dec.total_in() != compressed_payload.len() as u64 {
-                return Err(format!(
-                    "snapshot deflate stream has trailing compressed bytes: consumed {}, total {}",
-                    dec.total_in(),
-                    compressed_payload.len()
-                ));
+    let (state, ram) = if hdr.version == SNAPSHOT_VERSION_V2 {
+        let (smp_state, ram) = v2::decompress_v2_payload(&hdr, compressed_payload, ram_size)?;
+        let v1_state = smp_state.to_v1()?;
+        (v1_state, ram)
+    } else {
+        match hdr.compression {
+            SnapshotCompression::Raw => {
+                let mut reader = BoundedCrcReader::new(compressed_payload, hdr.uncompressed_len);
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
+                reader.finish_and_verify(hdr.uncompressed_crc32)?;
+                res
             }
-            res
+            SnapshotCompression::Lz4 => {
+                let dec = lz4_flex::frame::FrameDecoder::new(compressed_payload);
+                let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
+                reader.finish_and_verify(hdr.uncompressed_crc32)?;
+                res
+            }
+            SnapshotCompression::Deflate => {
+                let dec = DeflateDecoder::new(compressed_payload);
+                let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size)?;
+                let dec = reader.finish_and_verify(hdr.uncompressed_crc32)?;
+                if dec.total_in() != compressed_payload.len() as u64 {
+                    return Err(format!(
+                        "snapshot deflate stream has trailing compressed bytes: consumed {}, total {}",
+                        dec.total_in(),
+                        compressed_payload.len()
+                    ));
+                }
+                res
+            }
         }
     };
 

@@ -113,7 +113,7 @@ pub fn decompress_chunk(
 }
 
 /// Pluggable synchronous chunk fetcher (implemented via HTTP/OPFS in Web Worker or filesystem natively).
-pub trait ChunkFetcher {
+pub trait ChunkFetcher: Send {
     /// Fetch compressed bytes for `chunk_idx` into `dst`, returning the number of bytes written.
     fn fetch_chunk(&mut self, chunk_idx: u32, dst: &mut [u8]) -> Result<usize, BlockError>;
 }

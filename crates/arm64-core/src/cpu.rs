@@ -101,6 +101,18 @@ pub struct Cpu {
     pub timer: GenericTimer,
     /// Local exclusive monitor for LDXR/STXR/LDXP/STXP.
     pub excl: ExclusiveMonitor,
+    /// SMP runtime exclusive monitor metadata (not serialized in v1 snapshots).
+    pub excl_pa: u64,
+    pub excl_size: u8,
+    pub excl_is_pair: bool,
+    pub excl_expected_lo: u64,
+    pub excl_expected_hi: u64,
+    pub excl_stripe_gen: u32,
+    /// SMP vCPU index and cross-vCPU TLB shootdown state.
+    pub vcpu_id: u32,
+    pub local_tlb_epoch: u64,
+    pub pending_tlbi_ish: bool,
+    pub pending_tlbi_epoch: u64,
     /// Direct-mapped 16-byte software Fast-TLB (2048 entries = 32 KiB, shared directly with JIT).
     pub fast_tlb: Box<[FastTlbEntry; TLB_SIZE]>,
     /// Companion cold TLB metadata (ASID, global, PA, MMIO cache, block flag).
@@ -187,6 +199,16 @@ impl Cpu {
             sys: SysRegs::new(),
             timer: GenericTimer::new(),
             excl: ExclusiveMonitor::default(),
+            excl_pa: 0,
+            excl_size: 0,
+            excl_is_pair: false,
+            excl_expected_lo: 0,
+            excl_expected_hi: 0,
+            excl_stripe_gen: 0,
+            vcpu_id: 0,
+            local_tlb_epoch: 0,
+            pending_tlbi_ish: false,
+            pending_tlbi_epoch: 0,
             fast_tlb: Box::new([FastTlbEntry::empty(); TLB_SIZE]),
             tlb_aux: Box::new([TlbAux::empty(); TLB_SIZE]),
             non_global_tlb_mask: [0; TLB_SIZE / 64],
@@ -231,8 +253,16 @@ impl Cpu {
 
     /// Configure vCPU0 for standard ARM64 Linux/Darwin boot protocol.
     pub fn reset_boot(&mut self, entry_pc: u64, fdt_gpa: u64) {
+        self.reset_secondary(0, entry_pc, fdt_gpa);
+    }
+
+    /// Configure vCPU `vcpu_id` for boot or `PSCI_CPU_ON` entry:
+    /// EL1h, DAIF masked, MMU disabled, `PC = entry_pc`, `X0 = context_id`,
+    /// `MPIDR_EL1 = 0x8000_0000 | vcpu_id`.
+    pub fn reset_secondary(&mut self, vcpu_id: u32, entry_pc: u64, context_id: u64) {
+        self.vcpu_id = vcpu_id;
         self.x = [0; 31];
-        self.x[0] = fdt_gpa;
+        self.x[0] = context_id;
         self.sp_el0 = 0;
         self.sp_el1 = 0;
         self.pc = entry_pc;
@@ -241,8 +271,17 @@ impl Cpu {
         self.fpcr = 0;
         self.fpsr = 0;
         self.sys = SysRegs::new();
+        self.sys.mpidr_el1 = 0x8000_0000 | (vcpu_id as u64);
         self.timer = GenericTimer::new();
         self.excl = ExclusiveMonitor::default();
+        self.excl_pa = 0;
+        self.excl_size = 0;
+        self.excl_is_pair = false;
+        self.excl_expected_lo = 0;
+        self.excl_expected_hi = 0;
+        self.excl_stripe_gen = 0;
+        self.pending_tlbi_ish = false;
+        self.pending_tlbi_epoch = 0;
         self.tlb_page_shift = 12;
         self.tlb_page_size = 4096;
         self.tlb_page_mask = 0xFFF;
@@ -707,7 +746,7 @@ impl Cpu {
     /// Copy live architectural CPU registers and Fast-TLB pointers into `self.jit_state`
     /// before entering a compiled Wasm JIT block.
     pub fn sync_to_jit_state<B: SystemBus>(&mut self, bus: &B, insn_budget: i32) {
-        let ram_base_ptr = bus.ram().as_ptr() as usize as u32;
+        let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
         if self.last_ram_base_ptr != ram_base_ptr {
             if self.last_ram_base_ptr != 0 {
                 self.flush_tlb_all();
@@ -878,7 +917,7 @@ impl Cpu {
             };
         }
 
-        let ram_base_ptr = bus.ram().as_ptr() as usize as u32;
+        let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
         if self.last_ram_base_ptr != ram_base_ptr {
             if self.last_ram_base_ptr != 0 {
                 self.flush_tlb_all();
@@ -889,6 +928,8 @@ impl Cpu {
         if let Some(now_ns) = host_now_ns {
             self.timer.begin_wall_clock_batch(now_ns, self.insn_count);
         }
+
+        bus.smp_enter_batch(self);
 
         let start_count = self.insn_count;
         let target_count = start_count.saturating_add(max_steps);
@@ -905,18 +946,27 @@ impl Cpu {
 
             check_countdown -= 1;
             if check_countdown == 0 {
-                check_countdown = CHECK_COUNTDOWN_INTERVAL;
-                self.timer.sync_to_gic(self.insn_count, bus.gic_mut());
+                check_countdown = if bus.is_smp() {
+                    64
+                } else {
+                    CHECK_COUNTDOWN_INTERVAL
+                };
+                bus.smp_safepoint(self);
+                bus.sync_timer_to_gic(self);
                 if bus.should_yield_batch() {
                     break ExitReason::StepLimit;
                 }
                 if self.wfi_waiting {
-                    if bus.gic().has_pending_any() {
+                    if bus.has_pending_any() {
                         self.wfi_waiting = false;
                         self.next_timer_deadline_ns = None;
                         if !bus.has_pending_console_rx() {
                             self.console_rx_wake_budget = 0;
                         }
+                    } else if bus.is_smp() {
+                        self.next_timer_deadline_ns = None;
+                        self.wfi_idle_count += 1;
+                        break ExitReason::WfiIdle;
                     } else if self.console_rx_wake_budget > 0 && bus.has_pending_console_rx() {
                         // 0 ms CLI echo trick: warp ONLY this single WFI straight to XNU's
                         // armed 16 ms serial_keyboard_poll timer deadline.
@@ -955,9 +1005,9 @@ impl Cpu {
                         break ExitReason::WfiIdle;
                     }
                 }
-                if (self.pstate & PSTATE_F) == 0 && bus.gic().has_pending_fiq() {
+                if (self.pstate & PSTATE_F) == 0 && bus.has_pending_fiq() {
                     exception::take_fiq(self);
-                } else if (self.pstate & PSTATE_I) == 0 && bus.gic().has_pending_irq() {
+                } else if (self.pstate & PSTATE_I) == 0 && bus.has_pending_irq() {
                     exception::take_irq(self);
                 }
             }
@@ -976,8 +1026,7 @@ impl Cpu {
                 && (pc & 3) == 0
             {
                 let off = self.fetch_ram_off + (pc & fmask) as usize;
-                let r = bus.ram();
-                u32::from_le_bytes([r[off], r[off + 1], r[off + 2], r[off + 3]])
+                bus.ram_read_u32(off)
             } else {
                 let fetched = match mmu::fetch_insn_slow(self, bus, pc) {
                     Some(w) => w,
@@ -1049,7 +1098,8 @@ impl Cpu {
             self.insn_count += 1;
             crate::exec::execute_insn(self, bus, insn);
 
-            if self.wfi_waiting {
+            if self.wfi_waiting || bus.needs_immediate_safepoint() {
+                // Immediately check whether WFI can wake/fast-forward or flush pending TLB shootdown.
                 check_countdown = 1;
             }
         };
@@ -1062,7 +1112,8 @@ impl Cpu {
             self.timer.end_wall_clock_batch(self.insn_count);
         }
         // Sync timer at end of batch so callers observing GIC see up-to-date PPIs.
-        self.timer.sync_to_gic(self.insn_count, bus.gic_mut());
+        bus.sync_timer_to_gic(self);
+        bus.smp_leave_batch(self);
 
         StepOutcome {
             executed: total_batch_insns,
@@ -1102,6 +1153,14 @@ impl Cpu {
         self.sys = snap.sys;
         self.timer.restore(snap.timer);
         self.excl = snap.excl;
+        self.excl_pa = 0;
+        self.excl_size = 0;
+        self.excl_is_pair = false;
+        self.excl_expected_lo = 0;
+        self.excl_expected_hi = 0;
+        self.excl_stripe_gen = 0;
+        self.pending_tlbi_ish = false;
+        self.pending_tlbi_epoch = 0;
         self.insn_count = snap.insn_count;
         self.halt_reason = snap.halt_reason;
         self.wfi_waiting = snap.wfi_waiting;

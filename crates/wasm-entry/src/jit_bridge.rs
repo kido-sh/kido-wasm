@@ -7,6 +7,7 @@ use kido_arm64_core::{
 };
 use kido_devices::MachineBus;
 
+use crate::smp::ActiveMachine;
 use crate::{try_with_state, RuntimeState};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -120,7 +121,7 @@ fn with_active_jit_host<R: Copy>(default: R, f: impl FnOnce(&mut Cpu, &mut Machi
         return f(cpu, bus);
     }
     try_with_state(default, |st| {
-        let Some(ref mut machine) = st.machine else {
+        let Some(ActiveMachine::Single(ref mut machine)) = st.machine else {
             return default;
         };
         f(&mut machine.cpu, &mut machine.bus)
@@ -377,7 +378,7 @@ pub extern "C" fn vm_jit_init(table_base: u32, table_capacity: u32, hot_threshol
     let _ = core::hint::black_box(jit_table_type_sentinel as JitEntryFn);
     try_with_state(-1, |st| {
         st.last_error.clear();
-        let Some(ref mut machine) = st.machine else {
+        let Some(ref mut active) = st.machine else {
             return st.set_error("VM not initialized".to_string());
         };
         if table_base == 0 || table_capacity == 0 || table_base.checked_add(table_capacity).is_none()
@@ -386,9 +387,11 @@ pub extern "C" fn vm_jit_init(table_base: u32, table_capacity: u32, hot_threshol
         }
         st.jit_table_base = table_base;
         st.jit_table_capacity = table_capacity;
-        let ram_len = machine.bus.ram.len();
-        machine.cpu.init_jit_for_ram(ram_len, hot_threshold);
-        machine.cpu.sync_to_jit_state(&machine.bus, 0);
+        if let ActiveMachine::Single(ref mut machine) = active {
+            let ram_len = machine.bus.ram.len();
+            machine.cpu.init_jit_for_ram(ram_len, hot_threshold);
+            machine.cpu.sync_to_jit_state(&machine.bus, 0);
+        }
         0
     })
 }
@@ -397,7 +400,7 @@ pub extern "C" fn vm_jit_init(table_base: u32, table_capacity: u32, hot_threshol
 #[no_mangle]
 pub extern "C" fn vm_jit_get_cpu_state_ptr() -> u32 {
     try_with_state(0, |st| {
-        let Some(ref mut machine) = st.machine else {
+        let Some(ActiveMachine::Single(ref mut machine)) = st.machine else {
             return 0;
         };
         machine.cpu.sync_to_jit_state(&machine.bus, 0);
@@ -425,8 +428,8 @@ pub unsafe extern "C" fn vm_jit_poll_compile_request(
         return -1;
     }
     try_with_state(-1, |st| {
-        let Some(ref mut machine) = st.machine else {
-            return -1;
+        let Some(ActiveMachine::Single(ref mut machine)) = st.machine else {
+            return 0;
         };
         let ram_base = machine.bus.ram_base();
         let ram_len = machine.bus.ram.len();
@@ -468,7 +471,7 @@ pub extern "C" fn vm_jit_register_compiled_page(pa: u64, va: u64, table_slot: u3
         if !validate_table_slot(st, table_slot) {
             return st.set_error(format!("JIT table slot {table_slot} out of bounds"));
         }
-        let Some(ref mut machine) = st.machine else {
+        let Some(ActiveMachine::Single(ref mut machine)) = st.machine else {
             return st.set_error("VM not initialized".to_string());
         };
         if machine.cpu.jit_page_slots.is_empty() {
@@ -503,7 +506,7 @@ pub unsafe extern "C" fn vm_jit_poll_invalidations(out_pa_ptr: *mut u64, max_cou
         return -1;
     }
     try_with_state(-1, |st| {
-        let Some(ref mut machine) = st.machine else {
+        let Some(ActiveMachine::Single(ref mut machine)) = st.machine else {
             return 0;
         };
         let mut count = 0usize;
@@ -530,7 +533,7 @@ pub unsafe extern "C" fn vm_jit_stats(out_ptr: *mut u64) {
         return;
     }
     let vals = try_with_state([0u64; 8], |st| match st.machine {
-        Some(ref m) => [
+        Some(ActiveMachine::Single(ref m)) => [
             m.cpu.jit_blocks_compiled,
             m.cpu.jit_insns_executed,
             m.cpu.interp_insns_executed,
@@ -540,7 +543,7 @@ pub unsafe extern "C" fn vm_jit_stats(out_ptr: *mut u64) {
             m.cpu.jit_epoch as u64,
             m.cpu.jit_compile_queue.len() as u64,
         ],
-        None => [0; 8],
+        _ => [0; 8],
     });
     for (i, v) in vals.into_iter().enumerate() {
         unsafe { out_ptr.add(i).write_unaligned(v) };
@@ -558,17 +561,20 @@ pub extern "C" fn vm_jit_probe_slot(table_slot: u32, state_ptr: u32, pc_off: u32
         }
         st.machine.take()
     });
-    let Some(mut machine) = valid_and_machine else {
+    let Some(mut active) = valid_and_machine else {
         return u32::MAX;
     };
-    let cpu_ptr = &mut machine.cpu as *mut Cpu;
-    let bus_ptr = &mut machine.bus as *mut MachineBus;
-    let res = {
-        let _guard = ActiveJitGuard::enter(cpu_ptr, bus_ptr);
-        dispatch_raw_slot(table_slot, state_ptr, pc_off)
+    let res = match active {
+        ActiveMachine::Single(ref mut machine) => {
+            let cpu_ptr = &mut machine.cpu as *mut Cpu;
+            let bus_ptr = &mut machine.bus as *mut MachineBus;
+            let _guard = ActiveJitGuard::enter(cpu_ptr, bus_ptr);
+            dispatch_raw_slot(table_slot, state_ptr, pc_off)
+        }
+        ActiveMachine::Smp(_) => u32::MAX,
     };
     try_with_state((), |st| {
-        st.machine = Some(machine);
+        st.machine = Some(active);
     });
     res
 }

@@ -3,7 +3,10 @@ pub mod memory;
 pub mod pci;
 pub mod pl011;
 pub mod pl031;
+pub mod smp;
 pub mod virtio;
+
+pub use smp::{SmpMachine, SmpMachineStateSnapshot, SmpVcpuBus, VcpuSnapshot};
 
 #[cfg(test)]
 mod tests;

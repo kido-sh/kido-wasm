@@ -41,7 +41,7 @@ pub enum BlockError {
 }
 
 /// Platform-agnostic block storage backend (supports in-memory, native CoW file, or browser OPFS/HTTP).
-pub trait BlockBackend {
+pub trait BlockBackend: Send {
     fn len_bytes(&self) -> u64;
     fn read_only(&self) -> bool {
         false

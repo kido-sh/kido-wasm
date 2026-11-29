@@ -311,7 +311,7 @@ pub fn mrs<B: SystemBus>(
         REVIDR_EL1 => 0,
         // EL0=AArch64 (1), EL1=AArch64 (1), FP=0 (present), AdvSIMD=0 (present), GIC=0 (v2) or 1 (v3)
         ID_AA64PFR0_EL1 => {
-            if bus.gic().is_v3() {
+            if bus.gic_is_v3() {
                 0x0000_0000_0100_0011
             } else {
                 0x0000_0000_0000_0011
@@ -380,10 +380,10 @@ pub fn mrs<B: SystemBus>(
         VBAR_EL1 => cpu.sys.vbar_el1,
         ISR_EL1 => {
             let mut v = 0u64;
-            if bus.gic().has_pending_irq() {
+            if bus.has_pending_irq() {
                 v |= 1 << 7;
             }
-            if bus.gic().has_pending_fiq() {
+            if bus.has_pending_fiq() {
                 v |= 1 << 6;
             }
             v
@@ -395,12 +395,12 @@ pub fn mrs<B: SystemBus>(
 
         CNTKCTL_EL1 => cpu.sys.cntkctl_el1,
         CNTFRQ_EL0 => TIMER_FREQ_HZ,
-        CNTPCT_EL0 | CNTVCT_EL0 => cpu.timer.counter(cpu.insn_count),
-        CNTP_TVAL_EL0 => cpu.timer.phys_tval(cpu.insn_count),
-        CNTP_CTL_EL0 => cpu.timer.phys_ctl(cpu.insn_count),
+        CNTPCT_EL0 | CNTVCT_EL0 => bus.read_counter(cpu),
+        CNTP_TVAL_EL0 => cpu.timer.phys_tval_at(bus.read_counter(cpu)),
+        CNTP_CTL_EL0 => cpu.timer.phys_ctl_at(bus.read_counter(cpu)),
         CNTP_CVAL_EL0 => cpu.timer.phys_cval(),
-        CNTV_TVAL_EL0 => cpu.timer.virt_tval(cpu.insn_count),
-        CNTV_CTL_EL0 => cpu.timer.virt_ctl(cpu.insn_count),
+        CNTV_TVAL_EL0 => cpu.timer.virt_tval_at(bus.read_counter(cpu)),
+        CNTV_CTL_EL0 => cpu.timer.virt_ctl_at(bus.read_counter(cpu)),
         CNTV_CVAL_EL0 => cpu.timer.virt_cval(),
 
         MDSCR_EL1 => cpu.sys.mdscr_el1,
@@ -421,18 +421,18 @@ pub fn mrs<B: SystemBus>(
         PMINTENSET_EL1 | PMINTENCLR_EL1 => cpu.sys.pminten,
         PMCCFILTR_EL0 => cpu.sys.pmccfiltr_el0,
 
-        ICC_PMR_EL1 => bus.gic().icc_pmr(),
-        ICC_IAR0_EL1 => bus.gic_mut().icc_iar0(),
-        ICC_HPPIR0_EL1 => bus.gic().icc_hppir0(),
-        ICC_BPR0_EL1 => bus.gic().icc_bpr0(),
-        ICC_RPR_EL1 => bus.gic().icc_rpr(),
-        ICC_IAR1_EL1 => bus.gic_mut().icc_iar1(),
-        ICC_HPPIR1_EL1 => bus.gic().icc_hppir1(),
-        ICC_BPR1_EL1 => bus.gic().icc_bpr1(),
-        ICC_CTLR_EL1 => bus.gic().icc_ctlr(),
-        ICC_SRE_EL1 => bus.gic().icc_sre(),
-        ICC_IGRPEN0_EL1 => bus.gic().icc_igrpen0(),
-        ICC_IGRPEN1_EL1 => bus.gic().icc_igrpen1(),
+        ICC_PMR_EL1 => bus.icc_pmr(),
+        ICC_IAR0_EL1 => bus.icc_iar0(),
+        ICC_HPPIR0_EL1 => bus.icc_hppir0(),
+        ICC_BPR0_EL1 => bus.icc_bpr0(),
+        ICC_RPR_EL1 => bus.icc_rpr(),
+        ICC_IAR1_EL1 => bus.icc_iar1(),
+        ICC_HPPIR1_EL1 => bus.icc_hppir1(),
+        ICC_BPR1_EL1 => bus.icc_bpr1(),
+        ICC_CTLR_EL1 => bus.icc_ctlr(),
+        ICC_SRE_EL1 => bus.icc_sre(),
+        ICC_IGRPEN0_EL1 => bus.icc_igrpen0(),
+        ICC_IGRPEN1_EL1 => bus.icc_igrpen1(),
 
         _ => {
             // Debug breakpoint/watchpoint arrays: op0=2, op1=0, crn=0, crm=0..15, op2=4..7
@@ -566,28 +566,30 @@ pub fn msr<B: SystemBus>(
 
         CNTKCTL_EL1 => cpu.sys.cntkctl_el1 = val,
         CNTP_TVAL_EL0 => {
-            cpu.timer.write_phys_tval(cpu.insn_count, val);
-            cpu.timer.sync_to_gic(cpu.insn_count, bus.gic_mut());
+            let now = bus.read_counter(cpu);
+            cpu.timer.write_phys_tval_at(now, val);
+            bus.sync_timer_to_gic(cpu);
         }
         CNTP_CTL_EL0 => {
             cpu.timer.write_phys_ctl(val);
-            cpu.timer.sync_to_gic(cpu.insn_count, bus.gic_mut());
+            bus.sync_timer_to_gic(cpu);
         }
         CNTP_CVAL_EL0 => {
             cpu.timer.write_phys_cval(val);
-            cpu.timer.sync_to_gic(cpu.insn_count, bus.gic_mut());
+            bus.sync_timer_to_gic(cpu);
         }
         CNTV_TVAL_EL0 => {
-            cpu.timer.write_virt_tval(cpu.insn_count, val);
-            cpu.timer.sync_to_gic(cpu.insn_count, bus.gic_mut());
+            let now = bus.read_counter(cpu);
+            cpu.timer.write_virt_tval_at(now, val);
+            bus.sync_timer_to_gic(cpu);
         }
         CNTV_CTL_EL0 => {
             cpu.timer.write_virt_ctl(val);
-            cpu.timer.sync_to_gic(cpu.insn_count, bus.gic_mut());
+            bus.sync_timer_to_gic(cpu);
         }
         CNTV_CVAL_EL0 => {
             cpu.timer.write_virt_cval(val);
-            cpu.timer.sync_to_gic(cpu.insn_count, bus.gic_mut());
+            bus.sync_timer_to_gic(cpu);
         }
 
         MDSCR_EL1 => cpu.sys.mdscr_el1 = val,
@@ -615,17 +617,17 @@ pub fn msr<B: SystemBus>(
         PMINTENCLR_EL1 => cpu.sys.pminten &= !val,
         PMCCFILTR_EL0 => cpu.sys.pmccfiltr_el0 = val,
 
-        ICC_PMR_EL1 => bus.gic_mut().write_icc_pmr(val),
-        ICC_EOIR0_EL1 => bus.gic_mut().write_icc_eoir0(val),
-        ICC_BPR0_EL1 => bus.gic_mut().write_icc_bpr0(val),
-        ICC_DIR_EL1 => bus.gic_mut().write_icc_dir(val),
-        ICC_SGI1R_EL1 | ICC_SGI0R_EL1 => bus.gic_mut().write_icc_sgir(val),
-        ICC_EOIR1_EL1 => bus.gic_mut().write_icc_eoir1(val),
-        ICC_BPR1_EL1 => bus.gic_mut().write_icc_bpr1(val),
-        ICC_CTLR_EL1 => bus.gic_mut().write_icc_ctlr(val),
+        ICC_PMR_EL1 => bus.write_icc_pmr(val),
+        ICC_EOIR0_EL1 => bus.write_icc_eoir0(val),
+        ICC_BPR0_EL1 => bus.write_icc_bpr0(val),
+        ICC_DIR_EL1 => bus.write_icc_dir(val),
+        ICC_SGI1R_EL1 | ICC_SGI0R_EL1 => bus.write_icc_sgir(val),
+        ICC_EOIR1_EL1 => bus.write_icc_eoir1(val),
+        ICC_BPR1_EL1 => bus.write_icc_bpr1(val),
+        ICC_CTLR_EL1 => bus.write_icc_ctlr(val),
         ICC_SRE_EL1 => {}
-        ICC_IGRPEN0_EL1 => bus.gic_mut().write_icc_igrpen0(val),
-        ICC_IGRPEN1_EL1 => bus.gic_mut().write_icc_igrpen1(val),
+        ICC_IGRPEN0_EL1 => bus.write_icc_igrpen0(val),
+        ICC_IGRPEN1_EL1 => bus.write_icc_igrpen1(val),
 
         _ => {
             if op0 == 2 && op1 == 0 && crn == 0 {
@@ -733,8 +735,20 @@ pub fn sys_op<B: SystemBus>(
             cpu.invalidate_ic_va(bus, va);
             cpu.pc = cpu.pc.wrapping_add(4);
         }
-        // IC IALLUIS / IC IALLU (op1=0, CRn=7, CRm=1/5, op2=0): invalidate all instruction caches + JIT
-        (0, 7, 1, 0) | (0, 7, 5, 0) => {
+        // IC IALLUIS (op1=0, CRn=7, CRm=1, op2=0): inner-shareable invalidate all instruction caches + JIT
+        (0, 7, 1, 0) => {
+            if cpu.current_el() == 0 {
+                trap_sysreg(cpu, 1, op1, crn, crm, op2, rt, false);
+                return;
+            }
+            cpu.invalidate_ic_all();
+            if bus.is_smp() {
+                bus.smp_tlbi_broadcast(cpu);
+            }
+            cpu.pc = cpu.pc.wrapping_add(4);
+        }
+        // IC IALLU (op1=0, CRn=7, CRm=5, op2=0): local invalidate all instruction caches + JIT
+        (0, 7, 5, 0) => {
             if cpu.current_el() == 0 {
                 trap_sysreg(cpu, 1, op1, crn, crm, op2, rt, false);
                 return;
@@ -742,8 +756,16 @@ pub fn sys_op<B: SystemBus>(
             cpu.invalidate_ic_all();
             cpu.pc = cpu.pc.wrapping_add(4);
         }
-        // Other IC instructions (CRn=7, CRm=1 or 5): invalidate fetch cache
-        (_, 7, 1, _) | (_, 7, 5, _) => {
+        // Other IC instructions (CRn=7, CRm=1 inner-shareable or CRm=5 local): invalidate fetch cache
+        (_, 7, 1, _) => {
+            if bus.is_smp() {
+                bus.smp_tlbi_broadcast(cpu);
+            } else {
+                cpu.invalidate_fetch_cache();
+            }
+            cpu.pc = cpu.pc.wrapping_add(4);
+        }
+        (_, 7, 5, _) => {
             cpu.invalidate_fetch_cache();
             cpu.pc = cpu.pc.wrapping_add(4);
         }
@@ -768,13 +790,15 @@ pub fn sys_op<B: SystemBus>(
             cpu.sys.par_el1 = mmu::address_translate_par(cpu, bus, va, target_el, is_write);
             cpu.pc = cpu.pc.wrapping_add(4);
         }
-        // TLBI (CRn=8): targeted VA/ASID invalidation preserving unrelated kernel entries
-        (_, 8, _, _) => {
+        // TLBI (CRn=8): broadcast inner/outer shareable invalidations in SMP, targeted VA/ASID locally.
+        (_, 8, crm, _) => {
             if cpu.current_el() == 0 {
                 trap_sysreg(cpu, 1, op1, crn, crm, op2, rt, false);
                 return;
             }
-            if op1 == 0 && matches!(crm, 1 | 3 | 7) {
+            if bus.is_smp() && crm != 7 {
+                bus.smp_tlbi_broadcast(cpu);
+            } else if op1 == 0 && matches!(crm, 1 | 3 | 7) {
                 match op2 {
                     // VAE1* / VALE1*: invalidate targeted VA (+ ASID for non-global entries)
                     1 | 5 => {

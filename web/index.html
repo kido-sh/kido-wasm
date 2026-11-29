@@ -66,11 +66,13 @@
 
       <div class="topbar-right">
         <div class="stats" aria-label="Emulator telemetry">
-          <span class="stat-item" id="stat-mips" title="Active AArch64 interpreter throughput">-- MIPS</span>
+          <span class="stat-item" id="stat-mips" title="Active AArch64 aggregate throughput">-- MIPS</span>
           <span class="stat-sep" aria-hidden="true">/</span>
           <span class="stat-item" id="stat-chunks" title="On-demand 256 KiB disk chunks fetched">0 chunks</span>
           <span class="cache-badge" id="stat-cache" hidden title="Warm snapshot loaded from local OPFS cache">OPFS</span>
         </div>
+
+        <button type="button" class="btn btn-subtle btn-hud-toggle is-active" id="btn-toggle-hud" aria-expanded="true" aria-controls="mips-hud" title="Toggle live multi-core MIPS and CPU telemetry panel">CPU 1c</button>
 
         <div class="snap-status" id="snap-status" hidden>
           <span class="snap-pill" id="snap-pill" role="status" aria-live="polite"></span>
@@ -206,6 +208,73 @@
           <canvas id="gpu-canvas" class="gpu-canvas" width="512" height="512" aria-label="Live WebGPU 3D output"></canvas>
         </div>
       </section>
+
+      <aside class="mips-hud" id="mips-hud" aria-label="Live Multi-Core MIPS and JIT Telemetry">
+        <div class="term-bar hud-bar">
+          <div class="term-bar-left">
+            <span class="hud-title">Telemetry</span>
+            <span class="hud-mode-badge is-single" id="hud-mode-badge">1c</span>
+          </div>
+          <div class="term-bar-right">
+            <button type="button" class="btn-pane-close" id="btn-hud-collapse" title="Collapse telemetry panel" aria-label="Collapse telemetry panel">Hide</button>
+          </div>
+        </div>
+        <div class="hud-body">
+          <div class="hud-hero">
+            <div class="hud-hero-row">
+              <span class="hud-total-mips" id="hud-total-mips">0.0</span>
+              <span class="hud-mips-unit">MIPS</span>
+            </div>
+            <div class="hud-hero-sub">
+              <span id="hud-peak-mips">Peak --</span>
+              <span class="hud-sub-sep" aria-hidden="true">/</span>
+              <span id="hud-online-label">1/1 online</span>
+            </div>
+          </div>
+
+          <div class="hud-section">
+            <div class="hud-section-head">
+              <span class="hud-label">vCPUs</span>
+              <span class="hud-host-note" id="hud-host-note">Using 1 of 4 host cores</span>
+            </div>
+            <div class="hud-cpu-selector" role="group" aria-label="Select vCPU count">
+              <button type="button" class="hud-cpu-btn is-active" data-cpus="auto" aria-pressed="true">Auto</button>
+              <button type="button" class="hud-cpu-btn" data-cpus="1" aria-pressed="false">1</button>
+              <button type="button" class="hud-cpu-btn" data-cpus="2" aria-pressed="false">2</button>
+              <button type="button" class="hud-cpu-btn" data-cpus="4" aria-pressed="false">4</button>
+              <button type="button" class="hud-cpu-btn" data-cpus="8" aria-pressed="false">8</button>
+              <button type="button" class="hud-cpu-btn" data-cpus="16" aria-pressed="false">16</button>
+            </div>
+          </div>
+
+          <div class="hud-section hud-cores-section">
+            <div class="hud-section-head">
+              <span class="hud-label">Per-Core MIPS</span>
+              <span class="hud-unit-hint">live</span>
+            </div>
+            <div class="hud-core-list" id="hud-core-list"></div>
+          </div>
+
+          <div class="hud-metrics-grid">
+            <div class="hud-metric">
+              <span class="hud-metric-k">JIT Blocks</span>
+              <span class="hud-metric-v" id="hud-jit-blocks">0 (interp)</span>
+            </div>
+            <div class="hud-metric">
+              <span class="hud-metric-k">Guest RAM</span>
+              <span class="hud-metric-v" id="hud-ram">--</span>
+            </div>
+            <div class="hud-metric">
+              <span class="hud-metric-k">Disk Chunks</span>
+              <span class="hud-metric-v" id="hud-chunks">0</span>
+            </div>
+            <div class="hud-metric">
+              <span class="hud-metric-k">Engine</span>
+              <span class="hud-metric-v" id="hud-engine">Wasm 1c</span>
+            </div>
+          </div>
+        </div>
+      </aside>
     </main>
 
     <section class="wgsl-bar" id="wgsl-bar" aria-label="Live WGSL kernel compilation feed" hidden>

@@ -17,7 +17,8 @@ use crate::disk_pack::{
     compress_chunk, ChunkCompression, ChunkFetcher, ChunkedDisk, ChunkedDiskCounters,
 };
 use crate::{
-    inspect_snapshot_header, restore_snapshot, save_snapshot, SnapshotCompression, HEADER_LEN,
+    inspect_snapshot_header, restore_smp_snapshot, restore_snapshot, save_smp_snapshot,
+    save_snapshot, SnapshotCompression, HEADER_LEN, SNAPSHOT_VERSION, SNAPSHOT_VERSION_V2,
 };
 
 struct MemChunkFetcher {
@@ -793,4 +794,95 @@ fn live_snapshot_fork_isolates_vm1_and_vm2_ram_disk_and_net() {
     let f2 = vm2.drain_wisp_tx_frame().expect("VM 2 should emit Wisp CONNECT");
     assert_eq!(f2[0], 0x01);
     assert!(vm1.wisp_stream_rx_room(vm1_stream).is_some());
+}
+
+
+#[test]
+fn snapshot_v2_roundtrip_16_vcpus_and_v1_compat() {
+    use kido_arm64_core::{VCPU_STATE_OFF, VCPU_STATE_RUNNING, VCPU_STATE_WFI};
+    use kido_devices::SmpMachine;
+
+    let smp = SmpMachine::new(16, 4 * 1024 * 1024, 1_750_000_000).unwrap();
+    let base_disk = vec![0x22u8; 64 * 1024];
+    smp.attach_blk(Box::new(MemoryDisk::new(base_disk.clone(), false)))
+        .unwrap();
+
+    // Populate distinct state on all 16 vCPUs + GICv3 redistributors + shared clock/TLB epoch.
+    smp.shared.clock.reset_to(12_345_678);
+    smp.shared
+        .tlb_global_epoch
+        .store(42, std::sync::atomic::Ordering::Release);
+    smp.shared
+        .gic
+        .write_dist(0, 0x000, 4, 0x13); // ARE | ENGRP0 | ENGRP1
+    smp.shared
+        .gic
+        .write_dist(0, 0x6000 + 35 * 8, 8, 7); // Route SPI 35 to vCPU 7
+    for i in 0..16usize {
+        let mut slot = smp.vcpus[i].lock().unwrap();
+        slot.cpu.pc = RAM_BASE + 0x1000 + (i as u64) * 0x100;
+        slot.cpu.x[0] = 0x1000 + i as u64;
+        slot.cpu.x[1] = 0xDEAD_0000 | (i as u64);
+        slot.cpu.sys.mpidr_el1 = 0x8000_0000 | (i as u64);
+        slot.cpu.insn_count = 1000 * (i as u64 + 1);
+        slot.bus.cpu_if.pmr = 0xF0;
+        slot.bus.cpu_if.cpu_ctlr = 0xB;
+        let state = match i {
+            0..=7 => VCPU_STATE_RUNNING,
+            8..=11 => VCPU_STATE_WFI,
+            _ => VCPU_STATE_OFF,
+        };
+        smp.shared.vcpus[i]
+            .state
+            .store(state, std::sync::atomic::Ordering::Release);
+        smp.shared
+            .gic
+            .write_redist((i as u64) * 0x20000 + 0x10100, 4, (1 << 27) | (1 << 0));
+    }
+
+    let expected = smp.snapshot_state().unwrap();
+    for comp in [
+        SnapshotCompression::Raw,
+        SnapshotCompression::Lz4,
+        SnapshotCompression::Deflate,
+    ] {
+        let (bytes, _stats) = save_smp_snapshot(&smp, comp).unwrap();
+        let hdr = inspect_snapshot_header(&bytes).unwrap();
+        assert_eq!(hdr.version, SNAPSHOT_VERSION_V2);
+        assert_eq!(hdr.compression, comp);
+
+        let (restored, rhdr) = restore_smp_snapshot(
+            &bytes,
+            16,
+            vec![Box::new(MemoryDisk::new(base_disk.clone(), false))],
+        )
+        .unwrap();
+        assert_eq!(rhdr.version, SNAPSHOT_VERSION_V2);
+        assert_eq!(restored.num_vcpus, 16);
+        let got = restored.snapshot_state().unwrap();
+        assert_eq!(got.num_vcpus, 16);
+        assert_eq!(got.tlb_global_epoch, 42);
+        assert_eq!(got.vcpus, expected.vcpus);
+        assert_eq!(got.gic_dist, expected.gic_dist);
+        assert_eq!(got.gic_redists, expected.gic_redists);
+    }
+
+    // Backwards compatibility: restore a v1 single-vCPU snapshot into a 4-vCPU SmpMachine.
+    let (v1_vm, v1_disk) = build_populated_vm();
+    let v1_expected = v1_vm.snapshot_state().unwrap();
+    let (v1_bytes, _) = save_snapshot(&v1_vm, SnapshotCompression::Lz4).unwrap();
+    let (upgraded, uhdr) = restore_smp_snapshot(
+        &v1_bytes,
+        4,
+        vec![Box::new(MemoryDisk::new(v1_disk, false))],
+    )
+    .unwrap();
+    assert_eq!(uhdr.version, SNAPSHOT_VERSION);
+    assert_eq!(upgraded.num_vcpus, 4);
+    let up_state = upgraded.snapshot_state().unwrap();
+    assert_eq!(up_state.vcpus[0].cpu.pc, v1_expected.cpu.pc);
+    assert_eq!(up_state.vcpus[0].cpu.x, v1_expected.cpu.x);
+    for i in 1..4 {
+        assert_eq!(up_state.vcpus[i].online_state, VCPU_STATE_OFF as u8);
+    }
 }

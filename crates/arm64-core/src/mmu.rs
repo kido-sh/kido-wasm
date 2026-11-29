@@ -356,7 +356,7 @@ pub fn translate_va_to_pa_nofault<B: SystemBus>(
     let idx = ((va >> page_shift) as usize) & TLB_MASK;
     let entry = cpu.fast_tlb[idx];
     if entry.va_page == va_page && (entry.meta & FAST_TLB_GEN_MASK) == (cpu.tlb_gen << 8) {
-        let ram_base_ptr = bus.ram().as_ptr() as usize as u32;
+        let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
         let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
         return Some(
             bus.ram_base()
@@ -440,7 +440,7 @@ pub fn translate<B: SystemBus>(
     let expected = tlb_gen_shifted | fast_req;
 
     if entry.va_page == va_page && (entry.meta & check_mask) == expected {
-        let ram_base_ptr = bus.ram().as_ptr() as usize as u32;
+        let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
         let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
         let pa = bus
             .ram_base()
@@ -479,7 +479,7 @@ fn translate_slow<B: SystemBus>(
             && (entry.meta & smc_mask) == (tlb_gen_shifted | fast_req)
             && (entry.meta & FAST_TLB_FLAG_HAS_JIT_CODE) != 0
         {
-            let ram_base_ptr = bus.ram().as_ptr() as usize as u32;
+            let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
             let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
             let pa_page = bus.ram_base().wrapping_add(ram_off as u64);
             let pa = pa_page.wrapping_add(va & page_mask);
@@ -528,7 +528,7 @@ fn translate_slow<B: SystemBus>(
             cpu.invalidate_jit_code_pa(res.pa, bus.ram_base());
         }
         let has_jit = cpu.pa_page_has_jit_code(pa_page, page_shift, bus.ram_base());
-        let host_ram_ptr = (bus.ram().as_ptr() as usize).wrapping_add(ram_off) as u32;
+        let host_ram_ptr = (bus.ram_raw_ptr() as usize).wrapping_add(ram_off) as u32;
         let meta = tlb_gen_shifted
             | if has_jit { FAST_TLB_FLAG_HAS_JIT_CODE } else { 0 }
             | encode_fast_tlb_perms(res.perms);
@@ -573,8 +573,7 @@ pub fn fetch_insn_slow<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, pc: u64) -> Opt
                 cpu.fetch_gen = cpu.tlb_gen;
                 cpu.fetch_el = el;
                 let off = ram_off + (pc & tlb_mask) as usize;
-                let r = bus.ram();
-                Some(u32::from_le_bytes([r[off], r[off + 1], r[off + 2], r[off + 3]]))
+                Some(bus.ram_read_u32(off))
             } else {
                 Some(bus.read_phys_u32(pa))
             }
@@ -592,7 +591,7 @@ pub fn fetch_insn_slow<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, pc: u64) -> Opt
 }
 
 #[cold]
-fn take_data_abort(cpu: &mut Cpu, va: u64, is_write: bool, fsc: u32) {
+pub(crate) fn take_data_abort(cpu: &mut Cpu, va: u64, is_write: bool, fsc: u32) {
     let ec = if cpu.current_el() == 0 {
         ExceptionClass::DataAbortLower
     } else {
@@ -615,7 +614,13 @@ pub fn zero_line_64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, raw_va: u64) -> bo
             }
             if ram_off != usize::MAX {
                 let off = ram_off + ((pa as usize) & page_mask);
-                bus.ram_mut()[off..off + 64].fill(0);
+                if bus.is_smp() {
+                    for i in 0..8usize {
+                        bus.ram_write_u64(off + i * 8, 0);
+                    }
+                } else {
+                    bus.ram_mut()[off..off + 64].fill(0);
+                }
             } else {
                 for i in 0..8u64 {
                     bus.write_phys_u64(pa + i * 8, 0);
@@ -637,7 +642,7 @@ pub fn load_u8<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u8> 
     match translate(cpu, bus, va, el, AccessType::Read) {
         Ok((pa, ram_off)) => {
             if ram_off != usize::MAX {
-                Some(bus.ram()[ram_off + ((pa as usize) & page_mask)])
+                Some(bus.ram_read_u8(ram_off + ((pa as usize) & page_mask)))
             } else {
                 Some(bus.read_phys_u8(pa))
             }
@@ -658,9 +663,7 @@ pub fn load_u16<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u16
         match translate(cpu, bus, va, el, AccessType::Read) {
             Ok((pa, ram_off)) => {
                 if ram_off != usize::MAX {
-                    let r = bus.ram();
-                    let off = ram_off + page_off;
-                    Some(u16::from_le_bytes([r[off], r[off + 1]]))
+                    Some(bus.ram_read_u16(ram_off + page_off))
                 } else {
                     Some(bus.read_phys_u16(pa))
                 }
@@ -686,9 +689,7 @@ pub fn load_u32<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u32
         match translate(cpu, bus, va, el, AccessType::Read) {
             Ok((pa, ram_off)) => {
                 if ram_off != usize::MAX {
-                    let r = bus.ram();
-                    let off = ram_off + page_off;
-                    Some(u32::from_le_bytes([r[off], r[off + 1], r[off + 2], r[off + 3]]))
+                    Some(bus.ram_read_u32(ram_off + page_off))
                 } else {
                     Some(bus.read_phys_u32(pa))
                 }
@@ -716,18 +717,7 @@ pub fn load_u64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u64
         match translate(cpu, bus, va, el, AccessType::Read) {
             Ok((pa, ram_off)) => {
                 if ram_off != usize::MAX {
-                    let r = bus.ram();
-                    let off = ram_off + page_off;
-                    Some(u64::from_le_bytes([
-                        r[off],
-                        r[off + 1],
-                        r[off + 2],
-                        r[off + 3],
-                        r[off + 4],
-                        r[off + 5],
-                        r[off + 6],
-                        r[off + 7],
-                    ]))
+                    Some(bus.ram_read_u64(ram_off + page_off))
                 } else {
                     Some(bus.read_phys_u64(pa))
                 }
@@ -755,10 +745,10 @@ pub fn load_u128<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u1
         match translate(cpu, bus, va, el, AccessType::Read) {
             Ok((pa, ram_off)) => {
                 if ram_off != usize::MAX {
-                    let r = bus.ram();
                     let off = ram_off + page_off;
-                    let bytes: [u8; 16] = r[off..off + 16].try_into().unwrap();
-                    Some(u128::from_le_bytes(bytes))
+                    let lo = bus.ram_read_u64(off);
+                    let hi = bus.ram_read_u64(off + 8);
+                    Some((lo as u128) | ((hi as u128) << 64))
                 } else {
                     let lo = bus.read_phys_u64(pa);
                     let hi = bus.read_phys_u64(pa.wrapping_add(8));
@@ -787,7 +777,7 @@ pub fn store_u8<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u8) -> b
                 cpu.excl.valid = false;
             }
             if ram_off != usize::MAX {
-                bus.ram_mut()[ram_off + ((pa as usize) & page_mask)] = val;
+                bus.ram_write_u8(ram_off + ((pa as usize) & page_mask), val);
             } else {
                 bus.write_phys_u8(pa, val);
             }
@@ -812,8 +802,7 @@ pub fn store_u16<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u16) ->
                     cpu.excl.valid = false;
                 }
                 if ram_off != usize::MAX {
-                    let off = ram_off + page_off;
-                    bus.ram_mut()[off..off + 2].copy_from_slice(&val.to_le_bytes());
+                    bus.ram_write_u16(ram_off + page_off, val);
                 } else {
                     bus.write_phys_u16(pa, val);
                 }
@@ -847,8 +836,7 @@ pub fn store_u32<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u32) ->
                     cpu.excl.valid = false;
                 }
                 if ram_off != usize::MAX {
-                    let off = ram_off + page_off;
-                    bus.ram_mut()[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                    bus.ram_write_u32(ram_off + page_off, val);
                 } else {
                     bus.write_phys_u32(pa, val);
                 }
@@ -886,8 +874,7 @@ pub fn store_u64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u64) ->
                     cpu.excl.valid = false;
                 }
                 if ram_off != usize::MAX {
-                    let off = ram_off + page_off;
-                    bus.ram_mut()[off..off + 8].copy_from_slice(&val.to_le_bytes());
+                    bus.ram_write_u64(ram_off + page_off, val);
                 } else {
                     bus.write_phys_u64(pa, val);
                 }
@@ -929,7 +916,8 @@ pub fn store_u128<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u128) 
                 }
                 if ram_off != usize::MAX {
                     let off = ram_off + page_off;
-                    bus.ram_mut()[off..off + 16].copy_from_slice(&val.to_le_bytes());
+                    bus.ram_write_u64(off, val as u64);
+                    bus.ram_write_u64(off + 8, (val >> 64) as u64);
                 } else {
                     bus.write_phys_u64(pa, val as u64);
                     bus.write_phys_u64(pa.wrapping_add(8), (val >> 64) as u64);
@@ -966,7 +954,7 @@ pub fn load_unpriv_u64<B: SystemBus>(
         match translate(cpu, bus, addr, 0, AccessType::Read) {
             Ok((pa, ram_off)) => {
                 let b = if ram_off != usize::MAX {
-                    bus.ram()[ram_off + ((pa as usize) & page_mask)]
+                    bus.ram_read_u8(ram_off + ((pa as usize) & page_mask))
                 } else {
                     bus.read_phys_u8(pa)
                 };
@@ -1002,7 +990,7 @@ pub fn store_unpriv<B: SystemBus>(
         let b = ((val >> (i * 8)) & 0xFF) as u8;
         if let Ok((pa, ram_off)) = translate(cpu, bus, addr, 0, AccessType::Write) {
             if ram_off != usize::MAX {
-                bus.ram_mut()[ram_off + ((pa as usize) & page_mask)] = b;
+                bus.ram_write_u8(ram_off + ((pa as usize) & page_mask), b);
             } else {
                 bus.write_phys_u8(pa, b);
             }

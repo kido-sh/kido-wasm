@@ -1,5 +1,11 @@
 import { Ghostty, Terminal, init as initGhostty } from "ghostty-web";
 import {
+  MipsHudController,
+  canUseSharedMemory,
+  parseCpuParam,
+  resolveCpuSelection,
+} from "./mips-hud.js";
+import {
   PLAYGROUND_PROFILE,
   buildWebGpuTierPopover,
   canStartFork,
@@ -118,10 +124,18 @@ const btnRestore = document.getElementById("btn-restore");
 const btnFork = document.getElementById("btn-fork");
 const btnReset = document.getElementById("btn-reset");
 const btnColdBoot = document.getElementById("btn-cold-boot");
+const elMipsHud = document.getElementById("mips-hud");
+const btnToggleHud = document.getElementById("btn-toggle-hud");
+const btnHudCollapse = document.getElementById("btn-hud-collapse");
 const cmdChips = Array.from(document.querySelectorAll(".chip"));
 
 let wasmModulePromise = null;
+let smpWasmModulePromise = null;
 let ghosttyWasmModule = null;
+const sabAvailable = canUseSharedMemory(window);
+const hostCoreCount = Math.max(1, Math.floor(Number(navigator.hardwareConcurrency) || 4));
+let cpuPlan = parseCpuParam(window.location.search, hostCoreCount, sabAvailable);
+let mipsHud = null;
 
 class TranscriptRing {
   constructor(maxChars = 131072, trimTarget = 65536) {
@@ -257,6 +271,14 @@ let latestStats = {
   lastForkMs: 0,
   lastForkCaptureMs: 0,
   lastForkBootMs: 0,
+  numVcpus: 1,
+  smpMode: false,
+  onlineMask: 1,
+  runningMask: 0,
+  perCpuMips: [],
+  perCpuStates: [],
+  jitBlocks: 0,
+  ramMib: 0,
 };
 
 let forkStats = {
@@ -564,6 +586,10 @@ function resolveWasmUrl() {
   return new URL("./kido_wasm_entry.wasm", window.location.href).href;
 }
 
+function resolveSmpWasmUrl() {
+  return new URL("./kido_wasm_entry_smp.wasm", window.location.href).href;
+}
+
 function getPrecompiledWasmModule() {
   if (!wasmModulePromise) {
     const wasmUrl = resolveWasmUrl();
@@ -586,6 +612,31 @@ function getPrecompiledWasmModule() {
     })();
   }
   return wasmModulePromise;
+}
+
+function getPrecompiledSmpWasmModule() {
+  if (!sabAvailable) return Promise.resolve(null);
+  if (!smpWasmModulePromise) {
+    const smpUrl = resolveSmpWasmUrl();
+    smpWasmModulePromise = (async () => {
+      try {
+        const res = await fetch(smpUrl);
+        if (!res.ok) return null;
+        if (typeof WebAssembly.compileStreaming === "function") {
+          try {
+            return await WebAssembly.compileStreaming(res.clone());
+          } catch {
+            // Fall through to ArrayBuffer compile.
+          }
+        }
+        const buf = await res.arrayBuffer();
+        return await WebAssembly.compile(buf);
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return smpWasmModulePromise;
 }
 
 function isLoopbackHost(hostname) {
@@ -1566,6 +1617,9 @@ async function handleForkClick() {
   });
   forkReadyPromise.catch(() => {});
 
+  const forkCpus = Math.max(1, Number(latestStats.numVcpus || 1));
+  const precompiledSmpWasm =
+    forkCpus > 1 && sabAvailable ? await getPrecompiledSmpWasmModule() : null;
   fw.postMessage({
     type: "prepare-fork",
     diskManifest: primaryBootInfo.diskManifest,
@@ -1574,9 +1628,12 @@ async function handleForkClick() {
     prompt: primaryBootInfo.prompt,
     assetsBase: primaryBootInfo.assetsBase,
     wasmUrl: resolveWasmUrl(),
+    smpWasmUrl: resolveSmpWasmUrl(),
     wispUrl: primaryBootInfo.wispUrl || "off",
     klMirrorBase: primaryBootInfo.klMirrorBase,
     wasmModule: precompiledWasm,
+    smpWasmModule: precompiledSmpWasm,
+    cpus: forkCpus,
   });
 
   let captured;
@@ -1706,6 +1763,8 @@ async function spawnBoot(mode) {
   savedSnapshot = null;
   primaryTranscriptRing.clear();
   decoder = new TextDecoder("utf-8", { fatal: false });
+  const targetCpus = cpuPlan.effectiveVcpus;
+  const wantSmp = targetCpus > 1 && sabAvailable;
   latestStats = {
     ...latestStats,
     ready: false,
@@ -1720,7 +1779,16 @@ async function spawnBoot(mode) {
     downloadMs: 0,
     totalMs: 0,
     cached: false,
+    numVcpus: mode === "cold" ? targetCpus : 1,
+    smpMode: mode === "cold" && wantSmp,
+    onlineMask: 1,
+    runningMask: 0,
+    perCpuMips: [],
+    perCpuStates: [],
+    jitBlocks: 0,
+    ramMib: 0,
   };
+  mipsHud?.resetTelemetry(latestStats.numVcpus, latestStats.smpMode);
 
   if (forkOpen) {
     closeFork({ refitPrimary: false });
@@ -1757,10 +1825,21 @@ async function spawnBoot(mode) {
       showOverlay("Loading Darwin snapshot...", "Fetching warm snapshot and sparse disk manifest", 4);
     }
   } else {
-    showOverlay("Loading XNU kernel and initrd...", "Booting unmodified Apple XNU from instruction 0", 4);
+    showOverlay(
+      targetCpus > 1
+        ? `Cold booting ${targetCpus}-vCPU Apple XNU...`
+        : "Loading XNU kernel and initrd...",
+      targetCpus > 1
+        ? `Booting unmodified arm64 Darwin SMP across ${targetCpus} Web Workers`
+        : "Booting unmodified Apple XNU from instruction 0",
+      4,
+    );
   }
 
-  const precompiledWasm = await getPrecompiledWasmModule();
+  const [precompiledWasm, precompiledSmpWasm] = await Promise.all([
+    getPrecompiledWasmModule(),
+    wantSmp ? getPrecompiledSmpWasmModule() : Promise.resolve(null),
+  ]);
   if (gen !== bootGeneration) return;
 
   worker = new Worker(new URL("./vm-worker.js", import.meta.url), {
@@ -1815,6 +1894,18 @@ async function spawnBoot(mode) {
         latestStats.downloadMs = msg.downloadMs;
         latestStats.totalMs = msg.totalMs;
         latestStats.cached = Boolean(msg.cached);
+        latestStats.numVcpus = Math.max(1, Number(msg.numVcpus || 1));
+        latestStats.smpMode = Boolean(msg.smpMode && latestStats.numVcpus > 1);
+        latestStats.ramMib = Number(msg.ramMib || 512);
+        mipsHud?.setCpuPlan(cpuPlan, latestStats.numVcpus, latestStats.smpMode);
+        mipsHud?.update({
+          numVcpus: latestStats.numVcpus,
+          smpMode: latestStats.smpMode,
+          ramMib: latestStats.ramMib,
+          fetchedChunks: 0,
+          onlineMask: 1,
+          totalMips: 0,
+        });
         if (msg.metalInfo) {
           metalInfo = msg.metalInfo;
         }
@@ -1833,7 +1924,8 @@ async function spawnBoot(mode) {
         };
 
         elStatCache.hidden = !msg.cached;
-        elTermMeta.textContent = msg.ramMib ? `${msg.ramMib} MiB` : "";
+        const cpuMeta = latestStats.numVcpus > 1 ? `${latestStats.numVcpus} vCPUs / ` : "";
+        elTermMeta.textContent = msg.ramMib ? `${cpuMeta}${msg.ramMib} MiB` : "";
         const safePrompt = sanitizeTerminalText(msg.prompt || "# ");
         if (msg.mode === "instant") {
           term.write(safePrompt);
@@ -1853,7 +1945,7 @@ async function spawnBoot(mode) {
         break;
       }
       case "stats": {
-        const mips = Number(msg.mips || 0);
+        const mips = Number(msg.totalMips ?? msg.mips ?? 0);
         latestStats.mips = mips;
         if (mips > latestStats.maxMips) {
           latestStats.maxMips = mips;
@@ -1865,7 +1957,7 @@ async function spawnBoot(mode) {
         latestStats.dirtyBlocks = msg.dirtyBlocks || 0;
         latestStats.wfiIdleCount = msg.wfiIdleCount || 0;
         latestStats.tlbMisses = msg.tlbMisses || 0;
-        latestStats.jitBlocks = msg.jitBlocks || 0;
+        latestStats.jitBlocks = Number(msg.jitBlocks || 0);
         latestStats.jitInsns = msg.jitInsns || 0;
         latestStats.interpInsns = msg.interpInsns || 0;
         latestStats.jitHotPages = msg.jitHotPages || 0;
@@ -1876,6 +1968,17 @@ async function spawnBoot(mode) {
         latestStats.opfsAvgHitMs = Number(msg.opfsAvgHitMs || 0);
         latestStats.xhrAvgMissMs = Number(msg.xhrAvgMissMs || 0);
         latestStats.batchInsns = msg.batchInsns || 0;
+        latestStats.numVcpus = Math.max(1, Number(msg.numVcpus || latestStats.numVcpus || 1));
+        latestStats.smpMode = Boolean(msg.smpMode && latestStats.numVcpus > 1);
+        latestStats.onlineMask =
+          typeof msg.onlineMask === "number" ? msg.onlineMask >>> 0 : latestStats.onlineMask;
+        latestStats.runningMask =
+          typeof msg.runningMask === "number" ? msg.runningMask >>> 0 : 0;
+        latestStats.perCpuMips = Array.isArray(msg.perCpuMips) ? msg.perCpuMips : [mips];
+        latestStats.perCpuStates = Array.isArray(msg.perCpuStates) ? msg.perCpuStates : [msg.idle ? 3 : 2];
+        if (Number(msg.ramMib) > 0) {
+          latestStats.ramMib = Number(msg.ramMib);
+        }
 
         if (mips > 0.05) {
           elStatMips.textContent = `${mips.toFixed(1)} MIPS`;
@@ -1887,6 +1990,7 @@ async function spawnBoot(mode) {
           msg.fetchedChunks > 0
             ? `${msg.fetchedChunks} chunks (${kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`})`
             : "0 chunks";
+        mipsHud?.update(msg);
         break;
       }
       case "jit-self-test-result": {
@@ -1964,10 +2068,31 @@ async function spawnBoot(mode) {
     type: mode === "instant" ? "boot-instant" : "boot-cold",
     assetsBase: resolveAssetsBase(),
     wasmUrl: resolveWasmUrl(),
+    smpWasmUrl: resolveSmpWasmUrl(),
     wispUrl: resolveWispUrl(),
     klMirrorBase: resolveKlMirrorBase(),
     wasmModule: precompiledWasm,
+    smpWasmModule: precompiledSmpWasm,
+    cpus: targetCpus,
   });
+}
+
+function handleCpuSelectionChange(nextSelection, { updateUrl = true, boot = true } = {}) {
+  cpuPlan = resolveCpuSelection(nextSelection, hostCoreCount, sabAvailable);
+  if (updateUrl && typeof window.history?.replaceState === "function") {
+    const url = new URL(window.location.href);
+    if (cpuPlan.selection === "auto") {
+      url.searchParams.delete("cpus");
+    } else {
+      url.searchParams.set("cpus", String(cpuPlan.selection));
+    }
+    window.history.replaceState(null, "", url.toString());
+  }
+  const willSmp = cpuPlan.effectiveVcpus > 1 && sabAvailable;
+  mipsHud?.setCpuPlan(cpuPlan, cpuPlan.effectiveVcpus, willSmp);
+  if (boot) {
+    void spawnBoot(willSmp ? "cold" : "instant");
+  }
 }
 
 async function bootUi() {
@@ -2109,6 +2234,22 @@ async function bootUi() {
     });
   }
 
+  mipsHud = new MipsHudController({
+    root: elMipsHud,
+    toggleBtn: btnToggleHud,
+    collapseBtn: btnHudCollapse,
+    stageEl: elStage,
+    appEl: elApp,
+    onSelectCpus: (sel) => handleCpuSelectionChange(sel),
+    onVisibilityChange: () => {
+      requestAnimationFrame(() => {
+        refitAllTerminals();
+      });
+    },
+  });
+  mipsHud.setCpuPlan(cpuPlan, cpuPlan.effectiveVcpus, cpuPlan.effectiveVcpus > 1 && sabAvailable);
+  mipsHud.setVisible(window.innerWidth >= 960);
+
   // Expose minimal read-only telemetry and input bridge for automated E2E verification.
   window.__kidoPlay = {
     sendInput: (text) => sendPrimaryInput(String(text)),
@@ -2119,6 +2260,10 @@ async function bootUi() {
     getStats: () => ({
       ...latestStats,
       profile: activeProfile,
+      cpuPlan: { ...cpuPlan },
+      sabAvailable,
+      hostCoreCount,
+      hudVisible: Boolean(mipsHud?.visible),
       gpuAvailable: Boolean(metalInfo?.available),
       gpuTier: metalInfo ? metalInfo.tier : null,
       gpuTierCode: metalInfo ? metalInfo.tierCode : "OFF",
@@ -2141,6 +2286,8 @@ async function bootUi() {
     getGpuCanvasState: () => ({ ...gpuCanvasState, visible: gpuCanvasVisible }),
     setFocusedVm: (vmId) => setFocusedVm(vmId),
     setProfile: (profile) => handleProfileSwitch(profile),
+    setCpus: (sel) => handleCpuSelectionChange(sel),
+    setHudVisible: (visible) => mipsHud?.setVisible(visible),
     reset: () => spawnBoot("instant"),
     coldBoot: () => spawnBoot("cold"),
     instantBoot: () => spawnBoot("instant"),
@@ -2152,8 +2299,15 @@ async function bootUi() {
   };
 
   const initial = resolveInitialUrlConfig(window.location.search);
+  const rawParams = new URLSearchParams(window.location.search);
+  const explicitInstant = String(rawParams.get("boot") || "").trim().toLowerCase() === "instant";
+  const initialBootMode =
+    initial.bootMode === "cold" ||
+    (cpuPlan.explicit && cpuPlan.effectiveVcpus > 1 && sabAvailable && !explicitInstant)
+      ? "cold"
+      : initial.bootMode;
   applyProfileUi(initial.profile, { updateUrl: false });
-  void spawnBoot(initial.bootMode);
+  void spawnBoot(initialBootMode);
 }
 
 void bootUi();

@@ -445,6 +445,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kido-kirito"
+version = "0.1.0"
+dependencies = [
+ "kido-arm64-core",
+]
+
+[[package]]
 name = "kido-snapshot"
 version = "0.1.0"
 dependencies = [

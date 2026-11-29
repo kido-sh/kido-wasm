@@ -1,0 +1,537 @@
+/* Live Multi-Core MIPS & JIT Telemetry HUD + vCPU config + Safari SAB helpers. */
+
+export const MAX_SMP_VCPUS = 16;
+export const CPU_SELECTOR_OPTIONS = Object.freeze(["auto", 1, 2, 4, 8, 16]);
+
+export const VCPU_STATE = Object.freeze({
+  OFF: 0,
+  BOOTING: 1,
+  RUNNING: 2,
+  WFI: 3,
+  HALTED: 4,
+  STARTING: 5,
+});
+
+/**
+ * Return true if `buf` is a SharedArrayBuffer instance.
+ *
+ * @param {unknown} buf
+ * @returns {boolean}
+ */
+export function isSharedBuffer(buf) {
+  return typeof SharedArrayBuffer === "function" && buf instanceof SharedArrayBuffer;
+}
+
+/**
+ * Safari WebKit (and strict WebGPU/TextDecoder/WebSocket/OPFS APIs) throw a
+ * TypeError when passed a SharedArrayBuffer-backed ArrayBufferView. Copy out
+ * into a non-shared Uint8Array only when backed by a SharedArrayBuffer.
+ *
+ * @param {ArrayBufferView | ArrayBuffer} input
+ * @returns {Uint8Array}
+ */
+export function toUnsharedBytes(input) {
+  if (input instanceof Uint8Array) {
+    if (!isSharedBuffer(input.buffer)) {
+      return input;
+    }
+    const copy = new Uint8Array(input.byteLength);
+    copy.set(input);
+    return copy;
+  }
+  if (ArrayBuffer.isView(input)) {
+    const view = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    if (!isSharedBuffer(view.buffer)) {
+      return view;
+    }
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy;
+  }
+  if (isSharedBuffer(input)) {
+    const copy = new Uint8Array(input.byteLength);
+    copy.set(new Uint8Array(input));
+    return copy;
+  }
+  return new Uint8Array(input);
+}
+
+/**
+ * Check whether this browsing context can use SharedArrayBuffer + Wasm Atomics.
+ *
+ * @param {typeof globalThis} [env]
+ * @returns {boolean}
+ */
+export function canUseSharedMemory(env = globalThis) {
+  if (!env) return false;
+  return (
+    typeof env.SharedArrayBuffer === "function" &&
+    typeof env.Atomics === "object" &&
+    env.crossOriginIsolated === true
+  );
+}
+
+/**
+ * Compute default `auto` vCPU count: leave 2 host threads for UI/browser/audio,
+ * clamped to 1..=16, falling back cleanly to 1 when SharedArrayBuffer is unavailable.
+ *
+ * @param {number} [hwConcurrency]
+ * @param {boolean} [sabAvailable]
+ * @returns {number}
+ */
+export function resolveAutoVcpus(hwConcurrency, sabAvailable) {
+  if (!sabAvailable) return 1;
+  const raw = Number(hwConcurrency);
+  const hostCores = Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 4;
+  return Math.min(MAX_SMP_VCPUS, Math.max(1, hostCores - 2));
+}
+
+/**
+ * Normalize an explicit or "auto" vCPU selection into a resolved execution plan.
+ *
+ * @param {string | number | null | undefined} rawSelection
+ * @param {number} [hwConcurrency]
+ * @param {boolean} [sabAvailable]
+ */
+export function resolveCpuSelection(rawSelection, hwConcurrency = 4, sabAvailable = false) {
+  const hostRaw = Number(hwConcurrency);
+  const hostCores = Number.isFinite(hostRaw) && hostRaw >= 1 ? Math.floor(hostRaw) : 4;
+  const sab = Boolean(sabAvailable);
+
+  const str = String(rawSelection ?? "auto").trim().toLowerCase();
+  if (!str || str === "auto") {
+    const autoCount = resolveAutoVcpus(hostCores, sab);
+    return {
+      selection: "auto",
+      explicit: false,
+      requestedVcpus: autoCount,
+      effectiveVcpus: autoCount,
+      hostCores,
+      sabAvailable: sab,
+      fallbackReason: sab ? null : "SharedArrayBuffer unavailable (COOP/COEP required)",
+    };
+  }
+
+  const parsed = Number.parseInt(str, 10);
+  if (!Number.isFinite(parsed) || String(parsed) !== str) {
+    const autoCount = resolveAutoVcpus(hostCores, sab);
+    return {
+      selection: "auto",
+      explicit: false,
+      requestedVcpus: autoCount,
+      effectiveVcpus: autoCount,
+      hostCores,
+      sabAvailable: sab,
+      fallbackReason: sab ? null : "SharedArrayBuffer unavailable (COOP/COEP required)",
+    };
+  }
+
+  const clamped = Math.min(MAX_SMP_VCPUS, Math.max(1, parsed));
+  const effectiveVcpus = sab ? clamped : 1;
+  return {
+    selection: clamped,
+    explicit: true,
+    requestedVcpus: clamped,
+    effectiveVcpus,
+    hostCores,
+    sabAvailable: sab,
+    fallbackReason:
+      !sab && clamped > 1 ? "SharedArrayBuffer unavailable; using 1 vCPU fallback" : null,
+  };
+}
+
+/**
+ * Parse `?cpus=auto|1|2|4|8|16` from a URL search string.
+ *
+ * @param {string} search
+ * @param {number} [hwConcurrency]
+ * @param {boolean} [sabAvailable]
+ */
+export function parseCpuParam(search, hwConcurrency = 4, sabAvailable = false) {
+  const params = new URLSearchParams(search || "");
+  if (!params.has("cpus")) {
+    return resolveCpuSelection("auto", hwConcurrency, sabAvailable);
+  }
+  return resolveCpuSelection(params.get("cpus"), hwConcurrency, sabAvailable);
+}
+
+/**
+ * Format a MIPS throughput value concisely with fixed width.
+ *
+ * @param {number} mips
+ * @returns {string}
+ */
+export function formatMipsValue(mips) {
+  const n = Number(mips);
+  if (!Number.isFinite(n) || n <= 0) return "0.0";
+  if (n >= 1000) return `${(n / 1000).toFixed(2)}k`;
+  if (n >= 100) return n.toFixed(0);
+  return n.toFixed(1);
+}
+
+/**
+ * Format compact integer counters (JIT blocks, instructions, etc.).
+ *
+ * @param {number} value
+ * @returns {string}
+ */
+export function formatCompactCount(value) {
+  const n = Math.max(0, Math.floor(Number(value) || 0));
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(2)}k`;
+  return String(n);
+}
+
+/**
+ * Count set bits in a 32-bit vCPU bitmask.
+ *
+ * @param {number} mask
+ * @returns {number}
+ */
+export function popcount32(mask) {
+  let v = mask >>> 0;
+  let c = 0;
+  while (v !== 0) {
+    v &= v - 1;
+    c++;
+  }
+  return c;
+}
+
+/**
+ * Classify vCPU state code into CSS token.
+ *
+ * @param {number} code
+ * @returns {"run" | "wfi" | "boot" | "off"}
+ */
+export function vcpuStateToken(code) {
+  switch (code) {
+    case VCPU_STATE.RUNNING:
+      return "run";
+    case VCPU_STATE.WFI:
+      return "wfi";
+    case VCPU_STATE.BOOTING:
+    case VCPU_STATE.STARTING:
+      return "boot";
+    default:
+      return "off";
+  }
+}
+
+/**
+ * Controller for the collapsible Multi-Core MIPS & JIT Telemetry HUD.
+ */
+export class MipsHudController {
+  /**
+   * @param {{
+   *   root: HTMLElement | null,
+   *   toggleBtn: HTMLButtonElement | null,
+   *   collapseBtn: HTMLButtonElement | null,
+   *   stageEl: HTMLElement | null,
+   *   appEl: HTMLElement | null,
+   *   onSelectCpus?: (selection: "auto" | number) => void,
+   *   onVisibilityChange?: (visible: boolean) => void,
+   * }} opts
+   */
+  constructor(opts) {
+    this.root = opts.root || null;
+    this.toggleBtn = opts.toggleBtn || null;
+    this.collapseBtn = opts.collapseBtn || null;
+    this.stageEl = opts.stageEl || null;
+    this.appEl = opts.appEl || null;
+    this.onSelectCpus = typeof opts.onSelectCpus === "function" ? opts.onSelectCpus : null;
+    this.onVisibilityChange =
+      typeof opts.onVisibilityChange === "function" ? opts.onVisibilityChange : null;
+
+    this.visible = true;
+    this.peakTotalMips = 0;
+    this.perCoreScaleMips = 30;
+    this.renderedCoreCount = 0;
+    this.coreRows = [];
+    this.cpuPlan = resolveCpuSelection("auto", 4, false);
+    this.activeVcpus = 1;
+    this.smpMode = false;
+
+    this.elTotalMips = this.root?.querySelector("#hud-total-mips") || null;
+    this.elPeakMips = this.root?.querySelector("#hud-peak-mips") || null;
+    this.elModeBadge = this.root?.querySelector("#hud-mode-badge") || null;
+    this.elOnlineLabel = this.root?.querySelector("#hud-online-label") || null;
+    this.elHostNote = this.root?.querySelector("#hud-host-note") || null;
+    this.elCpuButtons = this.root
+      ? Array.from(this.root.querySelectorAll(".hud-cpu-btn"))
+      : [];
+    this.elCoreList = this.root?.querySelector("#hud-core-list") || null;
+    this.elJitBlocks = this.root?.querySelector("#hud-jit-blocks") || null;
+    this.elRam = this.root?.querySelector("#hud-ram") || null;
+    this.elChunks = this.root?.querySelector("#hud-chunks") || null;
+    this.elEngine = this.root?.querySelector("#hud-engine") || null;
+
+    this._bindEvents();
+  }
+
+  _bindEvents() {
+    if (this.toggleBtn) {
+      this.toggleBtn.addEventListener("click", () => {
+        this.setVisible(!this.visible);
+      });
+    }
+    if (this.collapseBtn) {
+      this.collapseBtn.addEventListener("click", () => {
+        this.setVisible(false);
+      });
+    }
+    for (const btn of this.elCpuButtons) {
+      btn.addEventListener("click", () => {
+        const raw = btn.dataset.cpus;
+        if (!raw) return;
+        const sel = raw === "auto" ? "auto" : Number.parseInt(raw, 10);
+        if (this.onSelectCpus) {
+          this.onSelectCpus(sel);
+        }
+      });
+    }
+  }
+
+  setVisible(visible) {
+    this.visible = Boolean(visible);
+    if (this.root) {
+      this.root.hidden = !this.visible;
+    }
+    if (this.stageEl) {
+      this.stageEl.classList.toggle("has-mips-hud", this.visible);
+    }
+    if (this.appEl) {
+      this.appEl.classList.toggle("has-mips-hud", this.visible);
+    }
+    if (this.toggleBtn) {
+      this.toggleBtn.classList.toggle("is-active", this.visible);
+      this.toggleBtn.setAttribute("aria-expanded", String(this.visible));
+    }
+    if (this.onVisibilityChange) {
+      this.onVisibilityChange(this.visible);
+    }
+  }
+
+  setCpuPlan(plan, activeVcpus = plan.effectiveVcpus, smpMode = false) {
+    this.cpuPlan = plan;
+    this.activeVcpus = Math.max(1, Math.min(MAX_SMP_VCPUS, Number(activeVcpus) || 1));
+    this.smpMode = Boolean(smpMode);
+
+    for (const btn of this.elCpuButtons) {
+      const raw = btn.dataset.cpus;
+      const val = raw === "auto" ? "auto" : Number.parseInt(raw, 10);
+      const isSelected = val === plan.selection;
+      const needsSab = val !== "auto" && val > 1 && !plan.sabAvailable;
+      btn.classList.toggle("is-active", isSelected);
+      btn.setAttribute("aria-pressed", String(isSelected));
+      btn.disabled = needsSab;
+      if (needsSab) {
+        btn.title = "Requires cross-origin isolation (SharedArrayBuffer)";
+      } else if (val === "auto") {
+        btn.title = `Auto (${resolveAutoVcpus(plan.hostCores, plan.sabAvailable)} of ${plan.hostCores} host cores)`;
+      } else {
+        btn.title = `Boot Darwin with ${val} ${val === 1 ? "vCPU" : "vCPUs"}`;
+      }
+    }
+
+    if (this.elHostNote) {
+      if (!plan.sabAvailable) {
+        this.elHostNote.textContent = `1 vCPU fallback (SAB off, ${plan.hostCores} host cores)`;
+      } else if (plan.selection === "auto" && this.activeVcpus !== plan.effectiveVcpus) {
+        this.elHostNote.textContent = `${this.activeVcpus} active | Auto target ${plan.effectiveVcpus} of ${plan.hostCores} cores`;
+      } else {
+        this.elHostNote.textContent = `Using ${this.activeVcpus} of ${plan.hostCores} host cores`;
+      }
+    }
+
+    if (this.elModeBadge) {
+      this.elModeBadge.classList.remove("is-smp", "is-single", "is-warn");
+      if (!plan.sabAvailable) {
+        this.elModeBadge.textContent = "1c SAB off";
+        this.elModeBadge.classList.add("is-warn");
+      } else if (this.smpMode && this.activeVcpus > 1) {
+        this.elModeBadge.textContent = `SMP ${this.activeVcpus}c`;
+        this.elModeBadge.classList.add("is-smp");
+      } else {
+        this.elModeBadge.textContent = `${this.activeVcpus}c`;
+        this.elModeBadge.classList.add("is-single");
+      }
+    }
+
+    if (this.elEngine) {
+      this.elEngine.textContent =
+        this.smpMode && this.activeVcpus > 1 ? `Wasm SMP (${this.activeVcpus}w)` : "Wasm 1c";
+    }
+
+    if (this.toggleBtn) {
+      this.toggleBtn.textContent =
+        this.smpMode && this.activeVcpus > 1 ? `CPU ${this.activeVcpus}c` : `CPU ${this.activeVcpus}c`;
+    }
+
+    this._ensureCoreRows(this.activeVcpus);
+  }
+
+  resetTelemetry(activeVcpus = this.activeVcpus, smpMode = this.smpMode) {
+    this.peakTotalMips = 0;
+    this.perCoreScaleMips = 30;
+    this.setCpuPlan(this.cpuPlan, activeVcpus, smpMode);
+    if (this.elTotalMips) {
+      this.elTotalMips.textContent = "0.0";
+      this.elTotalMips.classList.remove("is-active");
+    }
+    if (this.elPeakMips) {
+      this.elPeakMips.textContent = "Peak --";
+    }
+    if (this.elOnlineLabel) {
+      this.elOnlineLabel.textContent = `1/${this.activeVcpus} online`;
+    }
+    if (this.elJitBlocks) {
+      this.elJitBlocks.textContent = "0";
+    }
+    if (this.elRam) {
+      this.elRam.textContent = "--";
+    }
+    if (this.elChunks) {
+      this.elChunks.textContent = "0";
+    }
+    for (const row of this.coreRows) {
+      row.fill.style.width = "0%";
+      row.val.textContent = "0.0";
+      row.dot.dataset.state = "off";
+    }
+  }
+
+  _ensureCoreRows(count) {
+    if (!this.elCoreList || this.renderedCoreCount === count) return;
+    this.renderedCoreCount = count;
+    this.coreRows = [];
+    this.elCoreList.replaceChildren();
+    this.elCoreList.classList.toggle("is-compact-grid", count > 8);
+
+    const compact = count > 8;
+    for (let i = 0; i < count; i++) {
+      const row = document.createElement("div");
+      row.className = "hud-core-row";
+
+      const dot = document.createElement("span");
+      dot.className = "hud-core-dot";
+      dot.dataset.state = i === 0 ? "run" : "off";
+
+      const label = document.createElement("span");
+      label.className = "hud-core-label";
+      label.textContent = compact ? `c${i}` : `cpu${i}`;
+
+      const track = document.createElement("div");
+      track.className = "hud-core-track";
+      const fill = document.createElement("div");
+      fill.className = "hud-core-fill";
+      track.appendChild(fill);
+
+      const val = document.createElement("span");
+      val.className = "hud-core-val";
+      val.textContent = "0.0";
+
+      row.appendChild(dot);
+      row.appendChild(label);
+      row.appendChild(track);
+      row.appendChild(val);
+      this.elCoreList.appendChild(row);
+      this.coreRows.push({ row, dot, fill, val });
+    }
+  }
+
+  /**
+   * Update HUD display from worker `stats` message.
+   *
+   * @param {{
+   *   mips?: number,
+   *   totalMips?: number,
+   *   idle?: boolean,
+   *   numVcpus?: number,
+   *   onlineMask?: number,
+   *   runningMask?: number,
+   *   smpMode?: boolean,
+   *   perCpuMips?: number[],
+   *   perCpuStates?: number[],
+   *   jitBlocks?: number,
+   *   ramMib?: number,
+   *   fetchedChunks?: number,
+   * }} stats
+   */
+  update(stats) {
+    const numVcpus = Math.max(
+      1,
+      Math.min(MAX_SMP_VCPUS, Number(stats.numVcpus || this.activeVcpus || 1)),
+    );
+    const smpMode = Boolean(stats.smpMode && numVcpus > 1);
+    if (numVcpus !== this.activeVcpus || smpMode !== this.smpMode) {
+      this.setCpuPlan(this.cpuPlan, numVcpus, smpMode);
+    }
+
+    const totalMips = Number(stats.totalMips ?? stats.mips ?? 0);
+    if (totalMips > this.peakTotalMips) {
+      this.peakTotalMips = totalMips;
+    }
+
+    const perCpuMips = Array.isArray(stats.perCpuMips)
+      ? stats.perCpuMips
+      : [totalMips];
+    const perCpuStates = Array.isArray(stats.perCpuStates)
+      ? stats.perCpuStates
+      : [stats.idle ? VCPU_STATE.WFI : VCPU_STATE.RUNNING];
+
+    let maxCoreNow = 0;
+    for (let i = 0; i < numVcpus; i++) {
+      const m = Number(perCpuMips[i] || 0);
+      if (m > maxCoreNow) maxCoreNow = m;
+    }
+    if (maxCoreNow > this.perCoreScaleMips) {
+      this.perCoreScaleMips = maxCoreNow * 1.15;
+    } else if (this.perCoreScaleMips > 30) {
+      this.perCoreScaleMips = Math.max(30, this.perCoreScaleMips * 0.985);
+    }
+
+    if (this.elTotalMips) {
+      this.elTotalMips.textContent = formatMipsValue(totalMips);
+      this.elTotalMips.classList.toggle("is-active", totalMips >= 0.5);
+    }
+    if (this.elPeakMips) {
+      this.elPeakMips.textContent =
+        this.peakTotalMips > 0 ? `Peak ${formatMipsValue(this.peakTotalMips)}` : "Peak --";
+    }
+
+    const onlineMask =
+      typeof stats.onlineMask === "number" ? stats.onlineMask >>> 0 : 1;
+    const onlineCount = Math.max(1, Math.min(numVcpus, popcount32(onlineMask)));
+    if (this.elOnlineLabel) {
+      this.elOnlineLabel.textContent = `${onlineCount}/${numVcpus} online`;
+    }
+
+    this._ensureCoreRows(numVcpus);
+    for (let i = 0; i < numVcpus; i++) {
+      const row = this.coreRows[i];
+      if (!row) continue;
+      const coreMips = Math.max(0, Number(perCpuMips[i] || 0));
+      const stateCode =
+        i < perCpuStates.length ? Number(perCpuStates[i]) : VCPU_STATE.OFF;
+      const token = vcpuStateToken(stateCode);
+      const pct = Math.min(100, Math.round((coreMips / this.perCoreScaleMips) * 100));
+      row.dot.dataset.state = coreMips >= 0.4 ? "run" : token;
+      row.fill.style.width = `${pct}%`;
+      row.fill.classList.toggle("is-hot", pct >= 65);
+      row.val.textContent = formatMipsValue(coreMips);
+    }
+
+    if (this.elJitBlocks) {
+      const blocks = Number(stats.jitBlocks || 0);
+      this.elJitBlocks.textContent = blocks > 0 ? formatCompactCount(blocks) : "0 (interp)";
+    }
+    if (this.elRam && Number(stats.ramMib) > 0) {
+      this.elRam.textContent = `${Math.round(Number(stats.ramMib))} MiB`;
+    }
+    if (this.elChunks) {
+      this.elChunks.textContent = String(Number(stats.fetchedChunks || 0));
+    }
+  }
+}

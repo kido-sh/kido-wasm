@@ -38,7 +38,7 @@ pub enum VirtioDeviceSnapshot {
     Metal(VirtioMetalSnapshot),
 }
 
-pub trait VirtioDevice {
+pub trait VirtioDevice: Send {
     fn pci_device_id(&self) -> u16;
     fn pci_subsystem_id(&self) -> u16;
     fn pci_class_code(&self) -> u32;
