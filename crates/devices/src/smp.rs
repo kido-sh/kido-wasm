@@ -240,6 +240,13 @@ impl SharedDevices {
     }
 }
 
+/// Sample host monotonic wall clock every N safepoints (~30 us in interp, ~450 us in Kirito JIT).
+const SMP_CLOCK_SAMPLE_STRIDE: u32 = 32;
+/// Brief spin-before-park `WFE` count so short kernel spinlocks avoid 20 us futex sleep.
+const SMP_WFE_SPIN_LIMIT: u32 = 8;
+/// Instruction gap that resets consecutive `WFE` spin streak.
+const SMP_WFE_RESET_INSNS: u64 = 64;
+
 /// Per-vCPU `SystemBus` implementation for SMP execution.
 ///
 /// - Guest RAM reads/writes go lock-free through page-aligned raw pointers.
@@ -256,13 +263,21 @@ pub struct SmpVcpuBus {
     pub dummy_gic: GicV2,
     pub last_seen_epoch: u64,
     pub last_clock_insns: u64,
+    pub clock_safepoints: u32,
+    pub wfe_streak: u32,
+    pub last_wfe_insns: u64,
     pub tlb_resync_needed: bool,
     pub ecam: EcamLayout,
 }
 
 impl SmpVcpuBus {
     #[inline]
-    fn flush_clock(&mut self, insn_count: u64, threshold: u64) {
+    fn flush_clock(&mut self, insn_count: u64, threshold: u64, force_wall_sample: bool) {
+        self.clock_safepoints = self.clock_safepoints.wrapping_add(1);
+        if force_wall_sample || self.clock_safepoints >= SMP_CLOCK_SAMPLE_STRIDE {
+            self.clock_safepoints = 0;
+            self.shared.clock.sample_wall_clock();
+        }
         if insn_count < self.last_clock_insns {
             self.last_clock_insns = insn_count;
             return;
@@ -814,7 +829,7 @@ impl SystemBus for SmpVcpuBus {
 
     #[inline]
     fn smp_leave_batch(&mut self, cpu: &mut Cpu) {
-        self.flush_clock(cpu.insn_count, 64);
+        self.flush_clock(cpu.insn_count, 64, true);
         self.shared.vcpus[self.vcpu_id]
             .insn_count_shared
             .store(cpu.insn_count, Ordering::Relaxed);
@@ -827,7 +842,7 @@ impl SystemBus for SmpVcpuBus {
     #[inline]
     fn smp_safepoint(&mut self, cpu: &mut Cpu) {
         self.tlb_resync_needed = false;
-        self.flush_clock(cpu.insn_count, 1024);
+        self.flush_clock(cpu.insn_count, 1024, false);
         let cur = self.shared.tlb_global_epoch.load(Ordering::Acquire);
         if cur != cpu.local_tlb_epoch {
             cpu.flush_tlb_all();
@@ -879,6 +894,15 @@ impl SystemBus for SmpVcpuBus {
     #[inline]
     fn smp_wfe(&mut self, cpu: &mut Cpu) {
         self.smp_safepoint(cpu);
+        if cpu.insn_count.saturating_sub(self.last_wfe_insns) > SMP_WFE_RESET_INSNS {
+            self.wfe_streak = 0;
+        }
+        self.last_wfe_insns = cpu.insn_count;
+        self.wfe_streak = self.wfe_streak.saturating_add(1);
+        if self.wfe_streak <= SMP_WFE_SPIN_LIMIT {
+            std::hint::spin_loop();
+            return;
+        }
         self.shared.leave_running(self.vcpu_id);
         self.shared.wait_sev_brief();
         let epoch = self.shared.enter_running(self.vcpu_id);
@@ -950,6 +974,9 @@ impl SmpMachine {
                 dummy_gic: GicV2::new_v3(),
                 last_seen_epoch: 1,
                 last_clock_insns: 0,
+                clock_safepoints: 0,
+                wfe_streak: 0,
+                last_wfe_insns: 0,
                 tlb_resync_needed: false,
                 ecam,
             };
@@ -1161,6 +1188,9 @@ impl SmpMachine {
             slot.cpu.reset_secondary(vcpu_id as u32, entry_pc, ctx_id);
             slot.bus.cpu_if = GicCpuInterface::new();
             slot.bus.last_clock_insns = 0;
+            slot.bus.clock_safepoints = 0;
+            slot.bus.wfe_streak = 0;
+            slot.bus.last_wfe_insns = 0;
             let cur_epoch = self.shared.tlb_global_epoch.load(Ordering::Acquire);
             slot.cpu.local_tlb_epoch = cur_epoch;
             cb.tlb_ack_epoch.store(cur_epoch, Ordering::Release);
@@ -1548,6 +1578,9 @@ impl SmpMachine {
                 dummy_gic: GicV2::new_v3(),
                 last_seen_epoch: tlb_epoch,
                 last_clock_insns: cpu.insn_count,
+                clock_safepoints: 0,
+                wfe_streak: 0,
+                last_wfe_insns: cpu.insn_count,
                 tlb_resync_needed: false,
                 ecam: state.ecam,
             };

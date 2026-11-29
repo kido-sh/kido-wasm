@@ -115,7 +115,8 @@ impl ActiveMachine {
             Self::Single(m) => m.step_batch_with_time_and_jit(max_steps, host_now_ns, jit_invoke),
             Self::Smp(s) => {
                 if let Some(now_ns) = host_now_ns {
-                    s.shared.clock.update_host_ms((now_ns as f64) / 1_000_000.0);
+                    s.shared.clock.set_wall_clock_enabled(true);
+                    s.shared.clock.update_host_ns(now_ns);
                 }
                 s.step_vcpu_with_jit(0, max_steps, 0, &mut crate::jit_bridge::invoke_jit_slot_smp)
             }

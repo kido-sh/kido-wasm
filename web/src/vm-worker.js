@@ -136,8 +136,7 @@ let prevSmpStatsTimeMs = 0;
 let lastPerCpuMips = [0];
 let lastPerCpuStates = [0];
 const smpSharedOriginMs =
-  (typeof performance.timeOrigin === "number" ? performance.timeOrigin : 0) +
-  performance.now();
+  typeof performance.timeOrigin === "number" ? performance.timeOrigin : 0;
 
 let diskBaseUrl = null;
 let chunkPathTemplate = "chunks/{idx}.bin";
@@ -1088,7 +1087,10 @@ async function compileAndInstallJitPage(pa, va, expectedBootGen, extraOffsets = 
       return;
     }
 
-    const mergedOffsets = prev ? Array.from(new Set([...prev.extraOffsets, ...extraOffsets])) : extraOffsets;
+    const sameVa = prev && (prev.va & ~0xfffn) === (va & ~0xfffn);
+    const mergedOffsets = sameVa
+      ? Array.from(new Set([...prev.extraOffsets, ...extraOffsets]))
+      : extraOffsets;
     const record = {
       pa,
       va,

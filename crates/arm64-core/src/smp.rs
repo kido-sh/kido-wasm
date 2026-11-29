@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Condvar;
 use std::sync::{Mutex, OnceLock};
@@ -23,6 +23,24 @@ const GICD_CTLR_DS: u32 = 1 << 6;
 const SPURIOUS_INTID: u32 = 1023;
 const SPI_WORDS: usize = (GIC_NUM_IRQS - 32) / 32; // 3 words (INTID 32..127)
 const SPI_COUNT: usize = GIC_NUM_IRQS - 32; // 96
+
+/// Guest instructions per 24 MHz tick per active core (interpreter / slow-execution safety cap).
+const SMP_INSNS_PER_TICK: u64 = 4;
+/// Cap single active wall-clock sync step (10 ms) so host stalls never trigger XNU 125 ms `lock_ticket` panic.
+const SMP_WALL_STEP_CAP_NS: u64 = 10_000_000;
+/// Cap single all-WFI idle wall-clock step (50 ms).
+const SMP_IDLE_WALL_CAP_NS: u64 = 50_000_000;
+/// Minimum host ns between active wall-clock ceiling updates (100 us = 2,400 ticks at 24 MHz).
+const SMP_WALL_QUANTUM_NS: u64 = 100_000;
+/// Maximum ticks wall ceiling may lead `virtual_ticks` (10 ms at 24 MHz) so slow runs never bank catch-up debt.
+const SMP_WALL_LEAD_TICKS: u64 = TIMER_FREQ_HZ / 100;
+/// Minimum elapsed ns before advancing idle wall clock (1 us = 24 ticks, avoids sub-tick loss).
+const SMP_IDLE_MIN_NS: u64 = 1_000;
+/// Brief `WFE` futex sleep timeout on wasm32 atomics (20 us).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+const SMP_WFE_WAIT_NS: u64 = 20_000;
+/// Bounded ring capacity for cross-core SMP JIT SMC invalidation events.
+const JIT_SMC_LOG_CAP: usize = 1024;
 
 /// Architectural / scheduler power state of a vCPU.
 pub const VCPU_STATE_OFF: u32 = 0;
@@ -1324,18 +1342,26 @@ extern "C" {
 /// Guarantees `CNTVCT_EL0` / `CNTPCT_EL0` is strictly monotonic across all vCPUs
 /// so XNU's `rtclock` / `mach_absolute_time()` never moves backwards across thread migrations.
 ///
-/// While any vCPU is actively executing, the counter is paced by guest instruction progress
-/// (4 instructions per 24 MHz tick per active core) so host OS / browser scheduling jitter
-/// under 16-vCPU contention can never trigger XNU's 125 ms `lock_ticket` panic timeout.
-/// When all online vCPUs are simultaneously in WFI during interactive use, real wall-clock
-/// time advances the counter at 24 MHz so `sleep` and timers fire accurately.
+/// Supports two pacing modes:
+/// 1. Deterministic mode (default for `cli-runner` / unit tests): advances proportionally to
+///    guest instructions (`delta_insns / (4 * running_vcpus)`), keeping `.kwsn` v2 baking fast
+///    and deterministic with zero `lock_ticket` panics.
+/// 2. Wall-clock paced mode (browser interactive SMP): advances at `min(1.0x real 24 MHz wall
+///    time, instruction-paced progress)` with a 10 ms single-step/lead cap. High-MIPS Kirito JIT
+///    (10k-50k+ MIPS across 16 cores) stays locked to 1.0x real time with zero timer-IRQ storms
+///    and zero cross-core cache-line contention, while slow interpreter boots or browser pauses
+///    never trip XNU's 125 ms `lock_ticket.c:413` spinlock timeout.
 pub struct SmpClock {
     /// Strictly monotonic shared 24 MHz counter ticks.
     virtual_ticks: AtomicU64,
-    /// Host monotonic ns captured during all-WFI interactive idle (`0` while busy).
-    last_idle_wall_ns: AtomicU64,
-    /// Last host millisecond timestamp supplied on wasm32 (`host_now_ms` / `vm_net_poll`).
+    /// Maximum ticks allowed by host wall-clock time when `wall_clock_enabled` is true.
+    wall_ceiling_ticks: AtomicU64,
+    /// Host monotonic ns anchored for active wall-clock ceiling & all-WFI idle (`0` = unanchored).
+    last_wall_ns: AtomicU64,
+    /// Last host nanosecond timestamp supplied on wasm32 (`host_now_ms` / `vm_step_batch_with_time`).
     wasm_host_ns: AtomicU64,
+    /// True when browser host wall-clock pacing caps virtual time at 1.0x real time.
+    wall_clock_enabled: AtomicBool,
     /// Reference epoch on native hosts.
     #[cfg(not(target_arch = "wasm32"))]
     origin: Instant,
@@ -1345,11 +1371,28 @@ impl SmpClock {
     pub fn new(initial_ticks: u64) -> Self {
         Self {
             virtual_ticks: AtomicU64::new(initial_ticks),
-            last_idle_wall_ns: AtomicU64::new(0),
+            wall_ceiling_ticks: AtomicU64::new(initial_ticks),
+            last_wall_ns: AtomicU64::new(0),
             wasm_host_ns: AtomicU64::new(0),
+            wall_clock_enabled: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             origin: Instant::now(),
         }
+    }
+
+    /// Enable or disable 1.0x host wall-clock pacing ceiling for active SMP execution.
+    #[inline]
+    pub fn set_wall_clock_enabled(&self, enabled: bool) {
+        self.wall_clock_enabled.store(enabled, Ordering::Release);
+        if enabled {
+            let cur = self.virtual_ticks.load(Ordering::Acquire);
+            self.wall_ceiling_ticks.fetch_max(cur, Ordering::AcqRel);
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_wall_clock_enabled(&self) -> bool {
+        self.wall_clock_enabled.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1375,13 +1418,93 @@ impl SmpClock {
         }
     }
 
+    /// Update host monotonic clock from nanoseconds and advance the wall-clock ceiling if enabled.
+    #[inline]
+    pub fn update_host_ns(&self, now_ns: u64) {
+        if now_ns == 0 {
+            return;
+        }
+        let prev = self.wasm_host_ns.fetch_max(now_ns, Ordering::Relaxed);
+        let mono_ns = prev.max(now_ns);
+        if self.wall_clock_enabled.load(Ordering::Relaxed) {
+            let _ = self.sync_wall_clock_ns(mono_ns);
+        }
+    }
+
     /// Update host monotonic clock from milliseconds (used on `wasm32` via `performance.now()`).
     #[inline]
     pub fn update_host_ms(&self, now_ms: f64) {
         if now_ms.is_finite() && now_ms > 0.0 {
             let ns = (now_ms * 1_000_000.0) as u64;
-            self.wasm_host_ns.fetch_max(ns, Ordering::Relaxed);
+            self.update_host_ns(ns);
         }
+    }
+
+    /// Sample the host monotonic clock and update the 1.0x wall-clock ceiling when enabled.
+    #[inline]
+    pub fn sample_wall_clock(&self) {
+        if !self.wall_clock_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let now_ns = self.host_elapsed_ns();
+        if now_ns != 0 {
+            let _ = self.sync_wall_clock_ns(now_ns);
+        }
+    }
+
+    /// Advance the 1.0x real-time wall-clock ceiling to `now_ns` (capped at 10 ms per step/lead).
+    pub fn sync_wall_clock_ns(&self, now_ns: u64) -> u64 {
+        if now_ns == 0 {
+            return self.wall_ceiling_ticks.load(Ordering::Acquire);
+        }
+        let prev_ns = self.last_wall_ns.load(Ordering::Acquire);
+        if prev_ns == 0 {
+            if self
+                .last_wall_ns
+                .compare_exchange(0, now_ns, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let cur = self.virtual_ticks.load(Ordering::Acquire);
+                let prev_ceil = self.wall_ceiling_ticks.fetch_max(cur, Ordering::AcqRel);
+                return prev_ceil.max(cur);
+            }
+            return self.wall_ceiling_ticks.load(Ordering::Acquire);
+        }
+        if now_ns <= prev_ns {
+            return self.wall_ceiling_ticks.load(Ordering::Acquire);
+        }
+        let raw_delta_ns = now_ns - prev_ns;
+        if raw_delta_ns < SMP_WALL_QUANTUM_NS {
+            return self.wall_ceiling_ticks.load(Ordering::Acquire);
+        }
+        let capped_ns = raw_delta_ns.min(SMP_WALL_STEP_CAP_NS);
+        let delta_ticks =
+            ((capped_ns as u128) * (TIMER_FREQ_HZ as u128) / 1_000_000_000u128) as u64;
+        if delta_ticks == 0 {
+            return self.wall_ceiling_ticks.load(Ordering::Acquire);
+        }
+        let next_wall_ns = if raw_delta_ns <= SMP_WALL_STEP_CAP_NS {
+            let used_ns =
+                ((delta_ticks as u128) * 1_000_000_000u128 / (TIMER_FREQ_HZ as u128)) as u64;
+            prev_ns.saturating_add(used_ns.max(1))
+        } else {
+            now_ns
+        };
+        if self
+            .last_wall_ns
+            .compare_exchange(prev_ns, next_wall_ns, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let cur = self.virtual_ticks.load(Ordering::Acquire);
+            let prev_ceil = self.wall_ceiling_ticks.load(Ordering::Acquire);
+            let target = prev_ceil
+                .max(cur)
+                .saturating_add(delta_ticks)
+                .min(cur.saturating_add(SMP_WALL_LEAD_TICKS));
+            let old = self.wall_ceiling_ticks.fetch_max(target, Ordering::AcqRel);
+            return old.max(target);
+        }
+        self.wall_ceiling_ticks.load(Ordering::Acquire)
     }
 
     /// Read current shared 24 MHz counter ticks (strictly monotonic across all vCPUs).
@@ -1391,27 +1514,51 @@ impl SmpClock {
     }
 
     /// Advance shared counter proportionally to executed instructions on running vCPUs.
+    /// When wall-clock mode is enabled, strictly clamps at `wall_ceiling_ticks` (1.0x real time),
+    /// returning with zero atomic writes once already at the real-time ceiling.
     #[inline]
     pub fn advance_from_insns(&self, delta_insns: u64, running_vcpus: u32) {
         if delta_insns == 0 {
             return;
         }
-        if self.last_idle_wall_ns.load(Ordering::Relaxed) != 0 {
-            self.last_idle_wall_ns.store(0, Ordering::Relaxed);
-        }
-        let div = 4u64.saturating_mul(running_vcpus.max(1) as u64);
+        let div = SMP_INSNS_PER_TICK.saturating_mul(running_vcpus.max(1) as u64);
         let ticks = (delta_insns / div).max(1);
-        self.virtual_ticks.fetch_add(ticks, Ordering::AcqRel);
+        if !self.wall_clock_enabled.load(Ordering::Relaxed) {
+            if self.last_wall_ns.load(Ordering::Relaxed) != 0 {
+                self.last_wall_ns.store(0, Ordering::Relaxed);
+            }
+            self.virtual_ticks.fetch_add(ticks, Ordering::AcqRel);
+            return;
+        }
+        let ceiling = self.wall_ceiling_ticks.load(Ordering::Acquire);
+        let mut cur = self.virtual_ticks.load(Ordering::Acquire);
+        if cur >= ceiling {
+            return;
+        }
+        loop {
+            if cur >= ceiling {
+                return;
+            }
+            let next = cur.saturating_add(ticks).min(ceiling);
+            match self.virtual_ticks.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
-    /// Record the host timestamp when entering WFI idle so the first idle tick measures real
-    /// elapsed wall time accurately without dropping the initial wait interval.
+    /// Record the host timestamp when entering WFI idle if no wall anchor exists yet.
     #[inline]
     pub fn mark_idle_start(&self) {
-        if self.last_idle_wall_ns.load(Ordering::Relaxed) == 0 {
+        if self.last_wall_ns.load(Ordering::Relaxed) == 0 {
             let now_ns = self.host_elapsed_ns();
             if now_ns != 0 {
-                let _ = self.last_idle_wall_ns.compare_exchange(
+                let _ = self.last_wall_ns.compare_exchange(
                     0,
                     now_ns,
                     Ordering::AcqRel,
@@ -1421,33 +1568,74 @@ impl SmpClock {
         }
     }
 
+    /// Advance shared counter by real wall-clock delta up to `now_ns` while ALL online vCPUs are idle.
+    pub fn advance_idle_wall_ns(&self, now_ns: u64) -> u64 {
+        if now_ns == 0 {
+            return self.virtual_ticks.load(Ordering::Acquire);
+        }
+        let prev_ns = self.last_wall_ns.load(Ordering::Acquire);
+        if prev_ns == 0 {
+            let _ = self.last_wall_ns.compare_exchange(
+                0,
+                now_ns,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            return self.virtual_ticks.load(Ordering::Acquire);
+        }
+        if now_ns <= prev_ns {
+            return self.virtual_ticks.load(Ordering::Acquire);
+        }
+        let raw_delta_ns = now_ns - prev_ns;
+        if raw_delta_ns < SMP_IDLE_MIN_NS {
+            return self.virtual_ticks.load(Ordering::Acquire);
+        }
+        let capped_ns = raw_delta_ns.min(SMP_IDLE_WALL_CAP_NS);
+        let delta_ticks =
+            ((capped_ns as u128) * (TIMER_FREQ_HZ as u128) / 1_000_000_000u128) as u64;
+        if delta_ticks == 0 {
+            return self.virtual_ticks.load(Ordering::Acquire);
+        }
+        let next_wall_ns = if raw_delta_ns <= SMP_IDLE_WALL_CAP_NS {
+            let used_ns =
+                ((delta_ticks as u128) * 1_000_000_000u128 / (TIMER_FREQ_HZ as u128)) as u64;
+            prev_ns.saturating_add(used_ns.max(1))
+        } else {
+            now_ns
+        };
+        if self
+            .last_wall_ns
+            .compare_exchange(prev_ns, next_wall_ns, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let new_ticks = self.virtual_ticks.fetch_add(delta_ticks, Ordering::AcqRel) + delta_ticks;
+            self.wall_ceiling_ticks.fetch_max(new_ticks, Ordering::AcqRel);
+            return new_ticks;
+        }
+        self.virtual_ticks.load(Ordering::Acquire)
+    }
+
     /// Advance shared counter by real wall-clock delta while ALL online vCPUs are idle in WFI.
     pub fn advance_idle_wall(&self) -> u64 {
         let now_ns = self.host_elapsed_ns();
-        let prev_ns = self.last_idle_wall_ns.swap(now_ns, Ordering::AcqRel);
-        if prev_ns != 0 && now_ns > prev_ns {
-            let delta_ns = (now_ns - prev_ns).min(50_000_000);
-            let delta_ticks =
-                ((delta_ns as u128) * (TIMER_FREQ_HZ as u128) / 1_000_000_000u128) as u64;
-            if delta_ticks > 0 {
-                return self.virtual_ticks.fetch_add(delta_ticks, Ordering::AcqRel) + delta_ticks;
-            }
-        }
-        self.virtual_ticks.load(Ordering::Acquire)
+        self.advance_idle_wall_ns(now_ns)
     }
 
     /// Advance the shared clock directly to at least `target_ticks` (only safe when ALL online
     /// vCPUs are simultaneously in WFI during headless fast-forward).
     pub fn advance_to(&self, target_ticks: u64) -> u64 {
-        self.last_idle_wall_ns.store(0, Ordering::Release);
+        self.last_wall_ns.store(0, Ordering::Release);
         let prev = self.virtual_ticks.fetch_max(target_ticks, Ordering::AcqRel);
-        prev.max(target_ticks)
+        let out = prev.max(target_ticks);
+        self.wall_ceiling_ticks.fetch_max(out, Ordering::AcqRel);
+        out
     }
 
     /// Reset clock base to `ticks` (used on snapshot restore).
     pub fn reset_to(&self, ticks: u64) {
         self.virtual_ticks.store(ticks, Ordering::Release);
-        self.last_idle_wall_ns.store(0, Ordering::Release);
+        self.wall_ceiling_ticks.store(ticks, Ordering::Release);
+        self.last_wall_ns.store(0, Ordering::Release);
     }
 
     /// Convert delta ticks at 24 MHz into nanoseconds.
@@ -1714,7 +1902,7 @@ impl SmpShared {
                 .jit_smc_events
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if ev.len() >= 1024 {
+            if ev.len() >= JIT_SMC_LOG_CAP {
                 ev.pop_front();
             }
             ev.push_back((new_epoch, pa_4k));
@@ -2047,7 +2235,7 @@ impl SmpShared {
         #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
         {
             let seen = self.sev_epoch.load(Ordering::Acquire);
-            atomic_wait32(&self.sev_epoch, seen, 20_000);
+            atomic_wait32(&self.sev_epoch, seen, SMP_WFE_WAIT_NS);
         }
         #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {

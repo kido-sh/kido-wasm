@@ -1382,3 +1382,130 @@ fn smp_gicr_typer_last_bit_sgi_and_psci_lifecycle() {
     smp.gic.icc_eoir(7, &mut cpu7_if, 0);
     assert!(!smp.gic.has_pending_fiq(7, &cpu7_if));
 }
+
+#[test]
+fn smp_clock_wall_clock_caps_high_mips_and_stalls() {
+    use crate::smp::SmpClock;
+    use crate::timer::TIMER_FREQ_HZ;
+
+    // 1. Default deterministic mode (CLI / snapshot baking): pure instruction pacing.
+    let det = SmpClock::new(1000);
+    assert!(!det.is_wall_clock_enabled());
+    det.advance_from_insns(64_000, 16);
+    assert_eq!(det.now_ticks(), 2000);
+
+    // 2. Wall-clock mode (browser SMP): 16 cores at 4,563 MIPS/core must stay strictly <= 1.0x real time!
+    let clk = SmpClock::new(500_000);
+    clk.set_wall_clock_enabled(true);
+    let t0_ns = 1_000_000_000u64;
+    clk.sync_wall_clock_ns(t0_ns);
+    assert_eq!(clk.now_ticks(), 500_000);
+
+    // Simulate 100 ms of 4,563 MIPS/core x 16 cores in 500 us slices (including brief WFE drops to 1 active core).
+    for step in 1..=200u64 {
+        let now_ns = t0_ns + step * 500_000; // +0.5 ms
+        clk.sync_wall_clock_ns(now_ns);
+        let running = if step % 10 == 0 { 1 } else { 16 };
+        // 36.5M insns in 0.5 ms across 16 cores (~73,000 MIPS aggregate!)
+        for _ in 0..16 {
+            clk.advance_from_insns(2_281_500, running);
+        }
+    }
+    let elapsed_ticks = clk.now_ticks() - 500_000;
+    let expected_100ms = TIMER_FREQ_HZ / 10; // 2,400,000 ticks
+    assert!(
+        elapsed_ticks >= expected_100ms - 2_400 && elapsed_ticks <= expected_100ms,
+        "100 ms wall time under 73k MIPS must advance ~2.4M ticks, got {elapsed_ticks}"
+    );
+
+    // 3. Browser GC stall (500 ms gap): single sync must cap <= 10 ms (240k ticks) to prevent lock_ticket panic.
+    let before_stall = clk.now_ticks();
+    clk.sync_wall_clock_ns(t0_ns + 600_000_000);
+    clk.advance_from_insns(100_000_000, 1);
+    let stall_jump = clk.now_ticks() - before_stall;
+    assert!(
+        stall_jump <= TIMER_FREQ_HZ / 100,
+        "500 ms stall jump must be capped at <= 10 ms (240k ticks), got {stall_jump}"
+    );
+
+    // 4. Slow interpreter (0.25x real time) must stay instruction-paced and NEVER bank catch-up debt.
+    let slow_base = clk.now_ticks();
+    let mut now_ns = t0_ns + 600_000_000;
+    for _ in 0..200 {
+        now_ns += 1_000_000; // +1 ms wall (24,000 ticks/ms)
+        clk.sync_wall_clock_ns(now_ns);
+        // 24,000 insns / (4 * 1) = 6,000 ticks (0.25x real time)
+        clk.advance_from_insns(24_000, 1);
+    }
+    let slow_ticks = clk.now_ticks() - slow_base;
+    assert_eq!(slow_ticks, 200 * 6_000);
+    // When high-MIPS JIT suddenly resumes without extra wall time, ceiling must lead by <= 10 ms!
+    let before_resume = clk.now_ticks();
+    clk.advance_from_insns(100_000_000, 1);
+    assert!(clk.now_ticks() - before_resume <= TIMER_FREQ_HZ / 100);
+
+    // 5. All-WFI idle advances cleanly at exact 1.0x real wall time (24 MHz).
+    let idle_base = clk.now_ticks();
+    let idle_after = clk.advance_idle_wall_ns(now_ns + 25_000_000); // +25 ms
+    assert_eq!(idle_after - idle_base, (TIMER_FREQ_HZ * 25) / 1000);
+}
+
+#[test]
+fn jit_aslr_va_mismatch_queues_rebind_and_bumps_epoch() {
+    use crate::jit_abi::{jit_chain_index_pc, JIT_EXIT_BUDGET};
+
+    let mut bus = TestBus::new(256 * 1024);
+    let mut cpu = Cpu::new();
+    let page_a = TEST_RAM_BASE + 0x1000;
+    let page_b = TEST_RAM_BASE + 0x2000;
+    let old_aslr_va = TEST_RAM_BASE + 0x0010_1000;
+    cpu.reset_boot(page_a, 0);
+    cpu.init_jit_for_ram(bus.ram.len(), 3);
+
+    // Ping-pong between page_a and page_b so page_a hits fetch_insn_slow repeatedly.
+    bus.write_insns(page_a, &[0x9100_0421, 0x1400_03FF]);
+    bus.write_insns(page_b, &[0x17FF_FC00]);
+
+    // Simulate Run 1: physical page `page_a` was compiled & cached at `old_aslr_va`.
+    cpu.register_jit_page(page_a, old_aslr_va, 77, TEST_RAM_BASE)
+        .unwrap();
+    let p4k = ((page_a - TEST_RAM_BASE) >> 12) as usize;
+    let epoch_run1 = cpu.jit_epoch;
+    let old_cidx = jit_chain_index_pc(old_aslr_va);
+    assert_eq!(cpu.jit_chain[old_cidx].va, old_aslr_va);
+    assert_eq!(cpu.jit_chain[old_cidx].epoch, epoch_run1);
+    cpu.jit_page_recompiles[p4k] = 5;
+
+    // Simulate Run 2: same physical page `page_a` executed at a new ASLR VA (`page_a != old_aslr_va`).
+    cpu.jit_compile_queue.clear();
+    let out1 = cpu.step_batch(&mut bus, 20);
+    assert_eq!(out1.reason, ExitReason::StepLimit);
+    assert!(
+        cpu.jit_compile_queue
+            .iter()
+            .any(|&(pa, va, _)| pa == page_a && va == page_a),
+        "ASLR VA mismatch on cached physical page must enqueue recompile for new VA"
+    );
+    assert_eq!(cpu.jit_va_rebinds[p4k], 1);
+
+    // Re-register the reused slot 77 for the new VA (`page_a`): must bump jit_epoch and reset recompiles.
+    cpu.register_jit_page(page_a, page_a, 77, TEST_RAM_BASE).unwrap();
+    assert_eq!(cpu.jit_page_vas[p4k], page_a);
+    assert_eq!(cpu.jit_page_recompiles[p4k], 0);
+    assert_ne!(cpu.jit_epoch, epoch_run1, "VA rebind must bump jit_epoch to invalidate old-VA jit_chain");
+    assert_ne!(cpu.jit_chain[old_cidx].epoch, cpu.jit_epoch);
+
+    // Verify Run 2 immediately dispatches straight to JIT slot 77 at the new VA!
+    cpu.pc = page_a;
+    let mut dispatched = Vec::new();
+    let _ = cpu.step_batch_with_time_and_jit(&mut bus, 100, None, &mut |c, _b, slot, pc_off| {
+        dispatched.push((slot, pc_off));
+        c.jit_state.x[1] += 40;
+        c.jit_state.insn_count += 40;
+        c.jit_state.pc = page_b;
+        c.sync_from_jit_state();
+        JIT_EXIT_BUDGET
+    });
+    assert_eq!(dispatched.first().copied(), Some((77, 0)));
+    assert!(cpu.jit_insns_executed >= 40);
+}

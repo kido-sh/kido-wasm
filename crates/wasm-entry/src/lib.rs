@@ -530,6 +530,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                 &mut metal_factory,
             ) {
                 Ok((smp_machine, _hdr)) => {
+                    smp_machine.shared.clock.set_wall_clock_enabled(true);
                     let arc = Arc::new(smp_machine);
                     let _ = register_smp_machine(Arc::clone(&arc));
                     st.machine = Some(ActiveMachine::Smp(arc));
@@ -681,6 +682,7 @@ pub unsafe extern "C" fn vm_cold_boot(
             if let Err(e) = smp.load_images(kernel, initrd, boot_args, seed) {
                 return st.set_error(e);
             }
+            smp.shared.clock.set_wall_clock_enabled(true);
             let _ = register_smp_machine(Arc::clone(&smp));
             st.machine = Some(ActiveMachine::Smp(smp));
             st.metal_shm = attached_shm;

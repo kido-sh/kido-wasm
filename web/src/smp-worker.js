@@ -1,9 +1,14 @@
 /* Secondary vCPU Web Worker for kido-wasm up-to-16-vCPU SharedArrayBuffer SMP + Kirito JIT. */
 
-const BATCH_INSNS = 2_000_000;
+const BATCH_INSNS_INITIAL = 2_000_000;
+const BATCH_INSNS_MIN = 250_000;
+const BATCH_INSNS_MAX = 16_000_000;
+const TARGET_SLICE_MS = 4.0;
 const IDLE_WAIT_MS = 40;
 const JIT_MAX_ENTRIES_PER_PAGE = 512;
 const CHUNK_TEMPLATE_RE = /^[a-zA-Z0-9._/-]*\{idx\}[a-zA-Z0-9._/-]*$/;
+
+let currentBatchInsns = BATCH_INSNS_INITIAL;
 
 let wasmExports = null;
 let wasmMemory = null;
@@ -184,17 +189,28 @@ function invalidateKiritoPage(msg) {
 function runSlice() {
   if (stopped || !wasmExports) return;
   try {
-    // Run up to 4 active slices per event-loop turn for tight multi-core throughput,
-    // returning immediately whenever idle (already slept inside memory.atomic.wait32) or halted.
+    // Adapt slice budget so secondary Kirito workers stay ~99% inside Wasm JIT (~4 ms/slice)
+    // while keeping interpreter cold boot responsive to `kirito-install` / `stop` messages.
     for (let iter = 0; iter < 4; iter++) {
       if (stopped) return;
-      const rc = wasmExports.vm_smp_worker_step(vcpuId, generation, BATCH_INSNS, IDLE_WAIT_MS);
+      const budget = currentBatchInsns >>> 0;
+      const t0 = performance.now();
+      const rc = wasmExports.vm_smp_worker_step(vcpuId, generation, budget, IDLE_WAIT_MS);
+      const dt = performance.now() - t0;
       if (rc < 0) {
         stopped = true;
         self.postMessage({ type: "stopped", vcpuId, generation });
         return;
       }
       if (rc === 0) {
+        break;
+      }
+      if (rc >= budget * 0.9 && dt >= 0.05) {
+        const ideal = Math.round((budget * TARGET_SLICE_MS) / dt);
+        const smoothed = Math.round(currentBatchInsns * 0.7 + ideal * 0.3);
+        currentBatchInsns = Math.max(BATCH_INSNS_MIN, Math.min(BATCH_INSNS_MAX, smoothed));
+      }
+      if (dt >= TARGET_SLICE_MS * 2) {
         break;
       }
     }
@@ -234,6 +250,7 @@ self.onmessage = async (event) => {
     vcpuId = msg.vcpuId >>> 0;
     generation = msg.generation >>> 0;
     originMs = Number(msg.originMs || 0);
+    currentBatchInsns = BATCH_INSNS_INITIAL;
     wasmMemory = msg.memory;
     installedSlots.clear();
     diskBaseUrl = msg.diskBaseUrl ? new URL(msg.diskBaseUrl) : null;
