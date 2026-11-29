@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::slice;
 use std::sync::atomic::Ordering;
 
+use kido_arm64_core::cpu::{PSTATE_F, PSTATE_I};
 use kido_arm64_core::{
     exec, mmu, Cpu, JitCpuState, JitEntryFn, SystemBus, JIT_CODE_PAGE_SHIFT, JIT_CODE_PAGE_SIZE,
     JIT_EXIT_FAULT, JIT_EXIT_INTERP_ONE, JIT_EXIT_SMC, JIT_EXIT_WFI, JIT_EXIT_YIELD, JIT_HELPER_OK,
@@ -355,9 +356,16 @@ fn interp_one_impl<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, pc: u64) -> u32 {
 
     // Preserve `prev_budget` verbatim: Kirito decrements `l_budget` by 1 upon return `0`.
     cpu.sync_to_jit_state(bus, prev_budget);
+    // Immediately yield back to `step_batch_inner` whenever a system instruction (such as
+    // `MSR DAIFClr`, `MSR DAIF`, `MSR ICC_PMR_EL1`, or timer/GIC writes) makes a pending
+    // IRQ/FIQ deliverable. Otherwise Kirito JIT can fly past short `DAIFClr..DAIFSet`
+    // windows in XNU's `idle_thread`, causing a WFI wake livelock at 100% host CPU!
+    let irq_ready = ((cpu.pstate & PSTATE_F) == 0 && bus.has_pending_fiq())
+        || ((cpu.pstate & PSTATE_I) == 0 && bus.has_pending_irq());
     let reason = if cpu.wfi_waiting {
         JIT_EXIT_WFI
-    } else if cpu.halt_reason.is_some()
+    } else if irq_ready
+        || cpu.halt_reason.is_some()
         || bus.should_yield_batch()
         || bus.needs_immediate_safepoint()
     {
@@ -770,6 +778,9 @@ pub unsafe extern "C" fn vm_jit_poll_compile_request(
                 }
                 return 1;
             }
+            smp.shared
+                .jit_compile_yield_hint
+                .store(0, Ordering::Release);
             0
         }
         None => -1,
@@ -998,6 +1009,24 @@ pub unsafe extern "C" fn vm_jit_poll_invalidations(out_pa_ptr: *mut u64, max_cou
     })
 }
 
+/// Toggle deferred JIT profiling & compilation during sustained idle or hidden WFI sleep
+/// (works for both single-vCPU and SMP; already-compiled JIT pages continue running at full speed).
+#[no_mangle]
+pub extern "C" fn vm_jit_set_compile_paused(paused: u32) {
+    let flag = paused != 0;
+    try_with_state((), |st| match st.machine {
+        Some(ActiveMachine::Single(ref mut m)) => {
+            m.cpu.jit_compile_paused = flag;
+        }
+        Some(ActiveMachine::Smp(ref smp)) => {
+            smp.shared
+                .jit_compile_paused
+                .store(u32::from(flag), Ordering::Release);
+        }
+        None => {}
+    });
+}
+
 /// Write 8 `u64` JIT & runtime telemetry counters into `out_ptr`:
 /// `[jit_blocks, jit_insns, interp_insns, tlb_misses, wfi_idle_count, jit_invalidations, jit_epoch, jit_queue_len]`.
 ///
@@ -1031,7 +1060,7 @@ pub unsafe extern "C" fn vm_jit_stats(out_ptr: *mut u64) {
                 smp.shared.jit_insns_executed.load(Ordering::Relaxed),
                 smp.shared.interp_insns_executed.load(Ordering::Relaxed),
                 smp.shared.tlb_misses_total.load(Ordering::Relaxed),
-                0,
+                smp.shared.wfi_idle_count.load(Ordering::Relaxed),
                 smp.shared.jit_invalidations_total.load(Ordering::Relaxed),
                 smp.shared.jit_smc_epoch.load(Ordering::Relaxed) as u64,
                 qlen,
@@ -1135,4 +1164,64 @@ fn validate_table_slot(st: &RuntimeState, slot: u32) -> bool {
     }
     let end = st.jit_table_base.saturating_add(st.jit_table_capacity);
     slot >= st.jit_table_base && slot < end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kido_devices::Machine;
+
+    #[test]
+    fn interp_one_yields_immediately_when_daifclr_unmasks_pending_irq() {
+        let mut vm = Machine::new(256 * 1024, 0).expect("machine");
+        let pc = 0x4000_1000u64;
+        // `msr DAIFClr, #0x7` (0xd503_47ff) clears D, A, I, F masks (bits 8..6: I & F).
+        let msr_daifclr: u32 = 0xd503_47ff;
+        vm.bus.ram.write_slice(pc, &msr_daifclr.to_le_bytes()).unwrap();
+        vm.cpu.reset_boot(pc, 0);
+        vm.cpu.pstate |= PSTATE_I | PSTATE_F;
+
+        // Configure GICv3 distributor + redistributor: SPI 36 in Group 1 (IRQ), PPI 27 in Group 0 (FIQ).
+        vm.bus.gic.write_dist(0x000, 4, 0x13); // ARE | EnableGrp1 | EnableGrp0
+        vm.bus.gic.write_dist(0x084, 4, 0xFFFF_FFFF); // SPIs in Group 1
+        vm.bus.gic.write_dist(0x104, 4, 1 << (36 - 32)); // Enable SPI 36
+        vm.bus.gic.write_redist(0x0014, 4, 0); // Clear ProcessorSleep
+        vm.bus.gic.write_redist(0x10080, 4, 0); // PPIs in Group 0 (FIQ)
+        vm.bus.gic.write_redist(0x10100, 4, 1 << 27); // Enable PPI 27
+        vm.bus.gic.write_icc_pmr(0xFF);
+        vm.bus.gic.write_icc_igrpen0(1);
+        vm.bus.gic.write_icc_igrpen1(1);
+
+        // 1. With no pending IRQ/FIQ, `MSR DAIFClr` returns JIT_HELPER_OK.
+        vm.cpu.sync_to_jit_state(&vm.bus, 1000);
+        assert_eq!(interp_one_impl(&mut vm.cpu, &mut vm.bus, pc), JIT_HELPER_OK);
+
+        // 2. With pending Group 1 IRQ, `MSR DAIFClr` must return JIT_EXIT_YIELD immediately.
+        vm.cpu.pc = pc;
+        vm.cpu.pstate |= PSTATE_I | PSTATE_F;
+        vm.bus.gic.set_spi_level(4, true);
+        assert!(vm.bus.has_pending_irq());
+        vm.cpu.sync_to_jit_state(&vm.bus, 1000);
+        assert_eq!(
+            interp_one_impl(&mut vm.cpu, &mut vm.bus, pc),
+            JIT_EXIT_YIELD,
+            "MSR DAIFClr with pending IRQ must yield immediately"
+        );
+        assert_eq!(vm.cpu.pstate & PSTATE_I, 0);
+        assert_eq!(vm.cpu.pc, pc + 4);
+
+        // 3. With pending Group 0 FIQ (XNU timer), `MSR DAIFClr` must return JIT_EXIT_YIELD immediately.
+        vm.bus.gic.set_spi_level(4, false);
+        vm.bus.gic.set_irq_level(27, true);
+        assert!(vm.bus.has_pending_fiq());
+        vm.cpu.pc = pc;
+        vm.cpu.pstate |= PSTATE_I | PSTATE_F;
+        vm.cpu.sync_to_jit_state(&vm.bus, 1000);
+        assert_eq!(
+            interp_one_impl(&mut vm.cpu, &mut vm.bus, pc),
+            JIT_EXIT_YIELD,
+            "MSR DAIFClr with pending FIQ must yield immediately"
+        );
+        assert_eq!(vm.cpu.pstate & PSTATE_F, 0);
+    }
 }

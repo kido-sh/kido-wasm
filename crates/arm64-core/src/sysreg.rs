@@ -379,6 +379,7 @@ pub fn mrs<B: SystemBus>(
         AMAIR_EL1 => cpu.sys.amair_el1,
         VBAR_EL1 => cpu.sys.vbar_el1,
         ISR_EL1 => {
+            bus.sync_timer_to_gic(cpu);
             let mut v = 0u64;
             if bus.has_pending_irq() {
                 v |= 1 << 7;

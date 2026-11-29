@@ -571,10 +571,14 @@ impl SystemBus for SmpVcpuBus {
 
         // Release online_running_mask while holding device lock (crucial when VirtIO-Blk fetches chunks).
         self.shared.leave_running(self.vcpu_id);
+        let mut wake_vcpu0 = false;
         {
             let mut dev = self.devices.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(off) = Self::in_range(addr, size, PL011_BASE, PL011_SIZE) {
                 dev.pl011.write(off, val);
+                if self.vcpu_id > 0 && dev.pl011.tx_pending_len() > 0 {
+                    wake_vcpu0 = true;
+                }
                 dev.sync_device_irqs(&self.shared);
             } else if let Some(off) = Self::in_range(addr, size, PL031_BASE, PL031_SIZE) {
                 let elapsed = self.shared.clock.now_ticks() / TIMER_FREQ_HZ;
@@ -593,13 +597,16 @@ impl SystemBus for SmpVcpuBus {
                 pci.flush_pending_metal_completions(ram);
                 if pci.has_pending_metal_req() {
                     self.metal_yield_hint.store(1, Ordering::Release);
-                    self.shared.wake_vcpu(0);
+                    wake_vcpu0 = true;
                 }
                 dev.sync_device_irqs(&self.shared);
             } else if Self::in_range(addr, size, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE).is_some() {
                 let bytes = val.to_le_bytes();
                 dev.pci.bar64_write(addr, &bytes[..size]);
             }
+        }
+        if wake_vcpu0 {
+            self.shared.wake_vcpu(0);
         }
         let epoch = self.shared.enter_running(self.vcpu_id);
         if epoch != self.last_seen_epoch {
@@ -897,6 +904,11 @@ impl SystemBus for SmpVcpuBus {
     #[inline]
     fn smp_wfe(&mut self, cpu: &mut Cpu) {
         self.smp_safepoint(cpu);
+        let _ = self.shared.sync_vcpu_timer(self.vcpu_id, &cpu.timer);
+        if self.shared.gic.has_pending_any(self.vcpu_id, &self.cpu_if) {
+            self.wfe_streak = 0;
+            return;
+        }
         if cpu.insn_count.saturating_sub(self.last_wfe_insns) > SMP_WFE_RESET_INSNS {
             self.wfe_streak = 0;
         }
@@ -1218,14 +1230,20 @@ impl SmpMachine {
                     && self.shared.pause_requested.load(Ordering::Acquire) == 0
                     && self.shared.halt_requested.load(Ordering::Acquire) == 0
                 {
+                    let min_hidden_ns = if self.shared.online_running_mask.load(Ordering::Acquire) == 0 {
+                        self.shared.hidden_min_wait_ns.load(Ordering::Acquire)
+                    } else {
+                        0
+                    };
                     let wait_ns = match next_dl {
                         Some(dl) => {
                             let now = self.shared.clock.now_ticks();
-                            if dl <= now {
+                            let rem = if dl <= now {
                                 0
                             } else {
-                                SmpClock::ticks_to_ns(dl - now).min(max_wait_ns)
-                            }
+                                SmpClock::ticks_to_ns(dl - now)
+                            };
+                            rem.max(min_hidden_ns).min(max_wait_ns)
                         }
                         None => max_wait_ns,
                     };
@@ -1259,6 +1277,7 @@ impl SmpMachine {
             match out.reason {
                 ExitReason::WfiIdle => {
                     cb.state.store(VCPU_STATE_WFI, Ordering::Release);
+                    self.shared.wfi_idle_count.fetch_add(1, Ordering::Relaxed);
                     self.shared.clock.mark_idle_start();
                     let _ = self.shared.sync_vcpu_timer(vcpu_id, &cpu.timer);
                 }
@@ -1318,6 +1337,46 @@ impl SmpMachine {
     pub fn resume_all(&self) {
         self.shared.pause_requested.store(0, Ordering::Release);
         self.shared.wake_all();
+    }
+
+    /// Remaining nanoseconds until the next armed timer deadline relevant to vCPU 0's idle loop.
+    #[inline]
+    pub fn next_timer_deadline_ns(&self) -> Option<u64> {
+        self.shared.next_wfi_deadline_ns()
+    }
+
+    /// Snapshot vCPU 0's `wake_futex` sequence and verify vCPU 0 has no pending interrupts,
+    /// console TX, Metal RPCs, or JIT work so JS `Atomics.waitAsync` cannot miss a wakeup.
+    pub fn vcpu0_idle_wait_seq(&self) -> Option<u32> {
+        let cb = &self.shared.vcpus[0];
+        let seq = cb.wake_futex.load(Ordering::SeqCst);
+        let include_compile = self.shared.jit_compile_paused.load(Ordering::Acquire) == 0
+            && !(self.shared.hidden_min_wait_ns.load(Ordering::Acquire) != 0
+                && self.shared.online_running_mask.load(Ordering::Acquire) == 0);
+        if self.shared.halt_requested.load(Ordering::Acquire) != 0
+            || self.shared.pause_requested.load(Ordering::Acquire) != 0
+            || self.metal_yield_hint.load(Ordering::Acquire) != 0
+            || self.shared.has_pending_jit_work(include_compile)
+        {
+            return None;
+        }
+        let st = cb.state.load(Ordering::Acquire);
+        if st != VCPU_STATE_WFI && st != VCPU_STATE_OFF {
+            return None;
+        }
+        {
+            let slot = self.vcpus[0].lock().unwrap_or_else(|e| e.into_inner());
+            if self.shared.gic.has_pending_any(0, &slot.bus.cpu_if) {
+                return None;
+            }
+        }
+        {
+            let dev = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+            if dev.pl011.tx_pending_len() > 0 || dev.pci.has_pending_metal_req() {
+                return None;
+            }
+        }
+        Some(seq)
     }
 
     // ---- Device & Console Bridges ----

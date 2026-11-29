@@ -119,7 +119,11 @@ impl ActiveMachine {
             Self::Smp(s) => {
                 if let Some(now_ns) = host_now_ns {
                     s.shared.clock.set_wall_clock_enabled(true);
-                    s.shared.clock.update_host_ns(now_ns);
+                    if s.shared.online_running_mask.load(Ordering::Acquire) != 0 {
+                        s.shared.clock.update_host_ns(now_ns);
+                    } else {
+                        s.shared.clock.record_host_ns(now_ns);
+                    }
                 }
                 s.step_vcpu_with_jit(0, max_steps, 0, &mut crate::jit_bridge::invoke_jit_slot_smp)
             }
@@ -129,7 +133,7 @@ impl ActiveMachine {
     pub fn next_timer_deadline_ns(&self) -> Option<u64> {
         match self {
             Self::Single(m) => m.cpu.next_timer_deadline_ns,
-            Self::Smp(_) => None,
+            Self::Smp(s) => s.next_timer_deadline_ns(),
         }
     }
 
@@ -345,6 +349,68 @@ pub extern "C" fn vm_smp_resume_secondaries() {
 #[no_mangle]
 pub extern "C" fn vm_smp_stop() {
     clear_smp_machine();
+}
+
+/// Return pointer to vCPU 0's `AtomicU32` `wake_futex` in shared linear memory for JS `Atomics.waitAsync`,
+/// or null if SMP is not active.
+#[no_mangle]
+pub extern "C" fn vm_smp_wake_futex_ptr() -> *const u32 {
+    match active_smp_machine() {
+        Some(s) => &s.shared.vcpus[0].wake_futex as *const std::sync::atomic::AtomicU32 as *const u32,
+        None => std::ptr::null(),
+    }
+}
+
+/// Wake vCPU 0's `wake_futex` (cancels any pending `Atomics.waitAsync` cleanly on JS wakeup).
+#[no_mangle]
+pub extern "C" fn vm_smp_wake_vcpu0() {
+    if let Some(s) = active_smp_machine() {
+        s.shared.wake_vcpu(0);
+    }
+}
+
+/// Wake all vCPUs' `wake_futex`es (used on `kirito-invalidate` and background-to-foreground return).
+#[no_mangle]
+pub extern "C" fn vm_smp_wake_all() {
+    if let Some(s) = active_smp_machine() {
+        s.shared.wake_all();
+    }
+}
+
+/// Return lock-free bitmask of vCPUs currently executing guest instructions (0 when all WFI idle).
+#[no_mangle]
+pub extern "C" fn vm_smp_running_mask() -> u32 {
+    match active_smp_machine() {
+        Some(s) => s.shared.online_running_mask.load(Ordering::Acquire),
+        None => 0,
+    }
+}
+
+/// Snapshot vCPU 0's `wake_futex` sequence if safe to sleep in `Atomics.waitAsync`, or `-1.0` if work is pending.
+#[no_mangle]
+pub extern "C" fn vm_smp_vcpu0_idle_seq() -> f64 {
+    match active_smp_machine() {
+        Some(s) => match s.vcpu0_idle_wait_seq() {
+            Some(seq) => seq as f64,
+            None => -1.0,
+        },
+        None => -1.0,
+    }
+}
+
+/// Coalesced idle WFI floor (350 ms) for secondary vCPUs while the browser tab is hidden.
+const HIDDEN_MIN_WAIT_NS: u64 = 350_000_000;
+
+/// Toggle hidden-tab idle coalescing for secondary vCPUs (wakes all vCPUs immediately on visible).
+#[no_mangle]
+pub extern "C" fn vm_smp_set_hidden(hidden: u32) {
+    if let Some(s) = active_smp_machine() {
+        let floor = if hidden != 0 { HIDDEN_MIN_WAIT_NS } else { 0 };
+        s.shared.hidden_min_wait_ns.store(floor, Ordering::Release);
+        if hidden == 0 {
+            s.shared.wake_all();
+        }
+    }
 }
 
 /// Write 36 `u64` SMP telemetry values (288 bytes) lock-free into `out_ptr`:

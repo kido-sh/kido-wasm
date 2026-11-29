@@ -28,8 +28,8 @@ const SPI_COUNT: usize = GIC_NUM_IRQS - 32; // 96
 const SMP_INSNS_PER_TICK: u64 = 4;
 /// Cap single active wall-clock sync step (10 ms) so host stalls never trigger XNU 125 ms `lock_ticket` panic.
 const SMP_WALL_STEP_CAP_NS: u64 = 10_000_000;
-/// Cap single all-WFI idle wall-clock step (50 ms).
-const SMP_IDLE_WALL_CAP_NS: u64 = 50_000_000;
+/// Cap single all-WFI idle wall-clock step (500 ms) so backgrounded tabs stay 1.0x real time.
+const SMP_IDLE_WALL_CAP_NS: u64 = 500_000_000;
 /// Minimum host ns between active wall-clock ceiling updates (100 us = 2,400 ticks at 24 MHz).
 const SMP_WALL_QUANTUM_NS: u64 = 100_000;
 /// Maximum ticks wall ceiling may lead `virtual_ticks` (10 ms at 24 MHz) so slow runs never bank catch-up debt.
@@ -1423,6 +1423,14 @@ impl SmpClock {
         }
     }
 
+    /// Record latest host monotonic ns without consuming `last_wall_ns` (used while all vCPUs are WFI).
+    #[inline]
+    pub fn record_host_ns(&self, now_ns: u64) {
+        if now_ns != 0 {
+            self.wasm_host_ns.fetch_max(now_ns, Ordering::Relaxed);
+        }
+    }
+
     /// Update host monotonic clock from nanoseconds and advance the wall-clock ceiling if enabled.
     #[inline]
     pub fn update_host_ns(&self, now_ns: u64) {
@@ -1575,8 +1583,10 @@ impl SmpClock {
 
     /// Advance shared counter by real wall-clock delta up to `now_ns` while ALL online vCPUs are idle.
     pub fn advance_idle_wall_ns(&self, now_ns: u64) -> u64 {
+        let ceil = self.wall_ceiling_ticks.load(Ordering::Acquire);
+        let cur = self.virtual_ticks.fetch_max(ceil, Ordering::AcqRel).max(ceil);
         if now_ns == 0 {
-            return self.virtual_ticks.load(Ordering::Acquire);
+            return cur;
         }
         let prev_ns = self.last_wall_ns.load(Ordering::Acquire);
         if prev_ns == 0 {
@@ -1586,20 +1596,20 @@ impl SmpClock {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             );
-            return self.virtual_ticks.load(Ordering::Acquire);
+            return cur;
         }
         if now_ns <= prev_ns {
-            return self.virtual_ticks.load(Ordering::Acquire);
+            return cur;
         }
         let raw_delta_ns = now_ns - prev_ns;
         if raw_delta_ns < SMP_IDLE_MIN_NS {
-            return self.virtual_ticks.load(Ordering::Acquire);
+            return cur;
         }
         let capped_ns = raw_delta_ns.min(SMP_IDLE_WALL_CAP_NS);
         let delta_ticks =
             ((capped_ns as u128) * (TIMER_FREQ_HZ as u128) / 1_000_000_000u128) as u64;
         if delta_ticks == 0 {
-            return self.virtual_ticks.load(Ordering::Acquire);
+            return cur;
         }
         let next_wall_ns = if raw_delta_ns <= SMP_IDLE_WALL_CAP_NS {
             let used_ns =
@@ -1697,6 +1707,11 @@ pub struct SmpShared {
     pub interp_insns_executed: AtomicU64,
     pub jit_invalidations_total: AtomicU64,
     pub tlb_misses_total: AtomicU64,
+    pub wfi_idle_count: AtomicU64,
+    /// Minimum WFI sleep ns for secondary vCPUs when tab is hidden and all vCPUs are idle.
+    pub hidden_min_wait_ns: AtomicU64,
+    /// Non-zero when host defers cold JIT compilation during sustained idle or hidden sleep.
+    pub jit_compile_paused: AtomicU32,
 }
 
 impl SmpShared {
@@ -1742,6 +1757,9 @@ impl SmpShared {
             interp_insns_executed: AtomicU64::new(0),
             jit_invalidations_total: AtomicU64::new(0),
             tlb_misses_total: AtomicU64::new(0),
+            wfi_idle_count: AtomicU64::new(0),
+            hidden_min_wait_ns: AtomicU64::new(0),
+            jit_compile_paused: AtomicU32::new(0),
         }
     }
 
@@ -1865,6 +1883,8 @@ impl SmpShared {
         if q.len() < JIT_SMP_COMPILE_QUEUE_CAP {
             q.push_back((pa_4k, va_4k, entry_off & 0xFFC));
             self.jit_compile_yield_hint.store(1, Ordering::Release);
+            drop(q);
+            self.wake_vcpu(0);
             true
         } else {
             qb[word].fetch_and(!bit, Ordering::Release);
@@ -1928,6 +1948,7 @@ impl SmpShared {
             inv.push_back(pa_4k);
         }
         self.jit_invalidations_total.fetch_add(1, Ordering::Relaxed);
+        self.wake_vcpu(0);
         true
     }
 
@@ -1984,6 +2005,25 @@ impl SmpShared {
             inv.push_back(u64::MAX);
         }
         self.jit_invalidations_total.fetch_add(1, Ordering::Relaxed);
+        self.wake_vcpu(0);
+    }
+
+    /// Return true if any JIT compile or host invalidation item awaits vCPU 0's `pollJitRuntime()`.
+    pub fn has_pending_jit_work(&self, include_compile: bool) -> bool {
+        if include_compile
+            && !self
+                .jit_compile_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        {
+            return true;
+        }
+        !self
+            .jit_host_invalidations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     #[inline]
@@ -2288,6 +2328,48 @@ impl SmpShared {
             .next_deadline_ticks
             .store(next.unwrap_or(u64::MAX), Ordering::Release);
         next
+    }
+
+    /// Return remaining nanoseconds until the next armed timer deadline relevant to vCPU 0's
+    /// idle scheduler: when all online vCPUs are parked in WFI, returns the earliest deadline
+    /// across all online WFI vCPUs so vCPU 0 wakes in time to advance the shared idle clock;
+    /// while any peer vCPU is running, returns vCPU 0's own deadline (peers wake vCPU 0 via
+    /// `wake_futex` on SGI/SPI/Metal/JIT events).
+    pub fn next_wfi_deadline_ns(&self) -> Option<u64> {
+        let mut any_active = self.online_running_mask.load(Ordering::Acquire) != 0;
+        let mut earliest_all = u64::MAX;
+        if !any_active {
+            for i in 0..self.num_vcpus {
+                let st = self.vcpus[i].state.load(Ordering::Acquire);
+                if matches!(
+                    st,
+                    VCPU_STATE_STARTING | VCPU_STATE_BOOTING | VCPU_STATE_RUNNING
+                ) {
+                    any_active = true;
+                    break;
+                }
+                if st == VCPU_STATE_WFI {
+                    let dl = self.vcpus[i].next_deadline_ticks.load(Ordering::Acquire);
+                    if dl < earliest_all {
+                        earliest_all = dl;
+                    }
+                }
+            }
+        }
+        let target = if any_active {
+            self.vcpus[0].next_deadline_ticks.load(Ordering::Acquire)
+        } else {
+            earliest_all
+        };
+        if target == u64::MAX {
+            return None;
+        }
+        let now = self.clock.now_ticks();
+        if target <= now {
+            Some(0)
+        } else {
+            Some(SmpClock::ticks_to_ns(target - now))
+        }
     }
 
     /// Return bitmask of vCPUs that are currently online (`STARTING`, `BOOTING`, `RUNNING`, or `WFI`).

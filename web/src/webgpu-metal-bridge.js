@@ -1455,6 +1455,10 @@ export class WebGpuMetalBridge {
     return this.graphics.attachCanvas(canvas, scaleMilli);
   }
 
+  setDisplayHidden(hidden) {
+    this.graphics.setDisplayHidden(hidden);
+  }
+
   hasDisplayCanvas() {
     return this.graphics.hasDisplayCanvas();
   }

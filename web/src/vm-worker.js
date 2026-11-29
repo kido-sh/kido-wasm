@@ -112,7 +112,11 @@ const COMPRESSION_ID = {
 const EXIT_WFI_IDLE = 1;
 const SNAPSHOT_ERR_METAL_BUSY = -2;
 const METAL_IDLE_WAIT_MS = 1_500;
-const METAL_HOT_POLL_MS = 250;
+const METAL_HOT_POLL_MS = 100;
+const IDLE_MAX_MS = 100;
+const IDLE_FALLBACK_MS = 25;
+const HIDDEN_IDLE_MIN_MS = 350;
+const HIDDEN_IDLE_MAX_MS = 450;
 const BATCH_INSNS_INITIAL = 50_000;
 const BATCH_INSNS_MIN = 25_000;
 const BATCH_INSNS_MAX = 32_000_000;
@@ -121,6 +125,10 @@ const INTERACTIVE_BURST_BATCHES = 8;
 const JIT_TABLE_GROW_PRIMARY = 16_384;
 const JIT_TABLE_GROW_FALLBACK = 4_096;
 const JIT_DEFAULT_HOT_THRESHOLD = 4;
+const IDLE_JIT_QUIET_MS = 2_000;
+const JIT_RESUME_INSNS = 2_000_000;
+const SMP_IDLE_MIPS = 2.5;
+const SMP_RESUME_MIPS = 8.0;
 const JIT_MAX_ENTRIES_PER_PAGE = 512;
 const JIT_MAX_INFLIGHT_COMPILES = 24;
 const OPFS_DISK_CACHE_MAGIC = 0x4b444331; // "KDC1"
@@ -129,6 +137,7 @@ const OPFS_DISK_CACHE_HEADER_BYTES = 32;
 const OPFS_DISK_CACHE_ENTRY_BYTES = 16;
 const OPFS_DISK_CACHE_MAX_CHUNKS = 65_536;
 const STATS_INTERVAL_MS = 250;
+const IDLE_STATS_MS = 1_000;
 const MAX_TOTAL_CHUNKS = 16_777_216;
 const WISP_BACKOFF_INITIAL_MS = 500;
 const WISP_BACKOFF_MAX_MS = 15_000;
@@ -187,11 +196,21 @@ let xhrMissTotalMs = 0;
 
 let running = false;
 let pausedForSnapshot = false;
+let pageHidden = false;
+let idleSinceMs = 0;
+let idleBurstInsns = 0;
+let lastRawTotalMips = 0;
+let hasSampledStats = false;
+let jitCompilePaused = false;
 let stepTimer = null;
 let stepPendingKind = 0;
 let stepGen = 0;
+let waitAsyncActive = false;
+let cachedFutexBuf = null;
+let cachedFutexI32 = null;
 let statsTimer = null;
 let lastStatsEmitMs = 0;
+let lastIdleStatsSig = "";
 const stepChannel = typeof MessageChannel === "function" ? new MessageChannel() : null;
 if (stepChannel) {
   stepChannel.port1.onmessage = (ev) => {
@@ -391,6 +410,9 @@ function pushConsoleInputBytes(bytes) {
     }
   }
   interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
+  idleSinceMs = 0;
+  idleBurstInsns = 0;
+  setJitCompilePaused(false);
   wakeFromIdle();
   return true;
 }
@@ -1022,6 +1044,7 @@ function broadcastKiritoInvalidate(pa, slot) {
       slot,
     });
   }
+  wasmExports?.vm_smp_wake_all?.();
 }
 
 function resetJitPoolForNewVm() {
@@ -1171,7 +1194,7 @@ async function compileAndInstallJitPage(pa, va, expectedBootGen, extraOffsets = 
   }
 }
 
-function pollJitRuntime() {
+function pollJitRuntime(deferCompile = false) {
   if (!wasmExports || !wasmMemory || jitTableCapacity === 0) return;
 
   // 1. Drain SMC / IC IVAU invalidated PAs and recycle their Wasm table slots.
@@ -1202,6 +1225,8 @@ function pollJitRuntime() {
       }
     }
   }
+
+  if (deferCompile) return;
 
   // 2. Drain hot 4 KiB page compile requests (batching multiple offsets per PA across SMP cores!).
   if (wasmExports.vm_jit_poll_compile_request && wasmExports.vm_kirito_compile_page && jitPollPtr) {
@@ -1689,6 +1714,7 @@ function spawnSecondaryWorkers(numVcpus) {
       originMs: smpSharedOriginMs,
       jitTableBase,
       jitTableCapacity,
+      hidden: pageHidden,
     });
     secondaryWorkers.push({
       vcpuId,
@@ -2490,7 +2516,9 @@ function attachPendingCanvasToBridge() {
     return false;
   }
   try {
-    return metalBridge.attachCanvas(pendingOffscreenCanvas, pendingCanvasScaleMilli);
+    const ok = metalBridge.attachCanvas(pendingOffscreenCanvas, pendingCanvasScaleMilli);
+    metalBridge.setDisplayHidden?.(pageHidden);
+    return ok;
   } catch {
     // Non-fatal: keep headless compute/offscreen rendering working if swapchain configure fails.
     return false;
@@ -3046,12 +3074,76 @@ function waitForMetalPumpIdle(timeoutMs) {
   });
 }
 
+function getSharedFutexView() {
+  if (!wasmMemory || !(wasmMemory.buffer instanceof SharedArrayBuffer)) {
+    return null;
+  }
+  if (cachedFutexBuf !== wasmMemory.buffer) {
+    cachedFutexBuf = wasmMemory.buffer;
+    cachedFutexI32 = new Int32Array(cachedFutexBuf);
+  }
+  return cachedFutexI32;
+}
+
+function stopStatsTimer() {
+  if (statsTimer !== null) {
+    clearTimeout(statsTimer);
+    statsTimer = null;
+  }
+}
+
+function scheduleStatsTick(delayMs = STATS_INTERVAL_MS) {
+  stopStatsTimer();
+  if (!running || pageHidden) return;
+  const clamped = Math.max(STATS_INTERVAL_MS, Math.round(delayMs));
+  statsTimer = setTimeout(() => {
+    statsTimer = null;
+    if (!running || pageHidden) return;
+    const isIdleNow = emitStats(performance.now());
+    scheduleStatsTick(isIdleNow ? IDLE_STATS_MS : STATS_INTERVAL_MS);
+  }, clamped);
+}
+
+function setJitCompilePaused(paused) {
+  const next = Boolean(paused);
+  if (next === jitCompilePaused) return;
+  jitCompilePaused = next;
+  wasmExports?.vm_jit_set_compile_paused?.(next ? 1 : 0);
+}
+
+function setPageVisibility(hidden) {
+  const next = Boolean(hidden);
+  if (next === pageHidden) return;
+  pageHidden = next;
+  for (const sw of secondaryWorkers) {
+    sw.worker.postMessage({ type: "visibility", hidden: pageHidden });
+  }
+  metalBridge?.setDisplayHidden?.(pageHidden);
+  wasmExports?.vm_smp_set_hidden?.(pageHidden ? 1 : 0);
+  if (pageHidden) {
+    stopStatsTimer();
+    if (lastIdle) {
+      setJitCompilePaused(true);
+    }
+  } else if (running) {
+    wasmExports?.vm_smp_wake_all?.();
+    wakeFromIdle();
+    const isIdleNow = emitStats(performance.now(), true);
+    scheduleStatsTick(isIdleNow ? IDLE_STATS_MS : STATS_INTERVAL_MS);
+  }
+}
+
 function cancelScheduledStep() {
   stepGen++;
+  const wasWaitAsync = waitAsyncActive || stepPendingKind === 3;
   stepPendingKind = 0;
+  waitAsyncActive = false;
   if (stepTimer !== null) {
     clearTimeout(stepTimer);
     stepTimer = null;
+  }
+  if (wasWaitAsync) {
+    wasmExports?.vm_smp_wake_vcpu0?.();
   }
 }
 
@@ -3062,29 +3154,92 @@ function scheduleNextStep(idle, delayOverrideMs) {
   if (!idle && stepChannel) {
     stepPendingKind = 2;
     stepChannel.port2.postMessage(gen);
-  } else {
-    stepPendingKind = 1;
-    const delay = idle
-      ? Math.max(1, Math.min(50, Math.round(delayOverrideMs ?? lastIdleDelayMs ?? 16)))
-      : 0;
-    stepTimer = setTimeout(() => {
-      stepTimer = null;
-      if (gen !== stepGen) return;
-      stepPendingKind = 0;
-      pumpStep();
-    }, delay);
+    return;
   }
+  const maxDelay = pageHidden ? HIDDEN_IDLE_MAX_MS : IDLE_MAX_MS;
+  const delay = idle
+    ? Math.max(1, Math.min(maxDelay, Math.round(delayOverrideMs ?? lastIdleDelayMs ?? 16)))
+    : 0;
+  if (
+    idle &&
+    wasmIsSmp &&
+    activeVcpus > 1 &&
+    typeof Atomics === "object" &&
+    typeof Atomics.waitAsync === "function" &&
+    wasmExports?.vm_smp_wake_futex_ptr &&
+    wasmExports?.vm_smp_vcpu0_idle_seq
+  ) {
+    const seq = wasmExports.vm_smp_vcpu0_idle_seq();
+    if (seq < 0) {
+      if (stepChannel) {
+        stepPendingKind = 2;
+        stepChannel.port2.postMessage(gen);
+      } else {
+        stepPendingKind = 1;
+        stepTimer = setTimeout(() => {
+          stepTimer = null;
+          if (gen !== stepGen) return;
+          stepPendingKind = 0;
+          pumpStep();
+        }, 0);
+      }
+      return;
+    }
+    const futexPtr = wasmExports.vm_smp_wake_futex_ptr() >>> 0;
+    const i32 = futexPtr ? getSharedFutexView() : null;
+    if (i32) {
+      const res = Atomics.waitAsync(i32, futexPtr >>> 2, seq | 0, delay);
+      if (!res.async) {
+        if (stepChannel) {
+          stepPendingKind = 2;
+          stepChannel.port2.postMessage(gen);
+        } else {
+          stepPendingKind = 1;
+          stepTimer = setTimeout(() => {
+            stepTimer = null;
+            if (gen !== stepGen) return;
+            stepPendingKind = 0;
+            pumpStep();
+          }, 0);
+        }
+        return;
+      }
+      stepPendingKind = 3;
+      waitAsyncActive = true;
+      const onWake = () => {
+        if (gen !== stepGen) return;
+        waitAsyncActive = false;
+        stepPendingKind = 0;
+        pumpStep();
+      };
+      res.value.then(onWake, onWake);
+      return;
+    }
+  }
+  stepPendingKind = 1;
+  stepTimer = setTimeout(() => {
+    stepTimer = null;
+    if (gen !== stepGen) return;
+    stepPendingKind = 0;
+    pumpStep();
+  }, delay);
 }
 
 function stopLoop() {
   running = false;
   pausedForSnapshot = false;
+  idleSinceMs = 0;
+  idleBurstInsns = 0;
+  lastRawTotalMips = 0;
+  hasSampledStats = false;
+  setJitCompilePaused(false);
   clearColdAutoCommand();
   teardownSecondaryWorkers();
   prevPerCpuInsns.fill(0n);
   prevSmpStatsTimeMs = 0;
   lastPerCpuMips = [0];
   lastPerCpuStates = [0];
+  lastIdleStatsSig = "";
   metalBootGen++;
   metalPumping = false;
   lastMetalRpcMs = 0;
@@ -3100,14 +3255,16 @@ function stopLoop() {
     wasmExports.vm_net_set_connected(0);
   }
   cancelScheduledStep();
-  if (statsTimer !== null) {
-    clearInterval(statsTimer);
-    statsTimer = null;
-  }
+  stopStatsTimer();
 }
 
 function wakeFromIdle() {
-  if (running && !pausedForSnapshot && !metalPumping && (lastIdle || stepPendingKind === 1)) {
+  if (
+    running &&
+    !pausedForSnapshot &&
+    !metalPumping &&
+    (lastIdle || stepPendingKind === 1 || stepPendingKind === 3)
+  ) {
     cancelScheduledStep();
     scheduleNextStep(false);
   }
@@ -3139,8 +3296,6 @@ function pumpStep() {
     }
   }
 
-  pollJitRuntime();
-
   const st = readStats();
   const fetchedChunksNow = st.fetchedChunks;
   const diskFetchedDuringBatch = fetchedChunksNow !== lastFetchedChunksCount;
@@ -3151,11 +3306,42 @@ function pumpStep() {
     activeTimeMs += dt;
   }
   lastIdle = st.exitReason === EXIT_WFI_IDLE;
+  const isSmpActiveNow = wasmIsSmp && activeVcpus > 1;
+  const smpBusyNow = isSmpActiveNow && hasSampledStats && lastRawTotalMips >= SMP_IDLE_MIPS;
+  const isQuietNow = executed < 250_000 && (!isSmpActiveNow ? lastIdle : !smpBusyNow);
+  if (jitCompilePaused) {
+    const resumeActive =
+      executed >= 250_000 ||
+      (isSmpActiveNow && hasSampledStats && lastRawTotalMips >= SMP_RESUME_MIPS);
+    if (resumeActive) {
+      idleBurstInsns += executed >= 250_000 ? executed : 100_000;
+      if (idleBurstInsns >= JIT_RESUME_INSNS) {
+        idleSinceMs = 0;
+        idleBurstInsns = 0;
+        setJitCompilePaused(false);
+      }
+    } else {
+      idleBurstInsns = 0;
+    }
+  } else if (isQuietNow) {
+    if (idleSinceMs === 0) {
+      idleSinceMs = t1;
+    }
+    if (pageHidden || t1 - idleSinceMs >= IDLE_JIT_QUIET_MS) {
+      idleBurstInsns = 0;
+      setJitCompilePaused(true);
+    }
+  } else {
+    idleSinceMs = 0;
+    idleBurstInsns = 0;
+  }
+  pollJitRuntime(jitCompilePaused);
 
   // Safari WebKit prioritizes MessageChannel micro-loops over setInterval timers,
   // which can starve statsTimer during long 1-vCPU CPU bursts. Emit on elapsed wall
   // time directly so the live MIPS HUD stays responsive on Safari and Chrome alike.
-  if (t1 - lastStatsEmitMs >= STATS_INTERVAL_MS) {
+  const statsCadence = lastIdle ? IDLE_STATS_MS : STATS_INTERVAL_MS;
+  if (!pageHidden && t1 - lastStatsEmitMs >= statsCadence) {
     emitStats(t1);
   }
 
@@ -3194,6 +3380,9 @@ function pumpStep() {
   }
 
   if (wasmExports.vm_metal_has_pending_req && wasmExports.vm_metal_has_pending_req() !== 0) {
+    idleSinceMs = 0;
+    idleBurstInsns = 0;
+    setJitCompilePaused(false);
     metalPumping = true;
     void processPendingMetalRequests(metalBootGen);
     return;
@@ -3202,19 +3391,27 @@ function pumpStep() {
   if (lastIdle) {
     const isSmpActive = wasmIsSmp && activeVcpus > 1;
     const metalHot =
-      isSmpActive && lastMetalRpcMs > 0 && t1 - lastMetalRpcMs < METAL_HOT_POLL_MS;
+      !pageHidden && isSmpActive && lastMetalRpcMs > 0 && t1 - lastMetalRpcMs < METAL_HOT_POLL_MS;
     if (metalHot) {
       scheduleNextStep(false);
     } else {
+      const runningMask =
+        isSmpActive && wasmExports.vm_smp_running_mask
+          ? wasmExports.vm_smp_running_mask() >>> 0
+          : 0;
+      const allWfi = !isSmpActive || runningMask === 0;
       const deadlineNs = wasmExports.vm_next_timer_deadline_ns
         ? wasmExports.vm_next_timer_deadline_ns()
         : -1;
-      lastIdleDelayMs =
-        deadlineNs >= 0
-          ? Math.max(1, Math.min(50, Math.ceil(deadlineNs / 1e6)))
-          : isSmpActive
-            ? 4
-            : 25;
+      if (pageHidden && allWfi) {
+        const dlMs = deadlineNs >= 0 ? Math.ceil(deadlineNs / 1e6) : HIDDEN_IDLE_MAX_MS;
+        lastIdleDelayMs = Math.max(HIDDEN_IDLE_MIN_MS, Math.min(HIDDEN_IDLE_MAX_MS, dlMs));
+      } else {
+        lastIdleDelayMs =
+          deadlineNs >= 0
+            ? Math.max(1, Math.min(IDLE_MAX_MS, Math.ceil(deadlineNs / 1e6)))
+            : IDLE_FALLBACK_MS;
+      }
       scheduleNextStep(true, lastIdleDelayMs);
     }
   } else {
@@ -3222,11 +3419,16 @@ function pumpStep() {
   }
 }
 
-function emitStats(nowMs = performance.now()) {
-  if (!running || !wasmExports) return;
-  lastStatsEmitMs = nowMs;
+function emitStats(nowMs = performance.now(), force = false) {
+  if (!running || !wasmExports) return false;
+  if (pageHidden && !force) return lastIdle;
   let hadFreshActive = false;
-  if (activeTimeMs >= 10 && activeInsnsDelta > 0) {
+  const elapsedStatsMs = Math.max(1, nowMs - lastStatsEmitMs);
+  if (lastIdle && activeInsnsDelta > 0 && activeInsnsDelta / (elapsedStatsMs * 1000) < SMP_IDLE_MIPS) {
+    activeInsnsDelta = 0;
+    activeTimeMs = 0;
+    lastMips = 0;
+  } else if (activeTimeMs >= 10 && activeInsnsDelta > 0) {
     lastMips = activeInsnsDelta / (activeTimeMs * 1000);
     activeInsnsDelta = 0;
     activeTimeMs = 0;
@@ -3241,26 +3443,41 @@ function emitStats(nowMs = performance.now()) {
   const isSmpActive = Boolean(wasmIsSmp && numVcpus > 1);
   const singleMips = hadFreshActive ? lastMips : lastIdle ? 0 : lastMips;
   const totalMips = smp && isSmpActive ? smp.totalMips : singleMips;
+  lastRawTotalMips = totalMips;
+  hasSampledStats = true;
   const perCpuMips = smp && isSmpActive ? smp.perCpuMips : [singleMips];
   const perCpuStates = smp && isSmpActive ? smp.perCpuStates : [lastIdle && !hadFreshActive ? 3 : 2];
   const onlineMask = smp && isSmpActive ? smp.onlineMask : 1;
   const runningMask = smp && isSmpActive ? smp.runningMask : lastIdle && !hadFreshActive ? 0 : 1;
   const allIdle = isSmpActive
-    ? runningMask === 0 && totalMips < 0.05
+    ? totalMips < SMP_IDLE_MIPS && (runningMask === 0 || lastIdle)
     : lastIdle && !hadFreshActive;
+  const displayTotalMips = allIdle ? 0 : totalMips;
+  const displayPerCpuMips = allIdle ? new Array(numVcpus).fill(0) : perCpuMips;
+
+  if (allIdle && !force && !hadFreshActive) {
+    const sig = `${numVcpus}|${onlineMask}|${runningMask}|${st.fetchedChunks}|${st.dirtyBlocks}|${jst.jitBlocks}|${st.ramMib}`;
+    if (sig === lastIdleStatsSig && nowMs - lastStatsEmitMs < IDLE_STATS_MS) {
+      return true;
+    }
+    lastIdleStatsSig = sig;
+  } else {
+    lastIdleStatsSig = "";
+  }
+  lastStatsEmitMs = nowMs;
 
   self.postMessage({
     type: "stats",
     mode: bootMode,
-    mips: totalMips,
-    totalMips,
+    mips: displayTotalMips,
+    totalMips: displayTotalMips,
     idle: allIdle,
     batchInsns: currentBatchInsns,
     numVcpus,
     onlineMask,
     runningMask,
     smpMode: isSmpActive,
-    perCpuMips,
+    perCpuMips: displayPerCpuMips,
     perCpuStates,
     opfsDiskEnabled: Boolean(opfsDiskCache),
     opfsDiskHits,
@@ -3272,9 +3489,10 @@ function emitStats(nowMs = performance.now()) {
     ...st,
     ...jst,
   });
+  return allIdle;
 }
 
-function startLoop(targetWispUrl, mirrorBaseUrl) {
+function startLoop(targetWispUrl, mirrorBaseUrl, startPausedJit = false) {
   running = true;
   activeInsnsDelta = 0;
   activeTimeMs = 0;
@@ -3318,12 +3536,18 @@ function startLoop(targetWispUrl, mirrorBaseUrl) {
 
   prevPerCpuInsns.fill(0n);
   prevSmpStatsTimeMs = 0;
+  lastIdleStatsSig = "";
+  idleSinceMs = 0;
+  idleBurstInsns = 0;
+  lastRawTotalMips = 0;
+  hasSampledStats = false;
+  jitCompilePaused = Boolean(startPausedJit);
+  wasmExports?.vm_jit_set_compile_paused?.(jitCompilePaused ? 1 : 0);
+  wasmExports?.vm_smp_set_hidden?.(pageHidden ? 1 : 0);
   // Seed initial per-vCPU instruction counters so the first 250ms sample computes a clean delta.
   readSmpTelemetry(performance.now());
 
-  statsTimer = setInterval(() => {
-    emitStats(performance.now());
-  }, STATS_INTERVAL_MS);
+  scheduleStatsTick(STATS_INTERVAL_MS);
 
   scheduleNextStep(false);
 }
@@ -3551,6 +3775,7 @@ async function bootVm(
 
     const totalMs = performance.now() - tTotal0;
     resetJitPoolForNewVm();
+    setJitCompilePaused(true);
     activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
     if (activeVcpus > 1) {
       spawnSecondaryWorkers(activeVcpus);
@@ -3594,7 +3819,7 @@ async function bootVm(
       metalInfo: getMetalCapabilitySnapshot(),
       hasMetal3dDemo,
     });
-    startLoop(effectiveWispUrl, mirrorBaseUrl);
+    startLoop(effectiveWispUrl, mirrorBaseUrl, true);
     return;
   }
 
@@ -4011,7 +4236,7 @@ async function finishForkWithSnapshot(msg) {
     klMirrorBase: prep.mirrorBaseUrl.href,
     metalInfo: getMetalCapabilitySnapshot(),
   });
-  startLoop(prep.effectiveWispUrl, prep.mirrorBaseUrl);
+  startLoop(prep.effectiveWispUrl, prep.mirrorBaseUrl, true);
 }
 
 async function bootFromSnapshotBuffer(msg) {
@@ -4109,7 +4334,7 @@ async function bootFromSnapshotBuffer(msg) {
     metalInfo: getMetalCapabilitySnapshot(),
     hasMetal3dDemo,
   });
-  startLoop(effectiveWispUrl, mirrorBaseUrl);
+  startLoop(effectiveWispUrl, mirrorBaseUrl, true);
 }
 
 async function captureLiveSnapshot(msg) {
@@ -4348,6 +4573,7 @@ async function restoreSnapshotInPlace(msg) {
     startLoop(
       currentEffectiveWispUrl,
       currentMirrorBaseUrl ? new URL(currentMirrorBaseUrl) : null,
+      true,
     );
   } catch (err) {
     stopLoop();
@@ -4362,6 +4588,11 @@ async function restoreSnapshotInPlace(msg) {
 self.onmessage = async (event) => {
   const msg = event.data;
   if (!msg || typeof msg.type !== "string") return;
+
+  if (msg.type === "visibility") {
+    setPageVisibility(Boolean(msg.hidden));
+    return;
+  }
 
   if (msg.type === "attach-canvas") {
     pendingOffscreenCanvas = msg.canvas || null;

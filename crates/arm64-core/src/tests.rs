@@ -1509,3 +1509,40 @@ fn jit_aslr_va_mismatch_queues_rebind_and_bumps_epoch() {
     assert_eq!(dispatched.first().copied(), Some((77, 0)));
     assert!(cpu.jit_insns_executed >= 40);
 }
+
+#[test]
+fn smp_idle_clock_and_deadline_hygiene() {
+    use std::sync::atomic::Ordering;
+    use crate::smp::{SmpClock, SmpShared, VCPU_STATE_RUNNING, VCPU_STATE_WFI};
+    use crate::timer::TIMER_FREQ_HZ;
+
+    // 1. record_host_ns must NOT clobber last_wall_ns before advance_idle_wall_ns,
+    // and 200 ms hidden-tab sleep must advance cleanly at exact 1.0x real time.
+    let clk = SmpClock::new(100_000);
+    clk.set_wall_clock_enabled(true);
+    let t0 = 1_000_000_000u64;
+    clk.sync_wall_clock_ns(t0);
+    clk.record_host_ns(t0 + 200_000_000);
+    let after = clk.advance_idle_wall_ns(t0 + 200_000_000);
+    assert_eq!(after - 100_000, (TIMER_FREQ_HZ * 200) / 1000);
+
+    // 2. next_wfi_deadline_ns returns earliest online WFI deadline when all cores are parked,
+    // and vCPU 0's own deadline when a peer vCPU is actively running.
+    let smp = SmpShared::new(4);
+    smp.clock.advance_to(1_000_000);
+    smp.vcpus[0].state.store(VCPU_STATE_WFI, Ordering::Release);
+    smp.vcpus[1].state.store(VCPU_STATE_WFI, Ordering::Release);
+    smp.vcpus[0]
+        .next_deadline_ticks
+        .store(1_000_000 + TIMER_FREQ_HZ / 20, Ordering::Release); // 50 ms
+    smp.vcpus[1]
+        .next_deadline_ticks
+        .store(1_000_000 + TIMER_FREQ_HZ / 100, Ordering::Release); // 10 ms
+    let dl_all_wfi = smp.next_wfi_deadline_ns().expect("all-WFI deadline");
+    assert!((9_900_000..=10_100_000).contains(&dl_all_wfi));
+
+    smp.vcpus[1].state.store(VCPU_STATE_RUNNING, Ordering::Release);
+    smp.online_running_mask.store(1 << 1, Ordering::Release);
+    let dl_peer_running = smp.next_wfi_deadline_ns().expect("vCPU 0 deadline");
+    assert!((49_900_000..=50_100_000).contains(&dl_peer_running));
+}

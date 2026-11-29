@@ -173,6 +173,8 @@ pub struct Cpu {
     pub jit_state: Box<JitCpuState>,
     pub jit_chain: Box<[JitChainEntry; JIT_CHAIN_SIZE]>,
     pub jit_enabled: bool,
+    /// When true, skip profiling/enqueueing new cold pages while still running compiled JIT code.
+    pub jit_compile_paused: bool,
     pub jit_epoch: u32,
     pub local_jit_smc_epoch: u32,
     pub jit_hot_threshold: u16,
@@ -268,6 +270,7 @@ impl Cpu {
             jit_state: Box::new(JitCpuState::new()),
             jit_chain: Box::new([JitChainEntry::empty(); JIT_CHAIN_SIZE]),
             jit_enabled: false,
+            jit_compile_paused: false,
             jit_epoch: 1,
             local_jit_smc_epoch: 1,
             jit_hot_threshold: JIT_DEFAULT_HOT_THRESHOLD as u16,
@@ -1397,6 +1400,12 @@ impl Cpu {
                     if let Some(off_4k) = pa_4k.checked_sub(ram_base) {
                         let p4k = (off_4k >> JIT_CODE_PAGE_SHIFT) as usize;
                         if p4k < self.jit_page_slots.len() {
+                            let compile_paused = self.jit_compile_paused
+                                || bus.smp_shared().is_some_and(|s| {
+                                    s.jit_compile_paused
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                        != 0
+                                });
                             let slot = self.jit_page_slots[p4k];
                             if slot != 0 && self.jit_page_vas[p4k] == va_4k {
                                 // O(1) entry-bitmap pre-check: if `pc_off` isn't compiled in this
@@ -1409,29 +1418,41 @@ impl Cpu {
                                     .and_then(|opt| opt.as_deref())
                                     .is_none_or(|bits| (bits[bit_idx >> 6] & (1u64 << (bit_idx & 63))) != 0);
                                 if !has_entry {
-                                    if p4k < self.jit_page_recompiles.len()
+                                    if !compile_paused
+                                        && p4k < self.jit_page_recompiles.len()
                                         && self.jit_page_recompiles[p4k] < JIT_MAX_RECOMPILES
                                     {
-                                        let req = (pa_4k, va_4k, pc_off);
-                                        if let Some(shared) = bus.smp_shared() {
-                                            let mut q = shared
-                                                .jit_compile_queue
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            if q.len() < JIT_MAX_COMPILE_QUEUE && !q.contains(&req) {
+                                        let next = self.jit_hot_counts[p4k].saturating_add(1);
+                                        if next >= self.jit_hot_threshold {
+                                            let req = (pa_4k, va_4k, pc_off);
+                                            if let Some(shared) = bus.smp_shared() {
+                                                let mut q = shared
+                                                    .jit_compile_queue
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                if q.len() < JIT_MAX_COMPILE_QUEUE
+                                                    && !q.contains(&req)
+                                                {
+                                                    self.jit_hot_counts[p4k] = 0;
+                                                    self.jit_page_recompiles[p4k] += 1;
+                                                    q.push_back(req);
+                                                    shared.jit_compile_yield_hint.store(
+                                                        1,
+                                                        std::sync::atomic::Ordering::Release,
+                                                    );
+                                                    drop(q);
+                                                    shared.wake_vcpu(0);
+                                                }
+                                            } else if self.jit_compile_queue.len()
+                                                < JIT_MAX_COMPILE_QUEUE
+                                                && !self.jit_compile_queue.contains(&req)
+                                            {
+                                                self.jit_hot_counts[p4k] = 0;
                                                 self.jit_page_recompiles[p4k] += 1;
-                                                q.push_back(req);
-                                                shared.jit_compile_yield_hint.store(
-                                                    1,
-                                                    std::sync::atomic::Ordering::Release,
-                                                );
+                                                self.jit_compile_queue.push_back(req);
                                             }
-                                        } else if self.jit_compile_queue.len()
-                                            < JIT_MAX_COMPILE_QUEUE
-                                            && !self.jit_compile_queue.contains(&req)
-                                        {
-                                            self.jit_page_recompiles[p4k] += 1;
-                                            self.jit_compile_queue.push_back(req);
+                                        } else {
+                                            self.jit_hot_counts[p4k] = next;
                                         }
                                     }
                                     // Keep fetch cache HOT so interpreter runs at full 125+ MIPS!
@@ -1496,7 +1517,8 @@ impl Cpu {
                             } else if slot != 0 {
                                 // Physical page cached in UBC was remapped at a new ASLR VA on
                                 // repeat `execve`: profile briefly then rebind/recompile cleanly.
-                                let can_rebind = p4k < self.jit_va_rebinds.len()
+                                let can_rebind = !compile_paused
+                                    && p4k < self.jit_va_rebinds.len()
                                     && self.jit_va_rebinds[p4k] < JIT_MAX_VA_REBINDS;
                                 let cnt = self.jit_hot_counts[p4k];
                                 if can_rebind && cnt != u16::MAX {
@@ -1519,6 +1541,8 @@ impl Cpu {
                                                     1,
                                                     std::sync::atomic::Ordering::Release,
                                                 );
+                                                drop(q);
+                                                shared.wake_vcpu(0);
                                             }
                                         } else if self.jit_compile_queue.contains(&req) {
                                             self.jit_hot_counts[p4k] = u16::MAX;
@@ -1534,7 +1558,7 @@ impl Cpu {
                                         self.jit_hot_counts[p4k] = next;
                                     }
                                 }
-                            } else {
+                            } else if !compile_paused {
                                 let cnt = self.jit_hot_counts[p4k];
                                 if cnt != u16::MAX {
                                     let next = cnt.saturating_add(1);

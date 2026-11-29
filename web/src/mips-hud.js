@@ -382,6 +382,8 @@ export class MipsHudController {
     this.cpuPlan = resolveCpuSelection("auto", 4, false);
     this.activeVcpus = 1;
     this.smpMode = false;
+    this._lastStats = null;
+    this._domCache = Object.create(null);
 
     this.elTotalMips = this.root?.querySelector("#hud-total-mips") || null;
     this.elPeakMips = this.root?.querySelector("#hud-peak-mips") || null;
@@ -424,7 +426,9 @@ export class MipsHudController {
   }
 
   setVisible(visible) {
-    this.visible = Boolean(visible);
+    const next = Boolean(visible);
+    const becameVisible = next && !this.visible;
+    this.visible = next;
     if (this.root) {
       this.root.hidden = !this.visible;
     }
@@ -437,6 +441,9 @@ export class MipsHudController {
     if (this.toggleBtn) {
       this.toggleBtn.classList.toggle("is-active", this.visible);
       this.toggleBtn.setAttribute("aria-expanded", String(this.visible));
+    }
+    if (becameVisible && this._lastStats) {
+      this.update(this._lastStats);
     }
     if (this.onVisibilityChange) {
       this.onVisibilityChange(this.visible);
@@ -507,6 +514,8 @@ export class MipsHudController {
   resetTelemetry(activeVcpus = this.activeVcpus, smpMode = this.smpMode) {
     this.peakTotalMips = 0;
     this.perCoreScaleMips = 30;
+    this._lastStats = null;
+    this._domCache = Object.create(null);
     this.setCpuPlan(this.cpuPlan, activeVcpus, smpMode);
     if (this.elTotalMips) {
       this.elTotalMips.textContent = "0.0";
@@ -529,8 +538,13 @@ export class MipsHudController {
     }
     for (const row of this.coreRows) {
       row.fill.style.width = "0%";
+      row.fill.classList.remove("is-hot");
       row.val.textContent = "0.0";
       row.dot.dataset.state = "off";
+      row.lastState = "off";
+      row.lastPct = 0;
+      row.lastHot = false;
+      row.lastVal = "0.0";
     }
   }
 
@@ -569,7 +583,31 @@ export class MipsHudController {
       row.appendChild(track);
       row.appendChild(val);
       this.elCoreList.appendChild(row);
-      this.coreRows.push({ row, dot, fill, val });
+      this.coreRows.push({
+        row,
+        dot,
+        fill,
+        val,
+        lastState: i === 0 ? "run" : "off",
+        lastPct: -1,
+        lastHot: false,
+        lastVal: "0.0",
+      });
+    }
+  }
+
+  _setText(key, el, text, title = null) {
+    if (!el) return;
+    if (this._domCache[key] !== text) {
+      this._domCache[key] = text;
+      el.textContent = text;
+    }
+    if (title !== null) {
+      const tKey = `${key}_t`;
+      if (this._domCache[tKey] !== title) {
+        this._domCache[tKey] = title;
+        el.title = title;
+      }
     }
   }
 
@@ -592,6 +630,16 @@ export class MipsHudController {
    * }} stats
    */
   update(stats) {
+    this._lastStats = stats;
+    const totalMips = Number(stats.totalMips ?? stats.mips ?? 0);
+    if (totalMips > this.peakTotalMips) {
+      this.peakTotalMips = totalMips;
+    }
+
+    if (!this.visible) {
+      return;
+    }
+
     const numVcpus = Math.max(
       1,
       Math.min(MAX_SMP_VCPUS, Number(stats.numVcpus || this.activeVcpus || 1)),
@@ -599,11 +647,6 @@ export class MipsHudController {
     const smpMode = Boolean(stats.smpMode && numVcpus > 1);
     if (numVcpus !== this.activeVcpus || smpMode !== this.smpMode) {
       this.setCpuPlan(this.cpuPlan, numVcpus, smpMode);
-    }
-
-    const totalMips = Number(stats.totalMips ?? stats.mips ?? 0);
-    if (totalMips > this.peakTotalMips) {
-      this.peakTotalMips = totalMips;
     }
 
     const perCpuMips = Array.isArray(stats.perCpuMips)
@@ -625,20 +668,23 @@ export class MipsHudController {
     }
 
     if (this.elTotalMips) {
-      this.elTotalMips.textContent = formatMipsValue(totalMips);
-      this.elTotalMips.classList.toggle("is-active", totalMips >= 0.5);
+      this._setText("totalMips", this.elTotalMips, formatMipsValue(totalMips));
+      const isActive = totalMips >= 0.5;
+      if (this._domCache.totalActive !== isActive) {
+        this._domCache.totalActive = isActive;
+        this.elTotalMips.classList.toggle("is-active", isActive);
+      }
     }
-    if (this.elPeakMips) {
-      this.elPeakMips.textContent =
-        this.peakTotalMips > 0 ? `Peak ${formatMipsValue(this.peakTotalMips)}` : "Peak --";
-    }
+    this._setText(
+      "peakMips",
+      this.elPeakMips,
+      this.peakTotalMips > 0 ? `Peak ${formatMipsValue(this.peakTotalMips)}` : "Peak --",
+    );
 
     const onlineMask =
       typeof stats.onlineMask === "number" ? stats.onlineMask >>> 0 : 1;
     const onlineCount = Math.max(1, Math.min(numVcpus, popcount32(onlineMask)));
-    if (this.elOnlineLabel) {
-      this.elOnlineLabel.textContent = `${onlineCount}/${numVcpus} online`;
-    }
+    this._setText("onlineLabel", this.elOnlineLabel, `${onlineCount}/${numVcpus} online`);
 
     this._ensureCoreRows(numVcpus);
     for (let i = 0; i < numVcpus; i++) {
@@ -647,12 +693,26 @@ export class MipsHudController {
       const coreMips = Math.max(0, Number(perCpuMips[i] || 0));
       const stateCode =
         i < perCpuStates.length ? Number(perCpuStates[i]) : VCPU_STATE.OFF;
-      const token = vcpuStateToken(stateCode);
+      const nextState = coreMips >= 0.4 ? "run" : vcpuStateToken(stateCode);
       const pct = Math.min(100, Math.round((coreMips / this.perCoreScaleMips) * 100));
-      row.dot.dataset.state = coreMips >= 0.4 ? "run" : token;
-      row.fill.style.width = `${pct}%`;
-      row.fill.classList.toggle("is-hot", pct >= 65);
-      row.val.textContent = formatMipsValue(coreMips);
+      const isHot = pct >= 65;
+      const valStr = formatMipsValue(coreMips);
+      if (row.lastState !== nextState) {
+        row.lastState = nextState;
+        row.dot.dataset.state = nextState;
+      }
+      if (row.lastPct !== pct) {
+        row.lastPct = pct;
+        row.fill.style.width = `${pct}%`;
+      }
+      if (row.lastHot !== isHot) {
+        row.lastHot = isHot;
+        row.fill.classList.toggle("is-hot", isHot);
+      }
+      if (row.lastVal !== valStr) {
+        row.lastVal = valStr;
+        row.val.textContent = valStr;
+      }
     }
 
     if (this.elJitBlocks) {
@@ -662,38 +722,48 @@ export class MipsHudController {
       const totalInsns = jitInsns + interpInsns;
       if (blocks > 0 && totalInsns > 0) {
         const hitPct = Math.min(100, Math.round((jitInsns / totalInsns) * 100));
-        this.elJitBlocks.textContent = `${formatCompactCount(blocks)} (${hitPct}%)`;
-        this.elJitBlocks.title = `Kirito JIT: ${blocks} compiled blocks (${hitPct}% hit)`;
+        this._setText(
+          "jitBlocks",
+          this.elJitBlocks,
+          `${formatCompactCount(blocks)} (${hitPct}%)`,
+          `Kirito JIT: ${blocks} compiled blocks (${hitPct}% hit)`,
+        );
       } else if (blocks > 0) {
-        this.elJitBlocks.textContent = `${formatCompactCount(blocks)} Kirito`;
-        this.elJitBlocks.title = `Kirito JIT: ${blocks} compiled blocks`;
+        this._setText(
+          "jitBlocks",
+          this.elJitBlocks,
+          `${formatCompactCount(blocks)} Kirito`,
+          `Kirito JIT: ${blocks} compiled blocks`,
+        );
       } else if (Number(stats.jitTableCapacity || 0) > 0) {
-        this.elJitBlocks.textContent = "0 (Kirito)";
-        this.elJitBlocks.title = "Kirito JIT armed";
+        this._setText("jitBlocks", this.elJitBlocks, "0 (Kirito)", "Kirito JIT armed");
       } else {
-        this.elJitBlocks.textContent = "0 (interp)";
-        this.elJitBlocks.title = "Interpreter mode";
+        this._setText("jitBlocks", this.elJitBlocks, "0 (interp)", "Interpreter mode");
       }
     }
     if (this.elEngine) {
       const hasKirito = Number(stats.jitTableCapacity || 0) > 0 || Number(stats.jitBlocks || 0) > 0;
       if (this.smpMode && this.activeVcpus > 1) {
-        this.elEngine.textContent = hasKirito
-          ? `Kirito SMP ${this.activeVcpus}w`
-          : `Wasm SMP ${this.activeVcpus}w`;
-        this.elEngine.title = hasKirito
-          ? `Kirito JIT + Wasm SMP (${this.activeVcpus} workers)`
-          : `Wasm SMP (${this.activeVcpus} workers)`;
+        this._setText(
+          "engine",
+          this.elEngine,
+          hasKirito ? `Kirito SMP ${this.activeVcpus}w` : `Wasm SMP ${this.activeVcpus}w`,
+          hasKirito
+            ? `Kirito JIT + Wasm SMP (${this.activeVcpus} workers)`
+            : `Wasm SMP (${this.activeVcpus} workers)`,
+        );
       } else {
-        this.elEngine.textContent = hasKirito ? "Kirito JIT 1w" : "Wasm 1c";
-        this.elEngine.title = hasKirito ? "Kirito JIT (1 worker)" : "Wasm interpreter (1 worker)";
+        this._setText(
+          "engine",
+          this.elEngine,
+          hasKirito ? "Kirito JIT 1w" : "Wasm 1c",
+          hasKirito ? "Kirito JIT (1 worker)" : "Wasm interpreter (1 worker)",
+        );
       }
     }
     if (this.elRam && Number(stats.ramMib) > 0) {
-      this.elRam.textContent = `${Math.round(Number(stats.ramMib))} MiB`;
+      this._setText("ram", this.elRam, `${Math.round(Number(stats.ramMib))} MiB`);
     }
-    if (this.elChunks) {
-      this.elChunks.textContent = String(Number(stats.fetchedChunks || 0));
-    }
+    this._setText("chunks", this.elChunks, String(Number(stats.fetchedChunks || 0)));
   }
 }

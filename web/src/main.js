@@ -58,6 +58,7 @@ const FORK_SNAPSHOT_COMPRESSION = "raw";
 const TERM_FONT_SIZE = 13.5;
 const TERM_FONT_SIZE_SPLIT = 12;
 const TERM_FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+const TERM_BLINK_MS = 530;
 
 const elApp = document.getElementById("app");
 const elStage = document.getElementById("stage");
@@ -199,6 +200,7 @@ class TranscriptRing {
 }
 
 let term = null;
+let primaryTermRenderCtrl = null;
 let resizeObserver = null;
 let resizeTimer = null;
 let worker = null;
@@ -224,6 +226,7 @@ const pendingPrimaryRequests = new Map();
 const pendingForkRequests = new Map();
 
 let forkTerm = null;
+let forkTermRenderCtrl = null;
 let forkResizeObserver = null;
 let forkResizeTimer = null;
 let forkWorker = null;
@@ -893,6 +896,207 @@ function serializeTerminalScreen(termInst) {
   return logicalLines.join("\r\n");
 }
 
+/**
+ * Replace ghostty-web's unconditional 60-120 Hz requestAnimationFrame loop and
+ * background blink interval with an event-driven coalesced RAF + visibility-aware
+ * 530 ms cursor blink so an idle terminal drives ~0% host GPU/renderer CPU.
+ */
+function attachIdleSafeTermRender(termInst, hostEl) {
+  if (!termInst || !termInst.renderer || !termInst.wasmTerm) return null;
+
+  if (termInst.animationFrameId) {
+    cancelAnimationFrame(termInst.animationFrameId);
+    termInst.animationFrameId = undefined;
+  }
+  if (typeof termInst.renderer.stopCursorBlink === "function") {
+    termInst.renderer.stopCursorBlink();
+  }
+
+  let disposed = false;
+  let hidden = document.visibilityState === "hidden";
+  let rafId = null;
+  let pendingForceAll = false;
+  let dirtyWhileHidden = false;
+  let blinkTimer = null;
+  let dragActive = false;
+
+  const flushFrame = () => {
+    rafId = null;
+    const force = pendingForceAll;
+    pendingForceAll = false;
+    if (disposed || hidden || termInst.isDisposed || !termInst.isOpen) return;
+    if (!termInst.renderer || !termInst.wasmTerm) return;
+    termInst.renderer.render(
+      termInst.wasmTerm,
+      force,
+      termInst.viewportY,
+      termInst,
+      termInst.scrollbarOpacity,
+    );
+    const cur = termInst.wasmTerm.getCursor();
+    if (cur && cur.y !== termInst.lastCursorY) {
+      termInst.lastCursorY = cur.y;
+      termInst.cursorMoveEmitter?.fire();
+    }
+  };
+
+  const scheduleRender = (forceAll = false) => {
+    if (disposed || termInst.isDisposed || !termInst.isOpen) return;
+    if (forceAll) pendingForceAll = true;
+    if (hidden) {
+      dirtyWhileHidden = true;
+      return;
+    }
+    if (rafId === null) {
+      rafId = requestAnimationFrame(flushFrame);
+    }
+  };
+
+  const stopBlink = () => {
+    if (blinkTimer !== null) {
+      clearInterval(blinkTimer);
+      blinkTimer = null;
+    }
+  };
+
+  const startBlink = () => {
+    stopBlink();
+    if (disposed || hidden || !termInst.options?.cursorBlink) return;
+    blinkTimer = window.setInterval(() => {
+      if (disposed || hidden || termInst.isDisposed || !termInst.renderer) return;
+      termInst.renderer.cursorVisible = !termInst.renderer.cursorVisible;
+      scheduleRender(false);
+    }, TERM_BLINK_MS);
+  };
+
+  const resetBlinkSolid = () => {
+    if (termInst.renderer) {
+      termInst.renderer.cursorVisible = true;
+    }
+    startBlink();
+  };
+
+  const wrapMethod = (name, forceAll, resetCursor) => {
+    const orig = termInst[name];
+    if (typeof orig !== "function") return;
+    termInst[name] = function wrappedTermMethod(...args) {
+      const res = orig.apply(this, args);
+      if (resetCursor) resetBlinkSolid();
+      scheduleRender(forceAll);
+      return res;
+    };
+  };
+
+  wrapMethod("write", false, true);
+  wrapMethod("writeln", false, true);
+  wrapMethod("clear", true, true);
+  wrapMethod("reset", true, true);
+  wrapMethod("resize", true, false);
+  wrapMethod("focus", false, true);
+  wrapMethod("blur", false, false);
+  wrapMethod("select", false, false);
+  wrapMethod("selectAll", false, false);
+  wrapMethod("clearSelection", false, false);
+
+  const disposables = [];
+  if (typeof termInst.onScroll === "function") {
+    disposables.push(termInst.onScroll(() => scheduleRender(false)));
+  }
+  if (typeof termInst.onSelectionChange === "function") {
+    disposables.push(termInst.onSelectionChange(() => scheduleRender(false)));
+  }
+  if (typeof termInst.onResize === "function") {
+    disposables.push(termInst.onResize(() => scheduleRender(true)));
+  }
+
+  const onMouseDown = () => {
+    dragActive = true;
+    scheduleRender(false);
+  };
+  const onMouseMove = () => {
+    if (dragActive) {
+      scheduleRender(false);
+    }
+  };
+  const onMouseUp = () => {
+    if (dragActive) {
+      dragActive = false;
+      scheduleRender(false);
+    }
+  };
+  const onInteraction = () => scheduleRender(false);
+
+  const target = hostEl || termInst.element;
+  if (target) {
+    target.addEventListener("mousedown", onMouseDown);
+    target.addEventListener("mousemove", onMouseMove);
+    target.addEventListener("mouseleave", onInteraction);
+    target.addEventListener("wheel", onInteraction, { passive: true });
+    target.addEventListener("focusin", onInteraction);
+    target.addEventListener("focusout", onInteraction);
+  }
+  document.addEventListener("mouseup", onMouseUp);
+
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
+    stopBlink();
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    for (const d of disposables) {
+      try {
+        d?.dispose?.();
+      } catch {
+        // Ignore disposable cleanup errors.
+      }
+    }
+    if (target) {
+      target.removeEventListener("mousedown", onMouseDown);
+      target.removeEventListener("mousemove", onMouseMove);
+      target.removeEventListener("mouseleave", onInteraction);
+      target.removeEventListener("wheel", onInteraction);
+      target.removeEventListener("focusin", onInteraction);
+      target.removeEventListener("focusout", onInteraction);
+    }
+    document.removeEventListener("mouseup", onMouseUp);
+  };
+
+  const origDispose = termInst.dispose;
+  if (typeof origDispose === "function") {
+    termInst.dispose = function wrappedDispose(...args) {
+      cleanup();
+      return origDispose.apply(this, args);
+    };
+  }
+
+  const setHidden = (nextHidden) => {
+    const next = Boolean(nextHidden);
+    if (next === hidden) return;
+    hidden = next;
+    if (hidden) {
+      stopBlink();
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (termInst.renderer) {
+        termInst.renderer.cursorVisible = true;
+      }
+    } else {
+      resetBlinkSolid();
+      const needForce = dirtyWhileHidden || pendingForceAll;
+      dirtyWhileHidden = false;
+      scheduleRender(needForce || true);
+    }
+  };
+
+  startBlink();
+  scheduleRender(true);
+  return { scheduleRender, setHidden, dispose: cleanup };
+}
+
 function recreatePrimaryTerminal() {
   if (resizeTimer) {
     clearTimeout(resizeTimer);
@@ -901,6 +1105,10 @@ function recreatePrimaryTerminal() {
   if (resizeObserver) {
     resizeObserver.disconnect();
     resizeObserver = null;
+  }
+  if (primaryTermRenderCtrl) {
+    primaryTermRenderCtrl.dispose();
+    primaryTermRenderCtrl = null;
   }
   if (term) {
     try {
@@ -914,6 +1122,7 @@ function recreatePrimaryTerminal() {
 
   term = createGhosttyTerminal(elTerminal);
   term.open(elTerminal);
+  primaryTermRenderCtrl = attachIdleSafeTermRender(term, elTerminal);
   fitTerminalInstance(term, elTerminal);
 
   resizeObserver = new ResizeObserver(() => {
@@ -939,6 +1148,10 @@ function disposeForkTerminal() {
     forkResizeObserver.disconnect();
     forkResizeObserver = null;
   }
+  if (forkTermRenderCtrl) {
+    forkTermRenderCtrl.dispose();
+    forkTermRenderCtrl = null;
+  }
   if (forkTerm) {
     try {
       forkTerm.dispose();
@@ -954,6 +1167,7 @@ function recreateForkTerminal() {
   disposeForkTerminal();
   forkTerm = createGhosttyTerminal(elTerminalFork);
   forkTerm.open(elTerminalFork);
+  forkTermRenderCtrl = attachIdleSafeTermRender(forkTerm, elTerminalFork);
   fitTerminalInstance(forkTerm, elTerminalFork);
 
   forkResizeObserver = new ResizeObserver(() => {
@@ -1764,6 +1978,7 @@ async function handleForkClick() {
   const forkCpus = Math.max(1, Number(latestStats.numVcpus || 1));
   const precompiledSmpWasm =
     forkCpus > 1 && sabAvailable ? await getPrecompiledSmpWasmModule() : null;
+  fw.postMessage({ type: "visibility", hidden: document.visibilityState === "hidden" });
   fw.postMessage({
     type: "prepare-fork",
     diskManifest: primaryBootInfo.diskManifest,
@@ -2129,6 +2344,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           elStatCache.hidden = false;
           elStatCache.title = "Private Darwin workspace resumed locally from OPFS";
         } else {
+          lastSavedDirtyBlocks = Number(msg.dirtyBlocks || 0);
           elStatCache.title = "Warm snapshot loaded from local OPFS cache";
         }
         const cpuMeta = latestStats.numVcpus > 1 ? `${latestStats.numVcpus} vCPUs / ` : "";
@@ -2193,16 +2409,19 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           latestStats.ramMib = Number(msg.ramMib);
         }
 
-        if (mips > 0.05) {
-          elStatMips.textContent = `${mips.toFixed(1)} MIPS`;
-        } else if (msg.idle) {
-          elStatMips.textContent = "idle";
+        const nextMipsText =
+          mips > 0.05 ? `${mips.toFixed(1)} MIPS` : msg.idle ? "idle" : elStatMips.textContent;
+        if (elStatMips.textContent !== nextMipsText) {
+          elStatMips.textContent = nextMipsText;
         }
         const kb = Math.round((msg.fetchedBytes || 0) / 1024);
-        elStatChunks.textContent =
+        const nextChunksText =
           msg.fetchedChunks > 0
             ? `${msg.fetchedChunks} chunks (${kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`})`
             : "0 chunks";
+        if (elStatChunks.textContent !== nextChunksText) {
+          elStatChunks.textContent = nextChunksText;
+        }
         mipsHud?.update(msg);
         break;
       }
@@ -2307,6 +2526,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
   };
 
   attachFreshOffscreenCanvas(worker);
+  worker.postMessage({ type: "visibility", hidden: document.visibilityState === "hidden" });
 
   worker.postMessage({
     type: mode === "instant" ? "boot-instant" : "boot-cold",
@@ -2431,7 +2651,12 @@ async function bootUi() {
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") {
+    const hidden = document.visibilityState === "hidden";
+    primaryTermRenderCtrl?.setHidden(hidden);
+    forkTermRenderCtrl?.setHidden(hidden);
+    worker?.postMessage({ type: "visibility", hidden });
+    forkWorker?.postMessage({ type: "visibility", hidden });
+    if (hidden) {
       maybeAutoSaveWorkspace("visibilitychange");
     }
   });

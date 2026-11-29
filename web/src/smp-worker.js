@@ -4,7 +4,8 @@ const BATCH_INSNS_INITIAL = 2_000_000;
 const BATCH_INSNS_MIN = 250_000;
 const BATCH_INSNS_MAX = 32_000_000;
 const TARGET_SLICE_MS = 4.0;
-const IDLE_WAIT_MS = 40;
+const IDLE_WAIT_MS = 500;
+const HIDDEN_WAIT_MS = 2_000;
 const JIT_MAX_ENTRIES_PER_PAGE = 512;
 const CHUNK_TEMPLATE_RE = /^[a-zA-Z0-9._/-]*\{idx\}[a-zA-Z0-9._/-]*$/;
 
@@ -24,6 +25,7 @@ let originMs = 0;
 let diskBaseUrl = null;
 let chunkPathTemplate = "chunks/{idx}.bin";
 let stopped = false;
+let pageHidden = false;
 
 const pumpChannel = typeof MessageChannel === "function" ? new MessageChannel() : null;
 if (pumpChannel) {
@@ -194,8 +196,9 @@ function runSlice() {
     for (let iter = 0; iter < 4; iter++) {
       if (stopped) return;
       const budget = currentBatchInsns >>> 0;
+      const waitMs = pageHidden ? HIDDEN_WAIT_MS : IDLE_WAIT_MS;
       const t0 = performance.now();
-      const rc = wasmExports.vm_smp_worker_step(vcpuId, generation, budget, IDLE_WAIT_MS);
+      const rc = wasmExports.vm_smp_worker_step(vcpuId, generation, budget, waitMs);
       const dt = performance.now() - t0;
       if (rc < 0) {
         stopped = true;
@@ -241,6 +244,11 @@ self.onmessage = async (event) => {
     return;
   }
 
+  if (msg.type === "visibility") {
+    pageHidden = Boolean(msg.hidden);
+    return;
+  }
+
   if (msg.type === "kirito-install") {
     void installKiritoPage(msg);
     return;
@@ -253,6 +261,7 @@ self.onmessage = async (event) => {
 
   if (msg.type === "init") {
     stopped = false;
+    pageHidden = Boolean(msg.hidden);
     vcpuId = msg.vcpuId >>> 0;
     generation = msg.generation >>> 0;
     originMs = Number(msg.originMs || 0);

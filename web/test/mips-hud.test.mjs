@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MipsHudController,
   VCPU_STATE,
   canInstantBootCpuSelection,
   canUseSharedMemory,
@@ -301,4 +302,99 @@ test("normalizeColdAutoCommand validates and normalizes coldBoot.autoCommand", (
     }),
     { command: "/usr/local/bin/emlx-iex", wait: "sh-3.2# " },
   );
+});
+
+test("MipsHudController skips DOM writes while hidden and diff-skips unchanged idle updates", () => {
+  function makeEl() {
+    let textWrites = 0;
+    let _text = "";
+    const classes = new Set();
+    return {
+      hidden: false,
+      title: "",
+      dataset: {},
+      style: { width: "" },
+      attributes: Object.create(null),
+      children: [],
+      get textWrites() {
+        return textWrites;
+      },
+      get textContent() {
+        return _text;
+      },
+      set textContent(v) {
+        textWrites++;
+        _text = String(v);
+      },
+      classList: {
+        toggle(name, force) {
+          if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        add(name) {
+          classes.add(name);
+        },
+        remove(name) {
+          classes.delete(name);
+        },
+      },
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+      },
+      addEventListener() {},
+      querySelector() {
+        return null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+      replaceChildren() {
+        this.children.length = 0;
+      },
+      appendChild(c) {
+        this.children.push(c);
+      },
+    };
+  }
+
+  const elTotal = makeEl();
+  const elPeak = makeEl();
+  const elOnline = makeEl();
+  const elChunks = makeEl();
+  const root = makeEl();
+  root.querySelector = (sel) => {
+    if (sel === "#hud-total-mips") return elTotal;
+    if (sel === "#hud-peak-mips") return elPeak;
+    if (sel === "#hud-online-label") return elOnline;
+    if (sel === "#hud-chunks") return elChunks;
+    return null;
+  };
+
+  const hud = new MipsHudController({
+    root,
+    toggleBtn: null,
+    collapseBtn: null,
+    stageEl: null,
+    appEl: null,
+  });
+
+  // Hidden HUD must still record peakTotalMips without touching the DOM.
+  hud.setVisible(false);
+  hud.update({ totalMips: 123.4, numVcpus: 1, onlineMask: 1, fetchedChunks: 5 });
+  assert.equal(hud.peakTotalMips, 123.4);
+  assert.equal(elTotal.textWrites, 0);
+
+  // Re-opening HUD immediately flushes the latest cached stats once.
+  hud.setVisible(true);
+  assert.equal(elTotal.textContent, "123");
+  const writesAfterShow = elTotal.textWrites;
+
+  // Repeated identical idle updates must NOT rewrite unchanged DOM nodes.
+  const idleStats = { totalMips: 0, idle: true, numVcpus: 1, onlineMask: 1, fetchedChunks: 5 };
+  hud.update(idleStats);
+  const writesAfterFirstIdle = elTotal.textWrites;
+  assert.equal(writesAfterFirstIdle, writesAfterShow + 1);
+  hud.update(idleStats);
+  hud.update(idleStats);
+  assert.equal(elTotal.textWrites, writesAfterFirstIdle);
 });
