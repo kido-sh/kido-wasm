@@ -10,23 +10,23 @@ use kido_arm64_core::{
 use kido_devices::boot::EcamLayout;
 use kido_devices::memory::GuestRam;
 use kido_devices::pci::ShmBarConfig;
-use kido_devices::virtio::blk::{BlockBackend, COW_BLOCK_SIZE};
-use kido_devices::virtio::{VirtioDevice, VirtioDeviceSnapshot, VirtioMetalSnapshot};
+use kido_devices::virtio::blk::BlockBackend;
+use kido_devices::virtio::{VirtioDevice, VirtioMetalSnapshot};
 use kido_devices::{SmpMachine, SmpMachineStateSnapshot, VcpuSnapshot};
 use kido_virtio_net::VirtioNet;
 
 use crate::{
-    inspect_snapshot_header, metal_live_reserve_bytes, pci_snapshot_flags, read_cpu_snapshot,
-    read_devices_and_ram, read_payload, scan_ram_bitmap, write_cpu_snapshot,
-    write_devices_and_ram, BoundedCrcReader, CrcCountingWriter, SnapshotCompression,
-    SnapshotHeader, SnapshotStats, HEADER_LEN, PAGE_SIZE, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
+    inspect_snapshot_header, pci_snapshot_flags, read_cpu_snapshot, read_devices_and_ram,
+    read_payload, scan_ram_bitmap, write_cpu_snapshot, write_devices, write_ram_pages,
+    BoundedCrcReader, ChunkedSnapshotBuf, CrcCountingWriter, SnapshotCompression, SnapshotHeader,
+    SnapshotStats, HEADER_LEN, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
 };
 
 pub const SNAPSHOT_VERSION_V2: u32 = 2;
 
 fn write_v2_payload<W: Write>(
     w: &mut CrcCountingWriter<W>,
-    state: &SmpMachineStateSnapshot,
+    state: SmpMachineStateSnapshot,
     ram: &[u8],
     total_pages: usize,
     present_pages: usize,
@@ -107,17 +107,10 @@ fn write_v2_payload<W: Write>(
         }
     }
 
-    let dirty_blocks_total = write_devices_and_ram(
-        w,
-        &state.pl011,
-        &state.pl031,
-        &state.pci,
-        ram,
-        total_pages,
-        present_pages,
-        bitmap,
-        flags,
-    )?;
+    let dirty_blocks_total = write_devices(w, &state.pl011, &state.pl031, &state.pci, flags)?;
+    // Free cloned SMP + VirtIO-Metal state before compressing guest RAM.
+    drop(state);
+    write_ram_pages(w, ram, total_pages, present_pages, bitmap)?;
 
     Ok((total_pages, present_pages, dirty_blocks_total))
 }
@@ -315,38 +308,21 @@ pub(crate) fn decompress_v2_payload(
     }
 }
 
-/// Save an SMP machine into a `.kwsn` v2 snapshot.
+/// Save an SMP machine into a chunked `.kwsn` v2 snapshot buffer (fixed 2 MiB slabs,
+/// zero `Vec` doubling spikes inside 1 GiB Wasm linear memory).
 /// Caller MUST ensure all vCPUs are paused at a clean barrier before invoking this function.
-pub fn save_smp_snapshot(
+pub fn save_smp_snapshot_chunked(
     vm: &SmpMachine,
     compression: SnapshotCompression,
-) -> Result<(Vec<u8>, SnapshotStats), String> {
+) -> Result<(ChunkedSnapshotBuf, SnapshotStats), String> {
     let state = vm.snapshot_state()?;
     let ram = vm.ram.as_slice();
     let ram_base = vm.ram.base();
     let ram_bytes = ram.len();
     let (total_pages, present_pages, bitmap) = scan_ram_bitmap(ram)?;
-
-    let dirty_bytes: usize = state
-        .pci
-        .slots
-        .iter()
-        .map(|slot| match slot.virtio.device {
-            VirtioDeviceSnapshot::Blk(ref blk) => blk.dirty_blocks.len() * (8 + COW_BLOCK_SIZE),
-            _ => 0,
-        })
-        .sum();
     let flags = pci_snapshot_flags(&state.pci);
-    let metal_bytes = metal_live_reserve_bytes(&state.pci);
-    let reserve_hint = match compression {
-        SnapshotCompression::Raw => {
-            131_072 + dirty_bytes + metal_bytes + bitmap.len() + present_pages * PAGE_SIZE
-        }
-        SnapshotCompression::Lz4 => (ram_bytes / 8).min(48 * 1024 * 1024),
-        SnapshotCompression::Deflate => (ram_bytes / 16).min(32 * 1024 * 1024),
-    };
-    let mut out = Vec::with_capacity(HEADER_LEN + reserve_hint);
-    out.resize(HEADER_LEN, 0);
+
+    let mut out = ChunkedSnapshotBuf::new_with_header_placeholder()?;
 
     let (total_pages, present_pages, dirty_disk_blocks, uncompressed_len, uncompressed_crc) =
         match compression {
@@ -354,7 +330,7 @@ pub fn save_smp_snapshot(
                 let mut w = CrcCountingWriter::new(&mut out);
                 let (tp, pp, db) = write_v2_payload(
                     &mut w,
-                    &state,
+                    state,
                     ram,
                     total_pages,
                     present_pages,
@@ -369,7 +345,7 @@ pub fn save_smp_snapshot(
                 let mut w = CrcCountingWriter::new(enc);
                 let (tp, pp, db) = write_v2_payload(
                     &mut w,
-                    &state,
+                    state,
                     ram,
                     total_pages,
                     present_pages,
@@ -386,7 +362,7 @@ pub fn save_smp_snapshot(
                 let mut w = CrcCountingWriter::new(enc);
                 let (tp, pp, db) = write_v2_payload(
                     &mut w,
-                    &state,
+                    state,
                     ram,
                     total_pages,
                     present_pages,
@@ -400,27 +376,25 @@ pub fn save_smp_snapshot(
             }
         };
 
-    let compressed_payload = &out[HEADER_LEN..];
-    let compressed_len = compressed_payload.len() as u64;
+    let compressed_len = out.payload_len() as u64;
     let compressed_crc = if compression == SnapshotCompression::Raw {
         uncompressed_crc
     } else {
-        let mut comp_hasher = Crc32::new();
-        comp_hasher.update(compressed_payload);
-        comp_hasher.finalize()
+        out.payload_crc32()
     };
 
-    out[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
-    out[4..8].copy_from_slice(&SNAPSHOT_VERSION_V2.to_le_bytes());
-    out[8..12].copy_from_slice(&flags.to_le_bytes());
-    out[12] = compression as u8;
-    out[13..16].copy_from_slice(&[0u8; 3]);
-    out[16..24].copy_from_slice(&ram_base.to_le_bytes());
-    out[24..32].copy_from_slice(&(ram_bytes as u64).to_le_bytes());
-    out[32..40].copy_from_slice(&uncompressed_len.to_le_bytes());
-    out[40..48].copy_from_slice(&compressed_len.to_le_bytes());
-    out[48..52].copy_from_slice(&compressed_crc.to_le_bytes());
-    out[52..56].copy_from_slice(&uncompressed_crc.to_le_bytes());
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
+    hdr[4..8].copy_from_slice(&SNAPSHOT_VERSION_V2.to_le_bytes());
+    hdr[8..12].copy_from_slice(&flags.to_le_bytes());
+    hdr[12] = compression as u8;
+    hdr[16..24].copy_from_slice(&ram_base.to_le_bytes());
+    hdr[24..32].copy_from_slice(&(ram_bytes as u64).to_le_bytes());
+    hdr[32..40].copy_from_slice(&uncompressed_len.to_le_bytes());
+    hdr[40..48].copy_from_slice(&compressed_len.to_le_bytes());
+    hdr[48..52].copy_from_slice(&compressed_crc.to_le_bytes());
+    hdr[52..56].copy_from_slice(&uncompressed_crc.to_le_bytes());
+    out.write_header(&hdr);
 
     let stats = SnapshotStats {
         ram_bytes,
@@ -429,10 +403,20 @@ pub fn save_smp_snapshot(
         dirty_disk_blocks,
         uncompressed_bytes: uncompressed_len,
         compressed_bytes: compressed_len,
-        total_bytes: out.len(),
+        total_bytes: out.total_len(),
         compression,
     };
     Ok((out, stats))
+}
+
+/// Save an SMP machine into a contiguous `.kwsn` v2 snapshot `Vec<u8>`.
+/// Caller MUST ensure all vCPUs are paused at a clean barrier before invoking this function.
+pub fn save_smp_snapshot(
+    vm: &SmpMachine,
+    compression: SnapshotCompression,
+) -> Result<(Vec<u8>, SnapshotStats), String> {
+    let (buf, stats) = save_smp_snapshot_chunked(vm, compression)?;
+    Ok((buf.into_vec()?, stats))
 }
 
 /// Restore either a `.kwsn` v1 or `.kwsn` v2 snapshot into an `SmpMachine`.

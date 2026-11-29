@@ -33,7 +33,8 @@ use kido_devices::{Machine, MachineStateSnapshot};
 use kido_virtio_net::VirtioNet;
 
 pub use v2::{
-    restore_smp_snapshot, restore_smp_snapshot_with_metal, save_smp_snapshot, SNAPSHOT_VERSION_V2,
+    restore_smp_snapshot, restore_smp_snapshot_with_metal, save_smp_snapshot,
+    save_smp_snapshot_chunked, SNAPSHOT_VERSION_V2,
 };
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"KWSN";
@@ -41,6 +42,128 @@ pub const SNAPSHOT_VERSION: u32 = 1;
 pub const HEADER_LEN: usize = 56;
 pub const PAGE_SIZE: usize = 4096;
 pub const SNAPSHOT_FLAG_METAL_LIVE: u32 = 1 << 0;
+const SNAPSHOT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Fixed-slab chunked byte buffer for `.kwsn` snapshot serialization.
+///
+/// Allocates fixed 2 MiB slabs via `try_reserve_exact` instead of a single
+/// exponentially doubling `Vec<u8>`, eliminating 96 -> 192 MiB realloc spikes
+/// inside 1 GiB Wasm linear memory (Safari WebKit SMP cap).
+#[derive(Debug, Default)]
+pub struct ChunkedSnapshotBuf {
+    chunks: Vec<Vec<u8>>,
+    total_len: usize,
+}
+
+impl ChunkedSnapshotBuf {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn new_with_header_placeholder() -> Result<Self, String> {
+        let mut first = Vec::new();
+        first
+            .try_reserve_exact(SNAPSHOT_CHUNK_BYTES)
+            .map_err(|_| "out of memory allocating snapshot header chunk".to_string())?;
+        first.resize(HEADER_LEN, 0);
+        Ok(Self {
+            chunks: vec![first],
+            total_len: HEADER_LEN,
+        })
+    }
+
+    pub(crate) fn write_header(&mut self, header: &[u8; HEADER_LEN]) {
+        if let Some(first) = self.chunks.first_mut() {
+            if first.len() >= HEADER_LEN {
+                first[..HEADER_LEN].copy_from_slice(header);
+            }
+        }
+    }
+
+    pub(crate) fn payload_len(&self) -> usize {
+        self.total_len.saturating_sub(HEADER_LEN)
+    }
+
+    pub(crate) fn payload_crc32(&self) -> u32 {
+        let mut hasher = Crc32::new();
+        for (i, chunk) in self.chunks.iter().enumerate() {
+            let slice = if i == 0 {
+                if chunk.len() > HEADER_LEN {
+                    &chunk[HEADER_LEN..]
+                } else {
+                    &[]
+                }
+            } else {
+                chunk.as_slice()
+            };
+            if !slice.is_empty() {
+                hasher.update(slice);
+            }
+        }
+        hasher.finalize()
+    }
+
+    pub fn total_len(&self) -> usize {
+        self.total_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_len == 0
+    }
+
+    pub fn chunks(&self) -> &[Vec<u8>] {
+        &self.chunks
+    }
+
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.chunks.shrink_to_fit();
+        self.total_len = 0;
+    }
+
+    pub fn into_vec(self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.total_len)
+            .map_err(|_| format!("out of memory flattening {} byte snapshot", self.total_len))?;
+        for chunk in self.chunks {
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+}
+
+impl Write for ChunkedSnapshotBuf {
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        let written = buf.len();
+        while !buf.is_empty() {
+            let need_new = self
+                .chunks
+                .last()
+                .is_none_or(|c| c.len() >= SNAPSHOT_CHUNK_BYTES);
+            if need_new {
+                let mut chunk = Vec::new();
+                chunk.try_reserve_exact(SNAPSHOT_CHUNK_BYTES).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "out of memory allocating 2 MiB snapshot slab",
+                    )
+                })?;
+                self.chunks.push(chunk);
+            }
+            let cur = self.chunks.last_mut().expect("chunk just pushed");
+            let avail = SNAPSHOT_CHUNK_BYTES - cur.len();
+            let take = buf.len().min(avail);
+            cur.extend_from_slice(&buf[..take]);
+            buf = &buf[take..];
+        }
+        self.total_len += written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 const MAX_UNCOMPRESSED_OVERHEAD: u64 = 128 * 1024 * 1024 + 16 * 1024 * 1024;
 const MAX_PCI_SLOTS: usize = 31;
@@ -482,18 +605,6 @@ pub(crate) fn pci_snapshot_flags(pci: &PciBusSnapshot) -> u32 {
     }
 }
 
-pub(crate) fn metal_live_reserve_bytes(pci: &PciBusSnapshot) -> usize {
-    pci.slots
-        .iter()
-        .map(|slot| match slot.virtio.device {
-            VirtioDeviceSnapshot::Metal(ref m) => m.live.as_ref().map_or(0, |l| {
-                4096 + l.shm_pages.len() * (4 + PAGE_SIZE) + l.host_state.len()
-            }),
-            _ => 0,
-        })
-        .sum()
-}
-
 fn write_metal_live<W: Write>(
     w: &mut CrcCountingWriter<W>,
     live: &VirtioMetalLiveSnapshot,
@@ -850,15 +961,11 @@ fn read_metal_live<R: Read>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_devices_and_ram<W: Write>(
+pub(crate) fn write_devices<W: Write>(
     w: &mut CrcCountingWriter<W>,
     pl011: &Pl011Snapshot,
     pl031: &Pl031Snapshot,
     pci: &PciBusSnapshot,
-    ram: &[u8],
-    total_pages: usize,
-    present_pages: usize,
-    bitmap: &[u8],
     flags: u32,
 ) -> Result<usize, String> {
     // Section 3: PL011 + PL031
@@ -954,6 +1061,16 @@ pub(crate) fn write_devices_and_ram<W: Write>(
         }
     }
 
+    Ok(dirty_blocks_total)
+}
+
+pub(crate) fn write_ram_pages<W: Write>(
+    w: &mut CrcCountingWriter<W>,
+    ram: &[u8],
+    total_pages: usize,
+    present_pages: usize,
+    bitmap: &[u8],
+) -> Result<(), String> {
     // Section 5: Sparse 4 KiB Guest RAM
     let (pages, _) = ram.as_chunks::<PAGE_SIZE>();
     w.write_u32(PAGE_SIZE as u32)?;
@@ -966,13 +1083,12 @@ pub(crate) fn write_devices_and_ram<W: Write>(
             w.write_bytes(page)?;
         }
     }
-
-    Ok(dirty_blocks_total)
+    Ok(())
 }
 
 fn write_payload<W: Write>(
     w: &mut CrcCountingWriter<W>,
-    state: &MachineStateSnapshot,
+    state: MachineStateSnapshot,
     ram: &[u8],
     total_pages: usize,
     present_pages: usize,
@@ -1026,17 +1142,11 @@ fn write_payload<W: Write>(
         w.write_u8(prio)?;
     }
 
-    let dirty_blocks_total = write_devices_and_ram(
-        w,
-        &state.pl011,
-        &state.pl031,
-        &state.pci,
-        ram,
-        total_pages,
-        present_pages,
-        bitmap,
-        flags,
-    )?;
+    let dirty_blocks_total = write_devices(w, &state.pl011, &state.pl031, &state.pci, flags)?;
+    // Free cloned device state (BAR4 SHM pages, dirty CoW blocks, host checkpoint)
+    // before compressing guest RAM to minimize peak Wasm linear memory usage.
+    drop(state);
+    write_ram_pages(w, ram, total_pages, present_pages, bitmap)?;
 
     Ok((total_pages, present_pages, dirty_blocks_total))
 }
@@ -1585,43 +1695,25 @@ pub fn inspect_snapshot_header(bytes: &[u8]) -> Result<SnapshotHeader, String> {
     })
 }
 
-pub fn save_snapshot(
+pub fn save_snapshot_chunked(
     vm: &Machine,
     compression: SnapshotCompression,
-) -> Result<(Vec<u8>, SnapshotStats), String> {
+) -> Result<(ChunkedSnapshotBuf, SnapshotStats), String> {
     let state = vm.snapshot_state()?;
     let ram = vm.bus.ram.as_slice();
     let ram_base = vm.bus.ram.base();
     let ram_bytes = ram.len();
     let (total_pages, present_pages, bitmap) = scan_ram_bitmap(ram)?;
-
-    let dirty_bytes: usize = state
-        .pci
-        .slots
-        .iter()
-        .map(|slot| match slot.virtio.device {
-            VirtioDeviceSnapshot::Blk(ref blk) => blk.dirty_blocks.len() * (8 + COW_BLOCK_SIZE),
-            _ => 0,
-        })
-        .sum();
     let flags = pci_snapshot_flags(&state.pci);
-    let metal_bytes = metal_live_reserve_bytes(&state.pci);
-    let reserve_hint = match compression {
-        SnapshotCompression::Raw => {
-            65_536 + dirty_bytes + metal_bytes + bitmap.len() + present_pages * PAGE_SIZE
-        }
-        SnapshotCompression::Lz4 => (ram_bytes / 8).min(48 * 1024 * 1024),
-        SnapshotCompression::Deflate => (ram_bytes / 16).min(32 * 1024 * 1024),
-    };
-    let mut out = Vec::with_capacity(HEADER_LEN + reserve_hint);
-    out.resize(HEADER_LEN, 0);
+
+    let mut out = ChunkedSnapshotBuf::new_with_header_placeholder()?;
     let (total_pages, present_pages, dirty_disk_blocks, uncompressed_len, uncompressed_crc) =
         match compression {
             SnapshotCompression::Raw => {
                 let mut w = CrcCountingWriter::new(&mut out);
                 let (tp, pp, db) = write_payload(
                     &mut w,
-                    &state,
+                    state,
                     ram,
                     total_pages,
                     present_pages,
@@ -1636,7 +1728,7 @@ pub fn save_snapshot(
                 let mut w = CrcCountingWriter::new(enc);
                 let (tp, pp, db) = write_payload(
                     &mut w,
-                    &state,
+                    state,
                     ram,
                     total_pages,
                     present_pages,
@@ -1653,7 +1745,7 @@ pub fn save_snapshot(
                 let mut w = CrcCountingWriter::new(enc);
                 let (tp, pp, db) = write_payload(
                     &mut w,
-                    &state,
+                    state,
                     ram,
                     total_pages,
                     present_pages,
@@ -1667,27 +1759,25 @@ pub fn save_snapshot(
             }
         };
 
-    let compressed_payload = &out[HEADER_LEN..];
-    let compressed_len = compressed_payload.len() as u64;
+    let compressed_len = out.payload_len() as u64;
     let compressed_crc = if compression == SnapshotCompression::Raw {
         uncompressed_crc
     } else {
-        let mut comp_hasher = Crc32::new();
-        comp_hasher.update(compressed_payload);
-        comp_hasher.finalize()
+        out.payload_crc32()
     };
 
-    out[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
-    out[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-    out[8..12].copy_from_slice(&flags.to_le_bytes());
-    out[12] = compression as u8;
-    out[13..16].copy_from_slice(&[0u8; 3]);
-    out[16..24].copy_from_slice(&ram_base.to_le_bytes());
-    out[24..32].copy_from_slice(&(ram_bytes as u64).to_le_bytes());
-    out[32..40].copy_from_slice(&uncompressed_len.to_le_bytes());
-    out[40..48].copy_from_slice(&compressed_len.to_le_bytes());
-    out[48..52].copy_from_slice(&compressed_crc.to_le_bytes());
-    out[52..56].copy_from_slice(&uncompressed_crc.to_le_bytes());
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
+    hdr[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    hdr[8..12].copy_from_slice(&flags.to_le_bytes());
+    hdr[12] = compression as u8;
+    hdr[16..24].copy_from_slice(&ram_base.to_le_bytes());
+    hdr[24..32].copy_from_slice(&(ram_bytes as u64).to_le_bytes());
+    hdr[32..40].copy_from_slice(&uncompressed_len.to_le_bytes());
+    hdr[40..48].copy_from_slice(&compressed_len.to_le_bytes());
+    hdr[48..52].copy_from_slice(&compressed_crc.to_le_bytes());
+    hdr[52..56].copy_from_slice(&uncompressed_crc.to_le_bytes());
+    out.write_header(&hdr);
 
     let stats = SnapshotStats {
         ram_bytes,
@@ -1696,10 +1786,18 @@ pub fn save_snapshot(
         dirty_disk_blocks,
         uncompressed_bytes: uncompressed_len,
         compressed_bytes: compressed_len,
-        total_bytes: out.len(),
+        total_bytes: out.total_len(),
         compression,
     };
     Ok((out, stats))
+}
+
+pub fn save_snapshot(
+    vm: &Machine,
+    compression: SnapshotCompression,
+) -> Result<(Vec<u8>, SnapshotStats), String> {
+    let (buf, stats) = save_snapshot_chunked(vm, compression)?;
+    Ok((buf.into_vec()?, stats))
 }
 
 pub fn restore_snapshot(

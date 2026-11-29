@@ -191,6 +191,7 @@ let stepTimer = null;
 let stepPendingKind = 0;
 let stepGen = 0;
 let statsTimer = null;
+let lastStatsEmitMs = 0;
 const stepChannel = typeof MessageChannel === "function" ? new MessageChannel() : null;
 if (stepChannel) {
   stepChannel.port1.onmessage = (ev) => {
@@ -3151,6 +3152,13 @@ function pumpStep() {
   }
   lastIdle = st.exitReason === EXIT_WFI_IDLE;
 
+  // Safari WebKit prioritizes MessageChannel micro-loops over setInterval timers,
+  // which can starve statsTimer during long 1-vCPU CPU bursts. Emit on elapsed wall
+  // time directly so the live MIPS HUD stays responsive on Safari and Chrome alike.
+  if (t1 - lastStatsEmitMs >= STATS_INTERVAL_MS) {
+    emitStats(t1);
+  }
+
   if (
     !lastIdle &&
     !diskFetchedDuringBatch &&
@@ -3214,6 +3222,58 @@ function pumpStep() {
   }
 }
 
+function emitStats(nowMs = performance.now()) {
+  if (!running || !wasmExports) return;
+  lastStatsEmitMs = nowMs;
+  let hadFreshActive = false;
+  if (activeTimeMs >= 10 && activeInsnsDelta > 0) {
+    lastMips = activeInsnsDelta / (activeTimeMs * 1000);
+    activeInsnsDelta = 0;
+    activeTimeMs = 0;
+    hadFreshActive = true;
+  } else if (lastIdle && activeInsnsDelta === 0) {
+    lastMips = 0;
+  }
+  const st = readStats();
+  const jst = readJitStats();
+  const smp = readSmpTelemetry(nowMs);
+  const numVcpus = smp ? smp.numVcpus : activeVcpus;
+  const isSmpActive = Boolean(wasmIsSmp && numVcpus > 1);
+  const singleMips = hadFreshActive ? lastMips : lastIdle ? 0 : lastMips;
+  const totalMips = smp && isSmpActive ? smp.totalMips : singleMips;
+  const perCpuMips = smp && isSmpActive ? smp.perCpuMips : [singleMips];
+  const perCpuStates = smp && isSmpActive ? smp.perCpuStates : [lastIdle && !hadFreshActive ? 3 : 2];
+  const onlineMask = smp && isSmpActive ? smp.onlineMask : 1;
+  const runningMask = smp && isSmpActive ? smp.runningMask : lastIdle && !hadFreshActive ? 0 : 1;
+  const allIdle = isSmpActive
+    ? runningMask === 0 && totalMips < 0.05
+    : lastIdle && !hadFreshActive;
+
+  self.postMessage({
+    type: "stats",
+    mode: bootMode,
+    mips: totalMips,
+    totalMips,
+    idle: allIdle,
+    batchInsns: currentBatchInsns,
+    numVcpus,
+    onlineMask,
+    runningMask,
+    smpMode: isSmpActive,
+    perCpuMips,
+    perCpuStates,
+    opfsDiskEnabled: Boolean(opfsDiskCache),
+    opfsDiskHits,
+    opfsDiskMisses,
+    opfsAvgHitMs: opfsDiskHits > 0 ? opfsHitTotalMs / opfsDiskHits : 0,
+    xhrAvgMissMs: opfsDiskMisses > 0 ? xhrMissTotalMs / opfsDiskMisses : 0,
+    jitHotPages: jitHotPagesObserved,
+    jitTableCapacity,
+    ...st,
+    ...jst,
+  });
+}
+
 function startLoop(targetWispUrl, mirrorBaseUrl) {
   running = true;
   activeInsnsDelta = 0;
@@ -3222,6 +3282,7 @@ function startLoop(targetWispUrl, mirrorBaseUrl) {
   lastIdle = false;
   lastIdleDelayMs = 16;
   lastMetalRpcMs = 0;
+  lastStatsEmitMs = performance.now();
   currentBatchInsns = BATCH_INSNS_INITIAL;
   interactiveBurstRemaining = 0;
   lastFetchedChunksCount = 0;
@@ -3261,50 +3322,7 @@ function startLoop(targetWispUrl, mirrorBaseUrl) {
   readSmpTelemetry(performance.now());
 
   statsTimer = setInterval(() => {
-    if (!running || !wasmExports) return;
-    if (activeTimeMs >= 10 && activeInsnsDelta > 0) {
-      lastMips = activeInsnsDelta / (activeTimeMs * 1000);
-      activeInsnsDelta = 0;
-      activeTimeMs = 0;
-    } else if (lastIdle && activeInsnsDelta === 0) {
-      lastMips = 0;
-    }
-    const st = readStats();
-    const jst = readJitStats();
-    const smp = readSmpTelemetry(performance.now());
-    const numVcpus = smp ? smp.numVcpus : activeVcpus;
-    const isSmpActive = Boolean(wasmIsSmp && numVcpus > 1);
-    const singleMips = lastIdle ? 0 : lastMips;
-    const totalMips = smp && isSmpActive ? smp.totalMips : singleMips;
-    const perCpuMips = smp && isSmpActive ? smp.perCpuMips : [singleMips];
-    const perCpuStates = smp && isSmpActive ? smp.perCpuStates : [lastIdle ? 3 : 2];
-    const onlineMask = smp && isSmpActive ? smp.onlineMask : 1;
-    const runningMask = smp && isSmpActive ? smp.runningMask : lastIdle ? 0 : 1;
-    const allIdle = isSmpActive ? runningMask === 0 && totalMips < 0.05 : lastIdle;
-
-    self.postMessage({
-      type: "stats",
-      mode: bootMode,
-      mips: totalMips,
-      totalMips,
-      idle: allIdle,
-      batchInsns: currentBatchInsns,
-      numVcpus,
-      onlineMask,
-      runningMask,
-      smpMode: isSmpActive,
-      perCpuMips,
-      perCpuStates,
-      opfsDiskEnabled: Boolean(opfsDiskCache),
-      opfsDiskHits,
-      opfsDiskMisses,
-      opfsAvgHitMs: opfsDiskHits > 0 ? opfsHitTotalMs / opfsDiskHits : 0,
-      xhrAvgMissMs: opfsDiskMisses > 0 ? xhrMissTotalMs / opfsDiskMisses : 0,
-      jitHotPages: jitHotPagesObserved,
-      jitTableCapacity,
-      ...st,
-      ...jst,
-    });
+    emitStats(performance.now());
   }, STATS_INTERVAL_MS);
 
   scheduleNextStep(false);
@@ -3858,12 +3876,12 @@ async function captureSnapshotBytesInternal(compId, myBootGen) {
   }
   let rc = -1;
   let hasGpu = false;
+  let hostCpBytes = null;
   try {
     await quiesceMetalForSnapshot(myBootGen);
     if (!running || myBootGen !== metalBootGen || !wasmExports) {
       throw new Error("VM stopped during snapshot");
     }
-    let hostCpBytes = null;
     if (metalBridge && !metalBridge.isLost() && metalBridge.hasLiveResources()) {
       hostCpBytes = await metalBridge.exportCheckpoint();
     }
@@ -3904,12 +3922,37 @@ async function captureSnapshotBytesInternal(compId, myBootGen) {
   let copy = null;
   try {
     const snapLen = wasmExports.vm_snapshot_len() >>> 0;
-    const snapPtr = wasmExports.vm_snapshot_ptr() >>> 0;
-    if (!snapPtr || snapLen === 0) {
+    if (snapLen === 0) {
       throw new Error("Empty snapshot buffer produced by Wasm");
     }
     copy = new Uint8Array(snapLen);
-    copy.set(new Uint8Array(wasmMemory.buffer, snapPtr, snapLen));
+    if (
+      wasmExports.vm_snapshot_chunk_count &&
+      wasmExports.vm_snapshot_chunk_ptr &&
+      wasmExports.vm_snapshot_chunk_len
+    ) {
+      const count = wasmExports.vm_snapshot_chunk_count() >>> 0;
+      let off = 0;
+      for (let i = 0; i < count; i++) {
+        const cLen = wasmExports.vm_snapshot_chunk_len(i) >>> 0;
+        if (cLen === 0) continue;
+        const cPtr = wasmExports.vm_snapshot_chunk_ptr(i) >>> 0;
+        if (!cPtr) {
+          throw new Error("Null snapshot chunk pointer produced by Wasm");
+        }
+        copy.set(new Uint8Array(wasmMemory.buffer, cPtr, cLen), off);
+        off += cLen;
+      }
+      if (off !== snapLen) {
+        throw new Error(`Snapshot chunk byte mismatch (${off} != ${snapLen})`);
+      }
+    } else {
+      const snapPtr = wasmExports.vm_snapshot_ptr() >>> 0;
+      if (!snapPtr) {
+        throw new Error("Empty snapshot buffer produced by Wasm");
+      }
+      copy.set(new Uint8Array(wasmMemory.buffer, snapPtr, snapLen));
+    }
   } finally {
     if (wasmExports.vm_snapshot_clear) {
       wasmExports.vm_snapshot_clear();

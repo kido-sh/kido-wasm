@@ -22,7 +22,12 @@ function makeFakeKwsn(payloadBytes, version = 2, flags = 0) {
   return out;
 }
 
-function makeMockOpfsStorage({ supportMove = true, supportSync = true, throwOnGetDir = false } = {}) {
+function makeMockOpfsStorage({
+  supportMove = true,
+  moveMode = "both", // "both" | "two-arg-only" (Safari WebKit) | "one-arg-only" | "throw"
+  supportSync = true,
+  throwOnGetDir = false,
+} = {}) {
   const dirs = new Map();
 
   function makeDir(dirName) {
@@ -106,7 +111,26 @@ function makeMockOpfsStorage({ supportMove = true, supportSync = true, throwOnGe
           };
         }
         if (supportMove) {
-          fh.move = async (newName) => {
+          fh.move = async (...args) => {
+            if (moveMode === "throw") {
+              throw new Error("NotAllowedError: move disabled");
+            }
+            if (moveMode === "two-arg-only") {
+              if (args.length < 2) {
+                throw new TypeError("Not enough arguments");
+              }
+              if (args[0] !== dirObj || typeof args[1] !== "string") {
+                throw new TypeError("Expected (dir, newName)");
+              }
+            } else if (moveMode === "one-arg-only") {
+              if (args.length !== 1 || typeof args[0] !== "string") {
+                throw new TypeError("Expected single string newName");
+              }
+            }
+            const newName = args.length >= 2 ? args[1] : args[0];
+            if (typeof newName !== "string") {
+              throw new TypeError("Invalid destination name");
+            }
             const data = files.get(fh.name);
             files.delete(fh.name);
             files.set(newName, data);
@@ -239,6 +263,89 @@ test("fallback write path without fh.move() and corrupt file auto-recovery work 
   assert.equal(corrupt.found, false);
   assert.equal(corrupt.corrupted, true);
   assert.equal(wsFiles.has("kido-ws-minimal-safari.kwsn"), false);
+});
+
+test("Safari WebKit 2-arg fh.move(dir, name), 1-arg fallback, and throwing move() fallback work cleanly", async () => {
+  const snap1 = makeFakeKwsn(new Uint8Array([0x11, 0x22, 0x33, 0x44]), 2, 1);
+  const snap2 = makeFakeKwsn(new Uint8Array([0x55, 0x66, 0x77, 0x88]), 2, 1);
+
+  // Safari 27.2 WebKit requires 2-arg fh.move(dir, finalName) and throws TypeError on 1-arg move(name).
+  const safariStorage = makeMockOpfsStorage({
+    supportMove: true,
+    moveMode: "two-arg-only",
+    supportSync: true,
+  });
+  const s1 = await saveOpfsWorkspace({
+    profile: "emlx",
+    manifestTag: "wk272",
+    snapshotBytes: snap1,
+    meta: { dirtyBlocks: 9, hasGpu: true, prompt: "iex(2)> " },
+    storage: safariStorage,
+  });
+  assert.equal(s1.ok, true);
+  // Overwrite existing file atomically via 2-arg move(dir, finalName).
+  const s2 = await saveOpfsWorkspace({
+    profile: "emlx",
+    manifestTag: "wk272",
+    snapshotBytes: snap2,
+    meta: { dirtyBlocks: 14, hasGpu: true, prompt: "iex(3)> " },
+    storage: safariStorage,
+  });
+  assert.equal(s2.ok, true);
+  const wsSafari = safariStorage._dirs.get("kido-workspace-v1");
+  assert.equal(wsSafari.has("kido-ws-emlx-wk272.kwsn.tmp"), false);
+  const loadedSafari = await loadOpfsWorkspace({
+    profile: "emlx",
+    manifestTag: "wk272",
+    storage: safariStorage,
+  });
+  assert.equal(loadedSafari.found, true);
+  assert.deepEqual(loadedSafari.bytes, snap2);
+  assert.equal(loadedSafari.meta.dirtyBlocks, 14);
+
+  // Legacy 1-arg-only move(finalName) fallback.
+  const oneArgStorage = makeMockOpfsStorage({
+    supportMove: true,
+    moveMode: "one-arg-only",
+    supportSync: true,
+  });
+  const sOne = await saveOpfsWorkspace({
+    profile: "minimal",
+    manifestTag: "onearg",
+    snapshotBytes: snap1,
+    storage: oneArgStorage,
+  });
+  assert.equal(sOne.ok, true);
+  const loadedOne = await loadOpfsWorkspace({
+    profile: "minimal",
+    manifestTag: "onearg",
+    storage: oneArgStorage,
+  });
+  assert.equal(loadedOne.found, true);
+  assert.deepEqual(loadedOne.bytes, snap1);
+
+  // Throwing move() degrades cleanly to createWritable() and cleans up .tmp.
+  const throwMoveStorage = makeMockOpfsStorage({
+    supportMove: true,
+    moveMode: "throw",
+    supportSync: true,
+  });
+  const sThrow = await saveOpfsWorkspace({
+    profile: "minimal",
+    manifestTag: "throwmove",
+    snapshotBytes: snap2,
+    storage: throwMoveStorage,
+  });
+  assert.equal(sThrow.ok, true);
+  const wsThrow = throwMoveStorage._dirs.get("kido-workspace-v1");
+  assert.equal(wsThrow.has("kido-ws-minimal-throwmove.kwsn.tmp"), false);
+  const loadedThrow = await loadOpfsWorkspace({
+    profile: "minimal",
+    manifestTag: "throwmove",
+    storage: throwMoveStorage,
+  });
+  assert.equal(loadedThrow.found, true);
+  assert.deepEqual(loadedThrow.bytes, snap2);
 });
 
 test("gracefully degrades with zero errors when OPFS is unavailable or throws SecurityError", async () => {

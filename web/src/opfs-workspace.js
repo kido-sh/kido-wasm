@@ -142,19 +142,29 @@ async function writeHandleBytes(fh, safeBytes) {
 
 /**
  * Atomically write `bytes` into `finalName` using a `.tmp` staging file + `move()`
- * (with safe fallback on browsers without `FileSystemFileHandle.move`).
+ * (preferring the 2-argument `move(dir, finalName)` form required by Safari WebKit
+ * and supported by Chromium, with 1-arg `move(finalName)` and `createWritable()` fallbacks).
  */
 export async function atomicWriteOpfsFile(dir, finalName, tmpName, bytes) {
   const safeBytes = toUnsharedBytes(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
   const tmpFh = await dir.getFileHandle(tmpName, { create: true });
-  await writeHandleBytes(tmpFh, safeBytes);
 
   if (typeof tmpFh.move === "function") {
-    await tmpFh.move(finalName);
-    return;
+    await writeHandleBytes(tmpFh, safeBytes);
+    try {
+      await tmpFh.move(dir, finalName);
+      return;
+    } catch {
+      try {
+        await tmpFh.move(finalName);
+        return;
+      } catch {
+        // Fall through to direct writable/sync fallback below and clean up tmpName.
+      }
+    }
   }
 
-  // Fallback for engines without FileSystemFileHandle.move():
+  // Fallback for engines where FileSystemFileHandle.move() is absent or fails:
   // FileSystemWritableFileStream itself stages to a swap file and replaces atomically on close.
   const finalFh = await dir.getFileHandle(finalName, { create: true });
   if (typeof finalFh.createWritable === "function") {

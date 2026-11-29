@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 use kido_arm64_core::{ExitReason, StepOutcome, MAX_VCPUS};
 use kido_devices::SmpMachine;
 use kido_devices::Machine;
-use kido_snapshot::{save_smp_snapshot, save_snapshot, SnapshotCompression, SnapshotStats};
+use kido_snapshot::{
+    save_smp_snapshot_chunked, save_snapshot_chunked, ChunkedSnapshotBuf, SnapshotCompression,
+    SnapshotStats,
+};
 
 struct SmpRegistry {
     generation: u32,
@@ -238,13 +241,13 @@ impl ActiveMachine {
         }
     }
 
-    pub fn save_snapshot_bytes(
+    pub fn save_snapshot_chunked(
         &self,
         comp: SnapshotCompression,
-    ) -> Result<(Vec<u8>, SnapshotStats), String> {
+    ) -> Result<(ChunkedSnapshotBuf, SnapshotStats), String> {
         match self {
-            Self::Single(m) => save_snapshot(m, comp),
-            Self::Smp(s) => save_smp_snapshot(s, comp),
+            Self::Single(m) => save_snapshot_chunked(m, comp),
+            Self::Smp(s) => save_smp_snapshot_chunked(s, comp),
         }
     }
 }

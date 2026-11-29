@@ -886,3 +886,39 @@ fn snapshot_v2_roundtrip_16_vcpus_and_v1_compat() {
         assert_eq!(up_state.vcpus[i].online_state, VCPU_STATE_OFF as u8);
     }
 }
+
+#[test]
+fn chunked_snapshot_buf_multi_slab_crc_and_flatten() {
+    use std::io::Write;
+    let mut buf = crate::ChunkedSnapshotBuf::new_with_header_placeholder().unwrap();
+    let payload_len: usize = 5 * 1024 * 1024 + 137;
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i: usize| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+        .collect();
+    // Write in irregular slices crossing 2 MiB slab boundaries.
+    let mut off = 0;
+    let mut step = 131_073;
+    while off < payload.len() {
+        let end = (off + step).min(payload.len());
+        buf.write_all(&payload[off..end]).unwrap();
+        off = end;
+        step = (step + 65_537) % 700_000 + 1024;
+    }
+    assert!(buf.chunks().len() >= 3);
+    assert_eq!(buf.payload_len(), payload.len());
+    assert_eq!(buf.total_len(), HEADER_LEN + payload.len());
+
+    let mut expected_crc = crc32fast::Hasher::new();
+    expected_crc.update(&payload);
+    assert_eq!(buf.payload_crc32(), expected_crc.finalize());
+
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[0..4].copy_from_slice(&crate::SNAPSHOT_MAGIC);
+    hdr[4..8].copy_from_slice(&SNAPSHOT_VERSION_V2.to_le_bytes());
+    buf.write_header(&hdr);
+
+    let flat = buf.into_vec().unwrap();
+    assert_eq!(flat.len(), HEADER_LEN + payload.len());
+    assert_eq!(&flat[..HEADER_LEN], &hdr);
+    assert_eq!(&flat[HEADER_LEN..], &payload[..]);
+}

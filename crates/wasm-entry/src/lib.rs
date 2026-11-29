@@ -28,7 +28,7 @@ use kido_snapshot::disk_pack::{
 };
 use kido_snapshot::{
     decompress_gzip_bounded, inspect_snapshot_header, restore_smp_snapshot_with_metal,
-    restore_snapshot_with_metal, SnapshotCompression, SNAPSHOT_VERSION_V2,
+    restore_snapshot_with_metal, ChunkedSnapshotBuf, SnapshotCompression, SNAPSHOT_VERSION_V2,
 };
 use kido_virtio_metal::{
     DeviceCaps, VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB, KMTL_FEAT_DISPLAY,
@@ -142,7 +142,8 @@ pub(crate) struct RuntimeState {
     metal_compile_out: Vec<u8>,
     metal_libraries: BTreeMap<u64, Vec<u8>>,
     metal_host_checkpoint: Vec<u8>,
-    snapshot_staging: Vec<u8>,
+    snapshot_staging: ChunkedSnapshotBuf,
+    snapshot_flat_cache: Vec<u8>,
     pub(crate) last_error: String,
     pub(crate) jit_table_base: u32,
     pub(crate) jit_table_capacity: u32,
@@ -168,7 +169,8 @@ impl RuntimeState {
             metal_compile_out: Vec::new(),
             metal_libraries: BTreeMap::new(),
             metal_host_checkpoint: Vec::new(),
-            snapshot_staging: Vec::new(),
+            snapshot_staging: ChunkedSnapshotBuf::new(),
+            snapshot_flat_cache: Vec::new(),
             last_error: String::new(),
             jit_table_base: 0,
             jit_table_capacity: 0,
@@ -2039,6 +2041,8 @@ pub extern "C" fn vm_save_snapshot(compression: u32) -> i32 {
     try_with_state(VM_SNAPSHOT_ERR_GENERIC, |st| {
         st.last_error.clear();
         st.snapshot_staging.clear();
+        st.snapshot_flat_cache.clear();
+        st.snapshot_flat_cache.shrink_to_fit();
 
         let Some(ref mut machine) = st.machine else {
             return st.set_error("no active VM instance".to_string());
@@ -2059,11 +2063,11 @@ pub extern "C" fn vm_save_snapshot(compression: u32) -> i32 {
                 return st.set_error(e);
             }
         };
-        let res = machine.save_snapshot_bytes(comp);
+        let res = machine.save_snapshot_chunked(comp);
         machine.set_metal_host_checkpoint(Vec::new());
         match res {
-            Ok((bytes, _stats)) => {
-                st.snapshot_staging = bytes;
+            Ok((buf, _stats)) => {
+                st.snapshot_staging = buf;
                 0
             }
             Err(e) => st.set_error(e),
@@ -2071,17 +2075,61 @@ pub extern "C" fn vm_save_snapshot(compression: u32) -> i32 {
     })
 }
 
-/// Pointer to the most recently captured `KWSN` snapshot bytes (valid until next
-/// `vm_save_snapshot`, `vm_snapshot_clear`, or `vm_destroy`).
+/// Number of fixed-size staging chunks in the most recently captured `KWSN` snapshot.
 #[no_mangle]
-pub extern "C" fn vm_snapshot_ptr() -> *const u8 {
-    try_with_state(std::ptr::null(), |st| st.snapshot_staging.as_ptr())
+pub extern "C" fn vm_snapshot_chunk_count() -> usize {
+    try_with_state(0, |st| st.snapshot_staging.chunks().len())
 }
 
-/// Byte length of the most recently captured `KWSN` snapshot in the staging buffer.
+/// Pointer to chunk `idx` of the most recently captured `KWSN` snapshot.
+#[no_mangle]
+pub extern "C" fn vm_snapshot_chunk_ptr(idx: usize) -> *const u8 {
+    try_with_state(std::ptr::null(), |st| {
+        st.snapshot_staging
+            .chunks()
+            .get(idx)
+            .map_or(std::ptr::null(), Vec::as_ptr)
+    })
+}
+
+/// Byte length of chunk `idx` of the most recently captured `KWSN` snapshot.
+#[no_mangle]
+pub extern "C" fn vm_snapshot_chunk_len(idx: usize) -> usize {
+    try_with_state(0, |st| {
+        st.snapshot_staging.chunks().get(idx).map_or(0, Vec::len)
+    })
+}
+
+/// Pointer to the most recently captured `KWSN` snapshot bytes as a contiguous slice
+/// (prefer `vm_snapshot_chunk_*` in Wasm to avoid flattening into a single large allocation).
+#[no_mangle]
+pub extern "C" fn vm_snapshot_ptr() -> *const u8 {
+    try_with_state(std::ptr::null(), |st| {
+        let chunks = st.snapshot_staging.chunks();
+        if chunks.is_empty() {
+            return std::ptr::null();
+        }
+        if chunks.len() == 1 {
+            return chunks[0].as_ptr();
+        }
+        let total = st.snapshot_staging.total_len();
+        if st.snapshot_flat_cache.len() != total {
+            st.snapshot_flat_cache.clear();
+            if st.snapshot_flat_cache.try_reserve_exact(total).is_err() {
+                return std::ptr::null();
+            }
+            for c in chunks {
+                st.snapshot_flat_cache.extend_from_slice(c);
+            }
+        }
+        st.snapshot_flat_cache.as_ptr()
+    })
+}
+
+/// Total byte length of the most recently captured `KWSN` snapshot in the staging buffer.
 #[no_mangle]
 pub extern "C" fn vm_snapshot_len() -> usize {
-    try_with_state(0, |st| st.snapshot_staging.len())
+    try_with_state(0, |st| st.snapshot_staging.total_len())
 }
 
 /// Clear and release memory backing the captured `KWSN` snapshot staging buffer.
@@ -2089,7 +2137,8 @@ pub extern "C" fn vm_snapshot_len() -> usize {
 pub extern "C" fn vm_snapshot_clear() {
     try_with_state((), |st| {
         st.snapshot_staging.clear();
-        st.snapshot_staging.shrink_to_fit();
+        st.snapshot_flat_cache.clear();
+        st.snapshot_flat_cache.shrink_to_fit();
     });
 }
 
@@ -2109,7 +2158,8 @@ pub extern "C" fn vm_destroy() {
         st.metal_host_checkpoint.clear();
         st.metal_host_checkpoint.shrink_to_fit();
         st.snapshot_staging.clear();
-        st.snapshot_staging.shrink_to_fit();
+        st.snapshot_flat_cache.clear();
+        st.snapshot_flat_cache.shrink_to_fit();
         st.halted = false;
         st.last_exit_code = 0;
     });
