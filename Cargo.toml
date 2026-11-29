@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/arm64-core",
+    "crates/kirito",
     "crates/devices",
     "crates/virtio-net",
     "crates/virtio-metal",

@@ -1,0 +1,1126 @@
+//! Page-batched superblock CFG builder, natural loop detector, register scanner, and NZCV liveness analysis.
+
+use crate::decode::sign_extend;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+/// Control-flow terminator of a basic block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockTerm {
+    /// Straight-line fallthrough to `next_va` (either another block on this page or page end).
+    Fallthrough { next_va: u64 },
+    /// Unconditional immediate branch (`B` or `BL`).
+    BranchImm { target_va: u64, is_bl: bool },
+    /// Conditional branch (`B.cond`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`).
+    BranchCond { taken_va: u64, fallthrough_va: u64 },
+    /// Indirect / return branch (`BR`, `BLR`, `RET`, `BRAA*`, `BLRAA*`, `RETAA`, `RETAB`).
+    Indirect { is_link: bool, pic_site: Option<usize> },
+    /// System trap / exit terminator (`SVC`, `HVC`, `SMC`, `BRK`, `HLT`, `ERET`, `WFI`, `UDF`).
+    TrapExit,
+}
+
+/// One decoded basic block within a compiled guest code page.
+#[derive(Clone, Debug)]
+pub struct BasicBlock {
+    pub id: usize,
+    /// Byte offset from `base_va`.
+    pub start_off: u32,
+    /// Raw 32-bit AArch64 instructions in this block.
+    pub insns: Vec<u32>,
+    /// Block terminator kind.
+    pub term: BlockTerm,
+    /// Intra-page successor block IDs (if any).
+    pub succ_blocks: Vec<usize>,
+    /// Whether this block can exit the page (cross-page branch, indirect branch, trap, or page end).
+    pub can_exit_page: bool,
+    /// Whether NZCV is live on exit from this block.
+    pub nzcv_live_out: bool,
+    /// Per-instruction flag: true if NZCV may be read after instruction `i`.
+    pub nzcv_live_after: Vec<bool>,
+    /// True if this block has a direct self-loop edge (`id -> id`).
+    pub is_self_loop: bool,
+    /// True if this block is an externally-reachable entry point (in `block_entries`).
+    pub is_external_entry: bool,
+}
+
+/// Natural single-entry multi-block loop spanning `header..=tail` (with `header < tail`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NaturalLoop {
+    pub header: usize,
+    pub tail: usize,
+}
+
+/// Complete analyzed CFG and usage summary for one guest code page.
+#[derive(Clone, Debug)]
+pub struct PageCfg {
+    pub base_va: u64,
+    pub page_size: u32,
+    pub blocks: Vec<BasicBlock>,
+    /// Map from byte offset within the page to block ID.
+    pub off_to_block: HashMap<u32, usize>,
+    /// Natural loops keyed by header block ID (`header -> tail`).
+    pub natural_loops: HashMap<usize, usize>,
+    /// Set of blocks that are private interiors of a natural loop (`header+1..=tail`).
+    pub interior_blocks: Vec<bool>,
+    /// GPR usage bitmask (bits 0..30 = X0..X30, bit 31 = SP).
+    pub used_gprs: u32,
+    /// GPR write bitmask (bits 0..30 = X0..X30, bit 31 = SP).
+    pub written_gprs: u32,
+    /// SIMD/FP V-register usage bitmask (bits 0..31 = V0..V31).
+    pub used_vregs: u32,
+    /// SIMD/FP V-register write bitmask (bits 0..31 = V0..V31).
+    pub written_vregs: u32,
+    /// Whether the page touches any memory (loads, stores, atomics, DC ZVA).
+    pub uses_memory: bool,
+    pub uses_sp_mem: bool,
+    pub uses_fp_mem: bool,
+    pub uses_other_mem: bool,
+    /// Whether the page uses scalar/vector `f32` or `f64` fused multiply-add.
+    pub uses_fma_f32: bool,
+    pub uses_fma_f64: bool,
+    /// Number of indirect branch PIC sites allocated (capped at `MAX_PIC_SITES`).
+    pub num_pic_sites: usize,
+    /// Whether any instruction reads or writes NZCV.
+    pub uses_nzcv: bool,
+}
+
+pub const MAX_PIC_SITES: usize = 16;
+
+#[inline]
+fn read_insn(code: &[u8], off: u32) -> u32 {
+    let i = off as usize;
+    u32::from_le_bytes([code[i], code[i + 1], code[i + 2], code[i + 3]])
+}
+
+#[inline]
+fn in_page(va: u64, base_va: u64, page_size: u32) -> Option<u32> {
+    if va >= base_va && va < base_va.wrapping_add(page_size as u64) && (va & 3) == 0 {
+        Some((va - base_va) as u32)
+    } else {
+        None
+    }
+}
+
+/// Classification of control-flow instructions for CFG discovery.
+enum CfKind {
+    None,
+    BranchImm { target_va: u64, is_bl: bool },
+    BranchCond { taken_va: u64, fallthrough_va: u64 },
+    Indirect { is_link: bool },
+    TrapExit { seed_next: bool },
+}
+
+fn classify_cf(insn: u32, pc: u64) -> CfKind {
+    if insn == 0 {
+        return CfKind::TrapExit { seed_next: false };
+    }
+    let top = (insn >> 25) & 0xF;
+    if top != 0b1010 && top != 0b1011 {
+        return CfKind::None;
+    }
+    let op0 = (insn >> 29) & 0x7;
+    match op0 {
+        // B / BL
+        0b000 | 0b100 => {
+            let is_bl = (insn >> 31) != 0;
+            let imm26 = (insn & 0x03FF_FFFF) as u64;
+            let target_va = pc.wrapping_add(sign_extend(imm26 << 2, 28));
+            CfKind::BranchImm { target_va, is_bl }
+        }
+        // CBZ / CBNZ
+        0b001 | 0b101 if ((insn >> 25) & 1) == 0 => {
+            let imm19 = ((insn >> 5) & 0x7_FFFF) as u64;
+            let taken_va = pc.wrapping_add(sign_extend(imm19 << 2, 21));
+            CfKind::BranchCond {
+                taken_va,
+                fallthrough_va: pc.wrapping_add(4),
+            }
+        }
+        // TBZ / TBNZ
+        0b001 | 0b101 => {
+            let imm14 = ((insn >> 5) & 0x3FFF) as u64;
+            let taken_va = pc.wrapping_add(sign_extend(imm14 << 2, 16));
+            CfKind::BranchCond {
+                taken_va,
+                fallthrough_va: pc.wrapping_add(4),
+            }
+        }
+        // B.cond
+        0b010 if ((insn >> 24) & 3) == 0 && ((insn >> 4) & 1) == 0 => {
+            let imm19 = ((insn >> 5) & 0x7_FFFF) as u64;
+            let taken_va = pc.wrapping_add(sign_extend(imm19 << 2, 21));
+            CfKind::BranchCond {
+                taken_va,
+                fallthrough_va: pc.wrapping_add(4),
+            }
+        }
+        // Exception generation, System, Unconditional branch (register)
+        0b110 => {
+            let bit25 = (insn >> 25) & 1;
+            let bit24 = (insn >> 24) & 1;
+            if bit25 == 0 && bit24 == 0 {
+                // SVC / HVC / SMC / BRK / HLT
+                let opc = (insn >> 21) & 0x7;
+                let ll = insn & 0x3;
+                let seed_next = opc == 0 && (ll == 1 || ll == 2 || ll == 3);
+                CfKind::TrapExit { seed_next }
+            } else if bit25 == 0 && bit24 == 1 {
+                // System: check WFI (0xD503_207F)
+                if insn == 0xD503_207F {
+                    CfKind::TrapExit { seed_next: true }
+                } else {
+                    CfKind::None
+                }
+            } else {
+                // bit25 == 1 (covers both bit24==0 and bit24==1 for BRAA/BLRAA!)
+                let opc = (insn >> 21) & 0xF;
+                let op2 = (insn >> 16) & 0x1F;
+                let op3 = (insn >> 10) & 0x3F;
+                let rn = (insn >> 5) & 0x1F;
+                let op4 = insn & 0x1F;
+                if op2 != 0x1F {
+                    return CfKind::TrapExit { seed_next: false };
+                }
+                if op3 == 0 && op4 == 0 {
+                    match opc {
+                        0 | 2 => CfKind::Indirect { is_link: false }, // BR / RET
+                        1 => CfKind::Indirect { is_link: true },      // BLR
+                        4 => CfKind::TrapExit { seed_next: false },   // ERET
+                        5 => CfKind::None,                            // DRPS -> NOP
+                        _ => CfKind::TrapExit { seed_next: false },
+                    }
+                } else if op3 == 2 || op3 == 3 {
+                    match (opc, op4) {
+                        (0, 31) | (8, _) => CfKind::Indirect { is_link: false }, // BRAAZ/BRABZ/BRAA/BRAB
+                        (1, 31) | (9, _) => CfKind::Indirect { is_link: true },  // BLRAAZ/BLRABZ/BLRAA/BLRAB
+                        (2, 31) if rn == 31 => CfKind::Indirect { is_link: false }, // RETAA/RETAB
+                        (4, 31) if rn == 31 => CfKind::TrapExit { seed_next: false }, // ERETAA/ERETAB
+                        _ => CfKind::TrapExit { seed_next: false },
+                    }
+                } else {
+                    CfKind::TrapExit { seed_next: false }
+                }
+            }
+        }
+        _ => CfKind::TrapExit { seed_next: false },
+    }
+}
+
+/// Returns `(reads_nzcv, writes_nzcv, may_interp_fallback_read_nzcv)` conservatively.
+fn classify_nzcv(insn: u32, enable_simd: bool, fp_trapped: bool) -> (bool, bool) {
+    let top = (insn >> 25) & 0xF;
+    match top {
+        0b1000 | 0b1001 => {
+            let op0 = (insn >> 23) & 0x7;
+            match op0 {
+                0b010 | 0b011 => {
+                    // ADD/SUB/ADDS/SUBS imm
+                    let s = ((insn >> 29) & 1) != 0;
+                    (false, s)
+                }
+                0b100 => {
+                    // Logical imm: opc == 3 is ANDS
+                    let opc = (insn >> 29) & 3;
+                    (false, opc == 3)
+                }
+                _ => (false, false),
+            }
+        }
+        0b1010 | 0b1011 => {
+            let op0 = (insn >> 29) & 0x7;
+            match op0 {
+                0b010 if ((insn >> 24) & 3) == 0 && ((insn >> 4) & 1) == 0 => {
+                    // B.cond
+                    (true, false)
+                }
+                0b110 => {
+                    // System / Exception / Indirect branch
+                    let bit25 = (insn >> 25) & 1;
+                    let bit24 = (insn >> 24) & 1;
+                    if bit25 == 1 {
+                        // BR/BLR/RET: doesn't read NZCV inside itself, page exit handles live-out
+                        (false, false)
+                    } else if bit24 == 1 {
+                        // System: hints/barriers/DC ZVA/DC maint don't touch NZCV; MSR/MRS might!
+                        if is_pure_nop_sys(insn) || is_dc_zva(insn) || is_clrex(insn) {
+                            (false, false)
+                        } else {
+                            // MSR/MRS/TLBI/etc. calls jit_interp_one -> conservatively reads NZCV!
+                            (true, false)
+                        }
+                    } else {
+                        // SVC/HVC/BRK -> calls jit_interp_one -> reads NZCV (saved into SPSR_EL1!)
+                        (true, false)
+                    }
+                }
+                _ => (false, false),
+            }
+        }
+        0b0101 | 0b1101 => {
+            let op1 = (insn >> 28) & 1;
+            let op2 = (insn >> 21) & 0xF;
+            if op1 == 0 {
+                if (op2 & 0b1000) == 0 {
+                    // Logical shifted reg
+                    let opc = (insn >> 29) & 3;
+                    (false, opc == 3)
+                } else {
+                    // Add/Sub shifted or extended reg
+                    let s = ((insn >> 29) & 1) != 0;
+                    (false, s)
+                }
+            } else if (op2 & 0b1000) != 0 {
+                // 3-source mul
+                (false, false)
+            } else {
+                match op2 {
+                    0b0000 => {
+                        // ADC/ADCS/SBC/SBCS
+                        let s = ((insn >> 29) & 1) != 0;
+                        (true, s)
+                    }
+                    0b0010 => (true, true),  // CCMP / CCMN
+                    0b0100 => (true, false), // CSEL / CSINC / CSINV / CSNEG
+                    0b0110 => (false, false),
+                    _ => (true, false),
+                }
+            }
+        }
+        0b0111 | 0b1111 => {
+            if fp_trapped {
+                return (true, false);
+            }
+            if (insn & 0x5E00_0000) == 0x1E00_0000 {
+                let m = (insn >> 31) & 1;
+                let s = (insn >> 29) & 1;
+                let bit24 = (insn >> 24) & 1;
+                let bit21 = (insn >> 21) & 1;
+                if m == 0 && s == 0 && bit24 == 0 && bit21 == 1 {
+                    let bits11_10 = (insn >> 10) & 3;
+                    if bits11_10 == 0b11 {
+                        return (true, false); // FCSEL
+                    }
+                    if bits11_10 == 0b01 {
+                        return (true, true); // FCCMP / FCCMPE
+                    }
+                    if bits11_10 == 0b00 && ((insn >> 12) & 1) == 0 && ((insn >> 13) & 3) == 0b01 {
+                        return (false, true); // FCMP / FCMPE
+                    }
+                }
+            }
+            let _ = enable_simd;
+            (false, false)
+        }
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => {
+            // Loads/stores don't read/write NZCV directly (faults flush NZCV on slow path!)
+            (false, false)
+        }
+        _ => (true, false),
+    }
+}
+
+#[inline]
+pub fn is_dc_zva(insn: u32) -> bool {
+    (insn & 0xFFFF_FFE0) == 0xD50B_7420
+}
+
+#[inline]
+pub fn is_clrex(insn: u32) -> bool {
+    (insn & 0xFFFF_F0FF) == 0xD503_305F
+}
+
+#[inline]
+pub fn is_pure_nop_sys(insn: u32) -> bool {
+    // System group: 0xD500_0000..0xD5FF_FFFF
+    if (insn & 0xFF00_0000) != 0xD500_0000 {
+        return false;
+    }
+    let l = (insn >> 21) & 1;
+    let op0 = (insn >> 19) & 0x3;
+    let op1 = (insn >> 16) & 0x7;
+    let crn = (insn >> 12) & 0xF;
+    let crm = (insn >> 8) & 0xF;
+    let op2 = (insn >> 5) & 0x7;
+    let rt = insn & 0x1F;
+    if op0 == 0 && l == 0 && op1 == 3 && rt == 31 {
+        if crn == 2 {
+            // Hints except WFI (crm=0, op2=3) and WFE (crm=0, op2=2)
+            return !(crm == 0 && (op2 == 2 || op2 == 3));
+        }
+        if crn == 3 {
+            // DSB/DMB/ISB/SB (not CLREX op2==2)
+            return op2 != 2;
+        }
+    }
+    // DC maintenance ops (CVAC, CIVAC, CVAU, IVAC, CSW, CISW, ISW): coherent no-op in arm64-core
+    if op0 == 1 && l == 0 && crn == 7 {
+        return matches!(crm, 6 | 10 | 11 | 12 | 13 | 14);
+    }
+    false
+}
+
+/// Scan register usage & memory / FMA properties of a single instruction.
+#[allow(clippy::too_many_arguments)]
+fn scan_insn_usage(
+    insn: u32,
+    used_gprs: &mut u32,
+    written_gprs: &mut u32,
+    used_vregs: &mut u32,
+    written_vregs: &mut u32,
+    uses_memory: &mut bool,
+    uses_sp_mem: &mut bool,
+    uses_fp_mem: &mut bool,
+    uses_other_mem: &mut bool,
+    uses_fma_f32: &mut bool,
+    uses_fma_f64: &mut bool,
+) {
+    let rd_gpr = |r: u32, u: &mut u32| {
+        if r < 31 {
+            *u |= 1u32 << r;
+        }
+    };
+    let wr_gpr = |r: u32, u: &mut u32, w: &mut u32| {
+        if r < 31 {
+            *u |= 1u32 << r;
+            *w |= 1u32 << r;
+        }
+    };
+    let rd_sp = |r: u32, u: &mut u32| {
+        *u |= 1u32 << r; // bit 31 = SP
+    };
+    let wr_sp = |r: u32, u: &mut u32, w: &mut u32| {
+        *u |= 1u32 << r;
+        *w |= 1u32 << r;
+    };
+    let note_mem_base = |rn: u32, um: &mut bool, usp: &mut bool, ufp: &mut bool, uoth: &mut bool| {
+        *um = true;
+        match rn {
+            31 => *usp = true,
+            29 => *ufp = true,
+            _ => *uoth = true,
+        }
+    };
+
+    let top = (insn >> 25) & 0xF;
+    match top {
+        0b1000 | 0b1001 => {
+            let op0 = (insn >> 23) & 0x7;
+            let rn = (insn >> 5) & 0x1F;
+            let rd = insn & 0x1F;
+            match op0 {
+                0b000 | 0b001 => wr_gpr(rd, used_gprs, written_gprs),
+                0b010 | 0b011 => {
+                    let s = ((insn >> 29) & 1) != 0;
+                    rd_sp(rn, used_gprs);
+                    if s {
+                        wr_gpr(rd, used_gprs, written_gprs);
+                    } else {
+                        wr_sp(rd, used_gprs, written_gprs);
+                    }
+                }
+                0b100 => {
+                    let opc = (insn >> 29) & 3;
+                    rd_gpr(rn, used_gprs);
+                    if opc == 3 {
+                        wr_gpr(rd, used_gprs, written_gprs);
+                    } else {
+                        wr_sp(rd, used_gprs, written_gprs);
+                    }
+                }
+                0b101 => {
+                    wr_gpr(rd, used_gprs, written_gprs);
+                }
+                0b110 => {
+                    rd_gpr(rn, used_gprs);
+                    wr_gpr(rd, used_gprs, written_gprs);
+                }
+                0b111 => {
+                    let rm = (insn >> 16) & 0x1F;
+                    rd_gpr(rn, used_gprs);
+                    rd_gpr(rm, used_gprs);
+                    wr_gpr(rd, used_gprs, written_gprs);
+                }
+                _ => {}
+            }
+        }
+        0b1010 | 0b1011 => {
+            let op0 = (insn >> 29) & 0x7;
+            match op0 {
+                0b100 => wr_gpr(30, used_gprs, written_gprs), // BL writes X30
+                0b001 | 0b101 => rd_gpr(insn & 0x1F, used_gprs), // CBZ/CBNZ/TBZ/TBNZ
+                0b110 => {
+                    let bit25 = (insn >> 25) & 1;
+                    let bit24 = (insn >> 24) & 1;
+                    if bit25 == 1 {
+                        let opc = (insn >> 21) & 0xF;
+                        let op3 = (insn >> 10) & 0x3F;
+                        let rn = (insn >> 5) & 0x1F;
+                        if (op3 == 2 || op3 == 3) && opc == 2 && rn == 31 {
+                            rd_gpr(30, used_gprs); // RETAA/RETAB
+                        } else {
+                            rd_gpr(rn, used_gprs);
+                            if opc == 1 || opc == 9 {
+                                wr_gpr(30, used_gprs, written_gprs); // BLR / BLRAA*
+                            }
+                        }
+                    } else if bit24 == 1 && is_dc_zva(insn) {
+                        let rt = insn & 0x1F;
+                        rd_gpr(rt, used_gprs);
+                        note_mem_base(rt, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                    }
+                }
+                _ => {}
+            }
+        }
+        0b0101 | 0b1101 => {
+            let op1 = (insn >> 28) & 1;
+            let op2 = (insn >> 21) & 0xF;
+            let rm = (insn >> 16) & 0x1F;
+            let rn = (insn >> 5) & 0x1F;
+            let rd = insn & 0x1F;
+            if op1 == 0 {
+                if (op2 & 0b1000) == 0 || (op2 & 1) == 0 {
+                    rd_gpr(rn, used_gprs);
+                    rd_gpr(rm, used_gprs);
+                    wr_gpr(rd, used_gprs, written_gprs);
+                } else {
+                    // Add/Sub extended reg
+                    let s = ((insn >> 29) & 1) != 0;
+                    rd_sp(rn, used_gprs);
+                    rd_gpr(rm, used_gprs);
+                    if s {
+                        wr_gpr(rd, used_gprs, written_gprs);
+                    } else {
+                        wr_sp(rd, used_gprs, written_gprs);
+                    }
+                }
+            } else if (op2 & 0b1000) != 0 {
+                let ra = (insn >> 10) & 0x1F;
+                rd_gpr(rn, used_gprs);
+                rd_gpr(rm, used_gprs);
+                rd_gpr(ra, used_gprs);
+                wr_gpr(rd, used_gprs, written_gprs);
+            } else {
+                match op2 {
+                    0b0000 | 0b0100 => {
+                        rd_gpr(rn, used_gprs);
+                        rd_gpr(rm, used_gprs);
+                        wr_gpr(rd, used_gprs, written_gprs);
+                    }
+                    0b0010 => {
+                        rd_gpr(rn, used_gprs);
+                        if ((insn >> 11) & 1) == 0 {
+                            rd_gpr(rm, used_gprs);
+                        }
+                    }
+                    0b0110 => {
+                        let op0 = (insn >> 30) & 1;
+                        rd_gpr(rn, used_gprs);
+                        if op0 == 0 {
+                            rd_gpr(rm, used_gprs);
+                        }
+                        wr_gpr(rd, used_gprs, written_gprs);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => {
+            let rn = (insn >> 5) & 0x1F;
+            let rt = insn & 0x1F;
+            if (insn & 0x3F00_0000) == 0x0800_0000 {
+                // Exclusive / Ordered / CAS
+                rd_sp(rn, used_gprs);
+                note_mem_base(rn, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                let rs = (insn >> 16) & 0x1F;
+                let rt2 = (insn >> 10) & 0x1F;
+                wr_gpr(rt, used_gprs, written_gprs);
+                wr_gpr(rs, used_gprs, written_gprs);
+                wr_gpr(rt2, used_gprs, written_gprs);
+            } else if (insn & 0x3E00_0000) == 0x0C00_0000 {
+                // AdvSIMD load/store structures
+                let is_post = ((insn >> 23) & 1) != 0;
+                let rm = (insn >> 16) & 0x1F;
+                rd_sp(rn, used_gprs);
+                if is_post {
+                    wr_sp(rn, used_gprs, written_gprs);
+                    if rm != 31 {
+                        rd_gpr(rm, used_gprs);
+                    }
+                }
+                note_mem_base(rn, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                for k in 0..4u32 {
+                    let vr = (rt + k) & 31;
+                    *used_vregs |= 1u32 << vr;
+                    *written_vregs |= 1u32 << vr;
+                }
+            } else if (insn & 0x3B00_0000) == 0x1800_0000 {
+                // LDR literal
+                let is_simd = ((insn >> 26) & 1) != 0;
+                *uses_memory = true;
+                *uses_other_mem = true;
+                if is_simd {
+                    *used_vregs |= 1u32 << rt;
+                    *written_vregs |= 1u32 << rt;
+                } else {
+                    wr_gpr(rt, used_gprs, written_gprs);
+                }
+            } else if (insn & 0x3F20_0C00) == 0x1900_0000 {
+                // LDAPUR / STLUR
+                let opc = (insn >> 22) & 3;
+                rd_sp(rn, used_gprs);
+                note_mem_base(rn, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                if opc == 0 {
+                    rd_gpr(rt, used_gprs);
+                } else {
+                    wr_gpr(rt, used_gprs, written_gprs);
+                }
+            } else if (insn & 0x3A00_0000) == 0x2800_0000 {
+                // LDP / STP
+                let is_simd = ((insn >> 26) & 1) != 0;
+                let mode = (insn >> 23) & 3;
+                let is_load = ((insn >> 22) & 1) != 0;
+                let rt2 = (insn >> 10) & 0x1F;
+                rd_sp(rn, used_gprs);
+                if mode == 1 || mode == 3 {
+                    wr_sp(rn, used_gprs, written_gprs);
+                }
+                note_mem_base(rn, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                if is_simd {
+                    *used_vregs |= (1u32 << rt) | (1u32 << rt2);
+                    if is_load {
+                        *written_vregs |= (1u32 << rt) | (1u32 << rt2);
+                    }
+                } else if is_load {
+                    wr_gpr(rt, used_gprs, written_gprs);
+                    wr_gpr(rt2, used_gprs, written_gprs);
+                } else {
+                    rd_gpr(rt, used_gprs);
+                    rd_gpr(rt2, used_gprs);
+                }
+            } else if (insn & 0x3B00_0000) == 0x3800_0000 || (insn & 0x3B00_0000) == 0x3900_0000 {
+                let is_simd = ((insn >> 26) & 1) != 0;
+                let is_uimm = ((insn >> 24) & 1) != 0;
+                let opc = (insn >> 22) & 3;
+                let size = (insn >> 30) & 3;
+                // PRFM -> no memory touch needed
+                if !is_simd && size == 3 && opc == 2 && is_uimm {
+                    return;
+                }
+                rd_sp(rn, used_gprs);
+                note_mem_base(rn, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                if !is_uimm {
+                    if ((insn >> 21) & 1) != 0 {
+                        let rm = (insn >> 16) & 0x1F;
+                        rd_gpr(rm, used_gprs);
+                    } else {
+                        let idx_mode = (insn >> 10) & 3;
+                        if idx_mode == 1 || idx_mode == 3 {
+                            wr_sp(rn, used_gprs, written_gprs);
+                        }
+                    }
+                }
+                if is_simd {
+                    *used_vregs |= 1u32 << rt;
+                    if (opc & 1) != 0 {
+                        *written_vregs |= 1u32 << rt;
+                    }
+                } else if !is_uimm && ((insn >> 21) & 1) != 0 && ((insn >> 10) & 3) == 0 {
+                    // LSE atomic or LDAPR
+                    wr_gpr(rt, used_gprs, written_gprs);
+                } else if opc == 0 {
+                    rd_gpr(rt, used_gprs);
+                } else {
+                    wr_gpr(rt, used_gprs, written_gprs);
+                }
+            }
+        }
+        0b0111 | 0b1111 => {
+            let rn = (insn >> 5) & 0x1F;
+            let rd = insn & 0x1F;
+            let rm = (insn >> 16) & 0x1F;
+            if (insn & 0x5E00_0000) == 0x1E00_0000 {
+                // Scalar FP
+                let ftype = (insn >> 22) & 3;
+                if (insn & 0xFF00_0000) == 0x1F00_0000 {
+                    // FMADD/FMSUB/FNMADD/FNMSUB
+                    let ra = (insn >> 10) & 0x1F;
+                    *used_vregs |= (1u32 << rn) | (1u32 << rm) | (1u32 << ra) | (1u32 << rd);
+                    *written_vregs |= 1u32 << rd;
+                    if ftype == 0 {
+                        *uses_fma_f32 = true;
+                    } else if ftype == 1 {
+                        *uses_fma_f64 = true;
+                    }
+                } else if (insn & 0x7F20_FC00) == 0x1E20_0000 {
+                    // Conversion / FMOV GP<->FP
+                    let opcode = (insn >> 16) & 7;
+                    if opcode == 2 || opcode == 3 || opcode == 7 {
+                        // GP -> FP
+                        rd_gpr(rn, used_gprs);
+                        *used_vregs |= 1u32 << rd;
+                        *written_vregs |= 1u32 << rd;
+                    } else {
+                        // FP -> GP
+                        *used_vregs |= 1u32 << rn;
+                        wr_gpr(rd, used_gprs, written_gprs);
+                    }
+                } else {
+                    *used_vregs |= (1u32 << rn) | (1u32 << rm) | (1u32 << rd);
+                    *written_vregs |= 1u32 << rd;
+                }
+            } else {
+                // AdvSIMD
+                if (insn & 0x9FE0_8400) == 0x0E00_0400 {
+                    // Copy: DUP/INS/UMOV/SMOV
+                    let op = ((insn >> 29) & 1) != 0;
+                    let imm4 = (insn >> 11) & 0xF;
+                    if !op && (imm4 == 0b0001 || imm4 == 0b0011) {
+                        rd_gpr(rn, used_gprs);
+                        *used_vregs |= 1u32 << rd;
+                        *written_vregs |= 1u32 << rd;
+                    } else if !op && (imm4 == 0b0101 || imm4 == 0b0111) {
+                        *used_vregs |= 1u32 << rn;
+                        wr_gpr(rd, used_gprs, written_gprs);
+                    } else {
+                        *used_vregs |= (1u32 << rn) | (1u32 << rd);
+                        *written_vregs |= 1u32 << rd;
+                    }
+                } else {
+                    *used_vregs |= (1u32 << rn) | (1u32 << rm) | (1u32 << rd);
+                    *written_vregs |= 1u32 << rd;
+                    // Check vector FMLA/FMLS (three same: opcode == 0b11001, u == 0)
+                    if (insn & 0x9F20_0400) == 0x0E20_0400 {
+                        let u = ((insn >> 29) & 1) != 0;
+                        let opcode = (insn >> 11) & 0x1F;
+                        let size = (insn >> 22) & 3;
+                        if !u && opcode == 0b11001 {
+                            if (size & 1) == 0 {
+                                *uses_fma_f32 = true;
+                            } else {
+                                *uses_fma_f64 = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Build the complete analyzed `PageCfg` from a guest code page slice.
+#[allow(clippy::too_many_arguments)]
+pub fn build_page_cfg(
+    code: &[u8],
+    base_va: u64,
+    page_size: u32,
+    entry_offsets: &[u32],
+    max_blocks: usize,
+    max_insns_per_block: usize,
+    enable_simd: bool,
+    fp_trapped: bool,
+    enable_structured_loops: bool,
+) -> PageCfg {
+    let limit = (code.len() as u32).min(page_size) & !3;
+    let mut starts: BTreeSet<u32> = BTreeSet::new();
+    let mut external_entries: BTreeSet<u32> = BTreeSet::new();
+    let mut worklist: VecDeque<u32> = VecDeque::new();
+    let mut visited_starts: BTreeSet<u32> = BTreeSet::new();
+
+    if entry_offsets.is_empty() {
+        if limit >= 4 {
+            starts.insert(0);
+            external_entries.insert(0);
+            worklist.push_back(0);
+        }
+    } else {
+        for &off in entry_offsets {
+            if off < limit && (off & 3) == 0 && starts.len() < max_blocks {
+                starts.insert(off);
+                external_entries.insert(off);
+                worklist.push_back(off);
+            }
+        }
+    }
+
+    // Pass 1: Discover all reachable basic block start offsets inside the page.
+    while let Some(start_off) = worklist.pop_front() {
+        if !visited_starts.insert(start_off) {
+            continue;
+        }
+        let mut off = start_off;
+        let mut count = 0usize;
+        while off < limit && count < max_insns_per_block {
+            let insn = read_insn(code, off);
+            let pc = base_va.wrapping_add(off as u64);
+            count += 1;
+            match classify_cf(insn, pc) {
+                CfKind::None => {
+                    off += 4;
+                }
+                CfKind::BranchImm { target_va, is_bl } => {
+                    if let Some(t_off) = in_page(target_va, base_va, limit) {
+                        if starts.len() < max_blocks && starts.insert(t_off) {
+                            worklist.push_back(t_off);
+                        }
+                    }
+                    if is_bl && off + 4 < limit {
+                        let ret_off = off + 4;
+                        external_entries.insert(ret_off);
+                        if starts.len() < max_blocks && starts.insert(ret_off) {
+                            worklist.push_back(ret_off);
+                        }
+                    }
+                    break;
+                }
+                CfKind::BranchCond {
+                    taken_va,
+                    fallthrough_va,
+                } => {
+                    if let Some(t_off) = in_page(taken_va, base_va, limit) {
+                        if starts.len() < max_blocks && starts.insert(t_off) {
+                            worklist.push_back(t_off);
+                        }
+                    }
+                    if let Some(f_off) = in_page(fallthrough_va, base_va, limit) {
+                        if starts.len() < max_blocks && starts.insert(f_off) {
+                            worklist.push_back(f_off);
+                        }
+                    }
+                    break;
+                }
+                CfKind::Indirect { is_link } => {
+                    if is_link && off + 4 < limit {
+                        let ret_off = off + 4;
+                        external_entries.insert(ret_off);
+                        if starts.len() < max_blocks && starts.insert(ret_off) {
+                            worklist.push_back(ret_off);
+                        }
+                    }
+                    break;
+                }
+                CfKind::TrapExit { seed_next } => {
+                    if seed_next && off + 4 < limit && read_insn(code, off + 4) != 0 {
+                        let next_off = off + 4;
+                        external_entries.insert(next_off);
+                        if starts.len() < max_blocks && starts.insert(next_off) {
+                            worklist.push_back(next_off);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        // If we hit max_insns_per_block without a terminator, split a continuation block.
+        if count == max_insns_per_block
+            && off < limit
+            && starts.len() < max_blocks
+            && starts.insert(off)
+        {
+            worklist.push_back(off);
+        }
+    }
+
+    // Pass 2: Materialize sorted maximal basic blocks.
+    let sorted_starts: Vec<u32> = starts.iter().copied().collect();
+    let mut off_to_block: HashMap<u32, usize> = HashMap::with_capacity(sorted_starts.len());
+    for (id, &off) in sorted_starts.iter().enumerate() {
+        off_to_block.insert(off, id);
+    }
+
+    let mut blocks: Vec<BasicBlock> = Vec::with_capacity(sorted_starts.len());
+    let mut used_gprs = 0u32;
+    let mut written_gprs = 0u32;
+    let mut used_vregs = 0u32;
+    let mut written_vregs = 0u32;
+    let mut uses_memory = false;
+    let mut uses_sp_mem = false;
+    let mut uses_fp_mem = false;
+    let mut uses_other_mem = false;
+    let mut uses_fma_f32 = false;
+    let mut uses_fma_f64 = false;
+    let mut num_pic_sites = 0usize;
+    let mut uses_nzcv = false;
+
+    for (id, &start_off) in sorted_starts.iter().enumerate() {
+        let mut insns = Vec::new();
+        let mut off = start_off;
+        let term = loop {
+            if off >= limit || insns.len() >= max_insns_per_block {
+                break BlockTerm::Fallthrough {
+                    next_va: base_va.wrapping_add(off as u64),
+                };
+            }
+            if off != start_off && starts.contains(&off) {
+                break BlockTerm::Fallthrough {
+                    next_va: base_va.wrapping_add(off as u64),
+                };
+            }
+            let insn = read_insn(code, off);
+            let pc = base_va.wrapping_add(off as u64);
+            insns.push(insn);
+            scan_insn_usage(
+                insn,
+                &mut used_gprs,
+                &mut written_gprs,
+                &mut used_vregs,
+                &mut written_vregs,
+                &mut uses_memory,
+                &mut uses_sp_mem,
+                &mut uses_fp_mem,
+                &mut uses_other_mem,
+                &mut uses_fma_f32,
+                &mut uses_fma_f64,
+            );
+            off += 4;
+            match classify_cf(insn, pc) {
+                CfKind::None => {}
+                CfKind::BranchImm { target_va, is_bl } => {
+                    break BlockTerm::BranchImm { target_va, is_bl };
+                }
+                CfKind::BranchCond {
+                    taken_va,
+                    fallthrough_va,
+                } => {
+                    break BlockTerm::BranchCond {
+                        taken_va,
+                        fallthrough_va,
+                    };
+                }
+                CfKind::Indirect { is_link } => {
+                    let pic_site = if num_pic_sites < MAX_PIC_SITES {
+                        let s = num_pic_sites;
+                        num_pic_sites += 1;
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    break BlockTerm::Indirect { is_link, pic_site };
+                }
+                CfKind::TrapExit { .. } => {
+                    break BlockTerm::TrapExit;
+                }
+            }
+        };
+
+        let mut succ_blocks = Vec::new();
+        let mut can_exit_page = false;
+        match &term {
+            BlockTerm::Fallthrough { next_va } => {
+                if let Some(o) = in_page(*next_va, base_va, limit) {
+                    if let Some(&bid) = off_to_block.get(&o) {
+                        succ_blocks.push(bid);
+                    } else {
+                        can_exit_page = true;
+                    }
+                } else {
+                    can_exit_page = true;
+                }
+            }
+            BlockTerm::BranchImm { target_va, .. } => {
+                if let Some(o) = in_page(*target_va, base_va, limit) {
+                    if let Some(&bid) = off_to_block.get(&o) {
+                        succ_blocks.push(bid);
+                    } else {
+                        can_exit_page = true;
+                    }
+                } else {
+                    can_exit_page = true;
+                }
+            }
+            BlockTerm::BranchCond {
+                taken_va,
+                fallthrough_va,
+            } => {
+                for &va in &[taken_va, fallthrough_va] {
+                    if let Some(o) = in_page(*va, base_va, limit) {
+                        if let Some(&bid) = off_to_block.get(&o) {
+                            if !succ_blocks.contains(&bid) {
+                                succ_blocks.push(bid);
+                            }
+                        } else {
+                            can_exit_page = true;
+                        }
+                    } else {
+                        can_exit_page = true;
+                    }
+                }
+            }
+            BlockTerm::Indirect { .. } | BlockTerm::TrapExit => {
+                can_exit_page = true;
+            }
+        }
+
+        let is_self_loop = succ_blocks.contains(&id);
+        let insn_count = insns.len();
+        blocks.push(BasicBlock {
+            id,
+            start_off,
+            insns,
+            term,
+            succ_blocks,
+            can_exit_page,
+            nzcv_live_out: can_exit_page,
+            nzcv_live_after: vec![false; insn_count],
+            is_self_loop,
+            is_external_entry: external_entries.contains(&start_off),
+        });
+    }
+
+    // Pass 3: Backward NZCV liveness dataflow across the page CFG.
+    let n = blocks.len();
+    let mut gen_nzcv = vec![false; n];
+    let mut kill_nzcv = vec![false; n];
+    for (b_idx, blk) in blocks.iter().enumerate() {
+        let mut defined = false;
+        for &insn in &blk.insns {
+            let (reads, writes) = classify_nzcv(insn, enable_simd, fp_trapped);
+            if reads || writes {
+                uses_nzcv = true;
+            }
+            if reads && !defined {
+                gen_nzcv[b_idx] = true;
+            }
+            if writes {
+                defined = true;
+            }
+        }
+        kill_nzcv[b_idx] = defined;
+    }
+
+    let mut live_in = vec![false; n];
+    let mut live_out = vec![false; n];
+    for b_idx in 0..n {
+        live_out[b_idx] = blocks[b_idx].can_exit_page;
+        live_in[b_idx] = gen_nzcv[b_idx] || (live_out[b_idx] && !kill_nzcv[b_idx]);
+    }
+    loop {
+        let mut changed = false;
+        for b_idx in (0..n).rev() {
+            let mut out = blocks[b_idx].can_exit_page;
+            for &succ in &blocks[b_idx].succ_blocks {
+                if live_in[succ] {
+                    out = true;
+                }
+            }
+            let inp = gen_nzcv[b_idx] || (out && !kill_nzcv[b_idx]);
+            if out != live_out[b_idx] || inp != live_in[b_idx] {
+                live_out[b_idx] = out;
+                live_in[b_idx] = inp;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (b_idx, blk) in blocks.iter_mut().enumerate() {
+        blk.nzcv_live_out = live_out[b_idx];
+        let mut live = live_out[b_idx];
+        for i in (0..blk.insns.len()).rev() {
+            blk.nzcv_live_after[i] = live;
+            let (reads, writes) = classify_nzcv(blk.insns[i], enable_simd, fp_trapped);
+            if writes {
+                live = false;
+            }
+            if reads {
+                live = true;
+            }
+        }
+    }
+
+    // Pass 4: Detect reducible single-entry natural loops `[h..=tail]` (for direct structured Wasm `loop`!).
+    let mut natural_loops: HashMap<usize, usize> = HashMap::new();
+    let mut interior_blocks = vec![false; n];
+
+    if enable_structured_loops && n >= 2 {
+        // Compute predecessor lists.
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in &blocks {
+            for &s in &b.succ_blocks {
+                preds[s].push(b.id);
+            }
+        }
+        // Scan for back-edges `tail -> h` with `h < tail`.
+        let mut claimed = vec![false; n];
+        for h in 0..n {
+            if claimed[h] {
+                continue;
+            }
+            // Find the largest `tail > h` that jumps back to `h`.
+            let mut max_tail = None;
+            for (b, blk) in blocks.iter().enumerate().skip(h + 1) {
+                if blk.succ_blocks.contains(&h) {
+                    max_tail = Some(b);
+                }
+            }
+            let Some(tail) = max_tail else { continue };
+            // Verify single-entry invariant:
+            // - No block in `h..=tail` is already claimed.
+            // - No block in `(h+1)..=tail` is an external entry.
+            // - Every predecessor of every block in `(h+1)..=tail` is in `h..=tail`.
+            // - No block `k` in `h..=tail` has a back-edge to a DIFFERENT interior block `v` (`h < v < k`),
+            //   so every intra-loop edge targets either `h` (NaturalLoop), `k` (SelfLoop), or forward `v > k`!
+            let mut valid = true;
+            for k in h..=tail {
+                if claimed[k] {
+                    valid = false;
+                    break;
+                }
+                if blocks[k].succ_blocks.iter().any(|&v| v > h && v < k) {
+                    valid = false;
+                    break;
+                }
+                if k > h {
+                    if blocks[k].is_external_entry || blocks[k].is_self_loop || preds[k].is_empty() {
+                        valid = false;
+                        break;
+                    }
+                    if preds[k].iter().any(|&p| p < h || p > tail) {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            // Also require that no indirect branch inside `h..=tail` could expect to dispatch to `(h+1)..=tail`.
+            // (If `RET`/`BR` jumps to an un-exported interior offset, it safely hits `BranchMiss` and recompiles.)
+            if valid {
+                natural_loops.insert(h, tail);
+                for k in h..=tail {
+                    claimed[k] = true;
+                    if k > h {
+                        interior_blocks[k] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Every non-interior block is dispatchable from `entry_pc_off` / `br_table`.
+    for (b_idx, blk) in blocks.iter_mut().enumerate() {
+        if !interior_blocks[b_idx] {
+            blk.is_external_entry = true;
+        }
+    }
+
+    PageCfg {
+        base_va,
+        page_size,
+        blocks,
+        off_to_block,
+        natural_loops,
+        interior_blocks,
+        used_gprs,
+        written_gprs,
+        used_vregs,
+        written_vregs,
+        uses_memory,
+        uses_sp_mem,
+        uses_fp_mem,
+        uses_other_mem,
+        uses_fma_f32,
+        uses_fma_f64,
+        num_pic_sites,
+        uses_nzcv,
+    }
+}

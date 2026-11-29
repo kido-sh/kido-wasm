@@ -1,0 +1,1532 @@
+//! Real Node.js V8 WebAssembly execution & bit-exact differential equivalence fuzz suite
+//! comparing `kido-kirito` emitted `.wasm` binaries against `kido-arm64-core`.
+
+use kido_arm64_core::cpu::{Cpu, PSTATE_EL1H_MASKED};
+use kido_arm64_core::gic::GicV2;
+use kido_arm64_core::SystemBus;
+use kido_kirito::abi::*;
+use kido_kirito::{compile_page, ChainMode, CompileOptions};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+const GUEST_RAM_BASE: u64 = 0x4000_0000;
+const GUEST_RAM_SIZE: usize = 0x4_0000; // 256 KiB
+
+struct TestBus {
+    ram: Vec<u8>,
+    gic: GicV2,
+}
+
+impl TestBus {
+    fn new() -> Self {
+        Self {
+            ram: vec![0u8; GUEST_RAM_SIZE],
+            gic: GicV2::new(),
+        }
+    }
+    fn write_insns(&mut self, va: u64, insns: &[u32]) {
+        let off = (va - GUEST_RAM_BASE) as usize;
+        for (i, &w) in insns.iter().enumerate() {
+            self.ram[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+}
+
+impl SystemBus for TestBus {
+    fn ram_base(&self) -> u64 {
+        GUEST_RAM_BASE
+    }
+    fn ram(&self) -> &[u8] {
+        &self.ram
+    }
+    fn ram_mut(&mut self) -> &mut [u8] {
+        &mut self.ram
+    }
+    fn mmio_read(&mut self, _addr: u64, _size: usize) -> u64 {
+        0
+    }
+    fn mmio_write(&mut self, _addr: u64, _size: usize, _val: u64) {}
+    fn gic(&self) -> &GicV2 {
+        &self.gic
+    }
+    fn gic_mut(&mut self) -> &mut GicV2 {
+        &mut self.gic
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DiffState {
+    x: [u64; 31],
+    sp: u64,
+    pc: u64,
+    pstate: u64,
+    v: [u128; 32],
+    insn_count: u64,
+    exit_reason: u32,
+    exit_arg: u64,
+    ram_slice: Vec<u8>,
+    slow_loads: u32,
+    slow_stores: u32,
+    interp_calls: u32,
+    dc_zva_calls: u32,
+}
+
+struct PageSpec {
+    base_va: u64,
+    wasm_bytes: Vec<u8>,
+    entry_offsets: Vec<u32>,
+    is_smc_protected: bool,
+}
+
+const V8_HARNESS_JS: &str = r#"
+const fs = require('fs');
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+const CPU_PTR = 0x0400;
+const TLB_PTR = 0x1000;
+const CHAIN_PTR = 0x10000;
+const RAM_PTR = 0x40000;
+
+const mem = new WebAssembly.Memory({ initial: 64 });
+const buf = mem.buffer;
+const dv = new DataView(buf);
+const u8 = new Uint8Array(buf);
+const jitTable = new WebAssembly.Table({ element: 'anyfunc', initial: 64 });
+
+const guestRamBase = BigInt(input.ram_base);
+const guestRamSize = input.ram_size;
+const pageShift = input.page_shift;
+const pageSize = 1 << pageShift;
+const pageMask = BigInt(pageSize - 1);
+const tlbMask = 2047;
+const tlbGen = 1;
+const tlbGenShifted = (tlbGen & 0x00FFFFFF) << 8;
+const elPermRead = 1;
+const elPermWrite = 2;
+const smcPages = new Set(input.smc_pages.map(s => BigInt(s)));
+const roPages = new Set((input.ro_pages || []).map(s => BigInt(s)));
+const unmappedPages = new Set((input.unmapped_pages || []).map(s => BigInt(s)));
+
+u8.set(input.init_ram, RAM_PTR);
+
+for (let i = 0; i < 2048; i++) {
+  const e = TLB_PTR + i * 16;
+  dv.setBigUint64(e, 0xFFFFFFFFFFFFFFFFn, true);
+  dv.setUint32(e + 8, 0, true);
+  dv.setUint32(e + 12, 0, true);
+}
+for (let i = 0; i < 4096; i++) {
+  const e = CHAIN_PTR + i * 16;
+  dv.setBigUint64(e, 0xFFFFFFFFFFFFFFFFn, true);
+  dv.setUint32(e + 8, 0, true);
+  dv.setUint32(e + 12, 0, true);
+}
+
+function populateTlbPage(vaPage) {
+  const pageBase = vaPage << BigInt(pageShift);
+  if (unmappedPages.has(pageBase)) return false;
+  if (pageBase < guestRamBase || pageBase >= guestRamBase + BigInt(guestRamSize)) return false;
+  const off = Number(pageBase - guestRamBase);
+  const idx = Number(vaPage & BigInt(tlbMask));
+  const e = TLB_PTR + idx * 16;
+  let perms = elPermRead | (roPages.has(pageBase) ? 0 : elPermWrite);
+  if (smcPages.has(pageBase)) perms |= 0x80;
+  dv.setBigUint64(e, vaPage, true);
+  dv.setUint32(e + 8, RAM_PTR + off, true);
+  dv.setUint32(e + 12, tlbGenShifted | perms, true);
+  return true;
+}
+
+if (input.prepopulate_tlb) {
+  const numPages = guestRamSize >>> pageShift;
+  const basePage = guestRamBase >> BigInt(pageShift);
+  for (let p = 0; p < numPages; p++) {
+    populateTlbPage(basePage + BigInt(p));
+  }
+}
+
+for (let r = 0; r < 31; r++) {
+  dv.setBigUint64(CPU_PTR + r * 8, BigInt(input.x[r]), true);
+}
+dv.setBigUint64(CPU_PTR + 248, BigInt(input.sp), true);
+dv.setBigUint64(CPU_PTR + 256, BigInt(input.sp), true);
+dv.setBigUint64(CPU_PTR + 264, BigInt(input.sp), true);
+dv.setBigUint64(CPU_PTR + 272, BigInt(input.pc), true);
+dv.setBigUint64(CPU_PTR + 280, BigInt(input.pstate), true);
+for (let r = 0; r < 32; r++) {
+  dv.setBigUint64(CPU_PTR + 288 + r * 16, BigInt(input.v_lo[r]), true);
+  dv.setBigUint64(CPU_PTR + 288 + r * 16 + 8, BigInt(input.v_hi[r]), true);
+}
+dv.setBigUint64(CPU_PTR + 800, 0n, true);
+dv.setInt32(CPU_PTR + 808, input.budget, true);
+dv.setUint32(CPU_PTR + 812, tlbGenShifted, true);
+dv.setUint32(CPU_PTR + 816, TLB_PTR, true);
+dv.setUint32(CPU_PTR + 820, tlbMask, true);
+dv.setUint32(CPU_PTR + 824, pageShift, true);
+dv.setUint32(CPU_PTR + 828, RAM_PTR, true);
+dv.setUint32(CPU_PTR + 832, elPermRead, true);
+dv.setUint32(CPU_PTR + 836, elPermWrite, true);
+dv.setUint32(CPU_PTR + 840, 0, true);
+dv.setBigUint64(CPU_PTR + 848, 0n, true);
+dv.setUint32(CPU_PTR + 856, CHAIN_PTR, true);
+dv.setUint32(CPU_PTR + 860, input.jit_epoch, true);
+dv.setUint32(CPU_PTR + 864, 0, true);
+dv.setUint32(CPU_PTR + 868, 0, true);
+dv.setUint32(CPU_PTR + 872, input.excl_valid || 0, true);
+
+let slowLoads = 0, slowStores = 0, interpCalls = 0, dcZvaCalls = 0;
+
+function checkByteAccess(va, isWrite) {
+  const vaPage = va >> BigInt(pageShift);
+  const pageBase = vaPage << BigInt(pageShift);
+  if (unmappedPages.has(pageBase)) return { ok: false, reason: 3 };
+  if (va < guestRamBase || va >= guestRamBase + BigInt(guestRamSize)) return { ok: false, reason: 3 };
+  if (isWrite && roPages.has(pageBase)) return { ok: false, reason: 3 };
+  if (isWrite && smcPages.has(pageBase)) return { ok: false, reason: 4 };
+  return { ok: true, host: RAM_PTR + Number(va - guestRamBase), vaPage };
+}
+
+const env = {
+  memory: mem,
+  jit_table: jitTable,
+  jit_slow_load(cpuPtr, va, sizeFlags) {
+    slowLoads++;
+    const uVa = BigInt.asUintN(64, va);
+    const sz = sizeFlags & 0x0F;
+    let res = 0n;
+    for (let i = 0; i < sz; i++) {
+      const c = checkByteAccess(uVa + BigInt(i), false);
+      if (!c.ok) {
+        dv.setUint32(cpuPtr + 840, c.reason, true);
+        dv.setBigUint64(cpuPtr + 848, uVa + BigInt(i), true);
+        return 0n;
+      }
+      populateTlbPage(c.vaPage);
+      res |= BigInt(u8[c.host]) << BigInt(i * 8);
+    }
+    return res;
+  },
+  jit_slow_store(cpuPtr, va, val, sizeFlags) {
+    slowStores++;
+    const uVa = BigInt.asUintN(64, va);
+    const uVal = BigInt.asUintN(64, val);
+    const sz = sizeFlags & 0x0F;
+    const hosts = [];
+    for (let i = 0; i < sz; i++) {
+      const c = checkByteAccess(uVa + BigInt(i), true);
+      if (!c.ok) {
+        dv.setUint32(cpuPtr + 840, c.reason, true);
+        dv.setBigUint64(cpuPtr + 848, uVa + BigInt(i), true);
+        return 1;
+      }
+      hosts.push(c);
+    }
+    for (let i = 0; i < sz; i++) {
+      populateTlbPage(hosts[i].vaPage);
+      u8[hosts[i].host] = Number((uVal >> BigInt(i * 8)) & 0xFFn);
+    }
+    dv.setUint32(cpuPtr + 872, 0, true); // clear excl_valid on slow store
+    return 0;
+  },
+  jit_slow_load_v128(cpuPtr, va, dstVreg) {
+    slowLoads++;
+    const uVa = BigInt.asUintN(64, va);
+    const hosts = [];
+    for (let i = 0; i < 16; i++) {
+      const c = checkByteAccess(uVa + BigInt(i), false);
+      if (!c.ok) {
+        dv.setUint32(cpuPtr + 840, c.reason, true);
+        dv.setBigUint64(cpuPtr + 848, uVa + BigInt(i), true);
+        return 1;
+      }
+      hosts.push(c);
+    }
+    for (let i = 0; i < 16; i++) {
+      populateTlbPage(hosts[i].vaPage);
+      u8[cpuPtr + 288 + dstVreg * 16 + i] = u8[hosts[i].host];
+    }
+    return 0;
+  },
+  jit_slow_store_v128(cpuPtr, va, srcVreg) {
+    slowStores++;
+    const uVa = BigInt.asUintN(64, va);
+    const hosts = [];
+    for (let i = 0; i < 16; i++) {
+      const c = checkByteAccess(uVa + BigInt(i), true);
+      if (!c.ok) {
+        dv.setUint32(cpuPtr + 840, c.reason, true);
+        dv.setBigUint64(cpuPtr + 848, uVa + BigInt(i), true);
+        return 1;
+      }
+      hosts.push(c);
+    }
+    for (let i = 0; i < 16; i++) {
+      populateTlbPage(hosts[i].vaPage);
+      u8[hosts[i].host] = u8[cpuPtr + 288 + srcVreg * 16 + i];
+    }
+    dv.setUint32(cpuPtr + 872, 0, true);
+    return 0;
+  },
+  jit_interp_one(cpuPtr, pc) {
+    interpCalls++;
+    const uPc = BigInt.asUintN(64, pc);
+    // Optional test hook: if continue_interp_mrs is set and insn is MRS X0, NZCV (0xD53B4200), emulate inline & return 0!
+    if (input.continue_interp_mrs) {
+      const off = Number(uPc - guestRamBase);
+      const insn = dv.getUint32(RAM_PTR + off, true);
+      if (insn === 0xD53B4200) {
+        const nzcv = dv.getBigUint64(cpuPtr + 280, true) & 0xF0000000n;
+        dv.setBigUint64(cpuPtr + 0, nzcv, true);
+        dv.setBigUint64(cpuPtr + 272, uPc + 4n, true);
+        dv.setBigUint64(cpuPtr + 800, dv.getBigUint64(cpuPtr + 800, true) + 1n, true);
+        return 0;
+      }
+    }
+    dv.setBigUint64(cpuPtr + 272, uPc, true);
+    dv.setUint32(cpuPtr + 840, 1, true);
+    dv.setBigUint64(cpuPtr + 848, uPc, true);
+    return 1;
+  },
+  jit_dc_zva(cpuPtr, va) {
+    dcZvaCalls++;
+    const uVa = BigInt.asUintN(64, va) & ~63n;
+    const c = checkByteAccess(uVa, true);
+    if (!c.ok) {
+      dv.setUint32(cpuPtr + 840, c.reason, true);
+      dv.setBigUint64(cpuPtr + 848, uVa, true);
+      return 1;
+    }
+    populateTlbPage(c.vaPage);
+    u8.fill(0, c.host, c.host + 64);
+    return 0;
+  },
+};
+
+const pageModules = new Map();
+for (let i = 0; i < input.pages.length; i++) {
+  const p = input.pages[i];
+  const bytes = new Uint8Array(p.wasm);
+  const mod = new WebAssembly.Module(bytes);
+  const inst = new WebAssembly.Instance(mod, { env });
+  const slot = i + 1;
+  jitTable.set(slot, inst.exports.run);
+  const baseVa = BigInt(p.base_va);
+  pageModules.set(baseVa, { slot, run: inst.exports.run });
+
+  if (input.chain_mode === 'exact') {
+    for (const off of p.entry_offsets) {
+      const va = baseVa + BigInt(off);
+      const idx = (Number((va >> 2n) & 0xFFFFFFFFn) + Math.imul(Number((va >> 14n) & 0xFFFFFFFFn), 131)) & 4095;
+      const ce = CHAIN_PTR + idx * 16;
+      dv.setBigUint64(ce, va, true);
+      dv.setUint32(ce + 8, slot, true);
+      dv.setUint32(ce + 12, input.jit_epoch, true);
+    }
+  } else if (input.chain_mode === 'page') {
+    const idx = Number((baseVa >> BigInt(pageShift)) & 4095n);
+    const ce = CHAIN_PTR + idx * 16;
+    dv.setBigUint64(ce, baseVa, true);
+    dv.setUint32(ce + 8, slot, true);
+    dv.setUint32(ce + 12, input.jit_epoch, true);
+  }
+}
+
+const haltPc = BigInt(input.halt_pc);
+let exitReason = 0;
+let rounds = 0;
+const maxRounds = input.max_rounds || 100;
+
+while (rounds < maxRounds) {
+  rounds++;
+  const pc = dv.getBigUint64(CPU_PTR + 272, true);
+  if (pc === haltPc) break;
+  const pageBase = pc & ~pageMask;
+  const entry = pageModules.get(pageBase);
+  if (!entry) {
+    exitReason = 2;
+    break;
+  }
+  const pcOff = Number(pc - pageBase);
+  exitReason = entry.run(CPU_PTR, pcOff);
+  const newPc = dv.getBigUint64(CPU_PTR + 272, true);
+  if (newPc === haltPc) break;
+  if (exitReason === 0) {
+    if (input.stop_on_budget) break;
+    dv.setInt32(CPU_PTR + 808, input.budget, true);
+    continue;
+  }
+  if (exitReason === 2 && pageModules.has(newPc & ~pageMask)) {
+    continue;
+  }
+  break;
+}
+
+const outX = [];
+for (let r = 0; r < 31; r++) outX.push(dv.getBigUint64(CPU_PTR + r * 8, true).toString());
+const outVLo = [], outVHi = [];
+for (let r = 0; r < 32; r++) {
+  outVLo.push(dv.getBigUint64(CPU_PTR + 288 + r * 16, true).toString());
+  outVHi.push(dv.getBigUint64(CPU_PTR + 288 + r * 16 + 8, true).toString());
+}
+const dumpStart = input.dump_ram_off || 0;
+const dumpLen = input.dump_ram_len || 0;
+const ramSlice = Array.from(u8.slice(RAM_PTR + dumpStart, RAM_PTR + dumpStart + dumpLen));
+
+process.stdout.write(JSON.stringify({
+  x: outX,
+  sp: dv.getBigUint64(CPU_PTR + 264, true).toString(),
+  pc: dv.getBigUint64(CPU_PTR + 272, true).toString(),
+  pstate: dv.getBigUint64(CPU_PTR + 280, true).toString(),
+  v_lo: outVLo,
+  v_hi: outVHi,
+  insn_count: dv.getBigUint64(CPU_PTR + 800, true).toString(),
+  exit_reason: exitReason,
+  exit_arg: dv.getBigUint64(CPU_PTR + 848, true).toString(),
+  ram_slice: ramSlice,
+  slow_loads: slowLoads,
+  slow_stores: slowStores,
+  interp_calls: interpCalls,
+  dc_zva_calls: dcZvaCalls,
+}));
+"#;
+
+#[derive(Default)]
+struct HarnessExtra {
+    excl_valid: u32,
+    continue_interp_mrs: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_in_v8_ext(
+    pages: &[PageSpec],
+    init_cpu: &Cpu,
+    init_ram: &[u8],
+    halt_pc: u64,
+    page_shift: u32,
+    budget: i32,
+    stop_on_budget: bool,
+    prepopulate_tlb: bool,
+    chain_mode: ChainMode,
+    ro_pages: &[u64],
+    unmapped_pages: &[u64],
+    dump_ram_off: usize,
+    dump_ram_len: usize,
+    extra: &HarnessExtra,
+) -> DiffState {
+    let mut j = String::with_capacity(init_ram.len() * 3 + 16384);
+    j.push('{');
+    j.push_str(&format!("\"ram_base\":\"{}\",", GUEST_RAM_BASE));
+    j.push_str(&format!("\"ram_size\":{},", init_ram.len()));
+    j.push_str(&format!("\"page_shift\":{},", page_shift));
+    j.push_str(&format!("\"budget\":{},", budget));
+    j.push_str(&format!("\"stop_on_budget\":{},", stop_on_budget));
+    j.push_str(&format!("\"prepopulate_tlb\":{},", prepopulate_tlb));
+    j.push_str(&format!("\"excl_valid\":{},", extra.excl_valid));
+    j.push_str(&format!("\"continue_interp_mrs\":{},", extra.continue_interp_mrs));
+    j.push_str("\"jit_epoch\":1,");
+    j.push_str(&format!(
+        "\"chain_mode\":\"{}\",",
+        match chain_mode {
+            ChainMode::ExactPc => "exact",
+            ChainMode::PageBase => "page",
+            ChainMode::Disabled => "none",
+        }
+    ));
+    j.push_str(&format!("\"halt_pc\":\"{}\",", halt_pc));
+    j.push_str(&format!("\"dump_ram_off\":{},\"dump_ram_len\":{},", dump_ram_off, dump_ram_len));
+
+    j.push_str("\"smc_pages\":[");
+    let mut first = true;
+    for p in pages {
+        if p.is_smc_protected {
+            if !first { j.push(','); }
+            first = false;
+            j.push_str(&format!("\"{}\"", p.base_va));
+        }
+    }
+    j.push_str("],\"ro_pages\":[");
+    for (i, &va) in ro_pages.iter().enumerate() {
+        if i > 0 { j.push(','); }
+        j.push_str(&format!("\"{}\"", va));
+    }
+    j.push_str("],\"unmapped_pages\":[");
+    for (i, &va) in unmapped_pages.iter().enumerate() {
+        if i > 0 { j.push(','); }
+        j.push_str(&format!("\"{}\"", va));
+    }
+    j.push_str("],\"x\":[");
+    for i in 0..31 {
+        if i > 0 { j.push(','); }
+        j.push_str(&format!("\"{}\"", init_cpu.x[i]));
+    }
+    j.push_str(&format!(
+        "],\"sp\":\"{}\",\"pc\":\"{}\",\"pstate\":\"{}\",\"v_lo\":[",
+        init_cpu.read_sp(),
+        init_cpu.pc,
+        init_cpu.pstate
+    ));
+    for i in 0..32 {
+        if i > 0 { j.push(','); }
+        j.push_str(&format!("\"{}\"", init_cpu.v[i] as u64));
+    }
+    j.push_str("],\"v_hi\":[");
+    for i in 0..32 {
+        if i > 0 { j.push(','); }
+        j.push_str(&format!("\"{}\"", (init_cpu.v[i] >> 64) as u64));
+    }
+    j.push_str("],\"init_ram\":[");
+    for (i, &b) in init_ram.iter().enumerate() {
+        if i > 0 { j.push(','); }
+        j.push_str(&b.to_string());
+    }
+    j.push_str("],\"pages\":[");
+    for (pi, p) in pages.iter().enumerate() {
+        if pi > 0 { j.push(','); }
+        j.push_str(&format!("{{\"base_va\":\"{}\",\"entry_offsets\":[", p.base_va));
+        for (ei, &o) in p.entry_offsets.iter().enumerate() {
+            if ei > 0 { j.push(','); }
+            j.push_str(&o.to_string());
+        }
+        j.push_str("],\"wasm\":[");
+        for (bi, &b) in p.wasm_bytes.iter().enumerate() {
+            if bi > 0 { j.push(','); }
+            j.push_str(&b.to_string());
+        }
+        j.push_str("]}");
+    }
+    j.push_str("]}");
+
+    let mut child = Command::new("node")
+        .arg("-e")
+        .arg(V8_HARNESS_JS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn node");
+    child.stdin.as_mut().unwrap().write_all(j.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    if !out.status.success() {
+        panic!(
+            "Node V8 harness failed (status {:?}):\nSTDERR:\n{}\nSTDOUT:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    parse_diff_state(&String::from_utf8(out.stdout).unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_in_v8(
+    pages: &[PageSpec],
+    init_cpu: &Cpu,
+    init_ram: &[u8],
+    halt_pc: u64,
+    page_shift: u32,
+    budget: i32,
+    stop_on_budget: bool,
+    prepopulate_tlb: bool,
+    chain_mode: ChainMode,
+    ro_pages: &[u64],
+    unmapped_pages: &[u64],
+    dump_ram_off: usize,
+    dump_ram_len: usize,
+) -> DiffState {
+    run_in_v8_ext(
+        pages,
+        init_cpu,
+        init_ram,
+        halt_pc,
+        page_shift,
+        budget,
+        stop_on_budget,
+        prepopulate_tlb,
+        chain_mode,
+        ro_pages,
+        unmapped_pages,
+        dump_ram_off,
+        dump_ram_len,
+        &HarnessExtra::default(),
+    )
+}
+
+fn extract_json_str<'a>(s: &'a str, key: &str) -> &'a str {
+    let pat = format!("\"{}\":", key);
+    let idx = s.find(&pat).unwrap_or_else(|| panic!("missing key {} in {}", key, s)) + pat.len();
+    let rest = &s[idx..];
+    if let Some(after_q) = rest.strip_prefix('"') {
+        let end = after_q.find('"').unwrap();
+        &after_q[..end]
+    } else {
+        let end = rest.find([',', '}']).unwrap();
+        &rest[..end]
+    }
+}
+
+fn extract_json_array<'a>(s: &'a str, key: &str) -> Vec<&'a str> {
+    let pat = format!("\"{}\":[", key);
+    let idx = s.find(&pat).unwrap_or_else(|| panic!("missing key {}", key)) + pat.len();
+    let rest = &s[idx..];
+    let end = rest.find(']').unwrap();
+    let inner = &rest[..end];
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    inner.split(',').map(|t| t.trim_matches('"')).collect()
+}
+
+fn parse_diff_state(s: &str) -> DiffState {
+    let xs = extract_json_array(s, "x");
+    let mut x = [0u64; 31];
+    for i in 0..31 {
+        x[i] = xs[i].parse().unwrap();
+    }
+    let v_lo = extract_json_array(s, "v_lo");
+    let v_hi = extract_json_array(s, "v_hi");
+    let mut v = [0u128; 32];
+    for i in 0..32 {
+        let lo: u64 = v_lo[i].parse().unwrap();
+        let hi: u64 = v_hi[i].parse().unwrap();
+        v[i] = (lo as u128) | ((hi as u128) << 64);
+    }
+    let ram_slice: Vec<u8> = extract_json_array(s, "ram_slice")
+        .into_iter()
+        .map(|t| t.parse().unwrap())
+        .collect();
+    DiffState {
+        x,
+        sp: extract_json_str(s, "sp").parse().unwrap(),
+        pc: extract_json_str(s, "pc").parse().unwrap(),
+        pstate: extract_json_str(s, "pstate").parse().unwrap(),
+        v,
+        insn_count: extract_json_str(s, "insn_count").parse().unwrap(),
+        exit_reason: extract_json_str(s, "exit_reason").parse().unwrap(),
+        exit_arg: extract_json_str(s, "exit_arg").parse().unwrap(),
+        ram_slice,
+        slow_loads: extract_json_str(s, "slow_loads").parse().unwrap(),
+        slow_stores: extract_json_str(s, "slow_stores").parse().unwrap(),
+        interp_calls: extract_json_str(s, "interp_calls").parse().unwrap(),
+        dc_zva_calls: extract_json_str(s, "dc_zva_calls").parse().unwrap(),
+    }
+}
+
+fn assert_diff_exact(
+    name: &str,
+    insns: &[u32],
+    init_fn: impl FnOnce(&mut Cpu, &mut TestBus),
+    opts_fn: impl FnOnce(&mut CompileOptions),
+    dump_ram_off: usize,
+    dump_ram_len: usize,
+    prepopulate_tlb: bool,
+) -> DiffState {
+    assert_diff_exact_ext(
+        name,
+        insns,
+        init_fn,
+        opts_fn,
+        dump_ram_off,
+        dump_ram_len,
+        prepopulate_tlb,
+        &HarnessExtra::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_diff_exact_ext(
+    name: &str,
+    insns: &[u32],
+    init_fn: impl FnOnce(&mut Cpu, &mut TestBus),
+    opts_fn: impl FnOnce(&mut CompileOptions),
+    dump_ram_off: usize,
+    dump_ram_len: usize,
+    prepopulate_tlb: bool,
+    extra: &HarnessExtra,
+) -> DiffState {
+    let mut bus = TestBus::new();
+    let mut cpu_ref = Cpu::new();
+    let mut opts = CompileOptions {
+        base_va: GUEST_RAM_BASE + 0x4000, // 16 KiB aligned!
+        page_size: 4096,
+        entry_offsets: vec![0],
+        ..Default::default()
+    };
+    opts_fn(&mut opts);
+    let code_va = opts.base_va;
+    let halt_va = code_va + (insns.len() as u64) * 4;
+    cpu_ref.pc = code_va;
+    cpu_ref.pstate = PSTATE_EL1H_MASKED;
+    cpu_ref.sys.cpacr_el1 = 3 << 20;
+    cpu_ref.write_sp(GUEST_RAM_BASE + 0x2_0000);
+    bus.write_insns(code_va, insns);
+    bus.write_insns(halt_va, &[0xD400_0002]);
+
+    init_fn(&mut cpu_ref, &mut bus);
+    let init_snap_cpu = {
+        let mut c = Cpu::new();
+        c.restore(cpu_ref.snapshot());
+        c
+    };
+    let init_ram = bus.ram.clone();
+
+    let code_off = (code_va - GUEST_RAM_BASE) as usize;
+    let compiled = compile_page(&init_ram[code_off..code_off + opts.page_size as usize], &opts)
+        .unwrap_or_else(|e| panic!("[{}] compile_page failed: {:?}", name, e));
+
+    let mut ref_steps = 0u64;
+    while cpu_ref.pc != halt_va && ref_steps < 200_000 {
+        cpu_ref.step_batch(&mut bus, 1);
+        ref_steps += 1;
+    }
+    assert_eq!(cpu_ref.pc, halt_va, "[{}] reference interpreter did not reach halt_va", name);
+
+    let page_spec = PageSpec {
+        base_va: code_va,
+        wasm_bytes: compiled.wasm_bytes,
+        entry_offsets: compiled.block_entries.iter().map(|&(o, _)| o).collect(),
+        is_smc_protected: false,
+    };
+    let jit = run_in_v8_ext(
+        &[page_spec],
+        &init_snap_cpu,
+        &init_ram,
+        halt_va,
+        opts.page_size.trailing_zeros(),
+        50_000,
+        false,
+        prepopulate_tlb,
+        opts.chain_mode,
+        &[],
+        &[],
+        dump_ram_off,
+        dump_ram_len,
+        extra,
+    );
+
+    for r in 0..31 {
+        assert_eq!(
+            jit.x[r], cpu_ref.x[r],
+            "[{}] X{} mismatch: jit=0x{:016x} ref=0x{:016x}",
+            name, r, jit.x[r], cpu_ref.x[r]
+        );
+    }
+    assert_eq!(jit.sp, cpu_ref.read_sp(), "[{}] SP mismatch", name);
+    assert_eq!(jit.pc, cpu_ref.pc, "[{}] PC mismatch", name);
+    assert_eq!(
+        jit.pstate, cpu_ref.pstate,
+        "[{}] PSTATE mismatch: jit=0x{:016x} ref=0x{:016x}",
+        name, jit.pstate, cpu_ref.pstate
+    );
+    for r in 0..32 {
+        assert_eq!(
+            jit.v[r], cpu_ref.v[r],
+            "[{}] V{} mismatch: jit=0x{:032x} ref=0x{:032x}",
+            name, r, jit.v[r], cpu_ref.v[r]
+        );
+    }
+    assert_eq!(jit.insn_count, cpu_ref.insn_count, "[{}] insn_count mismatch", name);
+    if dump_ram_len > 0 {
+        let ref_slice = &bus.ram[dump_ram_off..dump_ram_off + dump_ram_len];
+        assert_eq!(jit.ram_slice.as_slice(), ref_slice, "[{}] guest RAM mismatch!", name);
+    }
+    jit
+}
+
+// ============================================================================
+// 1. Integer ALU, Shifts, Bitfields, MUL/MULH/DIV, RBIT/REV/CLZ/CLS
+// ============================================================================
+#[test]
+fn diff_integer_alu_bitfields_mul_div() {
+    let insns = [
+        0x9100_A400, // add x0, x0, #41
+        0xD140_0821, // sub x1, x1, #(2 << 12)
+        0xB100_0C42, // adds x2, x2, #3
+        0xF100_0463, // subs x3, x3, #1
+        0x8B01_0C04, // add x4, x0, x1, lsl #3
+        0xCB42_0865, // sub x5, x3, x2, lsr #2
+        0x8B21_4C06, // add x6, x0, w1, uxtw #3
+        0xCB22_CC67, // sub x7, x3, w2, sxtw #3
+        0x9240_3C08, // and x8, x0, #0xffff
+        0xB240_1C29, // orr x9, x1, #0xff
+        0xD240_044A, // eor x10, x2, #3
+        0xAA23_0C4B, // orn x11, x2, x3, lsl #3
+        0x8A21_080C, // bic x12, x0, x1, lsl #2
+        0xCA22_142D, // eon x13, x1, x2, lsl #5
+        0xD28A_BCDE, // movz x30, #0x55e6
+        0x92A0_002E, // movn x14, #1, lsl #16
+        0xF2C1_234E, // movk x14, #0x091a, lsl #32
+        0x1000_010F, // adr x15, +32
+        0x9000_0030, // adrp x16, +4096
+        0xD344_FC11, // lsr x17, x0, #4
+        0x9343_FC32, // asr x18, x1, #3
+        0xB344_1C53, // bfm x19, x2, #4, #7
+        0x93C1_1C04, // extr x4, x0, x1, #7
+        0x93C0_3005, // ror x5, x0, #12
+        0x9AC3_2006, // lslv x6, x0, x3
+        0x9AC3_2407, // lsrv x7, x0, x3
+        0x9AC3_2828, // asrv x8, x1, x3
+        0x9AC3_2C09, // rorv x9, x0, x3
+        0x9B01_7C0A, // mul x10, x0, x1
+        0x9B02_0C0B, // madd x11, x0, x2, x3
+        0x9B02_8C0C, // msub x12, x0, x2, x3
+        0x9B22_7C2D, // smull x13, w1, w2
+        0x9BA2_7C2E, // umull x14, w1, w2
+        0x9B42_7C2F, // smulh x15, x1, x2
+        0x9BC2_7C30, // umulh x16, x1, x2
+        0x9AC2_0811, // udiv x17, x0, x2
+        0x9AC2_0C32, // sdiv x18, x1, x2
+        0x9AD8_0813, // udiv x19, x0, x24 (div by 0 -> 0)
+        0x9AD9_0F34, // sdiv x20, x25, x25
+        0x9ADA_0F35, // sdiv x21, x25, x26 (MIN / -1 -> MIN)
+        0xDAC0_1016, // clz x22, x0
+        0xDAC0_1437, // cls x23, x1
+        0xDAC0_0000, // rbit x0, x0
+        0xDAC0_0C21, // rev x1, x1
+        0xDAC0_0442, // rev16 x2, x2
+        0xDAC0_0863, // rev32 x3, x3
+        0xB100_049F, // cmn x4, #1
+        0xBA05_0086, // adcs x6, x4, x5
+        0xFA05_00C7, // sbcs x7, x6, x5
+    ];
+
+    assert_diff_exact(
+        "integer_alu_bitfields_mul_div",
+        &insns,
+        |cpu, _| {
+            cpu.x[0] = 0x1234_5678_9ABC_DEF0;
+            cpu.x[1] = 0xFEDC_BA98_7654_3210;
+            cpu.x[2] = 0x0000_0000_0012_3457;
+            cpu.x[3] = 19;
+            cpu.x[19] = 0xAAAA_BBBB_CCCC_DDDD;
+            cpu.x[24] = 0;
+            cpu.x[25] = i64::MIN as u64;
+            cpu.x[26] = u64::MAX;
+        },
+        |_| {},
+        0,
+        0,
+        true,
+    );
+}
+
+// ============================================================================
+// 2. Compare-Branch Fusion, CSEL/CSINC/CSINV/CSNEG, CCMP/CCMN, Mid-Loop Budget
+// ============================================================================
+#[test]
+fn diff_compare_branch_csel_ccmp_and_midloop_budget() {
+    let insns = [
+        0xEB01_001F, // cmp x0, x1
+        0x9A83_B044, // csel x4, x2, x3, lt
+        0x9A83_A045, // csel x5, x2, x3, ge
+        0x9A83_4046, // csel x6, x2, x3, mi
+        0x9A83_5047, // csel x7, x2, x3, pl
+        0x9A83_6048, // csel x8, x2, x3, vs
+        0x9A83_2049, // csel x9, x2, x3, cs
+        0x9A83_844A, // csinc x10, x2, x3, hi
+        0xDA83_904B, // csinv x11, x2, x3, ls
+        0xDA83_C44C, // csneg x12, x2, x3, gt
+        0xF100_285F, // cmp x2, #10
+        0x9100_0400, // add x0, x0, #1
+        0x9A83_D04D, // csel x13, x2, x3, le
+        0xFA41_0805, // ccmp x0, x1, #5, eq
+        0x9A83_004E, // csel x14, x2, x3, eq
+        0xD280_032F, // mov x15, #25
+        0xF240_01FF, // tst x15, #1
+        0x5400_0060, // b.eq +12
+        0x9100_1DC0, // add x0, x14, #7
+        0x1400_0002, // b +8
+        0xD100_0DC0, // sub x0, x14, #3
+        0x8B00_01CE, // add x14, x14, x0
+        0xF100_05EF, // subs x15, x15, #1
+        0x54FF_FF21, // b.ne -28
+    ];
+
+    assert_diff_exact(
+        "compare_branch_csel_ccmp_diamond",
+        &insns,
+        |cpu, _| {
+            cpu.x[0] = i64::MIN as u64;
+            cpu.x[1] = 1;
+            cpu.x[2] = 0x1111;
+            cpu.x[3] = 0x2222;
+        },
+        |opts| {
+            opts.page_size = 16384; // test 16 KiB XNU granule!
+        },
+        0,
+        0,
+        true,
+    );
+
+    // Mid-loop BudgetExpired exact NZCV verification
+    let loop_insns = [
+        0x8B01_0000, // add x0, x0, x1
+        0xF100_0442, // subs x2, x2, #1
+        0x54FF_FFC1, // b.ne -8
+    ];
+    let mut bus = TestBus::new();
+    let mut cpu_ref = Cpu::new();
+    let code_va = GUEST_RAM_BASE + 0x4000;
+    let halt_va = code_va + 12;
+    cpu_ref.pc = code_va;
+    cpu_ref.pstate = PSTATE_EL1H_MASKED;
+    cpu_ref.x[0] = 5;
+    cpu_ref.x[1] = 7;
+    cpu_ref.x[2] = 50;
+    bus.write_insns(code_va, &loop_insns);
+    bus.write_insns(halt_va, &[0xD400_0002]);
+    let init_ram = bus.ram.clone();
+    let mut init_cpu = Cpu::new();
+    init_cpu.restore(cpu_ref.snapshot());
+
+    let opts = CompileOptions {
+        base_va: code_va,
+        page_size: 4096,
+        entry_offsets: vec![0],
+        ..Default::default()
+    };
+    let compiled = compile_page(&init_ram[0x4000..0x5000], &opts).unwrap();
+    let page = PageSpec {
+        base_va: code_va,
+        wasm_bytes: compiled.wasm_bytes,
+        entry_offsets: vec![0],
+        is_smc_protected: false,
+    };
+    let jit = run_in_v8(&[page], &init_cpu, &init_ram, halt_va, 12, 30, true, true, ChainMode::ExactPc, &[], &[], 0, 0);
+    assert_eq!(jit.exit_reason, EXIT_BUDGET_EXPIRED);
+    cpu_ref.step_batch(&mut bus, jit.insn_count);
+    assert_eq!(jit.x[0], cpu_ref.x[0]);
+    assert_eq!(jit.x[2], cpu_ref.x[2]);
+    assert_eq!(jit.pc, cpu_ref.pc);
+    assert_eq!(jit.pstate, cpu_ref.pstate);
+}
+
+// ============================================================================
+// 3. Loads/Stores, SP/X29 Cache, Page-Cross, LSE, DC ZVA, Excl/CLREX, InterpOne Continue
+// ============================================================================
+#[test]
+fn diff_memory_sp_fp_cache_page_cross_lse_dc_zva() {
+    let insns = [
+        0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+        0x9100_03FD, // mov x29, sp
+        0xF900_07A0, // str x0, [x29, #8]
+        0xF940_07A1, // ldr x1, [x29, #8]
+        0x3900_0040, // strb w0, [x2]
+        0x7900_0440, // strh w0, [x2, #2]
+        0xB900_0440, // str w0, [x2, #4]
+        0xF800_8440, // str x0, [x2], #8
+        0xF81F_8443, // str x3, [x2, #-8]!
+        0x3940_0044, // ldrb w4, [x2]
+        0x3980_0045, // ldrsb x5, [x2]
+        0x7980_0446, // ldrsh x6, [x2, #2]
+        0xB980_0447, // ldrsw x7, [x2, #4]
+        0xF868_6849, // ldr x9, [x2, x8]
+        0xF840_004A, // ldur x10, [x2, #0]
+        0xF900_0160, // str x0, [x11] (crosses 4K boundary!)
+        0xF940_016C, // ldr x12, [x11]
+        0xA900_0560, // stp x0, x1, [x11]
+        0xA940_3D6D, // ldp x13, x15, [x11]
+        0xC89F_FC40, // stlr x0, [x2]
+        0xC8DF_FC50, // ldar x16, [x2]
+        0xF823_0051, // ldadd x3, x17, [x2]
+        0xF823_8052, // swp x3, x18, [x2]
+        0xC8B2_7C53, // cas x18, x19, [x2]
+        0xC8A3_7C53, // cas x3, x19, [x2]
+        0xF940_0054, // ldr x20, [x2]
+        0xD50B_7435, // dc zva, x21
+        0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+    ];
+
+    for &prepopulate in &[false, true] {
+        let jit = assert_diff_exact(
+            if prepopulate { "memory_warm_tlb" } else { "memory_cold_tlb" },
+            &insns,
+            |cpu, bus| {
+                cpu.x[0] = 0x8192_A3B4_C5D6_E7F8;
+                cpu.x[2] = GUEST_RAM_BASE + 0x1_0000;
+                cpu.x[3] = 0x0011_2233_4455_6677;
+                cpu.x[8] = 0;
+                cpu.x[11] = GUEST_RAM_BASE + 0x1_0FFD;
+                cpu.x[19] = 0xCAFE_BABE_DEAD_BEEF;
+                cpu.x[21] = GUEST_RAM_BASE + 0x1_2013;
+                cpu.x[29] = 0x1234;
+                cpu.x[30] = 0x5678;
+                bus.ram[0x1_2000..0x1_2040].fill(0xCC);
+                bus.ram[0x1_2040] = 0xEE;
+            },
+            |_| {},
+            0x1_0000,
+            0x2080,
+            prepopulate,
+        );
+        assert!(jit.slow_loads > 0 && jit.slow_stores > 0);
+        if !prepopulate {
+            assert!(jit.dc_zva_calls >= 1);
+        }
+    }
+
+    // Verify `jit_interp_one` returning 0 (continue mid-block) flushes NZCV & GPRs and reloads cleanly!
+    let mrs_insns = [
+        0xF100_0821, // subs x1, x1, #2  (lazy flags!)
+        0xD53B_4200, // mrs x0, nzcv     (falls back to jit_interp_one -> returns 0!)
+        0x9100_0400, // add x0, x0, #1   (executes natively after reload!)
+    ];
+    let jit_mrs = assert_diff_exact_ext(
+        "interp_one_continue_mrs",
+        &mrs_insns,
+        |cpu, _| {
+            cpu.x[1] = 1; // 1 - 2 = -1 -> N=1, Z=0, C=0, V=0 -> 0x8000_0000!
+        },
+        |_| {},
+        0,
+        0,
+        true,
+        &HarnessExtra {
+            excl_valid: 0,
+            continue_interp_mrs: true,
+        },
+    );
+    assert_eq!(jit_mrs.interp_calls, 2); // 1 for MRS (returned 0 & continued!) + 1 for HVC #0 halt sentinel
+    assert_eq!(jit_mrs.x[0], 0x8000_0001);
+
+    // Verify `excl_valid=1` routes STR through slow_store, and `CLREX` restores fastpath!
+    let excl_insns = [
+        0xF900_0040, // str x0, [x2] -> excl_valid==1 -> slow_store (which clears excl_valid!)
+        0xD503_3F5F, // clrex
+        0xF900_0440, // str x0, [x2, #8] -> excl_valid==0 -> fastpath!
+    ];
+    let jit_excl = assert_diff_exact_ext(
+        "excl_valid_and_clrex",
+        &excl_insns,
+        |cpu, _| {
+            cpu.x[0] = 0x1122_3344_5566_7788;
+            cpu.x[2] = GUEST_RAM_BASE + 0x1_0000;
+        },
+        |_| {},
+        0x1_0000,
+        16,
+        true,
+        &HarnessExtra {
+            excl_valid: 1,
+            continue_interp_mrs: false,
+        },
+    );
+    assert_eq!(jit_excl.slow_stores, 1);
+}
+
+// ============================================================================
+// 4. Scalar FP + Exact IEEE-754 FMA (Normal, Cancellation, Halfway-Ties, Subnormal)
+// ============================================================================
+#[test]
+fn diff_scalar_fp_and_exact_fma() {
+    let insns = [
+        0x1E6E_1000, // fmov d0, #1.5
+        0x1E60_3001, // fmov d1, #2.125
+        0x1E61_2802, // fadd d2, d0, d1
+        0x1E61_3803, // fsub d3, d0, d1
+        0x1E61_0804, // fmul d4, d0, d1
+        0x1E61_1805, // fdiv d5, d0, d1
+        0x1E61_C0A6, // fsqrt d6, d5
+        0x1E60_C067, // fabs d7, d3
+        0x1E61_4008, // fneg d8, d0
+        0x1E61_5809, // fmin d9, d0, d1
+        0x1E61_480A, // fmax d10, d0, d1
+        0x1E61_780B, // fminnm d11, d0, d1
+        0x1E61_680C, // fmaxnm d12, d0, d1
+        0x1F51_4A0D, // fmadd d13, d16, d17, d18
+        0x1F51_CA0E, // fmsub d14, d16, d17, d18
+        0x1F71_4A0F, // fnmadd d15, d16, d17, d18
+        0x1F71_CA13, // fnmsub d19, d16, d17, d18
+        0x1F15_5A94, // fmadd s20, s20, s21, s22
+        0x1F35_5A97, // fnmadd s23, s20, s21, s22
+        // f32 subnormal FMA (V28, V29, V30)!
+        0x1F1D_7B9C, // fmadd s28, s28, s29, s30
+        // f64 -0.0 * 1.0 + (-0.0) = -0.0 sign test (V31)
+        0x1F5F_7FFF, // fmadd d31, d31, d31, d31
+        0x1E61_2000, // fcmp d0, d1
+        0x1E61_BC18, // fcsel d24, d0, d1, lt
+        0x1E62_4000, // fcvt s0, d0
+        0x1E22_C001, // fcvt d1, s0
+        0x9E62_0025, // scvtf d5, x1
+        0x9E63_0046, // ucvtf d6, x2
+        0x9E78_00A0, // fcvtzs x0, d5
+        0x9E79_00C1, // fcvtzu x1, d6
+        0x9E66_01A2, // fmov x2, d13
+        0x9E67_0063, // fmov d3, x3
+        0xFD00_008D, // str d13, [x4]
+        0xFD40_0099, // ldr d25, [x4]
+        0x6D00_3C8E, // stp d14, d15, [x4]
+        0x6D40_6C9A, // ldp d26, d27, [x4]
+    ];
+
+    for &enable_simd in &[true, false] {
+        assert_diff_exact(
+            if enable_simd { "scalar_fp_simd_on" } else { "scalar_fp_simd_off" },
+            &insns,
+            |cpu, _| {
+                cpu.x[1] = (-123456789i64) as u64;
+                cpu.x[2] = 987654321;
+                cpu.x[3] = core::f64::consts::PI.to_bits();
+                cpu.x[4] = GUEST_RAM_BASE + 0x1_4000;
+                // f64 cancellation: (1 + 2^-27) * (1 - 2^-27) + (-1.0) = -2^-54
+                let a = 1.0f64 + f64::from_bits(0x3E40_0000_0000_0000);
+                let b = 1.0f64 - f64::from_bits(0x3E40_0000_0000_0000);
+                cpu.v[16] = a.to_bits() as u128;
+                cpu.v[17] = b.to_bits() as u128;
+                cpu.v[18] = (-1.0f64).to_bits() as u128;
+                // f32 cancellation
+                cpu.v[20] = (1.0f32 + 2.0f32.powi(-12)).to_bits() as u128;
+                cpu.v[21] = (1.0f32 - 2.0f32.powi(-12)).to_bits() as u128;
+                cpu.v[22] = (-1.0f32).to_bits() as u128;
+                // f32 subnormal + double-rounding tie trap!
+                cpu.v[28] = f32::from_bits(0x0000_0003).to_bits() as u128;
+                cpu.v[29] = 1.5f32.to_bits() as u128;
+                cpu.v[30] = f32::from_bits(0x0000_0001).to_bits() as u128;
+                // -0.0 test
+                cpu.v[31] = (-0.0f64).to_bits() as u128;
+            },
+            |opts| {
+                opts.enable_simd = enable_simd;
+            },
+            0x1_4000,
+            64,
+            true,
+        );
+    }
+}
+
+// ============================================================================
+// 5. AdvSIMD `v128`: Full 128-bit Q AND 64-bit D (upper-half zeroing!) Suite
+// ============================================================================
+#[test]
+fn diff_advsimd_v128_full_suite() {
+    let insns = [
+        0xAC40_0400, // ldp q0, q1, [x0]
+        0x4C40_7022, // ld1 {v2.16b}, [x1]
+        0x4E21_8403, // add v3.16b, v0.16b, v1.16b
+        0x6E61_8404, // sub v4.8h, v0.8h, v1.8h
+        0x4EA1_9C05, // mul v5.4s, v0.4s, v1.4s
+        0x4E21_9C06, // mul v6.16b, v0.16b, v1.16b
+        0x4EE1_8407, // add v7.2d, v0.2d, v1.2d
+        0x4E21_1C08, // and v8.16b, v0.16b, v1.16b
+        0x4EA1_1C09, // orr v9.16b, v0.16b, v1.16b
+        0x6E21_1C0A, // eor v10.16b, v0.16b, v1.16b
+        0x4E61_1C0B, // bic v11.16b, v0.16b, v1.16b
+        0x6E20_580C, // not v12.16b, v0.16b
+        0x6E61_1C0D, // bsl v13.16b, v0.16b, v1.16b
+        0x6EA1_1C0E, // bit v14.16b, v0.16b, v1.16b
+        0x6EE1_1C0F, // bif v15.16b, v0.16b, v1.16b
+        0x4F0B_5410, // shl v16.16b, v0.16b, #3
+        0x6F0D_0411, // ushr v17.16b, v0.16b, #3
+        0x4F0D_0412, // sshr v18.16b, v0.16b, #3
+        0x6F08_0413, // ushr v19.16b, v0.16b, #8 (shift == esize!)
+        0x4F08_0414, // sshr v20.16b, v0.16b, #8 (shift == esize!)
+        0x6EA1_8C15, // cmeq v21.4s, v0.4s, v1.4s
+        0x4EA1_3416, // cmgt v22.4s, v0.4s, v1.4s
+        0x6EE1_3417, // cmhi v23.2d, v0.2d, v1.2d
+        0x6EE1_3C18, // cmhs v24.2d, v0.2d, v1.2d
+        0x4E21_D419, // fadd v25.4s, v0.4s, v1.4s
+        0x6E21_DC1A, // fmul v26.4s, v0.4s, v1.4s
+        0x4E21_CC1B, // fmla v27.4s, v0.4s, v1.4s
+        0x4E04_0C40, // dup v0.4s, w2
+        0x4E0C_1C60, // ins v0.s[1], w3
+        0x4E08_3C04, // umov x4, v0.d[0]
+        0x4E02_2C05, // smov x5, v0.h[0]
+        0x4F00_E55C, // movi v28.16b, #0x0a
+        0x6E01_181D, // ext v29.16b, v0.16b, v1.16b, #3
+        0x4E01_181E, // uzp1 v30.16b, v0.16b, v1.16b
+        0x4E01_381F, // zip1 v31.16b, v0.16b, v1.16b
+        0x4E20_5842, // cnt v2.16b, v2.16b
+        // 64-bit Q=0 variants (MUST zero upper 64 bits of Vd!)
+        0x0E21_8403, // add v3.8b, v0.8b, v1.8b
+        0x2E01_1804, // ext v4.8b, v0.8b, v1.8b, #3
+        0x0E20_5845, // cnt v5.8b, v2.8b
+        0x0E01_2806, // trn1 v6.8b, v0.8b, v1.8b
+        0xAC00_745C, // stp q28, q29, [x2]
+        0x4C00_7062, // st1 {v2.16b}, [x3]
+    ];
+
+    assert_diff_exact(
+        "advsimd_v128_full_suite",
+        &insns,
+        |cpu, bus| {
+            let src = GUEST_RAM_BASE + 0x1_6000;
+            let dst = GUEST_RAM_BASE + 0x1_7000;
+            cpu.x[0] = src;
+            cpu.x[1] = src + 32;
+            cpu.x[2] = dst;
+            cpu.x[3] = dst + 32;
+            let f0: [f32; 4] = [1.5, -2.25, 3.75, -0.5];
+            let f1: [f32; 4] = [0.5, 4.0, -1.25, 2.0];
+            for i in 0..4 {
+                bus.ram[0x1_6000 + i * 4..0x1_6000 + i * 4 + 4].copy_from_slice(&f0[i].to_bits().to_le_bytes());
+                bus.ram[0x1_6010 + i * 4..0x1_6010 + i * 4 + 4].copy_from_slice(&f1[i].to_bits().to_le_bytes());
+            }
+            for i in 0..16 {
+                bus.ram[0x1_6020 + i] = (i as u8).wrapping_mul(17).wrapping_add(0x83);
+            }
+            cpu.v[3] = 0xDEAD_BEEF_CAFE_BABE_1111_2222_3333_4444;
+            cpu.v[4] = 0xDEAD_BEEF_CAFE_BABE_5555_6666_7777_8888;
+            cpu.v[5] = 0xDEAD_BEEF_CAFE_BABE_9999_AAAA_BBBB_CCCC;
+            cpu.v[6] = 0xDEAD_BEEF_CAFE_BABE_DDDD_EEEE_FFFF_0000;
+            cpu.v[13] = 0xF0F0_0F0F_AAAA_5555_1234_5678_9ABC_DEF0;
+            cpu.v[14] = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00;
+            cpu.v[15] = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
+            cpu.v[27] = (10.0f32.to_bits() as u128) | ((20.0f32.to_bits() as u128) << 32);
+        },
+        |_| {},
+        0x1_7000,
+        64,
+        true,
+    );
+}
+
+// ============================================================================
+// 6. Cross-Page `BL`/`RET`/`BLR`/`RETAA`/`BRAA` + Intra-Page `BL`/`RET`
+// ============================================================================
+#[test]
+fn diff_cross_page_tail_call_pic_and_intra_page_bl_ret() {
+    let page0_va = GUEST_RAM_BASE + 0x1000;
+    let page1_va = GUEST_RAM_BASE + 0x2000;
+    let page2_va = GUEST_RAM_BASE + 0x3000;
+
+    // Page 0:
+    //   0: bl +0x1000 (page1_va -> cross-page!)
+    //   4: blr x5     (page2_va -> cross-page PIC!)
+    //   8: bl +16     (offset 24 -> INTRA-page helper!)
+    //  12: subs x2, x2, #1
+    //  16: b.ne -16 (0)
+    //  20: hvc #0 (halt)
+    //  24: add x0, x0, #11; ret (INTRA-page RET back to offset 12!)
+    let page0_insns = [
+        0x9400_0400, // bl +4096 (page1_va)
+        0xD63F_00A0, // blr x5   (page2_va)
+        0x9400_0004, // bl +16   (offset 24, intra-page!)
+        0xF100_0442, // subs x2, x2, #1
+        0x54FF_FF81, // b.ne -16 (0)
+        0xD400_0002, // hvc #0 (halt sentinel at off 20!)
+        0x9100_2C00, // off 24: add x0, x0, #11
+        0xD65F_03C0, // off 28: ret
+    ];
+    let halt_va = page0_va + 20;
+
+    // Page 1: add x0, x0, #3; ret
+    let page1_insns = [0x9100_0C00, 0xD65F_03C0];
+    // Page 2: add x0, x0, #5; retaa
+    let page2_insns = [0x9100_1400, 0xD65F_0BFF];
+
+    let mut bus = TestBus::new();
+    let mut cpu_ref = Cpu::new();
+    cpu_ref.pc = page0_va;
+    cpu_ref.pstate = PSTATE_EL1H_MASKED;
+    cpu_ref.x[0] = 10;
+    cpu_ref.x[2] = 100;
+    cpu_ref.x[5] = page2_va;
+    bus.write_insns(page0_va, &page0_insns);
+    bus.write_insns(page1_va, &page1_insns);
+    bus.write_insns(page2_va, &page2_insns);
+
+    let init_ram = bus.ram.clone();
+    let mut init_cpu = Cpu::new();
+    init_cpu.restore(cpu_ref.snapshot());
+
+    while cpu_ref.pc != halt_va {
+        cpu_ref.step_batch(&mut bus, 1);
+    }
+
+    for &chain_mode in &[ChainMode::ExactPc, ChainMode::PageBase] {
+        let mut specs = Vec::new();
+        for &(va, off_in_ram, entries) in &[
+            (page0_va, 0x1000usize, &[0u32][..]),
+            (page1_va, 0x2000usize, &[0u32][..]),
+            (page2_va, 0x3000usize, &[0u32][..]),
+        ] {
+            let opts = CompileOptions {
+                base_va: va,
+                page_size: 4096,
+                entry_offsets: entries.to_vec(),
+                chain_mode,
+                ..Default::default()
+            };
+            let c = compile_page(&init_ram[off_in_ram..off_in_ram + 4096], &opts).unwrap();
+            specs.push(PageSpec {
+                base_va: va,
+                wasm_bytes: c.wasm_bytes,
+                entry_offsets: c.block_entries.iter().map(|&(o, _)| o).collect(),
+                is_smc_protected: false,
+            });
+        }
+
+        let jit = run_in_v8(&specs, &init_cpu, &init_ram, halt_va, 12, 10_000, false, true, chain_mode, &[], &[], 0, 0);
+        assert_eq!(jit.x[0], 10 + 100 * (3 + 5 + 11));
+        assert_eq!(jit.x[0], cpu_ref.x[0]);
+        assert_eq!(jit.x[2], cpu_ref.x[2]);
+        assert_eq!(jit.x[30], cpu_ref.x[30]);
+        assert_eq!(jit.pc, cpu_ref.pc);
+        assert_eq!(jit.pstate, cpu_ref.pstate);
+        assert_eq!(jit.insn_count, cpu_ref.insn_count);
+    }
+
+    // ALSO verify `BRAA X16, X17` (0xD71F_0A11, bit24=1!) compiles natively with 0 fallbacks and jumps to X16!
+    let braa_va = GUEST_RAM_BASE + 0x5000;
+    let braa_target = braa_va + 16;
+    let braa_insns = [
+        0xD71F_0A11, // braa x16, x17 (bit24==1!)
+        0x9100_0400, // skipped
+        0x9100_0400, // skipped
+        0x9100_0400, // skipped
+        0x9100_2800, // target (+16): add x0, x0, #10
+        0xD400_0002, // halt (+20)
+    ];
+    let mut b2 = TestBus::new();
+    b2.write_insns(braa_va, &braa_insns);
+    let mut c2 = Cpu::new();
+    c2.pc = braa_va;
+    c2.pstate = PSTATE_EL1H_MASKED;
+    c2.x[0] = 32;
+    c2.x[16] = braa_target;
+    c2.x[17] = 0;
+    let opts = CompileOptions {
+        base_va: braa_va,
+        page_size: 4096,
+        entry_offsets: vec![0, 16],
+        ..Default::default()
+    };
+    let comp = compile_page(&b2.ram[0x5000..0x6000], &opts).unwrap();
+    assert_eq!(comp.stats.num_fallbacks, 1, "only HVC halt should be fallback; BRAA must compile natively!");
+    let jit_braa = run_in_v8(
+        &[PageSpec {
+            base_va: braa_va,
+            wasm_bytes: comp.wasm_bytes,
+            entry_offsets: comp.block_entries.iter().map(|&(o, _)| o).collect(),
+            is_smc_protected: false,
+        }],
+        &c2,
+        &b2.ram,
+        braa_va + 20,
+        12,
+        1000,
+        false,
+        true,
+        ChainMode::ExactPc,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    assert_eq!(jit_braa.x[0], 42);
+    assert_eq!(jit_braa.pc, braa_va + 20);
+}
+
+// ============================================================================
+// 7. SMC Write-to-Code-Page Trap + Data Abort Fault
+// ============================================================================
+#[test]
+fn diff_smc_and_fault_traps() {
+    let code_va = GUEST_RAM_BASE + 0x1000;
+    let smc_insns = [
+        0x9100_0400, // add x0, x0, #1
+        0xF900_0020, // str x0, [x1]
+        0x9100_0800, // add x0, x0, #2 (must NOT execute!)
+    ];
+    let mut bus = TestBus::new();
+    bus.write_insns(code_va, &smc_insns);
+    let mut cpu = Cpu::new();
+    cpu.pc = code_va;
+    cpu.pstate = PSTATE_EL1H_MASKED;
+    cpu.x[0] = 41;
+    cpu.x[1] = code_va + 0x100;
+
+    let opts = CompileOptions {
+        base_va: code_va,
+        page_size: 4096,
+        entry_offsets: vec![0],
+        ..Default::default()
+    };
+    let c = compile_page(&bus.ram[0x1000..0x2000], &opts).unwrap();
+    let spec = PageSpec {
+        base_va: code_va,
+        wasm_bytes: c.wasm_bytes,
+        entry_offsets: vec![0],
+        is_smc_protected: true,
+    };
+
+    let jit_smc = run_in_v8(&[spec], &cpu, &bus.ram, code_va + 12, 12, 1000, false, true, ChainMode::ExactPc, &[], &[], 0, 0);
+    assert_eq!(jit_smc.exit_reason, EXIT_SMC_WRITE);
+    assert_eq!(jit_smc.x[0], 42);
+    assert_eq!(jit_smc.pc, code_va + 4);
+    assert_eq!(jit_smc.exit_arg, code_va + 0x100);
+    assert_eq!(jit_smc.slow_stores, 1);
+
+    // Unmapped page Data Abort (`EXIT_FAULT_OR_TRAP`)
+    let unmapped_va = GUEST_RAM_BASE + 0x3_0000;
+    cpu.x[1] = unmapped_va;
+    let c2 = compile_page(&bus.ram[0x1000..0x2000], &opts).unwrap();
+    let spec2 = PageSpec {
+        base_va: code_va,
+        wasm_bytes: c2.wasm_bytes,
+        entry_offsets: vec![0],
+        is_smc_protected: false,
+    };
+    let jit_fault = run_in_v8(
+        &[spec2],
+        &cpu,
+        &bus.ram,
+        code_va + 12,
+        12,
+        1000,
+        false,
+        true,
+        ChainMode::ExactPc,
+        &[],
+        &[unmapped_va],
+        0,
+        0,
+    );
+    assert_eq!(jit_fault.exit_reason, EXIT_FAULT_OR_TRAP);
+    assert_eq!(jit_fault.pc, code_va + 4);
+    assert_eq!(jit_fault.exit_arg, unmapped_va);
+}
+
+// ============================================================================
+// 8. Multi-Seed Randomized Differential Instruction-Stream Fuzzer (1,200+ ops!)
+// ============================================================================
+#[test]
+fn diff_randomized_instruction_fuzz() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    for seed_idx in 0..6u64 {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed_idx + 1).wrapping_add(0x1337));
+        let mut insns = Vec::with_capacity(220);
+
+        for _ in 0..200 {
+            let rd = (rng.next() % 12) as u32;
+            let rn = (rng.next() % 12) as u32;
+            let rm = (rng.next() % 12) as u32;
+            let sf = (rng.next() & 1) as u32;
+            let kind = rng.next() % 16;
+            let insn = match kind {
+                0 => {
+                    let op = (rng.next() & 1) as u32;
+                    let s = (rng.next() & 1) as u32;
+                    let imm12 = (rng.next() & 0xFFF) as u32;
+                    (sf << 31) | (op << 30) | (s << 29) | (0b100010 << 23) | (imm12 << 10) | (rn << 5) | rd
+                }
+                1 => {
+                    let op = (rng.next() & 1) as u32;
+                    let s = (rng.next() & 1) as u32;
+                    let sh = (rng.next() % 3) as u32;
+                    let amt = (rng.next() % (if sf != 0 { 64 } else { 32 })) as u32;
+                    (sf << 31) | (op << 30) | (s << 29) | (0b01011 << 24) | (sh << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd
+                }
+                2 => {
+                    let opc = (rng.next() & 3) as u32;
+                    let sh = (rng.next() & 3) as u32;
+                    let n = (rng.next() & 1) as u32;
+                    let amt = (rng.next() % (if sf != 0 { 64 } else { 32 })) as u32;
+                    (sf << 31) | (opc << 29) | (0b01010 << 24) | (sh << 22) | (n << 21) | (rm << 16) | (amt << 10) | (rn << 5) | rd
+                }
+                3 => {
+                    let op = (rng.next() & 1) as u32;
+                    let op2 = (rng.next() & 1) as u32;
+                    let cond = (rng.next() & 0xF) as u32;
+                    (sf << 31) | (op << 30) | (0b011010100 << 21) | (rm << 16) | (cond << 12) | (op2 << 10) | (rn << 5) | rd
+                }
+                4 => {
+                    let sub = (rng.next() & 3) as u32;
+                    (sf << 31) | (0b0011010110 << 21) | (rm << 16) | ((0b001000 | sub) << 10) | (rn << 5) | rd
+                }
+                5 => {
+                    let o0 = (rng.next() & 1) as u32;
+                    let ra = (rng.next() % 12) as u32;
+                    (sf << 31) | (0b0011011000 << 21) | (rm << 16) | (o0 << 15) | (ra << 10) | (rn << 5) | rd
+                }
+                6 => {
+                    let sub = (rng.next() & 1) as u32;
+                    (sf << 31) | (0b0011010110 << 21) | (rm << 16) | ((0b000010 | sub) << 10) | (rn << 5) | rd
+                }
+                7 => {
+                    let op = [0u32, 1, 2, 4, 5][(rng.next() % 5) as usize];
+                    (sf << 31) | (0b1011010110 << 21) | (op << 10) | (rn << 5) | rd
+                }
+                8 => {
+                    let op31 = if (rng.next() & 1) != 0 { 6 } else { 2 };
+                    (1u32 << 31) | (0b0011011 << 24) | (op31 << 21) | (rm << 16) | (31 << 10) | (rn << 5) | rd
+                }
+                9 => {
+                    let opc = (rng.next() % 3) as u32;
+                    let width = if sf != 0 { 64 } else { 32 };
+                    let immr = (rng.next() % width) as u32;
+                    let imms = (rng.next() % width) as u32;
+                    (sf << 31) | (opc << 29) | (0b100110 << 23) | (sf << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd
+                }
+                10 => {
+                    let width = if sf != 0 { 64 } else { 32 };
+                    let imms = (rng.next() % width) as u32;
+                    (sf << 31) | (0b00100111 << 23) | (sf << 22) | (rm << 16) | (imms << 10) | (rn << 5) | rd
+                }
+                11 => {
+                    let op = (rng.next() & 1) as u32;
+                    let imm5 = (rng.next() & 31) as u32;
+                    let cond = (rng.next() & 15) as u32;
+                    let nzcv = (rng.next() & 15) as u32;
+                    (sf << 31) | (op << 30) | (1 << 29) | (0b11010010 << 21) | (imm5 << 16) | (cond << 12) | (1 << 11) | (rn << 5) | nzcv
+                }
+                12 => {
+                    // ADC / ADCS / SBC / SBCS
+                    let op = (rng.next() & 1) as u32;
+                    let s = (rng.next() & 1) as u32;
+                    (sf << 31) | (op << 30) | (s << 29) | (0b11010000 << 21) | (rm << 16) | (rn << 5) | rd
+                }
+                13 => {
+                    // Forward skip conditional branch (`B.cond +8`)!
+                    let cond = (rng.next() & 15) as u32;
+                    0x5400_0040 | cond
+                }
+                14 => {
+                    let off = (rng.next() % 16) as u32;
+                    0xF900_0280 | (off << 10) | rd
+                }
+                _ => {
+                    let off = (rng.next() % 16) as u32;
+                    0xF940_0280 | (off << 10) | rd
+                }
+            };
+            insns.push(insn);
+        }
+        // Pad 1 NOP at end so a `B.cond +8` on the last generated insn lands cleanly on halt_va!
+        insns.push(0xD503_201F);
+
+        let name = format!("randomized_fuzz_seed_{}", seed_idx);
+        assert_diff_exact(
+            &name,
+            &insns,
+            |cpu, bus| {
+                let mut s = Rng(0xDEAD_BEEF_CAFE_BABEu64 ^ seed_idx.wrapping_mul(0x517C_C1B7_2722_0A95));
+                for r in 0..12 {
+                    cpu.x[r] = s.next();
+                }
+                cpu.x[20] = GUEST_RAM_BASE + 0x1_8000;
+                for i in 0..128 {
+                    bus.ram[0x1_8000 + i] = (s.next() & 0xFF) as u8;
+                }
+            },
+            |opts| {
+                opts.max_insns_per_block = 48;
+            },
+            0x1_8000,
+            128,
+            true,
+        );
+    }
+}

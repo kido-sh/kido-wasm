@@ -1,0 +1,12 @@
+[package]
+name = "kido-kirito"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Kirito (Kido ISA Recompiler & Instant Translation Optimizer): pure-Rust ARM64-to-WebAssembly superblock + AdvSIMD v128 JIT compiler"
+
+[dependencies]
+
+[dev-dependencies]
+kido-arm64-core = { path = "../arm64-core" }
