@@ -67,6 +67,60 @@ const MAX_SET_BYTES = 4096;
 const MAX_PSO_CACHE_ENTRIES = 64;
 const MAX_CMDS = 8192;
 const MAX_COMPILED_KERNEL_HISTORY = 64;
+export const DIRTY_CHUNK_BYTES = 16384;
+const DIRTY_CHUNK_SHIFT = 14;
+const MAX_STAGING_POOL_BUFFERS = 4;
+const MAX_STAGING_POOL_TOTAL_BYTES = 32 * 1024 * 1024;
+const MAX_STAGING_BATCH_BYTES = 64 * 1024 * 1024;
+const LARGE_BUFFER_OOM_SCOPE_BYTES = 64 * 1024 * 1024;
+const COMPUTE_INLINE_RING_BYTES = 256 * 1024;
+
+/**
+ * Fast 4-lane MSB-safe 64-bit fingerprint over a Uint32Array word range.
+ * Writes two unsigned 32-bit hash words into `out[0]` and `out[1]`.
+ *
+ * @param {Uint32Array} u32
+ * @param {number} start
+ * @param {number} end
+ * @param {Uint32Array} out
+ */
+export function computeChunkHash64(u32, start, end, out) {
+  let h1 = 0x811c9dc5 | 0;
+  let h2 = 0x9e3779b9 | 0;
+  let h3 = 0x243f6a88 | 0;
+  let h4 = 0x85a308d3 | 0;
+  let i = start;
+  const end8 = end - 7;
+  for (; i < end8; i += 8) {
+    h1 = Math.imul((h1 ^ u32[i]) ^ (h1 >>> 15), 0x85ebca6b);
+    h2 = Math.imul((h2 ^ u32[i + 1]) ^ (h2 >>> 15), 0xc2b2ae35);
+    h3 = Math.imul((h3 ^ u32[i + 2]) ^ (h3 >>> 15), 0x27d4eb2f);
+    h4 = Math.imul((h4 ^ u32[i + 3]) ^ (h4 >>> 15), 0x165667b1);
+    h1 = Math.imul((h1 ^ u32[i + 4]) ^ (h1 >>> 15), 0x85ebca6b);
+    h2 = Math.imul((h2 ^ u32[i + 5]) ^ (h2 >>> 15), 0xc2b2ae35);
+    h3 = Math.imul((h3 ^ u32[i + 6]) ^ (h3 >>> 15), 0x27d4eb2f);
+    h4 = Math.imul((h4 ^ u32[i + 7]) ^ (h4 >>> 15), 0x165667b1);
+  }
+  for (; i < end; i++) {
+    h1 = Math.imul((h1 ^ u32[i]) ^ (h1 >>> 15), 0x85ebca6b);
+    h2 = Math.imul(((h2 + u32[i]) | 0) ^ (h2 >>> 13), 0xc2b2ae35);
+  }
+  const lenMix = (end - start) | 0;
+  h1 = Math.imul((h1 ^ h3 ^ lenMix) ^ ((h1 ^ h3) >>> 15), 0x85ebca6b);
+  h2 = Math.imul((h2 ^ h4 ^ lenMix) ^ ((h2 ^ h4) >>> 13), 0xc2b2ae35);
+  h1 = Math.imul(h1 ^ (h2 >>> 7), 0x27d4eb2f);
+  h2 = Math.imul(h2 ^ (h1 >>> 11), 0x165667b1);
+  out[0] = (h1 ^ (h1 >>> 16)) >>> 0;
+  out[1] = (h2 ^ (h2 >>> 16)) >>> 0;
+}
+
+function nextPow2Min4096(n, maxCap) {
+  let v = 4096;
+  while (v < n && v < maxCap) {
+    v *= 2;
+  }
+  return Math.min(Math.max(v, alignUp4(n)), maxCap);
+}
 
 function featureSetHas(features, name) {
   if (!features) return false;
@@ -532,12 +586,44 @@ export class WebGpuMetalBridge {
     this.compiledKernelCount = 0;
     this.compiledKernelNames = [];
 
+    this._debugValidation = Boolean(
+      options.debugValidation ||
+        (typeof globalThis !== "undefined" && globalThis.__KIDO_WEBGPU_DEBUG__),
+    );
     this._nextGen = 1;
     this._resetGen = 1;
+    this._commitSeq = 0;
     this._commitChain = Promise.resolve();
     this._lostReason = null;
+    this._uncapturedErrors = 0;
     this._epochMs = performance.now();
     this._lastTiming = { startNs: 0n, endNs: 0n };
+
+    this._cachedShmBuffer = null;
+    this._cachedShmU32 = null;
+    this._hashOut = new Uint32Array(2);
+    this._stagingPool = [];
+    this._stagingPoolBytes = 0;
+    this._computeInlineBuf = null;
+    this._computeInlineOffset = 0;
+    this._perf = {
+      commits: 0,
+      totalCommitMs: 0,
+      uploadBytes: 0,
+      skippedUploadBytes: 0,
+      uploadCalls: 0,
+      skippedUploadChunks: 0,
+      readbackBatches: 0,
+      readbackSlices: 0,
+      readbackBytes: 0,
+      readbackMapMs: 0,
+      errorScopes: 0,
+      submits: 0,
+      presentFused: 0,
+      inlineRingHits: 0,
+      stagingPoolHits: 0,
+      stagingPoolAllocs: 0,
+    };
 
     this.buffers = new Map();
     this.libraries = new Map();
@@ -554,6 +640,7 @@ export class WebGpuMetalBridge {
     }
     if (typeof device.addEventListener === "function") {
       device.addEventListener("uncapturederror", (ev) => {
+        this._uncapturedErrors++;
         if (ev?.error?.message && !this._lostReason) {
           // Record fatal device-level OOM/internal errors without crashing the worker.
           if (ev.error.constructor?.name === "GPUInternalError") {
@@ -561,6 +648,29 @@ export class WebGpuMetalBridge {
           }
         }
       });
+    }
+    if (typeof globalThis !== "undefined") {
+      globalThis.__kidoWebGpuBridge = this;
+    }
+  }
+
+  setDebugValidation(enabled) {
+    this._debugValidation = Boolean(enabled);
+  }
+
+  getPerfStats() {
+    return {
+      ...this._perf,
+      uncapturedErrors: this._uncapturedErrors,
+      stagingPoolCount: this._stagingPool.length,
+      stagingPoolBytes: this._stagingPoolBytes,
+      debugValidation: this._debugValidation,
+    };
+  }
+
+  resetPerfStats() {
+    for (const k of Object.keys(this._perf)) {
+      this._perf[k] = 0;
     }
   }
 
@@ -678,9 +788,13 @@ export class WebGpuMetalBridge {
     }
     this.destroyBuffer(handle);
     const rg = this._resetGen;
-    this.device.pushErrorScope("out-of-memory");
-    let scopePopped = false;
+    const useOomScope = this._debugValidation || size >= LARGE_BUFFER_OOM_SCOPE_BYTES;
+    let scopePopped = !useOomScope;
     let gpuBuffer = null;
+    if (useOomScope) {
+      this.device.pushErrorScope("out-of-memory");
+      this._perf.errorScopes++;
+    }
     try {
       gpuBuffer = this.device.createBuffer({
         label: `kmtl-buf-${handle}`,
@@ -694,14 +808,16 @@ export class WebGpuMetalBridge {
           (GPUBufferUsage.UNIFORM || 0) |
           (GPUBufferUsage.INDIRECT || 0),
       });
-      scopePopped = true;
-      const oomErr = await this.device.popErrorScope();
-      if (oomErr) {
-        gpuBuffer.destroy();
-        gpuBuffer = null;
-        const e = new Error(`WebGPU buffer OOM: ${oomErr.message}`);
-        e.kmtlStatus = KMTL_STATUS.ERR_NOMEM;
-        throw e;
+      if (useOomScope) {
+        scopePopped = true;
+        const oomErr = await this.device.popErrorScope();
+        if (oomErr) {
+          gpuBuffer.destroy();
+          gpuBuffer = null;
+          const e = new Error(`WebGPU buffer OOM: ${oomErr.message}`);
+          e.kmtlStatus = KMTL_STATUS.ERR_NOMEM;
+          throw e;
+        }
       }
       if (this._resetGen !== rg) {
         gpuBuffer.destroy();
@@ -709,7 +825,17 @@ export class WebGpuMetalBridge {
         throw new Error("WebGPU bridge reset while creating buffer");
       }
       const gen = this._nextGen++;
-      this.buffers.set(handle, { shmOffset, size, gen, gpuBuffer });
+      const numChunks = Math.ceil(size / DIRTY_CHUNK_BYTES);
+      this.buffers.set(handle, {
+        shmOffset,
+        size,
+        gen,
+        gpuBuffer,
+        numChunks,
+        chunkHashes: new Uint32Array(numChunks * 2),
+        chunkSynced: new Uint8Array(numChunks),
+        chunkCheckedCommit: new Uint32Array(numChunks),
+      });
       gpuBuffer = null;
     } finally {
       if (!scopePopped) {
@@ -719,6 +845,217 @@ export class WebGpuMetalBridge {
         gpuBuffer.destroy();
       }
     }
+  }
+
+  _getShmU32(shm) {
+    if (this._cachedShmBuffer !== shm.buffer) {
+      this._cachedShmBuffer = shm.buffer;
+      this._cachedShmU32 = new Uint32Array(shm.buffer);
+    }
+    return this._cachedShmU32;
+  }
+
+  _invalidateBufferChunks(brec, byteOffset, byteLen) {
+    if (!brec || byteLen <= 0) return;
+    const lo = Math.max(0, byteOffset);
+    const hi = Math.min(brec.size, byteOffset + byteLen);
+    if (lo >= hi) return;
+    const startChunk = lo >>> DIRTY_CHUNK_SHIFT;
+    const endChunk = (hi + DIRTY_CHUNK_BYTES - 1) >>> DIRTY_CHUNK_SHIFT;
+    for (let c = startChunk; c < endChunk && c < brec.numChunks; c++) {
+      brec.chunkSynced[c] = 0;
+      brec.chunkCheckedCommit[c] = 0;
+    }
+  }
+
+  _syncReadbackHashes(brec, shm, byteOffset, byteLen) {
+    if (!brec || byteLen <= 0) return;
+    const lo = Math.max(0, byteOffset);
+    const hi = Math.min(brec.size, byteOffset + byteLen);
+    if (lo >= hi) return;
+    if (((shm.byteOffset + brec.shmOffset) & 3) !== 0) {
+      this._invalidateBufferChunks(brec, lo, hi - lo);
+      return;
+    }
+    const u32 = this._getShmU32(shm);
+    const baseWord = (shm.byteOffset + brec.shmOffset) >>> 2;
+    const out = this._hashOut;
+    const startChunk = lo >>> DIRTY_CHUNK_SHIFT;
+    const endChunk = Math.min(brec.numChunks, (hi + DIRTY_CHUNK_BYTES - 1) >>> DIRTY_CHUNK_SHIFT);
+    for (let c = startChunk; c < endChunk; c++) {
+      const cStart = c << DIRTY_CHUNK_SHIFT;
+      const cEnd = Math.min(brec.size, cStart + DIRTY_CHUNK_BYTES);
+      // Only mark synced if the chunk was already uploaded prior to GPU write OR was fully overwritten.
+      if (brec.chunkSynced[c] === 1 || (lo <= cStart && hi >= cEnd)) {
+        computeChunkHash64(u32, baseWord + (cStart >>> 2), baseWord + (cEnd >>> 2), out);
+        brec.chunkHashes[c * 2] = out[0];
+        brec.chunkHashes[c * 2 + 1] = out[1];
+        brec.chunkSynced[c] = 1;
+      }
+      brec.chunkCheckedCommit[c] = 0;
+    }
+  }
+
+  _syncBufferRangeToGpu(brec, shm, commitSeq, minByte = 0, maxByte = brec.size) {
+    if (brec.shmOffset + brec.size > shm.byteLength) {
+      throw new RangeError("buffer SHM slice out of bounds");
+    }
+    const lo = Math.max(0, minByte);
+    const hi = Math.min(brec.size, maxByte);
+    if (lo >= hi) return;
+
+    // Fallback for synthetically unaligned SHM views (never occurs in Wasm linear memory).
+    if (((shm.byteOffset + brec.shmOffset) & 3) !== 0) {
+      if (brec.chunkCheckedCommit[0] === commitSeq) return;
+      this.device.queue.writeBuffer(
+        brec.gpuBuffer,
+        0,
+        toUnsharedBytes(shm.subarray(brec.shmOffset, brec.shmOffset + brec.size)),
+      );
+      brec.chunkCheckedCommit[0] = commitSeq;
+      this._perf.uploadCalls++;
+      this._perf.uploadBytes += brec.size;
+      return;
+    }
+
+    const u32 = this._getShmU32(shm);
+    const baseWord = (shm.byteOffset + brec.shmOffset) >>> 2;
+    const out = this._hashOut;
+    const startChunk = lo >>> DIRTY_CHUNK_SHIFT;
+    const endChunk = Math.min(brec.numChunks, (hi + DIRTY_CHUNK_BYTES - 1) >>> DIRTY_CHUNK_SHIFT);
+
+    let runStart = -1;
+    let runEnd = -1;
+
+    const flushRun = () => {
+      if (runStart < 0) return;
+      const runLen = runEnd - runStart;
+      this.device.queue.writeBuffer(
+        brec.gpuBuffer,
+        runStart,
+        toUnsharedBytes(shm.subarray(brec.shmOffset + runStart, brec.shmOffset + runEnd)),
+      );
+      this._perf.uploadCalls++;
+      this._perf.uploadBytes += runLen;
+      runStart = -1;
+      runEnd = -1;
+    };
+
+    for (let c = startChunk; c < endChunk; c++) {
+      if (brec.chunkCheckedCommit[c] === commitSeq) {
+        flushRun();
+        continue;
+      }
+      const cStart = c << DIRTY_CHUNK_SHIFT;
+      const cEnd = Math.min(brec.size, cStart + DIRTY_CHUNK_BYTES);
+      computeChunkHash64(u32, baseWord + (cStart >>> 2), baseWord + (cEnd >>> 2), out);
+      const h0 = out[0];
+      const h1 = out[1];
+      if (
+        brec.chunkSynced[c] === 1 &&
+        brec.chunkHashes[c * 2] === h0 &&
+        brec.chunkHashes[c * 2 + 1] === h1
+      ) {
+        brec.chunkCheckedCommit[c] = commitSeq;
+        this._perf.skippedUploadBytes += cEnd - cStart;
+        this._perf.skippedUploadChunks++;
+        flushRun();
+      } else {
+        brec.chunkHashes[c * 2] = h0;
+        brec.chunkHashes[c * 2 + 1] = h1;
+        brec.chunkSynced[c] = 1;
+        brec.chunkCheckedCommit[c] = commitSeq;
+        if (runStart < 0) {
+          runStart = cStart;
+        }
+        runEnd = cEnd;
+      }
+    }
+    flushRun();
+  }
+
+  _acquireStagingBuffer(neededSize, liveStaging) {
+    const aligned = alignUp4(neededSize);
+    let bestIdx = -1;
+    let bestSize = Infinity;
+    for (let i = 0; i < this._stagingPool.length; i++) {
+      const cand = this._stagingPool[i];
+      if (cand.size >= aligned && cand.size < bestSize) {
+        bestIdx = i;
+        bestSize = cand.size;
+      }
+    }
+    if (bestIdx >= 0) {
+      const entry = this._stagingPool.splice(bestIdx, 1)[0];
+      this._stagingPoolBytes -= entry.size;
+      liveStaging.add(entry.buffer);
+      this._perf.stagingPoolHits++;
+      return entry;
+    }
+    const maxBuf = this.device.limits?.maxBufferSize ?? 256 * 1024 * 1024;
+    const allocSize = nextPow2Min4096(aligned, maxBuf);
+    const buffer = this.device.createBuffer({
+      label: "kmtl-readback-staging",
+      size: allocSize,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    liveStaging.add(buffer);
+    this._perf.stagingPoolAllocs++;
+    return { buffer, size: allocSize };
+  }
+
+  _releaseStagingBuffer(entry, expectedResetGen, liveStaging) {
+    entry.buffer.unmap();
+    liveStaging.delete(entry.buffer);
+    if (
+      this._resetGen === expectedResetGen &&
+      this._stagingPool.length < MAX_STAGING_POOL_BUFFERS &&
+      this._stagingPoolBytes + entry.size <= MAX_STAGING_POOL_TOTAL_BYTES
+    ) {
+      this._stagingPool.push(entry);
+      this._stagingPoolBytes += entry.size;
+    } else {
+      entry.buffer.destroy();
+    }
+  }
+
+  _allocComputeInlineSlice(data, isUniform, align, tempBuffers) {
+    const aligned = alignUp4(data.byteLength);
+    const effAlign = Math.max(4, align | 0);
+    const alignedOff = Math.ceil(this._computeInlineOffset / effAlign) * effAlign;
+    const src =
+      data.byteLength === aligned
+        ? toUnsharedBytes(data)
+        : (() => {
+            const padded = new Uint8Array(aligned);
+            padded.set(data);
+            return padded;
+          })();
+    if (aligned <= COMPUTE_INLINE_RING_BYTES && alignedOff + aligned <= COMPUTE_INLINE_RING_BYTES) {
+      if (!this._computeInlineBuf) {
+        this._computeInlineBuf = this.device.createBuffer({
+          label: "kmtl-compute-inline-ring",
+          size: COMPUTE_INLINE_RING_BYTES,
+          usage:
+            (GPUBufferUsage.UNIFORM || 0x40) |
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST,
+        });
+      }
+      this.device.queue.writeBuffer(this._computeInlineBuf, alignedOff, src);
+      this._computeInlineOffset = alignedOff + aligned;
+      this._perf.inlineRingHits++;
+      return { buffer: this._computeInlineBuf, offset: alignedOff, size: aligned };
+    }
+    const tmp = this.device.createBuffer({
+      size: aligned,
+      usage:
+        (isUniform ? GPUBufferUsage.UNIFORM || 0x40 : GPUBufferUsage.STORAGE) |
+        GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(tmp, 0, src);
+    tempBuffers.push(tmp);
+    return { buffer: tmp, offset: 0, size: aligned };
   }
 
   destroyBuffer(handle) {
@@ -1050,6 +1387,18 @@ export class WebGpuMetalBridge {
     for (const rec of this.buffers.values()) {
       rec.gpuBuffer.destroy();
     }
+    for (const entry of this._stagingPool) {
+      entry.buffer.destroy();
+    }
+    this._stagingPool.length = 0;
+    this._stagingPoolBytes = 0;
+    if (this._computeInlineBuf && typeof this._computeInlineBuf.destroy === "function") {
+      this._computeInlineBuf.destroy();
+    }
+    this._computeInlineBuf = null;
+    this._computeInlineOffset = 0;
+    this._cachedShmBuffer = null;
+    this._cachedShmU32 = null;
     if (this._unregisterLibrary) {
       for (const [handle, rec] of this.libraries.entries()) {
         if (rec.cachedInWasm) {
@@ -1104,6 +1453,7 @@ export class WebGpuMetalBridge {
             gridSize,
           );
     this.device.pushErrorScope("validation");
+    this._perf.errorScopes++;
     let scopePopped = false;
     let pipeline;
     let bindGroupLayout = null;
@@ -1251,17 +1601,30 @@ export class WebGpuMetalBridge {
 
   async _commitImpl(commands) {
     this._assertAlive();
+    const tCommit0 = performance.now();
     const rg = this._resetGen;
-    const startNs = BigInt(Math.max(0, Math.round((performance.now() - this._epochMs) * 1e6)));
+    this._commitSeq = (this._commitSeq + 1) >>> 0;
+    if (this._commitSeq === 0) {
+      this._commitSeq = 1;
+      for (const rec of this.buffers.values()) {
+        rec.chunkCheckedCommit.fill(0);
+      }
+    }
+    const commitSeq = this._commitSeq;
+    const startNs = BigInt(Math.max(0, Math.round((tCommit0 - this._epochMs) * 1e6)));
     const limits = this.device.limits || {};
     const maxGroups = limits.maxComputeWorkgroupsPerDimension ?? 65535;
     const minOffsetAlign = limits.minStorageBufferOffsetAlignment ?? 256;
     const maxBindingSize = limits.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
     const maxTgMem = Math.max(16384, Math.min(32768, limits.maxComputeWorkgroupStorageSize ?? 16384));
+    const maxBufSize = limits.maxBufferSize ?? 256 * 1024 * 1024;
+    const maxBatchBytes = Math.min(maxBufSize, MAX_STAGING_BATCH_BYTES);
+
+    this.graphics.beginCommitFrame();
+    this._computeInlineOffset = 0;
 
     let encoder = null;
     let activeRenderPass = null;
-    const uploadedInBatch = new Set();
     const touchedWritable = new Map();
     const tempBuffers = [];
     const liveStaging = new Set();
@@ -1274,26 +1637,29 @@ export class WebGpuMetalBridge {
       return encoder;
     };
 
-    const ensureBufferUploaded = (handle) => {
-      if (uploadedInBatch.has(handle)) return;
+    const ensureBufferUploaded = (handle, minByte = 0, maxByte = Infinity) => {
       const brec = this.buffers.get(handle);
       if (!brec) {
         throw new Error(`unknown buffer handle ${handle}`);
       }
       const shm = this._getShm();
-      if (brec.shmOffset + brec.size > shm.byteLength) {
-        throw new RangeError("buffer SHM slice out of bounds");
-      }
-      this.device.queue.writeBuffer(
-        brec.gpuBuffer,
-        0,
-        toUnsharedBytes(shm.subarray(brec.shmOffset, brec.shmOffset + brec.size)),
-      );
-      uploadedInBatch.add(handle);
+      const hi = maxByte === Infinity ? brec.size : Math.min(brec.size, maxByte);
+      this._syncBufferRangeToGpu(brec, shm, commitSeq, minByte, hi);
     };
 
-    const markBufferWritable = (handle, gen) => {
-      touchedWritable.set(handle, gen);
+    const markBufferWritable = (handle, gen, minByte = 0, maxByte = Infinity) => {
+      const brec = this.buffers.get(handle);
+      if (!brec || brec.gen !== gen) return;
+      const lo = Math.max(0, minByte & ~3);
+      const hi = Math.min(brec.size, maxByte === Infinity ? brec.size : alignUp4(maxByte));
+      if (lo >= hi) return;
+      const prev = touchedWritable.get(handle);
+      if (prev && prev.gen === gen) {
+        if (lo < prev.minOffset) prev.minOffset = lo;
+        if (hi > prev.maxEnd) prev.maxEnd = hi;
+      } else {
+        touchedWritable.set(handle, { gen, minOffset: lo, maxEnd: hi });
+      }
     };
 
     const gfxCtx = {
@@ -1317,73 +1683,127 @@ export class WebGpuMetalBridge {
         encoder = null;
         throw new Error("WebGPU bridge reset while flushing batch");
       }
-      const readbacks = [];
-      for (const [handle, gen] of touchedWritable.entries()) {
+
+      // Pack all GPU-written buffer ranges into coalesced pooled staging batches
+      // so a commit incurs a single mapAsync round-trip (or parallel Promise.all).
+      const readbackBatches = [];
+      let curBatch = null;
+      for (const [handle, info] of touchedWritable.entries()) {
         const brec = this.buffers.get(handle);
-        if (!brec || brec.gen !== gen) continue;
-        const staging = this.device.createBuffer({
-          size: brec.size,
-          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        if (!brec || brec.gen !== info.gen) continue;
+        const bufOffset = info.minOffset;
+        const copySize = alignUp4(Math.min(brec.size, info.maxEnd) - bufOffset);
+        if (copySize <= 0) continue;
+        if (!curBatch || (curBatch.totalSize > 0 && curBatch.totalSize + copySize > maxBatchBytes)) {
+          curBatch = { totalSize: 0, slices: [], staging: null };
+          readbackBatches.push(curBatch);
+        }
+        curBatch.slices.push({
+          handle,
+          gen: info.gen,
+          bufOffset,
+          size: copySize,
+          stagingOffset: curBatch.totalSize,
         });
-        liveStaging.add(staging);
-        encoder.copyBufferToBuffer(brec.gpuBuffer, 0, staging, 0, brec.size);
-        readbacks.push({ handle, gen, shmOffset: brec.shmOffset, size: brec.size, staging });
+        curBatch.totalSize += copySize;
       }
+
+      for (const batch of readbackBatches) {
+        batch.staging = this._acquireStagingBuffer(batch.totalSize, liveStaging);
+        for (const sl of batch.slices) {
+          const brec = this.buffers.get(sl.handle);
+          encoder.copyBufferToBuffer(
+            brec.gpuBuffer,
+            sl.bufOffset,
+            batch.staging.buffer,
+            sl.stagingOffset,
+            sl.size,
+          );
+        }
+      }
+
       const texReadbacks = unalignedTexReadbacks.splice(0);
       this.device.queue.submit([encoder.finish()]);
+      this._perf.submits++;
       encoder = null;
-      uploadedInBatch.clear();
       touchedWritable.clear();
+      this._computeInlineOffset = 0;
 
-      for (const rb of readbacks) {
-        await rb.staging.mapAsync(GPUMapMode.READ);
+      if (readbackBatches.length > 0 || texReadbacks.length > 0) {
+        const tMap0 = performance.now();
+        const mapPromises = [];
+        for (const batch of readbackBatches) {
+          mapPromises.push(batch.staging.buffer.mapAsync(GPUMapMode.READ, 0, batch.totalSize));
+        }
+        for (const rb of texReadbacks) {
+          mapPromises.push(rb.staging.mapAsync(GPUMapMode.READ));
+        }
+        await Promise.all(mapPromises);
+        this._perf.readbackMapMs += performance.now() - tMap0;
+
         if (this._resetGen !== rg) {
-          rb.staging.unmap();
-          rb.staging.destroy();
-          liveStaging.delete(rb.staging);
+          for (const batch of readbackBatches) {
+            try { batch.staging.buffer.unmap(); } catch {}
+            batch.staging.buffer.destroy();
+            liveStaging.delete(batch.staging.buffer);
+          }
+          for (const rb of texReadbacks) {
+            try { rb.staging.unmap(); } catch {}
+            rb.staging.destroy();
+            liveStaging.delete(rb.staging);
+          }
           throw new Error("WebGPU bridge reset during readback");
         }
-        const mapped = new Uint8Array(rb.staging.getMappedRange());
+
         // Re-fetch live Wasm SHM view after await in case linear memory grew.
         const shm = this._getShm();
-        const live = this.buffers.get(rb.handle);
-        if (
-          live &&
-          live.gen === rb.gen &&
-          live.shmOffset + rb.size <= shm.byteLength
-        ) {
-          shm.set(mapped.subarray(0, rb.size), live.shmOffset);
+        for (const batch of readbackBatches) {
+          const mapped = new Uint8Array(batch.staging.buffer.getMappedRange(0, batch.totalSize));
+          this._perf.readbackBatches++;
+          for (const sl of batch.slices) {
+            const live = this.buffers.get(sl.handle);
+            if (
+              live &&
+              live.gen === sl.gen &&
+              live.shmOffset + sl.bufOffset + sl.size <= shm.byteLength
+            ) {
+              shm.set(
+                mapped.subarray(sl.stagingOffset, sl.stagingOffset + sl.size),
+                live.shmOffset + sl.bufOffset,
+              );
+              this._syncReadbackHashes(live, shm, sl.bufOffset, sl.size);
+              this._perf.readbackSlices++;
+              this._perf.readbackBytes += sl.size;
+            }
+          }
+          this._releaseStagingBuffer(batch.staging, rg, liveStaging);
         }
-        rb.staging.unmap();
-        rb.staging.destroy();
-        liveStaging.delete(rb.staging);
-      }
 
-      for (const rb of texReadbacks) {
-        await rb.staging.mapAsync(GPUMapMode.READ);
-        if (this._resetGen !== rg) {
+        for (const rb of texReadbacks) {
+          const mapped = new Uint8Array(rb.staging.getMappedRange());
+          const live = this.buffers.get(rb.handle);
+          if (live && live.gen === rb.gen) {
+            let maxTouchedEnd = rb.bufOffset;
+            for (let z = 0; z < rb.d; z++) {
+              for (let y = 0; y < rb.h; y++) {
+                const srcOff = z * rb.alignedBpi + y * rb.alignedBpr;
+                const dstRel = rb.bufOffset + z * rb.dstBpi + y * rb.dstBpr;
+                const dstOff = live.shmOffset + dstRel;
+                if (dstOff + rb.minRowBytes <= shm.byteLength) {
+                  shm.set(mapped.subarray(srcOff, srcOff + rb.minRowBytes), dstOff);
+                  if (dstRel + rb.minRowBytes > maxTouchedEnd) {
+                    maxTouchedEnd = dstRel + rb.minRowBytes;
+                  }
+                }
+              }
+            }
+            // Texture readback wrote directly to SHM without updating live.gpuBuffer.
+            this._invalidateBufferChunks(live, rb.bufOffset, maxTouchedEnd - rb.bufOffset);
+          }
           rb.staging.unmap();
           rb.staging.destroy();
           liveStaging.delete(rb.staging);
-          throw new Error("WebGPU bridge reset during texture readback");
         }
-        const mapped = new Uint8Array(rb.staging.getMappedRange());
-        const shm = this._getShm();
-        const live = this.buffers.get(rb.handle);
-        if (live && live.gen === rb.gen) {
-          for (let z = 0; z < rb.d; z++) {
-            for (let y = 0; y < rb.h; y++) {
-              const srcOff = z * rb.alignedBpi + y * rb.alignedBpr;
-              const dstOff = live.shmOffset + rb.bufOffset + z * rb.dstBpi + y * rb.dstBpr;
-              if (dstOff + rb.minRowBytes <= shm.byteLength) {
-                shm.set(mapped.subarray(srcOff, srcOff + rb.minRowBytes), dstOff);
-              }
-            }
-          }
-        }
-        rb.staging.unmap();
-        rb.staging.destroy();
-        liveStaging.delete(rb.staging);
       }
     };
 
@@ -1393,8 +1813,12 @@ export class WebGpuMetalBridge {
     const computeSamplers = new Map();
     const tgMemLengths = new Map();
 
-    this.device.pushErrorScope("validation");
-    let scopePopped = false;
+    const useValidationScope = this._debugValidation;
+    let scopePopped = !useValidationScope;
+    if (useValidationScope) {
+      this.device.pushErrorScope("validation");
+      this._perf.errorScopes++;
+    }
     try {
       for (const cmd of commands) {
         switch (cmd.op) {
@@ -1645,19 +2069,11 @@ export class WebGpuMetalBridge {
                   shm = this._getShm();
                 }
 
-                if (!sub4 && !uploadedInBatch.has(bound.handle)) {
-                  if (brec.shmOffset + brec.size > shm.byteLength) {
-                    throw new RangeError("buffer SHM slice out of bounds");
-                  }
-                  this.device.queue.writeBuffer(
-                    brec.gpuBuffer,
-                    0,
-                    toUnsharedBytes(shm.subarray(brec.shmOffset, brec.shmOffset + brec.size)),
-                  );
-                  uploadedInBatch.add(bound.handle);
+                if (!sub4) {
+                  ensureBufferUploaded(bound.handle, bound.offset, bound.offset + bindSize);
                 }
                 if (!binfo.readOnly && !sub4) {
-                  touchedWritable.set(bound.handle, brec.gen);
+                  markBufferWritable(bound.handle, brec.gen, bound.offset, bound.offset + bindSize);
                 }
                 if (sub4) {
                   if (brec.shmOffset + bound.offset + bindSize > shm.byteLength) {
@@ -1738,21 +2154,39 @@ export class WebGpuMetalBridge {
                   });
                 }
               } else {
-                const aligned = alignUp4(bound.data.byteLength);
-                const padded = new Uint8Array(aligned);
-                padded.set(bound.data);
-                const tmp = this.device.createBuffer({
-                  size: aligned,
-                  usage:
-                    (isUniform ? GPUBufferUsage.UNIFORM || 0x40 : GPUBufferUsage.STORAGE) |
-                    GPUBufferUsage.COPY_DST,
-                });
-                this.device.queue.writeBuffer(tmp, 0, padded);
-                tempBuffers.push(tmp);
-                bgEntries.push({
-                  binding: binfo.binding,
-                  resource: { buffer: tmp },
-                });
+                if (binfo.readOnly || isUniform) {
+                  const sliceAlign = isUniform
+                    ? limits.minUniformBufferOffsetAlignment ?? 256
+                    : minOffsetAlign;
+                  const slice = this._allocComputeInlineSlice(
+                    bound.data,
+                    isUniform,
+                    sliceAlign,
+                    tempBuffers,
+                  );
+                  bgEntries.push({
+                    binding: binfo.binding,
+                    resource: {
+                      buffer: slice.buffer,
+                      offset: slice.offset,
+                      size: slice.size,
+                    },
+                  });
+                } else {
+                  const aligned = alignUp4(bound.data.byteLength);
+                  const padded = new Uint8Array(aligned);
+                  padded.set(bound.data);
+                  const tmp = this.device.createBuffer({
+                    size: aligned,
+                    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                  });
+                  this.device.queue.writeBuffer(tmp, 0, padded);
+                  tempBuffers.push(tmp);
+                  bgEntries.push({
+                    binding: binfo.binding,
+                    resource: { buffer: tmp },
+                  });
+                }
               }
             }
 
@@ -1780,24 +2214,26 @@ export class WebGpuMetalBridge {
                 sub4Readbacks.push({ ...wb, staging });
               }
               await flushGpuBatch();
-              for (const rb of sub4Readbacks) {
-                await rb.staging.mapAsync(GPUMapMode.READ);
-                if (this._resetGen !== rg) {
-                  rb.staging.unmap();
+              await Promise.all(sub4Readbacks.map((rb) => rb.staging.mapAsync(GPUMapMode.READ)));
+              if (this._resetGen !== rg) {
+                for (const rb of sub4Readbacks) {
+                  try { rb.staging.unmap(); } catch {}
                   rb.staging.destroy();
                   liveStaging.delete(rb.staging);
-                  throw new Error("WebGPU bridge reset during sub-4-byte readback");
                 }
+                throw new Error("WebGPU bridge reset during sub-4-byte readback");
+              }
+              const liveShm = this._getShm();
+              for (const rb of sub4Readbacks) {
                 const mapped = new Uint8Array(rb.staging.getMappedRange());
-                const liveShm = this._getShm();
                 const live = this.buffers.get(rb.handle);
                 if (live && live.gen === rb.gen && rb.dstShmOffset + rb.size <= liveShm.byteLength) {
                   liveShm.set(mapped.subarray(0, rb.size), rb.dstShmOffset);
+                  this._invalidateBufferChunks(live, rb.dstShmOffset - live.shmOffset, rb.size);
                 }
                 rb.staging.unmap();
                 rb.staging.destroy();
                 liveStaging.delete(rb.staging);
-                uploadedInBatch.delete(rb.handle);
               }
             }
             break;
@@ -1828,6 +2264,7 @@ export class WebGpuMetalBridge {
               s.shmOffset + cmd.srcOffset,
               s.shmOffset + cmd.srcOffset + cmd.size,
             );
+            this._invalidateBufferChunks(d, cmd.dstOffset, cmd.size);
             break;
           }
           case KMTL_CMD.BLIT_FILL_BUFFER: {
@@ -1852,6 +2289,7 @@ export class WebGpuMetalBridge {
               d.shmOffset + cmd.offset,
               d.shmOffset + cmd.offset + cmd.size,
             );
+            this._invalidateBufferChunks(d, cmd.offset, cmd.size);
             break;
           }
           case KMTL_CMD.BLIT_COPY_BUFFER_TO_TEXTURE: {
@@ -1883,14 +2321,31 @@ export class WebGpuMetalBridge {
             break;
           }
           case KMTL_CMD.PRESENT_DRAWABLE: {
-            await flushGpuBatch();
-            this.graphics.presentSurfaceDrawable(
-              cmd.surfaceHandle,
-              cmd.drawableId,
-              cmd.flags,
-              cmd.targetTimeNs,
-              cmd.minDurationNs,
-            );
+            if (activeRenderPass) {
+              activeRenderPass.pass.end();
+              activeRenderPass = null;
+            }
+            if (touchedWritable.size === 0 && unalignedTexReadbacks.length === 0) {
+              ensureEncoder();
+              this.graphics.presentSurfaceDrawable(
+                cmd.surfaceHandle,
+                cmd.drawableId,
+                cmd.flags,
+                cmd.targetTimeNs,
+                cmd.minDurationNs,
+                encoder,
+              );
+              this._perf.presentFused++;
+            } else {
+              await flushGpuBatch();
+              this.graphics.presentSurfaceDrawable(
+                cmd.surfaceHandle,
+                cmd.drawableId,
+                cmd.flags,
+                cmd.targetTimeNs,
+                cmd.minDurationNs,
+              );
+            }
             break;
           }
           default:
@@ -1902,12 +2357,17 @@ export class WebGpuMetalBridge {
       }
 
       await flushGpuBatch();
-      scopePopped = true;
-      const valErr = await this.device.popErrorScope();
-      if (valErr) {
-        throw new Error(`WebGPU commit validation failed: ${valErr.message}`);
+      if (useValidationScope) {
+        scopePopped = true;
+        const valErr = await this.device.popErrorScope();
+        if (valErr) {
+          throw new Error(`WebGPU commit validation failed: ${valErr.message}`);
+        }
       }
-      const endNs = BigInt(Math.max(0, Math.round((performance.now() - this._epochMs) * 1e6)));
+      const tCommit1 = performance.now();
+      this._perf.commits++;
+      this._perf.totalCommitMs += tCommit1 - tCommit0;
+      const endNs = BigInt(Math.max(0, Math.round((tCommit1 - this._epochMs) * 1e6)));
       this._lastTiming = {
         startNs,
         endNs: endNs > startNs ? endNs : startNs + 1n,

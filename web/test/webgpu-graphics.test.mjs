@@ -823,6 +823,104 @@ await g3Bridge.commit(
 );
 assert.equal(mockStats.draws.length, g3DrawsBefore + 1);
 
+// 6. 3D fastpath: fused single-submit PRESENT_DRAWABLE, inline uniform ring reuse, cached blit bind group, 0 hot error scopes.
+{
+  const fastStats = { submits: 0, createBuffers: 0, createBindGroups: 0, errorScopes: 0 };
+  const fastDevice = {
+    ...mockDevice,
+    pushErrorScope() {
+      fastStats.errorScopes++;
+    },
+    createBuffer(desc) {
+      fastStats.createBuffers++;
+      return mockDevice.createBuffer(desc);
+    },
+    createBindGroup(desc) {
+      fastStats.createBindGroups++;
+      return mockDevice.createBindGroup(desc);
+    },
+    queue: {
+      ...mockDevice.queue,
+      submit(cbs) {
+        fastStats.submits++;
+        return mockDevice.queue.submit(cbs);
+      },
+    },
+  };
+  const fastFrames = [];
+  const fastBridge = new WebGpuMetalBridge(
+    fastDevice,
+    "Mock Fast 3D WebGPU",
+    () => shm,
+    () => {
+      throw new Error("unused");
+    },
+    () => new Uint8Array(0),
+    {
+      onFramePresented(info) {
+        fastFrames.push(info);
+      },
+    },
+  );
+  fastBridge.attachCanvas(mockCanvas, 2000);
+  await fastBridge.createBuffer(400n, 0, 1024);
+  fastBridge.createLibrarySource(410n, sampleWgsl);
+  fastBridge.createFunction(411n, 410n, "vs_main");
+  fastBridge.createFunction(412n, 410n, "fs_main");
+  fastBridge.createTexture(413n, encodeTextureDesc({ width: 4, height: 4, pixelFormat: 70, usage: 0x5 }));
+  fastBridge.createSampler(414n, encodeSamplerDesc({}));
+  fastBridge.createRenderPipeline(
+    420n,
+    encodeRenderPipelineDesc({ vtxFn: 411n, fragFn: 412n, colorFormat: 70, depthFormat: 0 }),
+  );
+  fastBridge.createSurface(
+    430n,
+    encodeSurfaceDesc({ width: 640, height: 480, pixelFormat: 80, drawableCount: 2 }),
+    [431n, 432n],
+  );
+
+  const runFrame = async () => {
+    const dr = fastBridge.acquireDrawable(430n);
+    const cmds = [
+      ...decodeKmtlCmdStream(
+        concatBytes([
+          makeBeginRenderPass(dr.textureHandle, 0n),
+          makeHandleCmd(KMTL_GFX_CMD.SET_RENDER_PIPELINE, 420n),
+          makeSetTexCmd(KMTL_GFX_CMD.SET_FRAGMENT_TEXTURE, 0, 413n),
+          makeSetSamplerCmd(KMTL_GFX_CMD.SET_FRAGMENT_SAMPLER, 0, 414n),
+        ]),
+      ),
+      { op: KMTL_GFX_CMD.SET_VERTEX_BYTES, slot: 0, data: new Uint8Array(64) },
+      ...decodeKmtlCmdStream(
+        concatBytes([
+          makeDrawPrimitives(3, 0, 3),
+          makeSimple(KMTL_CMD.END_ENCODER),
+          makePresentDrawableCmd(430n, dr.drawableId, 0),
+        ]),
+      ),
+    ];
+    await fastBridge.commit(cmds);
+  };
+
+  // Warm 2 frames so both swapchain slots cache their blit bind group and allocate inline ring once.
+  await runFrame();
+  await runFrame();
+  const subBefore = fastStats.submits;
+  const bufBefore = fastStats.createBuffers;
+  const bgBefore = fastStats.createBindGroups;
+  const scopesBefore = fastStats.errorScopes;
+
+  await runFrame();
+  assert.equal(fastStats.submits - subBefore, 1, "3D render + PRESENT_DRAWABLE must fuse into 1 submit");
+  assert.equal(fastStats.createBuffers - bufBefore, 0, "steady 3D frame must allocate 0 buffers via inline ring");
+  assert.equal(fastStats.errorScopes - scopesBefore, 0, "steady 3D frame must push 0 error scopes");
+  // Only 2 draw bind groups (vtx + frag), 0 blit bind group (cached on swapchain texture)!
+  assert.equal(fastStats.createBindGroups - bgBefore, 2, "swapchain blit bind group must be cached");
+  assert.equal(fastFrames.length, 3);
+  assert.equal(fastBridge.getPerfStats().presentFused, 3);
+  fastBridge.reset();
+}
+
 console.log(
-  "web/test/webgpu-graphics.test.mjs: format mapping, writeMask, WGSL reflection, Stage G1 decode, pipeline variants, unaligned readback, Stage G2 display swapchain, Stage G3-A metallib graphics lowering, and cleanup tests PASSED",
+  "web/test/webgpu-graphics.test.mjs: format mapping, writeMask, WGSL reflection, graphics decode, pipeline variants, unaligned readback, display swapchain, metallib graphics lowering, 3D fastpath, and cleanup tests PASSED",
 );

@@ -1300,6 +1300,11 @@ export class WebGpuGraphicsEngine {
     this._blitBgl = null;
     this._blitPipelines = new Map();
 
+    // Reusable per-commit inline uniform/vertex ring buffer (eliminates per-draw createBuffer/destroy).
+    this._inlineBuf = null;
+    this._inlineBufSize = 65536;
+    this._inlineOffset = 0;
+
     // Live OffscreenCanvas presentation state.
     this._canvas = null;
     this._canvasCtx = null;
@@ -1452,23 +1457,81 @@ export class WebGpuGraphicsEngine {
     return { pipeline: pso, bgl: this._blitBgl, sampler: this._blitSampler };
   }
 
+  beginCommitFrame() {
+    this._inlineOffset = 0;
+  }
+
+  _allocInlineSlice(data, align, ctx) {
+    const alignedSize = alignUp4(data.byteLength);
+    const effAlign = Math.max(4, align | 0);
+    const alignedOff = alignUp(this._inlineOffset, effAlign);
+    const usage =
+      (GPUBufferUsage.UNIFORM || 0x40) |
+      (GPUBufferUsage.STORAGE || 0x80) |
+      (GPUBufferUsage.VERTEX || 0x20) |
+      GPUBufferUsage.COPY_DST;
+    const src =
+      data.byteLength === alignedSize
+        ? toUnsharedBytes(data)
+        : (() => {
+            const padded = new Uint8Array(alignedSize);
+            padded.set(data);
+            return padded;
+          })();
+    if (alignedSize <= this._inlineBufSize && alignedOff + alignedSize <= this._inlineBufSize) {
+      if (!this._inlineBuf) {
+        this._inlineBuf = this.device.createBuffer({
+          label: "kmtl-gfx-inline-ring",
+          size: this._inlineBufSize,
+          usage,
+        });
+      }
+      this.device.queue.writeBuffer(this._inlineBuf, alignedOff, src);
+      this._inlineOffset = alignedOff + alignedSize;
+      if (this.bridge._perf) {
+        this.bridge._perf.inlineRingHits++;
+      }
+      return { buffer: this._inlineBuf, offset: alignedOff, size: alignedSize };
+    }
+    const tmp = this.device.createBuffer({ size: alignedSize, usage });
+    this.device.queue.writeBuffer(tmp, 0, src);
+    ctx.tempBuffers.push(tmp);
+    return { buffer: tmp, offset: 0, size: alignedSize };
+  }
+
   /**
    * Present a texture handle onto the attached OffscreenCanvas swapchain texture.
    */
-  presentTexture(texHandle, width = 0, height = 0) {
+  presentTexture(texHandle, width = 0, height = 0, existingEncoder = null) {
     const rec = this.textures.get(texHandle);
     if (!rec) {
       throw new Error(`unknown texture handle ${texHandle}`);
     }
     const targetW = width > 0 ? width : rec.width;
     const targetH = height > 0 ? height : rec.height;
-    return this.presentGpuTexture(rec.gpuTexture, targetW, targetH, rec.baseLevel || 0, rec.baseSlice || 0);
+    return this.presentGpuTexture(
+      rec.gpuTexture,
+      targetW,
+      targetH,
+      rec.baseLevel || 0,
+      rec.baseSlice || 0,
+      existingEncoder,
+      rec,
+    );
   }
 
   /**
    * Blit any 2D GPUTexture onto the attached OffscreenCanvas swapchain texture.
    */
-  presentGpuTexture(gpuTexture, width, height, mipLevel = 0, arrayLayer = 0) {
+  presentGpuTexture(
+    gpuTexture,
+    width,
+    height,
+    mipLevel = 0,
+    arrayLayer = 0,
+    existingEncoder = null,
+    texRec = null,
+  ) {
     if (!this._canvas || !this._canvasCtx) {
       return null;
     }
@@ -1485,21 +1548,36 @@ export class WebGpuGraphicsEngine {
     }
     const swapTex = this._canvasCtx.getCurrentTexture();
     const { pipeline, bgl, sampler } = this._ensureBlitPipeline(this._canvasFormat);
-    const srcView = gpuTexture.createView({
-      dimension: "2d",
-      baseMipLevel: mipLevel,
-      mipLevelCount: 1,
-      baseArrayLayer: arrayLayer,
-      arrayLayerCount: 1,
-    });
-    const bg = this.device.createBindGroup({
-      layout: bgl,
-      entries: [
-        { binding: 0, resource: srcView },
-        { binding: 1, resource: sampler },
-      ],
-    });
-    const enc = this.device.createCommandEncoder({ label: "kmtl-present" });
+    let bg = null;
+    if (
+      texRec &&
+      texRec._blitBgCache &&
+      texRec._blitBgCache.mipLevel === mipLevel &&
+      texRec._blitBgCache.arrayLayer === arrayLayer &&
+      texRec._blitBgCache.bgl === bgl &&
+      texRec._blitBgCache.sampler === sampler
+    ) {
+      bg = texRec._blitBgCache.bg;
+    } else {
+      const srcView = gpuTexture.createView({
+        dimension: "2d",
+        baseMipLevel: mipLevel,
+        mipLevelCount: 1,
+        baseArrayLayer: arrayLayer,
+        arrayLayerCount: 1,
+      });
+      bg = this.device.createBindGroup({
+        layout: bgl,
+        entries: [
+          { binding: 0, resource: srcView },
+          { binding: 1, resource: sampler },
+        ],
+      });
+      if (texRec) {
+        texRec._blitBgCache = { mipLevel, arrayLayer, bgl, sampler, bg };
+      }
+    }
+    const enc = existingEncoder || this.device.createCommandEncoder({ label: "kmtl-present" });
     const pass = enc.beginRenderPass({
       colorAttachments: [
         {
@@ -1514,7 +1592,12 @@ export class WebGpuGraphicsEngine {
     pass.setBindGroup(0, bg);
     pass.draw(3, 1, 0, 0);
     pass.end();
-    this.device.queue.submit([enc.finish()]);
+    if (!existingEncoder) {
+      this.device.queue.submit([enc.finish()]);
+      if (this.bridge._perf) {
+        this.bridge._perf.submits++;
+      }
+    }
 
     this._frameCount++;
     const now = performance.now();
@@ -1854,6 +1937,7 @@ export class WebGpuGraphicsEngine {
     flags = 0,
     targetTimeNs = 0n,
     minDurationNs = 0n,
+    existingEncoder = null,
   ) {
     this.bridge._assertAlive();
     const surface = this.surfaces.get(surfaceHandle);
@@ -1877,7 +1961,12 @@ export class WebGpuGraphicsEngine {
       };
     }
 
-    const frameInfo = this.presentTexture(slot.texHandle, surface.width, surface.height);
+    const frameInfo = this.presentTexture(
+      slot.texHandle,
+      surface.width,
+      surface.height,
+      existingEncoder,
+    );
     const presentedTimeNs = BigInt(
       Math.max(1, Math.round((performance.now() - this.bridge._epochMs) * 1e6)),
     );
@@ -2636,7 +2725,8 @@ export class WebGpuGraphicsEngine {
     const originZ = trec.dimension === "3d" ? cmd.oz : cmd.slice + (trec.baseSlice || 0);
 
     if ((cmd.bufOffset & 3) === 0 && srcBpr >= minRowBytes && srcBpr % 256 === 0) {
-      ctx.ensureBufferUploaded(cmd.bufHandle);
+      const uploadBytes = Math.min(brec.size - cmd.bufOffset, Math.max(srcBpi * cmd.d, srcBpr * cmd.h));
+      ctx.ensureBufferUploaded(cmd.bufHandle, cmd.bufOffset, cmd.bufOffset + uploadBytes);
       encoder.copyBufferToTexture(
         {
           buffer: brec.gpuBuffer,
@@ -2704,7 +2794,8 @@ export class WebGpuGraphicsEngine {
     const originZ = trec.dimension === "3d" ? cmd.oz : cmd.slice + (trec.baseSlice || 0);
 
     if ((cmd.bufOffset & 3) === 0 && dstBpr >= minRowBytes && dstBpr % 256 === 0) {
-      ctx.ensureBufferUploaded(cmd.bufHandle);
+      const writeBytes = Math.min(brec.size - cmd.bufOffset, Math.max(dstBpi * cmd.d, dstBpr * cmd.h));
+      ctx.ensureBufferUploaded(cmd.bufHandle, cmd.bufOffset, cmd.bufOffset + writeBytes);
       encoder.copyTextureToBuffer(
         {
           texture: trec.gpuTexture,
@@ -2719,7 +2810,7 @@ export class WebGpuGraphicsEngine {
         },
         { width: cmd.w, height: cmd.h, depthOrArrayLayers: cmd.d },
       );
-      ctx.markBufferWritable(cmd.bufHandle, brec.gen);
+      ctx.markBufferWritable(cmd.bufHandle, brec.gen, cmd.bufOffset, cmd.bufOffset + writeBytes);
       return;
     }
 
@@ -2922,10 +3013,6 @@ export class WebGpuGraphicsEngine {
           if (!brec) {
             throw new Error(`unknown buffer handle ${bound.handle}`);
           }
-          ctx.ensureBufferUploaded(bound.handle);
-          if (!b.readOnly) {
-            ctx.markBufferWritable(bound.handle, brec.gen);
-          }
           const minAlign =
             b.bufferType === "uniform"
               ? this.device.limits?.minUniformBufferOffsetAlignment ?? 256
@@ -2935,6 +3022,10 @@ export class WebGpuGraphicsEngine {
               ? this.device.limits?.maxUniformBufferBindingSize ?? 65536
               : this.device.limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
           const bindSize = Math.min(brec.size - bound.offset, maxBind);
+          ctx.ensureBufferUploaded(bound.handle, bound.offset, bound.offset + bindSize);
+          if (!b.readOnly) {
+            ctx.markBufferWritable(bound.handle, brec.gen, bound.offset, bound.offset + bindSize);
+          }
           if (bound.offset % minAlign === 0) {
             entries.push({
               binding: b.binding,
@@ -2959,19 +3050,16 @@ export class WebGpuGraphicsEngine {
             entries.push({ binding: b.binding, resource: { buffer: tmp } });
           }
         } else {
-          // Inline setVertexBytes / setFragmentBytes.
-          const alignedSize = alignUp4(bound.data.byteLength);
-          const padded = new Uint8Array(alignedSize);
-          padded.set(bound.data);
-          const tmp = this.device.createBuffer({
-            size: alignedSize,
-            usage:
-              (b.bufferType === "uniform" ? GPUBufferUsage.UNIFORM : GPUBufferUsage.STORAGE) |
-              GPUBufferUsage.COPY_DST,
+          // Inline setVertexBytes / setFragmentBytes via per-commit scratch ring.
+          const minAlign =
+            b.bufferType === "uniform"
+              ? this.device.limits?.minUniformBufferOffsetAlignment ?? 256
+              : this.device.limits?.minStorageBufferOffsetAlignment ?? 256;
+          const slice = this._allocInlineSlice(bound.data, minAlign, ctx);
+          entries.push({
+            binding: b.binding,
+            resource: { buffer: slice.buffer, offset: slice.offset, size: slice.size },
           });
-          this.device.queue.writeBuffer(tmp, 0, padded);
-          ctx.tempBuffers.push(tmp);
-          entries.push({ binding: b.binding, resource: { buffer: tmp } });
         }
       } else if (b.kind === "texture" || b.kind === "storageTexture") {
         const texSlot = b.binding - TEXTURE_BINDING_BASE;
@@ -3032,19 +3120,11 @@ export class WebGpuGraphicsEngine {
         if (!brec) {
           throw new Error(`unknown vertex buffer handle ${bound.handle}`);
         }
-        ctx.ensureBufferUploaded(bound.handle);
+        ctx.ensureBufferUploaded(bound.handle, bound.offset, brec.size);
         pass.setVertexBuffer(webgpuSlot, brec.gpuBuffer, bound.offset);
       } else {
-        const alignedSize = alignUp4(bound.data.byteLength);
-        const padded = new Uint8Array(alignedSize);
-        padded.set(bound.data);
-        const tmp = this.device.createBuffer({
-          size: alignedSize,
-          usage: (GPUBufferUsage.VERTEX || 0x20) | GPUBufferUsage.COPY_DST,
-        });
-        this.device.queue.writeBuffer(tmp, 0, padded);
-        ctx.tempBuffers.push(tmp);
-        pass.setVertexBuffer(webgpuSlot, tmp, 0);
+        const slice = this._allocInlineSlice(bound.data, 4, ctx);
+        pass.setVertexBuffer(webgpuSlot, slice.buffer, slice.offset, slice.size);
       }
     }
 
@@ -3224,6 +3304,11 @@ export class WebGpuGraphicsEngine {
   }
 
   reset() {
+    if (this._inlineBuf && typeof this._inlineBuf.destroy === "function") {
+      this._inlineBuf.destroy();
+    }
+    this._inlineBuf = null;
+    this._inlineOffset = 0;
     for (const rec of this.textures.values()) {
       if (!rec.isView && rec.gpuTexture && typeof rec.gpuTexture.destroy === "function") {
         rec.gpuTexture.destroy();
