@@ -826,3 +826,144 @@ fn armv8_crypto_sha256_fips180_4_abc() {
     assert_eq!(cpu.v[0], expected_abcd, "SHA-256(\"abc\") abcd mismatch");
     assert_eq!(cpu.v[1], expected_efgh, "SHA-256(\"abc\") efgh mismatch");
 }
+
+#[test]
+fn test_scalar_fp_3src_fnmadd_fnmsub_and_f16_conversions() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = Cpu::new();
+    let entry = TEST_RAM_BASE + 0x1000;
+    cpu.pc = entry;
+    cpu.sys.cpacr_el1 = 3 << 20;
+
+    // d0 = 3.0, d1 = 4.0, d2 = 10.0
+    cpu.v[0] = 3.0f64.to_bits() as u128;
+    cpu.v[1] = 4.0f64.to_bits() as u128;
+    cpu.v[2] = 10.0f64.to_bits() as u128;
+
+    let code: [u32; 8] = [
+        // fmadd d3, d0, d1, d2  => 10 + 3*4 = 22.0
+        0x1F41_0803,
+        // fmsub d4, d0, d1, d2  => 10 - 3*4 = -2.0
+        0x1F41_8804,
+        // fnmadd d5, d0, d1, d2 => -10 - 3*4 = -22.0
+        0x1F61_0805,
+        // fnmsub d6, d0, d1, d2 => -10 + 3*4 = 2.0
+        0x1F61_8806,
+        // fcvt h7, d3 (22.0 -> f16 0x4D80)
+        0x1E63_C067,
+        // fcvt s8, h7 (f16 -> f32 22.0)
+        0x1EE2_40E8,
+        // fcvt d9, h7 (f16 -> f64 22.0)
+        0x1EE2_C0E9,
+        // PSCI SYSTEM_OFF
+        0xD400_0002,
+    ];
+    cpu.x[0] = 0x8400_0008;
+    bus.write_insns(entry, &code);
+    let out = cpu.step_batch(&mut bus, 32);
+    assert_eq!(out.reason, ExitReason::SystemOff);
+
+    assert_eq!(f64::from_bits(cpu.v[3] as u64), 22.0);
+    assert_eq!(f64::from_bits(cpu.v[4] as u64), -2.0);
+    assert_eq!(f64::from_bits(cpu.v[5] as u64), -22.0);
+    assert_eq!(f64::from_bits(cpu.v[6] as u64), 2.0);
+    assert_eq!(cpu.v[7] as u16, 0x4D80);
+    assert_eq!(f32::from_bits(cpu.v[8] as u32), 22.0);
+    assert_eq!(f64::from_bits(cpu.v[9] as u64), 22.0);
+}
+
+#[test]
+fn test_advsimd_accelerate_and_mlx_fp_ops() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = Cpu::new();
+    let entry = TEST_RAM_BASE + 0x1000;
+    cpu.pc = entry;
+    cpu.sys.cpacr_el1 = 3 << 20;
+
+    let pack4f = |a: [f32; 4]| -> u128 {
+        (a[0].to_bits() as u128)
+            | ((a[1].to_bits() as u128) << 32)
+            | ((a[2].to_bits() as u128) << 64)
+            | ((a[3].to_bits() as u128) << 96)
+    };
+    let unpack4f = |v: u128| -> [f32; 4] {
+        [
+            f32::from_bits(v as u32),
+            f32::from_bits((v >> 32) as u32),
+            f32::from_bits((v >> 64) as u32),
+            f32::from_bits((v >> 96) as u32),
+        ]
+    };
+
+    // v0 = [2.0, 3.0, 4.0, 5.0], v1 = [1.5, -2.5, 6.25, 0.5]
+    cpu.v[0] = pack4f([2.0, 3.0, 4.0, 5.0]);
+    cpu.v[1] = pack4f([1.5, -2.5, 6.25, 0.5]);
+    cpu.v[2] = pack4f([10.0, 20.0, 30.0, 40.0]);
+    // v10 = 4 x f16: [1.0 (0x3C00), -2.0 (0xC000), 0.5 (0x3800), 6.5 (0x4680)]
+    cpu.v[10] = (0x3C00u128)
+        | ((0xC000u128) << 16)
+        | ((0x3800u128) << 32)
+        | ((0x4680u128) << 48);
+
+    let code: [u32; 11] = [
+        // fmul.4s v3, v0, v1[2]  (v0 * 6.25)
+        0x4F81_9803,
+        // fmla.4s v2, v0, v1[0]  (v2 + v0 * 1.5)
+        0x4F81_1002,
+        // fmaxnm.4s v4, v0, v1   ([2.0, 3.0, 6.25, 5.0])
+        0x4E21_C404,
+        // faddp.2s s5, v0        (2.0 + 3.0 = 5.0)
+        0x7E30_D805,
+        // fmaxv.4s s6, v1        (6.25)
+        0x6E30_F826,
+        // faddp.4s v7, v0, v1    ([5.0, 9.0, -1.0, 6.75])
+        0x6E21_D407,
+        // fcvtl v8.4s, v10.4h    ([1.0, -2.0, 0.5, 6.5])
+        0x0E21_7948,
+        // fcvtn v9.4h, v8.4s     (roundtrip back to v10)
+        0x0E21_6909,
+        // frintm.4s v11, v1      ([1.0, -3.0, 6.0, 0.0])
+        0x4E21_982B,
+        // pacia x1, x2 (pass-through when PAC is disabled)
+        0xDAC1_0041,
+        // PSCI SYSTEM_OFF
+        0xD400_0002,
+    ];
+    cpu.x[0] = 0x8400_0008;
+    cpu.x[1] = 0x1234_5678_9ABC_DEF0;
+    cpu.x[2] = 0xCAFE;
+    bus.write_insns(entry, &code);
+    let out = cpu.step_batch(&mut bus, 32);
+    assert_eq!(out.reason, ExitReason::SystemOff);
+
+    assert_eq!(unpack4f(cpu.v[3]), [12.5, 18.75, 25.0, 31.25]);
+    assert_eq!(unpack4f(cpu.v[2]), [13.0, 24.5, 36.0, 47.5]);
+    assert_eq!(unpack4f(cpu.v[4]), [2.0, 3.0, 6.25, 5.0]);
+    assert_eq!(f32::from_bits(cpu.v[5] as u32), 5.0);
+    assert_eq!(f32::from_bits(cpu.v[6] as u32), 6.25);
+    assert_eq!(unpack4f(cpu.v[7]), [5.0, 9.0, -1.0, 6.75]);
+    assert_eq!(unpack4f(cpu.v[8]), [1.0, -2.0, 0.5, 6.5]);
+    assert_eq!(cpu.v[9] as u64, cpu.v[10] as u64);
+    assert_eq!(unpack4f(cpu.v[11]), [1.0, -3.0, 6.0, 0.0]);
+    assert_eq!(cpu.x[1], 0x1234_5678_9ABC_DEF0);
+}
+
+#[test]
+fn test_pac_branch_and_return_passthrough() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = Cpu::new();
+    let entry = TEST_RAM_BASE + 0x1000;
+    let target = TEST_RAM_BASE + 0x2000;
+    cpu.pc = entry;
+    cpu.x[0] = 0x8400_0008;
+    cpu.x[30] = target;
+
+    // entry: retaa -> jumps to x30 (target)
+    bus.write_insns(entry, &[0xD65F_0BFF]);
+    // target: hvc #0 (PSCI SYSTEM_OFF)
+    bus.write_insns(target, &[0xD400_0002]);
+
+    let out = cpu.step_batch(&mut bus, 16);
+    assert_eq!(out.reason, ExitReason::SystemOff);
+    assert_eq!(cpu.pc, target + 4);
+}

@@ -301,3 +301,63 @@ fn pci_64bit_shm_bar_probe_map_rw_and_unmap() {
     // Out-of-bounds offset within the 64 MiB BAR aperture past `shm_size` must return 0 safely
     assert_eq!(vm.bus.mmio_read(relocated + shm_size as u64 + 16, 8), 0);
 }
+
+#[test]
+fn virtqueue_accepts_large_indirect_descriptor_table() {
+    use crate::memory::GuestRam;
+    use crate::virtio::queue::{
+        QueueError, VirtQueue, MAX_INDIRECT_DESCS, VRING_DESC_F_INDIRECT, VRING_DESC_F_NEXT,
+    };
+
+    // 4 MiB RAM: ring structures at base, indirect table for 300 descriptors (> queue.size=128)
+    let mut ram = GuestRam::allocate(RAM_BASE, 4 * 1024 * 1024).unwrap();
+    let base = RAM_BASE;
+    let desc_addr = base + 0x1000;
+    let avail_addr = base + 0x2000;
+    let used_addr = base + 0x3000;
+    let ind_addr = base + 0x10000;
+    let data_addr = base + 0x100000;
+
+    let mut q = VirtQueue::new(128);
+    q.set_desc_table(desc_addr);
+    q.set_avail_ring(avail_addr);
+    q.set_used_ring(used_addr);
+    assert!(q.enable(&ram));
+
+    let w64 = |r: &mut GuestRam, a: u64, v: u64| r.write_slice(a, &v.to_le_bytes()).unwrap();
+    let w32 = |r: &mut GuestRam, a: u64, v: u32| r.write_slice(a, &v.to_le_bytes()).unwrap();
+    let w16 = |r: &mut GuestRam, a: u64, v: u16| r.write_slice(a, &v.to_le_bytes()).unwrap();
+
+    // Build an indirect descriptor table with 300 entries (exceeds queue.size=128, within MAX_INDIRECT_DESCS).
+    let ind_count = 300u32;
+    for i in 0..ind_count {
+        let entry_off = ind_addr + (i as u64) * 16;
+        let flags: u16 = if i + 1 < ind_count { VRING_DESC_F_NEXT } else { 0 };
+        let next: u16 = if i + 1 < ind_count { (i + 1) as u16 } else { 0 };
+        w64(&mut ram, entry_off, data_addr + (i as u64) * 16);
+        w32(&mut ram, entry_off + 8, 16);
+        w16(&mut ram, entry_off + 12, flags);
+        w16(&mut ram, entry_off + 14, next);
+    }
+
+    // Primary descriptor 0 points to the indirect table.
+    w64(&mut ram, desc_addr, ind_addr);
+    w32(&mut ram, desc_addr + 8, ind_count * 16);
+    w16(&mut ram, desc_addr + 12, VRING_DESC_F_INDIRECT);
+    w16(&mut ram, desc_addr + 14, 0);
+
+    // Publish descriptor 0 in avail ring.
+    w16(&mut ram, avail_addr, 0);
+    w16(&mut ram, avail_addr + 2, 1);
+    w16(&mut ram, avail_addr + 4, 0);
+
+    let chain = q.pop_avail(&ram).unwrap().expect("expected indirect chain");
+    assert_eq!(chain.head_index, 0);
+    assert_eq!(chain.descriptors.len(), ind_count as usize);
+
+    // Oversized indirect table exceeding MAX_INDIRECT_DESCS must be rejected.
+    w32(&mut ram, desc_addr + 8, (MAX_INDIRECT_DESCS + 1) * 16);
+    w16(&mut ram, avail_addr + 2, 2);
+    w16(&mut ram, avail_addr + 6, 0);
+    assert_eq!(q.pop_avail(&ram), Err(QueueError::ChainTooLong));
+}

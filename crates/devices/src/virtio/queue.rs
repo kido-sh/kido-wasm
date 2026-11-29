@@ -12,6 +12,7 @@ const USED_HDR_SIZE: u64 = 4;
 const USED_ELEM_SIZE: u64 = 8;
 
 pub const MAX_CHAIN_BYTES: u64 = 66 * 1024 * 1024;
+pub const MAX_INDIRECT_DESCS: u32 = 32_768;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Descriptor {
@@ -288,7 +289,7 @@ impl VirtQueue {
                     return Err(QueueError::InvalidIndirect);
                 }
                 let ind_count = desc.len / 16;
-                if ind_count > self.size as u32 {
+                if ind_count > MAX_INDIRECT_DESCS {
                     return Err(QueueError::ChainTooLong);
                 }
                 if mem.validate_range(desc.addr, desc.len as usize).is_err() {

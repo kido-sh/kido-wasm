@@ -355,40 +355,67 @@ fn exec_branch_sys<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) {
                 // System instructions (0xD500_0000..0xD5FF_FFFF)
                 exec_system(cpu, bus, insn);
             } else if bit25 == 1 && bit24 == 0 {
-                // Unconditional branch (register): BR / BLR / RET / ERET / DRPS
+                // Unconditional branch (register): BR / BLR / RET / ERET / DRPS and PAC variants
                 let opc = (insn >> 21) & 0xF;
                 let op2 = (insn >> 16) & 0x1F;
                 let op3 = (insn >> 10) & 0x3F;
                 let rn = (insn >> 5) & 0x1F;
                 let op4 = insn & 0x1F;
-                if op2 != 0x1F || op3 != 0 || op4 != 0 {
+                if op2 != 0x1F {
                     undefined_insn(cpu, insn);
                     return;
                 }
-                match opc {
-                    0 => {
-                        // BR Xn
-                        cpu.pc = cpu.reg(rn);
+                if op3 == 0 && op4 == 0 {
+                    match opc {
+                        0 => {
+                            // BR Xn
+                            cpu.pc = cpu.reg(rn);
+                        }
+                        1 => {
+                            // BLR Xn
+                            let target = cpu.reg(rn);
+                            cpu.x[30] = cpu.pc.wrapping_add(4);
+                            cpu.pc = target;
+                        }
+                        2 => {
+                            // RET Xn (default X30)
+                            cpu.pc = cpu.reg(rn);
+                        }
+                        4 => {
+                            // ERET
+                            exception::eret(cpu);
+                        }
+                        5 => {
+                            // DRPS -> NOP at EL1
+                            cpu.pc = cpu.pc.wrapping_add(4);
+                        }
+                        _ => undefined_insn(cpu, insn),
                     }
-                    1 => {
-                        // BLR Xn
-                        let target = cpu.reg(rn);
-                        cpu.x[30] = cpu.pc.wrapping_add(4);
-                        cpu.pc = target;
+                } else if op3 == 2 || op3 == 3 {
+                    // Pointer authentication branch/return variants (pass-through when PAC disabled)
+                    match (opc, op4) {
+                        (0, 31) | (8, _) => {
+                            // BRAAZ / BRABZ / BRAA / BRAB
+                            cpu.pc = cpu.reg(rn);
+                        }
+                        (1, 31) | (9, _) => {
+                            // BLRAAZ / BLRABZ / BLRAA / BLRAB
+                            let target = cpu.reg(rn);
+                            cpu.x[30] = cpu.pc.wrapping_add(4);
+                            cpu.pc = target;
+                        }
+                        (2, 31) if rn == 31 => {
+                            // RETAA / RETAB
+                            cpu.pc = cpu.x[30];
+                        }
+                        (4, 31) if rn == 31 => {
+                            // ERETAA / ERETAB
+                            exception::eret(cpu);
+                        }
+                        _ => undefined_insn(cpu, insn),
                     }
-                    2 => {
-                        // RET Xn (default X30)
-                        cpu.pc = cpu.reg(rn);
-                    }
-                    4 => {
-                        // ERET
-                        exception::eret(cpu);
-                    }
-                    5 => {
-                        // DRPS -> NOP at EL1
-                        cpu.pc = cpu.pc.wrapping_add(4);
-                    }
-                    _ => undefined_insn(cpu, insn),
+                } else {
+                    undefined_insn(cpu, insn);
                 }
             } else {
                 undefined_insn(cpu, insn);
@@ -872,6 +899,11 @@ fn exec_dp_reg(cpu: &mut Cpu, insn: u32) {
                 let opcode = (insn >> 10) & 0x3F;
                 let rn = (insn >> 5) & 0x1F;
                 let rd = insn & 0x1F;
+                if opcode2 == 1 && sf && opcode <= 0b010001 {
+                    // Pointer authentication 1-source ops (PAC*/AUT*/XPAC*): pass-through when PAC disabled
+                    cpu.pc = cpu.pc.wrapping_add(4);
+                    return;
+                }
                 if opcode2 != 0 {
                     undefined_insn(cpu, insn);
                     return;
