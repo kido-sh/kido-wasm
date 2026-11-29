@@ -57,6 +57,11 @@
           </svg>
           <span class="brand-word">ki<em>do</em></span>
         </a>
+
+        <div class="mode-switch" role="group" aria-label="Playground environment">
+          <button type="button" class="mode-btn is-active" id="btn-mode-minimal" data-profile="minimal" aria-pressed="true" title="Minimal arm64 Darwin shell with Metal and kl">Minimal</button>
+          <button type="button" class="mode-btn" id="btn-mode-emlx" data-profile="emlx" aria-pressed="false" title="Instant warm IEx with Elixir, Nx, Apple MLX on WebGPU, and zero-GPL Accelerate">Elixir + EMLX</button>
+        </div>
       </div>
 
       <div class="topbar-right">
@@ -105,6 +110,18 @@
             <span class="pane-badge pane-badge-ok" id="pane-primary-badge" hidden></span>
           </div>
           <div class="term-bar-right">
+            <div class="gpu-tier-wrap" id="gpu-tier-wrap" hidden>
+              <button type="button" class="gpu-tier-btn tier-2" id="btn-gpu-tier" aria-expanded="false" aria-controls="gpu-popover">WebGPU | Baseline T2</button>
+              <div class="gpu-popover" id="gpu-popover" role="dialog" aria-label="WebGPU tier details" hidden>
+                <div class="gpu-popover-head" id="gpu-popover-head">Tier 2: Baseline WGSL</div>
+                <p class="gpu-popover-body" id="gpu-popover-body"></p>
+                <div class="gpu-popover-adapter" id="gpu-popover-adapter" hidden></div>
+                <div class="gpu-popover-copy" id="gpu-popover-copy" hidden>
+                  <code class="gpu-flag-code" id="gpu-flag-code">chrome://flags/#enable-unsafe-webgpu</code>
+                  <button type="button" class="btn btn-subtle btn-copy-flag" id="btn-copy-webgpu-flag">Copy</button>
+                </div>
+              </div>
+            </div>
             <span class="term-meta" id="term-meta"></span>
           </div>
         </div>
@@ -172,8 +189,18 @@
       </section>
     </main>
 
+    <section class="wgsl-bar" id="wgsl-bar" aria-label="Live WGSL kernel compilation feed" hidden>
+      <div class="wgsl-bar-left">
+        <span class="wgsl-badge">WGSL</span>
+        <span class="wgsl-count" id="wgsl-count">0 kernels</span>
+      </div>
+      <div class="wgsl-feed" id="wgsl-feed">
+        <span class="wgsl-empty">Ready for live Apple MLX -> WGSL compilation</span>
+      </div>
+    </section>
+
     <footer class="cmdbar" aria-label="Quick commands">
-      <span class="cmdbar-label">Try</span>
+      <span class="cmdbar-label" id="cmdbar-label">Try</span>
       <div class="cmd-chips" id="cmd-chips">
         <button type="button" class="chip" data-cmd="uname -a">uname -a</button>
         <button type="button" class="chip" data-cmd="sysctl hw">sysctl hw</button>
@@ -182,6 +209,12 @@
         <button type="button" class="chip" data-cmd="kl add libffi">kl add libffi</button>
         <button type="button" class="chip" data-cmd="curl -sI https://github.com">curl github.com</button>
         <button type="button" class="chip" data-cmd="cat /System/Library/CoreServices/SystemVersion.plist">SystemVersion.plist</button>
+      </div>
+      <div class="cmd-chips" id="cmd-chips-emlx" hidden>
+        <button type="button" class="chip chip-emlx" data-cmd='PlayDemo.gpt("To be, or ")' title='Run PlayDemo.gpt("To be, or ") in live IEx'>MicroGPT</button>
+        <button type="button" class="chip chip-emlx" data-cmd="PlayDemo.train_spiral()" title="Run PlayDemo.train_spiral() in live IEx">Autodiff Training</button>
+        <button type="button" class="chip chip-emlx" data-cmd="PlayDemo.julia()" title="Run PlayDemo.julia() in live IEx">Nx GPU Fractal</button>
+        <button type="button" class="chip chip-emlx" data-cmd="PlayDemo.svd()" title="Run PlayDemo.svd() in live IEx">Accelerate SVD</button>
       </div>
     </footer>
   </div>

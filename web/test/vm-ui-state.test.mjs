@@ -2,14 +2,21 @@
 import assert from "node:assert/strict";
 
 import {
+  CHROME_WEBGPU_FLAG_URL,
+  EMLX_DEMO_CHIPS,
   FORK_TOOLTIP_CAP_REACHED,
   FORK_TOOLTIP_DEFAULT,
+  PLAYGROUND_PROFILE,
+  buildWebGpuTierPopover,
   canStartFork,
   canStartRestore,
   canStartSnapshot,
   computeToolbarState,
+  detectBrowserFamily,
   formatSnapshotFilename,
   normalizeFocusedVmId,
+  normalizePlaygroundProfile,
+  resolveInitialUrlConfig,
   resolveTargetVmId,
 } from "../src/vm-ui-state.js";
 
@@ -188,7 +195,72 @@ const fixedDate = new Date("2026-11-29T03:15:42Z");
 assert.equal(formatSnapshotFilename(1, fixedDate), "kido-darwin-vm1-20261129-031542.kwsn");
 assert.equal(formatSnapshotFilename(2, fixedDate), "kido-darwin-vm2-20261129-031542.kwsn");
 
-// 10. Plain ASCII punctuation check on UI strings (no em-dash, en-dash, or middle dot).
+// 10. Mode switcher URL parsing, EMLX demo chips, and browser-aware WebGPU tier popovers.
+assert.deepEqual(resolveInitialUrlConfig(""), {
+  profile: PLAYGROUND_PROFILE.MINIMAL,
+  bootMode: "instant",
+});
+assert.deepEqual(resolveInitialUrlConfig("?mode=cold"), {
+  profile: PLAYGROUND_PROFILE.MINIMAL,
+  bootMode: "cold",
+});
+assert.deepEqual(resolveInitialUrlConfig("?mode=emlx"), {
+  profile: PLAYGROUND_PROFILE.EMLX,
+  bootMode: "instant",
+});
+assert.deepEqual(resolveInitialUrlConfig("?mode=emlx&boot=cold"), {
+  profile: PLAYGROUND_PROFILE.EMLX,
+  bootMode: "cold",
+});
+assert.equal(normalizePlaygroundProfile("EMLX"), PLAYGROUND_PROFILE.EMLX);
+assert.equal(normalizePlaygroundProfile("other"), PLAYGROUND_PROFILE.MINIMAL);
+assert.equal(EMLX_DEMO_CHIPS.length, 4);
+assert.deepEqual(
+  EMLX_DEMO_CHIPS.map((c) => c.label),
+  ["MicroGPT", "Autodiff Training", "Nx GPU Fractal", "Accelerate SVD"],
+);
+
+assert.equal(
+  detectBrowserFamily(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+  ),
+  "chromium",
+);
+assert.equal(
+  detectBrowserFamily(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+  ),
+  "safari",
+);
+
+const popT0 = buildWebGpuTierPopover({ available: true, tier: 0, adapterName: "Apple M5 Max" }, "chromium");
+assert.equal(popT0.pillText, "WebGPU | Matrix T0");
+assert.equal(popT0.copyText, null);
+assert.match(popT0.body, /Hardware matrix acceleration active/);
+
+const popT1Chrome = buildWebGpuTierPopover({ available: true, tier: 1, adapterName: "Apple M5 Max" }, "chromium");
+assert.equal(popT1Chrome.pillText, "WebGPU | Subgroups T1");
+assert.equal(popT1Chrome.copyText, CHROME_WEBGPU_FLAG_URL);
+assert.match(popT1Chrome.body, /chrome:\/\/flags\/#enable-unsafe-webgpu/);
+
+const popT1Safari = buildWebGpuTierPopover({ available: true, tier: 1, adapterName: "Apple M5 Max" }, "safari");
+assert.equal(popT1Safari.pillText, "WebGPU | Subgroups T1");
+assert.equal(popT1Safari.copyText, null);
+assert.match(popT1Safari.body, /Safari WebGPU Subgroups active/);
+
+const popT2Narrow = buildWebGpuTierPopover({ available: true, tier: 2, narrowSubgroup: true, minSubgroupSize: 16 }, "chromium");
+assert.equal(popT2Narrow.pillText, "WebGPU | Baseline T2");
+assert.equal(popT2Narrow.copyText, null);
+assert.match(popT2Narrow.body, /Narrow-subgroup GPU detected/);
+
+const popT2Chrome = buildWebGpuTierPopover({ available: true, tier: 2, narrowSubgroup: false }, "chromium");
+assert.equal(popT2Chrome.pillText, "WebGPU | Baseline T2");
+assert.equal(popT2Chrome.copyText, CHROME_WEBGPU_FLAG_URL);
+
+const popOff = buildWebGpuTierPopover(null, "chromium");
+assert.equal(popOff.pillText, "WebGPU | Unavailable");
+
+// 11. Plain ASCII punctuation check on UI strings (no em-dash, en-dash, or middle dot).
 const forbiddenRe = /[\u2013\u2014\u00b7]/;
 for (const sample of [
   FORK_TOOLTIP_DEFAULT,
@@ -200,10 +272,17 @@ for (const sample of [
   splitVm1.restore.title,
   splitVm1.download.title,
   splitVm1.snapPill.text,
+  ...EMLX_DEMO_CHIPS.flatMap((c) => [c.label, c.cmd, c.title]),
+  ...[popT0, popT1Chrome, popT1Safari, popT2Narrow, popT2Chrome, popOff].flatMap((p) => [
+    p.pillText,
+    p.headline,
+    p.body,
+    p.adapterText,
+  ]),
 ]) {
   assert.equal(forbiddenRe.test(sample), false, `disallowed punctuation in: ${sample}`);
 }
 
 console.log(
-  "web/test/vm-ui-state.test.mjs: all focus tracking, 2-VM cap, split label, cross-restore, and reset tests PASSED",
+  "web/test/vm-ui-state.test.mjs: all focus tracking, 2-VM cap, mode switcher, WebGPU tier popover, and ASCII tests PASSED",
 );

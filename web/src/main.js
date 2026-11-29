@@ -1,13 +1,18 @@
 import { Ghostty, Terminal, init as initGhostty } from "ghostty-web";
 import {
+  PLAYGROUND_PROFILE,
+  buildWebGpuTierPopover,
   canStartFork,
   canStartRestore,
   canStartSnapshot,
   computeToolbarState,
+  detectBrowserFamily,
   formatMiB,
   formatMs,
   formatSnapshotFilename,
   normalizeFocusedVmId,
+  normalizePlaygroundProfile,
+  resolveInitialUrlConfig,
   resolveTargetVmId,
 } from "./vm-ui-state.js";
 
@@ -82,6 +87,24 @@ const elOverlayForkSub = document.getElementById("overlay-fork-sub");
 const elOverlayForkCache = document.getElementById("overlay-fork-cache");
 const elOverlayForkError = document.getElementById("overlay-fork-error");
 
+const btnModeMinimal = document.getElementById("btn-mode-minimal");
+const btnModeEmlx = document.getElementById("btn-mode-emlx");
+const elGpuTierWrap = document.getElementById("gpu-tier-wrap");
+const btnGpuTier = document.getElementById("btn-gpu-tier");
+const elGpuPopover = document.getElementById("gpu-popover");
+const elGpuPopoverHead = document.getElementById("gpu-popover-head");
+const elGpuPopoverBody = document.getElementById("gpu-popover-body");
+const elGpuPopoverAdapter = document.getElementById("gpu-popover-adapter");
+const elGpuPopoverCopy = document.getElementById("gpu-popover-copy");
+const elGpuFlagCode = document.getElementById("gpu-flag-code");
+const btnCopyWebGpuFlag = document.getElementById("btn-copy-webgpu-flag");
+const elWgslBar = document.getElementById("wgsl-bar");
+const elWgslCount = document.getElementById("wgsl-count");
+const elWgslFeed = document.getElementById("wgsl-feed");
+const elCmdbarLabel = document.getElementById("cmdbar-label");
+const elCmdChipsMinimal = document.getElementById("cmd-chips");
+const elCmdChipsEmlx = document.getElementById("cmd-chips-emlx");
+
 const btnSnapshot = document.getElementById("btn-snapshot");
 const btnRestore = document.getElementById("btn-restore");
 const btnFork = document.getElementById("btn-fork");
@@ -119,6 +142,14 @@ let forkGeneration = 0;
 let forkTranscript = "";
 let focusedVmId = 1;
 let activePane = "primary";
+let activeProfile = PLAYGROUND_PROFILE.MINIMAL;
+let metalInfo = null;
+let gpuPopoverOpen = false;
+let gpuCopyResetTimer = null;
+let wgslCompiledCount = 0;
+let wgslRecentKernels = [];
+const MAX_WGSL_FEED_ITEMS = 12;
+const browserFamily = detectBrowserFamily(navigator.userAgent);
 
 let latestStats = {
   ready: false,
@@ -164,6 +195,7 @@ function sanitizeTerminalText(str) {
 
 const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
 const PROD_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/r4/`;
+const PROD_EMLX_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/emlx/`;
 const PROD_WISP_URL = "wss://wisp.play.kido.sh/";
 const PROD_KL_MIRROR_BASE = "https://kl.kido.sh/";
 
@@ -171,7 +203,7 @@ function isTrustedAssetsOrigin(origin) {
   return origin === window.location.origin || origin === PROD_ASSETS_ORIGIN;
 }
 
-function resolveAssetsBase() {
+function resolveAssetsBase(profile = activeProfile) {
   const params = new URLSearchParams(window.location.search);
   const raw = params.get("assets");
   if (raw) {
@@ -200,15 +232,145 @@ function resolveAssetsBase() {
       // Fall through to default.
     }
   }
+  const host = window.location.hostname.toLowerCase();
+  if (profile === PLAYGROUND_PROFILE.EMLX) {
+    const envEmlx = import.meta.env.VITE_EMLX_ASSETS_BASE;
+    if (typeof envEmlx === "string" && envEmlx.length > 0) {
+      return envEmlx.endsWith("/") ? envEmlx : `${envEmlx}/`;
+    }
+    if (host === "play.kido.sh" || host.endsWith(".pages.dev")) {
+      return PROD_EMLX_ASSETS_BASE;
+    }
+    return new URL("./vm-emlx/", window.location.href).href;
+  }
   const envBase = import.meta.env.VITE_ASSETS_BASE;
   if (typeof envBase === "string" && envBase.length > 0) {
     return envBase.endsWith("/") ? envBase : `${envBase}/`;
   }
-  const host = window.location.hostname.toLowerCase();
   if (host === "play.kido.sh" || host.endsWith(".pages.dev")) {
     return PROD_ASSETS_BASE;
   }
   return new URL("./vm/", window.location.href).href;
+}
+
+function setGpuPopoverOpen(open) {
+  gpuPopoverOpen = Boolean(open);
+  if (elGpuPopover) {
+    elGpuPopover.hidden = !gpuPopoverOpen;
+  }
+  if (btnGpuTier) {
+    btnGpuTier.setAttribute("aria-expanded", String(gpuPopoverOpen));
+  }
+}
+
+function renderGpuTierBadge() {
+  if (!elGpuTierWrap || !btnGpuTier) return;
+  if (!metalInfo) {
+    elGpuTierWrap.hidden = true;
+    setGpuPopoverOpen(false);
+    return;
+  }
+  const pop = buildWebGpuTierPopover(metalInfo, browserFamily);
+  elGpuTierWrap.hidden = false;
+  btnGpuTier.textContent = pop.pillText;
+  btnGpuTier.classList.remove("tier-0", "tier-1", "tier-2", "tier-off");
+  btnGpuTier.classList.add(pop.tierClass);
+  btnGpuTier.title = `${pop.headline} | ${pop.body}`;
+
+  if (elGpuPopoverHead) elGpuPopoverHead.textContent = pop.headline;
+  if (elGpuPopoverBody) elGpuPopoverBody.textContent = pop.body;
+  if (elGpuPopoverAdapter) {
+    elGpuPopoverAdapter.textContent = pop.adapterText;
+    elGpuPopoverAdapter.hidden = !pop.adapterText;
+  }
+  if (elGpuPopoverCopy && elGpuFlagCode) {
+    if (pop.copyText) {
+      elGpuFlagCode.textContent = pop.copyText;
+      elGpuPopoverCopy.hidden = false;
+    } else {
+      elGpuPopoverCopy.hidden = true;
+    }
+  }
+}
+
+function resetWgslFeed() {
+  wgslCompiledCount = 0;
+  wgslRecentKernels = [];
+  renderWgslFeed();
+}
+
+function recordWgslKernel(msg) {
+  wgslCompiledCount = Math.max(wgslCompiledCount + 1, Number(msg.totalCompiled || 0));
+  const entry = {
+    name: String(msg.name || "kernel"),
+    compileMs: Number(msg.compileMs || 0),
+    tierCode: String(msg.tierCode || metalInfo?.tierCode || "T2"),
+  };
+  wgslRecentKernels.unshift(entry);
+  if (wgslRecentKernels.length > MAX_WGSL_FEED_ITEMS) {
+    wgslRecentKernels.length = MAX_WGSL_FEED_ITEMS;
+  }
+  renderWgslFeed();
+}
+
+function renderWgslFeed() {
+  if (!elWgslBar || !elWgslCount || !elWgslFeed) return;
+  const showBar = activeProfile === PLAYGROUND_PROFILE.EMLX || wgslCompiledCount > 0;
+  elWgslBar.hidden = !showBar;
+  elWgslCount.textContent = `${wgslCompiledCount} ${wgslCompiledCount === 1 ? "kernel" : "kernels"}`;
+
+  elWgslFeed.replaceChildren();
+  if (wgslRecentKernels.length === 0) {
+    const empty = document.createElement("span");
+    empty.className = "wgsl-empty";
+    empty.textContent =
+      activeProfile === PLAYGROUND_PROFILE.EMLX
+        ? "Ready for live Apple MLX -> WGSL compilation"
+        : "Ready for live Metal -> WGSL compilation";
+    elWgslFeed.appendChild(empty);
+    return;
+  }
+  for (const item of wgslRecentKernels) {
+    const chip = document.createElement("span");
+    chip.className = "wgsl-chip";
+    chip.title = `${item.name} (${item.tierCode}, ${item.compileMs.toFixed(1)} ms)`;
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = item.name;
+    const msSpan = document.createElement("span");
+    msSpan.className = "wgsl-chip-ms";
+    msSpan.textContent = `${Math.max(1, Math.round(item.compileMs))}ms`;
+    chip.appendChild(nameSpan);
+    chip.appendChild(msSpan);
+    elWgslFeed.appendChild(chip);
+  }
+}
+
+function applyProfileUi(profile, { updateUrl = false } = {}) {
+  activeProfile = normalizePlaygroundProfile(profile);
+  const isEmlx = activeProfile === PLAYGROUND_PROFILE.EMLX;
+
+  if (btnModeMinimal) {
+    btnModeMinimal.classList.toggle("is-active", !isEmlx);
+    btnModeMinimal.setAttribute("aria-pressed", String(!isEmlx));
+  }
+  if (btnModeEmlx) {
+    btnModeEmlx.classList.toggle("is-active", isEmlx);
+    btnModeEmlx.setAttribute("aria-pressed", String(isEmlx));
+  }
+  if (elCmdChipsMinimal) elCmdChipsMinimal.hidden = isEmlx;
+  if (elCmdChipsEmlx) elCmdChipsEmlx.hidden = !isEmlx;
+  if (elCmdbarLabel) elCmdbarLabel.textContent = isEmlx ? "Demos" : "Try";
+  renderWgslFeed();
+
+  if (updateUrl && typeof window.history?.replaceState === "function") {
+    const url = new URL(window.location.href);
+    if (isEmlx) {
+      url.searchParams.set("mode", PLAYGROUND_PROFILE.EMLX);
+    } else if (url.searchParams.get("mode") === PLAYGROUND_PROFILE.EMLX) {
+      url.searchParams.delete("mode");
+    }
+    window.history.replaceState(null, "", url.toString());
+  }
 }
 
 function resolveWasmUrl() {
@@ -1396,13 +1558,22 @@ async function spawnBoot(mode) {
   elTermMeta.textContent = "";
   elPanePrimaryBadge.hidden = true;
   elPanePrimaryBadge.textContent = "";
+  resetWgslFeed();
   renderSavedSnapshotPill();
   updateActionButtons();
 
   recreatePrimaryTerminal();
 
   if (mode === "instant") {
-    showOverlay("Loading Darwin snapshot...", "Fetching warm snapshot and sparse disk manifest", 4);
+    if (activeProfile === PLAYGROUND_PROFILE.EMLX) {
+      showOverlay(
+        "Loading Elixir + EMLX snapshot...",
+        "Restoring warm IEx session with Apple MLX on WebGPU",
+        4,
+      );
+    } else {
+      showOverlay("Loading Darwin snapshot...", "Fetching warm snapshot and sparse disk manifest", 4);
+    }
   } else {
     showOverlay("Loading XNU kernel and initrd...", "Booting unmodified Apple XNU from instruction 0", 4);
   }
@@ -1431,6 +1602,24 @@ async function spawnBoot(mode) {
         elOverlayCache.textContent = msg.cached ? "OPFS cache hit" : "";
         break;
       }
+      case "metal-info": {
+        metalInfo = {
+          available: Boolean(msg.available),
+          adapterName: msg.adapterName || null,
+          tier: typeof msg.tier === "number" ? msg.tier : null,
+          tierCode: msg.tierCode || "OFF",
+          tierLabel: msg.tierLabel || "WebGPU | Unavailable",
+          features: Array.isArray(msg.features) ? msg.features : [],
+          minSubgroupSize: typeof msg.minSubgroupSize === "number" ? msg.minSubgroupSize : null,
+          narrowSubgroup: Boolean(msg.narrowSubgroup),
+        };
+        renderGpuTierBadge();
+        break;
+      }
+      case "metal-kernel": {
+        recordWgslKernel(msg);
+        break;
+      }
       case "ready": {
         vmReady = true;
         setProgress(100);
@@ -1440,6 +1629,10 @@ async function spawnBoot(mode) {
         latestStats.downloadMs = msg.downloadMs;
         latestStats.totalMs = msg.totalMs;
         latestStats.cached = Boolean(msg.cached);
+        if (msg.metalInfo) {
+          metalInfo = msg.metalInfo;
+          renderGpuTierBadge();
+        }
 
         primaryBootInfo = {
           diskManifest: msg.diskManifest || null,
@@ -1628,6 +1821,57 @@ async function bootUi() {
     void spawnBoot("cold");
   });
 
+  const handleProfileSwitch = (nextProfile) => {
+    const normalized = normalizePlaygroundProfile(nextProfile);
+    if (normalized === activeProfile && worker) return;
+    applyProfileUi(normalized, { updateUrl: true });
+    void spawnBoot("instant");
+  };
+
+  if (btnModeMinimal) {
+    btnModeMinimal.addEventListener("click", () => handleProfileSwitch(PLAYGROUND_PROFILE.MINIMAL));
+  }
+  if (btnModeEmlx) {
+    btnModeEmlx.addEventListener("click", () => handleProfileSwitch(PLAYGROUND_PROFILE.EMLX));
+  }
+
+  if (btnGpuTier && elGpuTierWrap) {
+    btnGpuTier.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      setGpuPopoverOpen(!gpuPopoverOpen);
+    });
+    document.addEventListener("click", (ev) => {
+      if (gpuPopoverOpen && ev.target instanceof Node && !elGpuTierWrap.contains(ev.target)) {
+        setGpuPopoverOpen(false);
+      }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && gpuPopoverOpen) {
+        setGpuPopoverOpen(false);
+      }
+    });
+  }
+
+  if (btnCopyWebGpuFlag && elGpuFlagCode) {
+    btnCopyWebGpuFlag.addEventListener("click", async () => {
+      const text = elGpuFlagCode.textContent || "";
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        btnCopyWebGpuFlag.textContent = "Copied";
+      } catch {
+        btnCopyWebGpuFlag.textContent = "Select";
+      }
+      if (gpuCopyResetTimer !== null) {
+        clearTimeout(gpuCopyResetTimer);
+      }
+      gpuCopyResetTimer = setTimeout(() => {
+        gpuCopyResetTimer = null;
+        btnCopyWebGpuFlag.textContent = "Copy";
+      }, 1800);
+    });
+  }
+
   for (const chip of cmdChips) {
     chip.addEventListener("click", () => {
       const cmd = chip.dataset.cmd;
@@ -1650,6 +1894,14 @@ async function bootUi() {
     getForkTranscript: () => forkTranscript,
     getStats: () => ({
       ...latestStats,
+      profile: activeProfile,
+      gpuAvailable: Boolean(metalInfo?.available),
+      gpuTier: metalInfo ? metalInfo.tier : null,
+      gpuTierCode: metalInfo ? metalInfo.tierCode : "OFF",
+      gpuTierLabel: metalInfo ? metalInfo.tierLabel : "WebGPU | Unavailable",
+      gpuAdapterName: metalInfo ? metalInfo.adapterName : null,
+      wgslCompiledCount,
+      wgslRecentKernels: wgslRecentKernels.map((k) => ({ ...k })),
       hasSnapshot: Boolean(savedSnapshot),
       snapshotBytes: savedSnapshot ? savedSnapshot.bytesLen : 0,
       snapshotSourceVmId: savedSnapshot ? savedSnapshot.sourceVmId : null,
@@ -1663,6 +1915,7 @@ async function bootUi() {
     }),
     getForkStats: () => ({ ...forkStats }),
     setFocusedVm: (vmId) => setFocusedVm(vmId),
+    setProfile: (profile) => handleProfileSwitch(profile),
     reset: () => spawnBoot("instant"),
     coldBoot: () => spawnBoot("cold"),
     instantBoot: () => spawnBoot("instant"),
@@ -1673,9 +1926,9 @@ async function bootUi() {
     closeFork: () => closeFork(),
   };
 
-  const params = new URLSearchParams(window.location.search);
-  const initialMode = params.get("mode") === "cold" ? "cold" : "instant";
-  void spawnBoot(initialMode);
+  const initial = resolveInitialUrlConfig(window.location.search);
+  applyProfileUi(initial.profile, { updateUrl: false });
+  void spawnBoot(initial.bootMode);
 }
 
 void bootUi();

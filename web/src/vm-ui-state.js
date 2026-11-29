@@ -4,6 +4,169 @@ export const FORK_TOOLTIP_DEFAULT =
 export const FORK_TOOLTIP_CAP_REACHED =
   "Browser limit: 2 VMs active. Close VM 2 to fork again.";
 
+export const CHROME_WEBGPU_FLAG_URL = "chrome://flags/#enable-unsafe-webgpu";
+
+export const PLAYGROUND_PROFILE = Object.freeze({
+  MINIMAL: "minimal",
+  EMLX: "emlx",
+});
+
+export const EMLX_DEMO_CHIPS = Object.freeze([
+  Object.freeze({
+    id: "microgpt",
+    label: "MicroGPT",
+    cmd: 'PlayDemo.gpt("To be, or ")',
+    title: 'Run PlayDemo.gpt("To be, or ") in live IEx',
+  }),
+  Object.freeze({
+    id: "autodiff",
+    label: "Autodiff Training",
+    cmd: "PlayDemo.train_spiral()",
+    title: "Run PlayDemo.train_spiral() in live IEx",
+  }),
+  Object.freeze({
+    id: "fractal",
+    label: "Nx GPU Fractal",
+    cmd: "PlayDemo.julia()",
+    title: "Run PlayDemo.julia() in live IEx",
+  }),
+  Object.freeze({
+    id: "svd",
+    label: "Accelerate SVD",
+    cmd: "PlayDemo.svd()",
+    title: "Run PlayDemo.svd() in live IEx",
+  }),
+]);
+
+export function normalizePlaygroundProfile(raw) {
+  return String(raw || "").trim().toLowerCase() === PLAYGROUND_PROFILE.EMLX
+    ? PLAYGROUND_PROFILE.EMLX
+    : PLAYGROUND_PROFILE.MINIMAL;
+}
+
+/**
+ * Parse initial URL query params while preserving legacy ?mode=cold support.
+ *
+ * @param {string} search
+ * @returns {{ profile: "minimal" | "emlx", bootMode: "instant" | "cold" }}
+ */
+export function resolveInitialUrlConfig(search) {
+  const params = new URLSearchParams(search || "");
+  const rawMode = String(params.get("mode") || "").trim().toLowerCase();
+  const rawBoot = String(params.get("boot") || "").trim().toLowerCase();
+  if (rawMode === PLAYGROUND_PROFILE.EMLX) {
+    return {
+      profile: PLAYGROUND_PROFILE.EMLX,
+      bootMode: rawBoot === "cold" ? "cold" : "instant",
+    };
+  }
+  if (rawMode === "cold" || rawBoot === "cold") {
+    return {
+      profile: PLAYGROUND_PROFILE.MINIMAL,
+      bootMode: "cold",
+    };
+  }
+  return {
+    profile: PLAYGROUND_PROFILE.MINIMAL,
+    bootMode: "instant",
+  };
+}
+
+/**
+ * Detect browser engine family for WebGPU tier guidance.
+ *
+ * @param {string} userAgent
+ * @returns {"chromium" | "safari" | "other"}
+ */
+export function detectBrowserFamily(userAgent) {
+  const ua = String(userAgent || "");
+  if (/(Chrome|Chromium|Edg|Brave|Arc|OPR)\//i.test(ua)) {
+    return "chromium";
+  }
+  if (/Safari\//i.test(ua) && !/(Chrome|Chromium|Edg|Firefox|FxiOS)\//i.test(ua)) {
+    return "safari";
+  }
+  return "other";
+}
+
+/**
+ * Build non-blocking WebGPU tier badge + popover copy using plain ASCII punctuation.
+ *
+ * @param {{ available?: boolean, tier?: number | null, tierCode?: string, tierLabel?: string, adapterName?: string | null, narrowSubgroup?: boolean, minSubgroupSize?: number | null } | null} metalInfo
+ * @param {"chromium" | "safari" | "other"} [browserFamily]
+ */
+export function buildWebGpuTierPopover(metalInfo, browserFamily = "other") {
+  if (!metalInfo || !metalInfo.available) {
+    return {
+      pillText: "WebGPU | Unavailable",
+      tierClass: "tier-off",
+      headline: "WebGPU unavailable",
+      body: "WebGPU (navigator.gpu) is unavailable in this browser context. CPU fallback remains available inside Darwin.",
+      adapterText: "",
+      copyText: null,
+    };
+  }
+  const adapterText = metalInfo.adapterName ? `Adapter: ${metalInfo.adapterName}` : "";
+  if (metalInfo.tier === 0) {
+    return {
+      pillText: "WebGPU | Matrix T0",
+      tierClass: "tier-0",
+      headline: "Tier 0: Subgroup Matrix",
+      body: "Hardware matrix acceleration active (Apple SIMDGroup Matrix / Tensor Cores).",
+      adapterText,
+      copyText: null,
+    };
+  }
+  if (metalInfo.tier === 1) {
+    if (browserFamily === "safari") {
+      return {
+        pillText: "WebGPU | Subgroups T1",
+        tierClass: "tier-1",
+        headline: "Tier 1: Subgroups",
+        body: "Safari WebGPU Subgroups active (T1, fastest supported mode on Safari).",
+        adapterText,
+        copyText: null,
+      };
+    }
+    if (browserFamily === "chromium") {
+      return {
+        pillText: "WebGPU | Subgroups T1",
+        tierClass: "tier-1",
+        headline: "Tier 1: Subgroups",
+        body: "Subgroups register shuffle active (T1). For hardware matrix turbo (T0), open chrome://flags/#enable-unsafe-webgpu and relaunch",
+        adapterText,
+        copyText: CHROME_WEBGPU_FLAG_URL,
+      };
+    }
+    return {
+      pillText: "WebGPU | Subgroups T1",
+      tierClass: "tier-1",
+      headline: "Tier 1: Subgroups",
+      body: "Subgroups register shuffle active (T1) for fast WebGPU reductions and matrix kernels.",
+      adapterText,
+      copyText: null,
+    };
+  }
+  if (metalInfo.narrowSubgroup) {
+    return {
+      pillText: "WebGPU | Baseline T2",
+      tierClass: "tier-2",
+      headline: "Tier 2: Baseline WGSL",
+      body: "Narrow-subgroup GPU detected; using 100% GPU Baseline (T2)",
+      adapterText,
+      copyText: null,
+    };
+  }
+  return {
+    pillText: "WebGPU | Baseline T2",
+    tierClass: "tier-2",
+    headline: "Tier 2: Baseline WGSL",
+    body: "Using GPU Baseline (T2). Update to Chrome 134+ or Safari 26+ (or enable chrome://flags/#enable-unsafe-webgpu) to unlock 3-5x faster Subgroups (T1) / Matrix (T0)",
+    adapterText,
+    copyText: browserFamily === "chromium" ? CHROME_WEBGPU_FLAG_URL : null,
+  };
+}
+
 export function normalizeFocusedVmId(vmId, forkOpen) {
   return forkOpen && vmId === 2 ? 2 : 1;
 }

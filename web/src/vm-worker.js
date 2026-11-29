@@ -2,8 +2,11 @@
 
 import {
   KMTL_STATUS,
+  WEBGPU_MATRIX_TIER,
   WebGpuMetalBridge,
   decodeKmtlCmdStream,
+  formatWebGpuTierCode,
+  formatWebGpuTierLabel,
 } from "./webgpu-metal-bridge.js";
 import {
   INITIAL_WISP_CREDITS,
@@ -913,9 +916,132 @@ function compileMetallibViaWasm(
   }
 }
 
+function registerMetallibViaWasm(handle, metallibBytes) {
+  if (!wasmExports || !wasmExports.vm_metal_register_library) {
+    return listMetallibKernelsViaWasm(metallibBytes);
+  }
+  const dataPtr = copyIntoWasm(metallibBytes);
+  try {
+    const outLen = wasmExports.vm_metal_register_library(
+      BigInt(handle),
+      dataPtr,
+      metallibBytes.byteLength,
+    );
+    if (outLen < 0) {
+      throw new Error(readLastError());
+    }
+    if (outLen === 0) {
+      return new Uint8Array(0);
+    }
+    const outPtr = wasmExports.vm_metal_compile_out_ptr() >>> 0;
+    const copy = new Uint8Array(outLen);
+    copy.set(new Uint8Array(wasmMemory.buffer, outPtr, outLen));
+    return copy;
+  } finally {
+    wasmExports.wasm_dealloc(dataPtr, metallibBytes.byteLength);
+  }
+}
+
+function unregisterMetallibViaWasm(handle) {
+  if (!wasmExports || !wasmExports.vm_metal_unregister_library) return;
+  wasmExports.vm_metal_unregister_library(BigInt(handle));
+}
+
+function compileLibraryKernelViaWasm(
+  libHandle,
+  fnName,
+  wgSize,
+  constants,
+  dynamicTgBytes = 0,
+  matrixTier = WEBGPU_MATRIX_TIER.BASELINE,
+) {
+  const nameBytes = textEncoder.encode(fnName);
+  const constBytes = encodeFunctionConstants(constants);
+  let namePtr = 0;
+  let constPtr = 0;
+  try {
+    namePtr = copyIntoWasm(nameBytes);
+    if (constBytes.byteLength > 0) {
+      constPtr = copyIntoWasm(constBytes);
+    }
+    const outLen = wasmExports.vm_metal_compile_library_kernel(
+      BigInt(libHandle),
+      namePtr,
+      nameBytes.byteLength,
+      wgSize[0] >>> 0,
+      wgSize[1] >>> 0,
+      wgSize[2] >>> 0,
+      constPtr,
+      constBytes.byteLength,
+      dynamicTgBytes >>> 0,
+      matrixTier >>> 0,
+    );
+    if (outLen < 0) {
+      throw new Error(readLastError());
+    }
+    const outPtr = wasmExports.vm_metal_compile_out_ptr() >>> 0;
+    const jsonBytes = new Uint8Array(outLen);
+    jsonBytes.set(new Uint8Array(wasmMemory.buffer, outPtr, outLen));
+    return JSON.parse(textDecoder.decode(jsonBytes));
+  } finally {
+    if (constPtr) wasmExports.wasm_dealloc(constPtr, constBytes.byteLength);
+    if (namePtr) wasmExports.wasm_dealloc(namePtr, nameBytes.byteLength);
+  }
+}
+
+function buildMetalBridgeOptions() {
+  const hasCachedLibraryFfi =
+    Boolean(wasmExports?.vm_metal_register_library) &&
+    Boolean(wasmExports?.vm_metal_compile_library_kernel);
+  return {
+    registerLibraryFn: hasCachedLibraryFfi ? registerMetallibViaWasm : null,
+    unregisterLibraryFn: hasCachedLibraryFfi ? unregisterMetallibViaWasm : null,
+    compileLibraryKernelFn: hasCachedLibraryFfi ? compileLibraryKernelViaWasm : null,
+    onKernelCompiled: (info) => {
+      self.postMessage({
+        type: "metal-kernel",
+        name: info.name,
+        entryPoint: info.entryPoint,
+        wgSize: info.wgSize,
+        dynamicTgBytes: info.dynamicTgBytes,
+        compileMs: info.compileMs,
+        totalCompiled: info.totalCompiled,
+        tier: info.tier,
+        tierCode: info.tierCode,
+        tierLabel: info.tierLabel,
+      });
+    },
+  };
+}
+
+function getMetalCapabilitySnapshot() {
+  if (!metalBridge) {
+    return {
+      available: false,
+      adapterName: null,
+      tier: null,
+      tierCode: formatWebGpuTierCode(null),
+      tierLabel: formatWebGpuTierLabel(null),
+      features: [],
+      minSubgroupSize: null,
+      narrowSubgroup: false,
+      compiledKernelCount: 0,
+    };
+  }
+  return metalBridge.getCapabilityInfo();
+}
+
+function emitMetalInfo() {
+  self.postMessage({
+    type: "metal-info",
+    ...getMetalCapabilitySnapshot(),
+  });
+}
+
 async function initWebGpuMetal() {
   if (!wasmExports || !wasmExports.vm_configure_metal) {
     metalBridge = null;
+    emitMetalInfo();
     return null;
   }
   if (metalBridge && !metalBridge.isLost()) {
@@ -928,6 +1054,7 @@ async function initWebGpuMetal() {
         getMetalShmView,
         compileMetallibViaWasm,
         listMetallibKernelsViaWasm,
+        buildMetalBridgeOptions(),
       );
     } catch {
       metalBridge = null;
@@ -935,6 +1062,7 @@ async function initWebGpuMetal() {
   }
   if (!metalBridge) {
     wasmExports.vm_configure_metal(0, 0, 0, 64, 0n, 0, 0, 0, 0, 0, 0);
+    emitMetalInfo();
     return null;
   }
   const lim = metalBridge.getDeviceLimits();
@@ -957,11 +1085,13 @@ async function initWebGpuMetal() {
     if (rc !== 0) {
       metalBridge = null;
       wasmExports.vm_configure_metal(0, 0, 0, 64, 0n, 0, 0, 0, 0, 0, 0);
+      emitMetalInfo();
       return null;
     }
   } finally {
     if (namePtr) wasmExports.wasm_dealloc(namePtr, nameBytes.byteLength);
   }
+  emitMetalInfo();
   return lim.name;
 }
 
@@ -1161,7 +1291,9 @@ async function syncMetalResetGen() {
           getMetalShmView,
           compileMetallibViaWasm,
           listMetallibKernelsViaWasm,
+          buildMetalBridgeOptions(),
         );
+        emitMetalInfo();
       } catch {
         metalBridge = null;
       }
@@ -1549,6 +1681,7 @@ async function bootVm(
       assetsBase: baseUrl.href,
       wispUrl: effectiveWispUrl,
       klMirrorBase: mirrorBaseUrl.href,
+      metalInfo: getMetalCapabilitySnapshot(),
     });
     startLoop(effectiveWispUrl, mirrorBaseUrl);
     return;
