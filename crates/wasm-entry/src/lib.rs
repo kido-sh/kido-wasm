@@ -354,7 +354,7 @@ pub unsafe extern "C" fn vm_configure_metal(
             caps.max_threadgroup_memory_length = max_tg_mem.clamp(min_tg_mem, MAX_DYNAMIC_TG_BYTES);
         }
         if min_buf_align > 0 {
-            caps.min_buffer_offset_alignment = (min_buf_align as u64).clamp(4, 4096);
+            caps.min_buffer_offset_alignment = (min_buf_align as u64).clamp(1, 4096);
         }
         if max_workgroups > 0 {
             caps.max_workgroups_per_dimension = max_workgroups;
@@ -953,6 +953,7 @@ fn list_metallib_names_nul(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_metallib_slice_to_json(
     data: &[u8],
     name: &str,
@@ -962,6 +963,7 @@ fn compile_metallib_slice_to_json(
     consts_raw: &[u8],
     dynamic_threadgroup_bytes: u32,
     matrix_tier: u32,
+    grid_size: Option<[u32; 3]>,
 ) -> Result<Vec<u8>, String> {
     if wg_x == 0
         || wg_y == 0
@@ -1001,6 +1003,7 @@ fn compile_metallib_slice_to_json(
         function_constants,
         dynamic_threadgroup_bytes: normalized_tg_bytes,
         matrix_tier: wgsl_matrix_tier,
+        grid_size,
         ..Default::default()
     };
     let compiled = compile_metallib_kernel_to_wgsl(data, name, &opts).map_err(|e| e.to_string())?;
@@ -1138,6 +1141,77 @@ pub unsafe extern "C" fn vm_metal_compile_library_kernel(
             consts_raw,
             dynamic_threadgroup_bytes,
             matrix_tier,
+            None,
+        ) {
+            Ok(b) => b,
+            Err(e) => return st.set_error(e),
+        };
+        let Ok(len_i32) = i32::try_from(bytes.len()) else {
+            return st.set_error("compiled JSON exceeds i32".to_string());
+        };
+        st.metal_compile_out = bytes;
+        len_i32
+    })
+}
+
+/// Compile a compute kernel from a cached `.metallib` with optional exact Metal
+/// `dispatchThreads` non-uniform grid bounds (`grid_x/y/z == 0` disables bounds).
+///
+/// # Safety
+/// All non-zero-length pointer/length pairs must point to valid readable linear memory.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vm_metal_compile_library_kernel_grid(
+    lib_handle: u64,
+    name_ptr: *const u8,
+    name_len: usize,
+    wg_x: u32,
+    wg_y: u32,
+    wg_z: u32,
+    consts_ptr: *const u8,
+    consts_len: usize,
+    dynamic_threadgroup_bytes: u32,
+    matrix_tier: u32,
+    grid_x: u32,
+    grid_y: u32,
+    grid_z: u32,
+) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        st.metal_compile_out.clear();
+        if name_len == 0 {
+            return st.set_error("empty kernel name".to_string());
+        }
+        let name_bytes = match unsafe { checked_slice(name_ptr, name_len, 256) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let Ok(name) = std::str::from_utf8(name_bytes) else {
+            return st.set_error("kernel name is not valid UTF-8".to_string());
+        };
+        let consts_raw =
+            match unsafe { checked_slice(consts_ptr, consts_len, MAX_METAL_CONSTS_FFI_BYTES) } {
+                Ok(s) => s,
+                Err(e) => return st.set_error(e.to_string()),
+            };
+        let Some(data) = st.metal_libraries.get(&lib_handle) else {
+            return st.set_error(format!("unknown cached metallib handle {lib_handle}"));
+        };
+        let grid_size = if grid_x > 0 && grid_y > 0 && grid_z > 0 {
+            Some([grid_x, grid_y, grid_z])
+        } else {
+            None
+        };
+        let bytes = match compile_metallib_slice_to_json(
+            data,
+            name,
+            wg_x,
+            wg_y,
+            wg_z,
+            consts_raw,
+            dynamic_threadgroup_bytes,
+            matrix_tier,
+            grid_size,
         ) {
             Ok(b) => b,
             Err(e) => return st.set_error(e),
@@ -1232,6 +1306,7 @@ pub unsafe extern "C" fn vm_metal_compile_metallib(
             consts_raw,
             dynamic_threadgroup_bytes,
             WEBGPU_MATRIX_TIER_BASELINE,
+            None,
         ) {
             Ok(b) => b,
             Err(e) => return st.set_error(e),

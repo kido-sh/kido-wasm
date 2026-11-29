@@ -954,6 +954,7 @@ function compileLibraryKernelViaWasm(
   constants,
   dynamicTgBytes = 0,
   matrixTier = WEBGPU_MATRIX_TIER.BASELINE,
+  gridSize = null,
 ) {
   const nameBytes = textEncoder.encode(fnName);
   const constBytes = encodeFunctionConstants(constants);
@@ -964,18 +965,37 @@ function compileLibraryKernelViaWasm(
     if (constBytes.byteLength > 0) {
       constPtr = copyIntoWasm(constBytes);
     }
-    const outLen = wasmExports.vm_metal_compile_library_kernel(
-      BigInt(libHandle),
-      namePtr,
-      nameBytes.byteLength,
-      wgSize[0] >>> 0,
-      wgSize[1] >>> 0,
-      wgSize[2] >>> 0,
-      constPtr,
-      constBytes.byteLength,
-      dynamicTgBytes >>> 0,
-      matrixTier >>> 0,
-    );
+    const useGrid =
+      gridSize &&
+      wasmExports.vm_metal_compile_library_kernel_grid;
+    const outLen = useGrid
+      ? wasmExports.vm_metal_compile_library_kernel_grid(
+          BigInt(libHandle),
+          namePtr,
+          nameBytes.byteLength,
+          wgSize[0] >>> 0,
+          wgSize[1] >>> 0,
+          wgSize[2] >>> 0,
+          constPtr,
+          constBytes.byteLength,
+          dynamicTgBytes >>> 0,
+          matrixTier >>> 0,
+          gridSize[0] >>> 0,
+          gridSize[1] >>> 0,
+          gridSize[2] >>> 0,
+        )
+      : wasmExports.vm_metal_compile_library_kernel(
+          BigInt(libHandle),
+          namePtr,
+          nameBytes.byteLength,
+          wgSize[0] >>> 0,
+          wgSize[1] >>> 0,
+          wgSize[2] >>> 0,
+          constPtr,
+          constBytes.byteLength,
+          dynamicTgBytes >>> 0,
+          matrixTier >>> 0,
+        );
     if (outLen < 0) {
       throw new Error(readLastError());
     }

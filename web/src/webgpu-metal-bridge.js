@@ -684,7 +684,7 @@ export class WebGpuMetalBridge {
     }
   }
 
-  _compileKernelFromLib(libRec, name, wgSize, constants, dynamicTgBytes) {
+  _compileKernelFromLib(libRec, name, wgSize, constants, dynamicTgBytes, gridSize = null) {
     if (libRec.cachedInWasm && this._compileLibraryKernel) {
       return this._compileLibraryKernel(
         libRec.handle,
@@ -693,6 +693,7 @@ export class WebGpuMetalBridge {
         constants,
         dynamicTgBytes,
         this.tier,
+        gridSize,
       );
     }
     return this.compileMetallib(
@@ -702,6 +703,7 @@ export class WebGpuMetalBridge {
       constants,
       dynamicTgBytes,
       this.tier,
+      gridSize,
     );
   }
 
@@ -823,7 +825,7 @@ export class WebGpuMetalBridge {
     this.compiledKernelNames.length = 0;
   }
 
-  async _getOrCompilePipeline(psoHandle, wgSize, dynamicTgBytes, expectedResetGen) {
+  async _getOrCompilePipeline(psoHandle, wgSize, dynamicTgBytes, expectedResetGen, gridSize = null) {
     this._assertAlive();
     if (this._resetGen !== expectedResetGen) {
       throw new Error("WebGPU bridge reset while compiling pipeline");
@@ -832,7 +834,8 @@ export class WebGpuMetalBridge {
     if (!pso) {
       throw new Error(`unknown pipeline handle ${psoHandle}`);
     }
-    const key = `${wgSize[0]}x${wgSize[1]}x${wgSize[2]}:${dynamicTgBytes}`;
+    const gridTag = gridSize ? `:g${gridSize[0]}x${gridSize[1]}x${gridSize[2]}` : "";
+    const key = `${wgSize[0]}x${wgSize[1]}x${wgSize[2]}:${dynamicTgBytes}${gridTag}`;
     const cached = pso.cache.get(key);
     if (cached) {
       return cached;
@@ -844,6 +847,7 @@ export class WebGpuMetalBridge {
       wgSize,
       pso.constants,
       dynamicTgBytes,
+      gridSize,
     );
     this.device.pushErrorScope("validation");
     let scopePopped = false;
@@ -1100,19 +1104,31 @@ export class WebGpuMetalBridge {
             }
             const rawGrid =
               cmd.op === KMTL_CMD.DISPATCH_THREADGROUPS ? cmd.groups : cmd.threads;
+            const effWgSize = [wgSize[0], wgSize[1], wgSize[2]];
             const groups = [0, 0, 0];
+            let gridSize = null;
             for (let d = 0; d < 3; d++) {
               assertSafeNonNegInt(rawGrid[d], "dispatch grid");
               if (rawGrid[d] === 0) {
                 throw new RangeError("dispatch grid components must be > 0");
               }
-              groups[d] =
-                cmd.op === KMTL_CMD.DISPATCH_THREADGROUPS
-                  ? rawGrid[d]
-                  : Math.ceil(rawGrid[d] / wgSize[d]);
+              if (cmd.op === KMTL_CMD.DISPATCH_THREADS) {
+                effWgSize[d] = Math.min(wgSize[d], rawGrid[d]);
+                groups[d] = Math.ceil(rawGrid[d] / effWgSize[d]);
+              } else {
+                groups[d] = rawGrid[d];
+              }
               if (groups[d] > maxGroups) {
                 throw new RangeError(`dispatch workgroup count exceeds ${maxGroups}`);
               }
+            }
+            if (
+              cmd.op === KMTL_CMD.DISPATCH_THREADS &&
+              (groups[0] * effWgSize[0] !== rawGrid[0] ||
+                groups[1] * effWgSize[1] !== rawGrid[1] ||
+                groups[2] * effWgSize[2] !== rawGrid[2])
+            ) {
+              gridSize = [rawGrid[0], rawGrid[1], rawGrid[2]];
             }
 
             let rawTgBytes = 0;
@@ -1125,9 +1141,10 @@ export class WebGpuMetalBridge {
 
             const compiled = await this._getOrCompilePipeline(
               curPso,
-              wgSize,
+              effWgSize,
               dynamicTgBytes,
               rg,
+              gridSize,
             );
             if (this._resetGen !== rg) {
               throw new Error("WebGPU bridge reset while preparing dispatch");

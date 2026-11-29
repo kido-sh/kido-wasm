@@ -16,7 +16,7 @@ use kido_virtio_metal::{
 const MAX_PSO_CACHE_ENTRIES: usize = 64;
 const MAX_DYNAMIC_TG_BYTES: u32 = 32 * 1024;
 
-type PsoCacheKey = ([u32; 3], u32);
+type PsoCacheKey = ([u32; 3], u32, Option<[u32; 3]>);
 
 fn resolve_dynamic_tg_bytes(tg_mem: &BTreeMap<u32, u32>) -> u32 {
     let raw = tg_mem.values().copied().max().unwrap_or(0);
@@ -226,8 +226,9 @@ impl WgpuMetalBackend {
         pso_handle: u64,
         wg_size: [u32; 3],
         dynamic_threadgroup_bytes: u32,
+        grid_size: Option<[u32; 3]>,
     ) -> Result<(), BackendError> {
-        let cache_key: PsoCacheKey = (wg_size, dynamic_threadgroup_bytes);
+        let cache_key: PsoCacheKey = (wg_size, dynamic_threadgroup_bytes, grid_size);
         let already = self
             .pipelines
             .get(&pso_handle)
@@ -250,6 +251,7 @@ impl WgpuMetalBackend {
             function_constants: constants,
             dynamic_threadgroup_bytes,
             matrix_tier: SubgroupMatrixTier::Baseline,
+            grid_size,
             ..Default::default()
         };
         let compiled = compile_metallib_kernel_to_wgsl(&lib, &name, &opts)
@@ -605,23 +607,41 @@ impl MetalBackend for WgpuMetalBackend {
                     let pso_h = cur_pso.ok_or_else(|| {
                         BackendError::new(KmtlStatus::ErrInval, "dispatch without pipeline")
                     })?;
-                    let wg = [
+                    let mut wg = [
                         (threads[0] as u32).max(1),
                         (threads[1] as u32).max(1),
                         (threads[2] as u32).max(1),
                     ];
-                    let groups = if matches!(cmd, KmtlCmd::DispatchThreadgroups { .. }) {
-                        [grid[0] as u32, grid[1] as u32, grid[2] as u32]
+                    let (groups, grid_size) = if matches!(cmd, KmtlCmd::DispatchThreadgroups { .. })
+                    {
+                        ([grid[0] as u32, grid[1] as u32, grid[2] as u32], None)
                     } else {
-                        [
-                            (grid[0] as u32).div_ceil(wg[0]),
-                            (grid[1] as u32).div_ceil(wg[1]),
-                            (grid[2] as u32).div_ceil(wg[2]),
-                        ]
+                        let g = [
+                            (grid[0] as u32).max(1),
+                            (grid[1] as u32).max(1),
+                            (grid[2] as u32).max(1),
+                        ];
+                        for d in 0..3 {
+                            wg[d] = wg[d].min(g[d]);
+                        }
+                        let grps = [
+                            g[0].div_ceil(wg[0]),
+                            g[1].div_ceil(wg[1]),
+                            g[2].div_ceil(wg[2]),
+                        ];
+                        let gs = if grps[0] * wg[0] != g[0]
+                            || grps[1] * wg[1] != g[1]
+                            || grps[2] * wg[2] != g[2]
+                        {
+                            Some(g)
+                        } else {
+                            None
+                        };
+                        (grps, gs)
                     };
                     let dyn_tg_bytes = resolve_dynamic_tg_bytes(&tg_mem);
-                    let cache_key: PsoCacheKey = (wg, dyn_tg_bytes);
-                    self.ensure_pso(pso_h, wg, dyn_tg_bytes)?;
+                    let cache_key: PsoCacheKey = (wg, dyn_tg_bytes, grid_size);
+                    self.ensure_pso(pso_h, wg, dyn_tg_bytes, grid_size)?;
 
                     let bindings_meta = self.pipelines[&pso_h].cache[&cache_key]
                         .compiled
