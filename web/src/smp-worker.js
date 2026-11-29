@@ -1,11 +1,18 @@
-/* Secondary vCPU Web Worker for kido-wasm up-to-16-vCPU SharedArrayBuffer SMP. */
+/* Secondary vCPU Web Worker for kido-wasm up-to-16-vCPU SharedArrayBuffer SMP + Kirito JIT. */
 
-const BATCH_INSNS = 250_000;
+const BATCH_INSNS = 2_000_000;
 const IDLE_WAIT_MS = 40;
+const JIT_MAX_ENTRIES_PER_PAGE = 512;
 const CHUNK_TEMPLATE_RE = /^[a-zA-Z0-9._/-]*\{idx\}[a-zA-Z0-9._/-]*$/;
 
 let wasmExports = null;
 let wasmMemory = null;
+let wasmTable = null;
+let jitEnvImports = null;
+let jitEntriesPtr = 0;
+let jitTableBase = 0;
+let jitTableCapacity = 0;
+const installedSlots = new Map();
 let vcpuId = 0;
 let generation = 0;
 let originMs = 0;
@@ -89,6 +96,91 @@ function scheduleNext() {
   }
 }
 
+async function installKiritoPage(msg) {
+  if (
+    stopped ||
+    !wasmExports ||
+    !wasmMemory ||
+    !wasmTable ||
+    !jitEnvImports ||
+    !jitEntriesPtr ||
+    (msg.generation >>> 0) !== generation
+  ) {
+    return;
+  }
+  const slot = msg.slot >>> 0;
+  if (slot < jitTableBase || slot >= jitTableBase + jitTableCapacity) return;
+
+  try {
+    let inst = null;
+    if (msg.module instanceof WebAssembly.Module) {
+      // Synchronous instantiation of a pre-compiled Module takes ~15 us in Workers
+      // and avoids async interleaving on `jitEntriesPtr`!
+      try {
+        inst = new WebAssembly.Instance(msg.module, jitEnvImports);
+      } catch {
+        inst = await WebAssembly.instantiate(msg.module, jitEnvImports);
+      }
+    } else if (msg.wasmBytes) {
+      const compiled = await WebAssembly.instantiate(msg.wasmBytes, jitEnvImports);
+      inst = compiled.instance;
+    }
+    if (stopped || !wasmExports || (msg.generation >>> 0) !== generation || !inst) {
+      return;
+    }
+    const runFn = inst.exports.run;
+    if (typeof runFn !== "function") return;
+
+    // Install into THIS worker's local table FIRST before exposing `slot` to this vCPU's Cpu!
+    wasmTable.set(slot, runFn);
+    installedSlots.set(msg.pa, slot);
+
+    const entries = msg.entries instanceof Uint32Array ? msg.entries : new Uint32Array(msg.entries || []);
+    const copyLen = Math.min(entries.length, JIT_MAX_ENTRIES_PER_PAGE);
+    if (copyLen > 0) {
+      new Uint32Array(wasmMemory.buffer, jitEntriesPtr, copyLen).set(entries.subarray(0, copyLen));
+    }
+    if (wasmExports.vm_smp_jit_register_vcpu_page) {
+      wasmExports.vm_smp_jit_register_vcpu_page(
+        vcpuId >>> 0,
+        generation >>> 0,
+        msg.pa,
+        msg.va,
+        slot >>> 0,
+        copyLen > 0 ? jitEntriesPtr : 0,
+        copyLen >>> 0,
+        typeof msg.pageHash === "bigint" ? msg.pageHash : 0n,
+      );
+    }
+  } catch {
+    // Non-fatal: secondary vCPU seamlessly continues in interpreter for this page.
+  }
+}
+
+function invalidateKiritoPage(msg) {
+  if (!wasmTable || (msg.generation >>> 0) !== generation) return;
+  if (msg.pa === 0xffffffffffffffffn) {
+    for (const slot of installedSlots.values()) {
+      try {
+        wasmTable.set(slot, null);
+      } catch {
+        // Ignore clear errors.
+      }
+    }
+    installedSlots.clear();
+    return;
+  }
+  const slot = installedSlots.get(msg.pa) ?? (msg.slot >>> 0);
+  installedSlots.delete(msg.pa);
+  if (slot >= jitTableBase && slot < jitTableBase + jitTableCapacity) {
+    try {
+      wasmTable.set(slot, null);
+    } catch {
+      // Ignore clear errors.
+    }
+  }
+}
+
 function runSlice() {
   if (stopped || !wasmExports) return;
   try {
@@ -127,12 +219,23 @@ self.onmessage = async (event) => {
     return;
   }
 
+  if (msg.type === "kirito-install") {
+    void installKiritoPage(msg);
+    return;
+  }
+
+  if (msg.type === "kirito-invalidate") {
+    invalidateKiritoPage(msg);
+    return;
+  }
+
   if (msg.type === "init") {
     stopped = false;
     vcpuId = msg.vcpuId >>> 0;
     generation = msg.generation >>> 0;
     originMs = Number(msg.originMs || 0);
     wasmMemory = msg.memory;
+    installedSlots.clear();
     diskBaseUrl = msg.diskBaseUrl ? new URL(msg.diskBaseUrl) : null;
     if (typeof msg.chunkPathTemplate === "string" && CHUNK_TEMPLATE_RE.test(msg.chunkPathTemplate)) {
       chunkPathTemplate = msg.chunkPathTemplate;
@@ -156,6 +259,40 @@ self.onmessage = async (event) => {
       }
       if (typeof wasmExports.__wasm_init_tls === "function" && msg.tlsPtr) {
         wasmExports.__wasm_init_tls(msg.tlsPtr >>> 0);
+      }
+
+      // Grow this Worker's local `__indirect_function_table` to mirror Worker 0's Kirito pool!
+      wasmTable =
+        wasmExports.__indirect_function_table instanceof WebAssembly.Table
+          ? wasmExports.__indirect_function_table
+          : null;
+      const reqCap = msg.jitTableCapacity >>> 0;
+      const reqBase = msg.jitTableBase >>> 0;
+      if (wasmTable && reqCap > 0 && reqBase > 0) {
+        try {
+          const localBase = wasmTable.grow(reqCap);
+          if (localBase === reqBase) {
+            jitTableBase = localBase;
+            jitTableCapacity = reqCap;
+            jitEntriesPtr = wasmExports.wasm_alloc(JIT_MAX_ENTRIES_PER_PAGE * 4) >>> 0;
+            jitEnvImports = {
+              env: {
+                memory: wasmMemory,
+                jit_table: wasmTable,
+                jit_slow_load: wasmExports.jit_slow_load,
+                jit_slow_store: wasmExports.jit_slow_store,
+                jit_slow_load_v128: wasmExports.jit_slow_load_v128,
+                jit_slow_store_v128: wasmExports.jit_slow_store_v128,
+                jit_interp_one: wasmExports.jit_interp_one,
+                jit_dc_zva: wasmExports.jit_dc_zva,
+              },
+            };
+          }
+        } catch {
+          jitTableBase = 0;
+          jitTableCapacity = 0;
+          jitEnvImports = null;
+        }
       }
 
       self.postMessage({ type: "ready", vcpuId, generation });

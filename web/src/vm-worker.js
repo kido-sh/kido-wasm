@@ -71,12 +71,14 @@ const SNAPSHOT_ERR_METAL_BUSY = -2;
 const METAL_IDLE_WAIT_MS = 1_500;
 const BATCH_INSNS_INITIAL = 50_000;
 const BATCH_INSNS_MIN = 25_000;
-const BATCH_INSNS_MAX = 4_000_000;
+const BATCH_INSNS_MAX = 16_000_000;
 const TARGET_BATCH_MS = 3.0;
 const INTERACTIVE_BURST_BATCHES = 8;
 const JIT_TABLE_GROW_PRIMARY = 16_384;
 const JIT_TABLE_GROW_FALLBACK = 4_096;
-const JIT_DEFAULT_HOT_THRESHOLD = 64;
+const JIT_DEFAULT_HOT_THRESHOLD = 4;
+const JIT_MAX_ENTRIES_PER_PAGE = 512;
+const JIT_MAX_INFLIGHT_COMPILES = 24;
 const OPFS_DISK_CACHE_MAGIC = 0x4b444331; // "KDC1"
 const OPFS_DISK_CACHE_VERSION = 1;
 const OPFS_DISK_CACHE_HEADER_BYTES = 32;
@@ -108,6 +110,7 @@ let smpStatsPtr = 0;
 let jitStatsPtr = 0;
 let jitPollPtr = 0;
 let jitInvPtr = 0;
+let jitEntriesPtr = 0;
 
 let jitTableBase = 0;
 let jitTableCapacity = 0;
@@ -115,9 +118,10 @@ let jitNextAllocSlot = 0;
 const jitFreeSlots = [];
 const jitCompiledPages = new Map();
 const jitInFlightPages = new Set();
+const jitDeferredOffsets = new Map();
 let jitEnvImports = null;
-let jitPageCompiler = null;
 let jitHotPagesObserved = 0;
+let jitCompileErrors = 0;
 
 let requestedVcpus = 1;
 let activeVcpus = 1;
@@ -837,11 +841,12 @@ function initJitTablePool() {
 
 function allocJitSlot() {
   if (jitTableCapacity === 0) return 0;
-  if (jitFreeSlots.length > 0) {
-    return jitFreeSlots.pop();
-  }
   if (jitNextAllocSlot < jitTableBase + jitTableCapacity) {
     return jitNextAllocSlot++;
+  }
+  // FIFO quarantine recycle to avoid ABA races across secondary SMP workers.
+  if (jitFreeSlots.length > 0) {
+    return jitFreeSlots.shift();
   }
   return 0;
 }
@@ -856,6 +861,49 @@ function freeJitSlot(slot) {
   jitFreeSlots.push(slot);
 }
 
+function broadcastKiritoInstall(entry) {
+  if (!wasmIsSmp || secondaryWorkers.length === 0) return;
+  const gen = wasmExports?.vm_smp_generation ? (wasmExports.vm_smp_generation() >>> 0) : 0;
+  for (const sw of secondaryWorkers) {
+    try {
+      sw.worker.postMessage({
+        type: "kirito-install",
+        generation: gen,
+        pa: entry.pa,
+        va: entry.va,
+        slot: entry.slot,
+        entries: entry.entries,
+        pageHash: entry.pageHash,
+        module: entry.module,
+      });
+    } catch {
+      sw.worker.postMessage({
+        type: "kirito-install",
+        generation: gen,
+        pa: entry.pa,
+        va: entry.va,
+        slot: entry.slot,
+        entries: entry.entries,
+        pageHash: entry.pageHash,
+        wasmBytes: entry.wasmBytes,
+      });
+    }
+  }
+}
+
+function broadcastKiritoInvalidate(pa, slot) {
+  if (!wasmIsSmp || secondaryWorkers.length === 0) return;
+  const gen = wasmExports?.vm_smp_generation ? (wasmExports.vm_smp_generation() >>> 0) : 0;
+  for (const sw of secondaryWorkers) {
+    sw.worker.postMessage({
+      type: "kirito-invalidate",
+      generation: gen,
+      pa,
+      slot,
+    });
+  }
+}
+
 function resetJitPoolForNewVm() {
   if (wasmTable) {
     for (const entry of jitCompiledPages.values()) {
@@ -868,43 +916,135 @@ function resetJitPoolForNewVm() {
   }
   jitCompiledPages.clear();
   jitInFlightPages.clear();
+  jitDeferredOffsets.clear();
   jitFreeSlots.length = 0;
   jitNextAllocSlot = jitTableBase;
   jitHotPagesObserved = 0;
+  jitCompileErrors = 0;
 
   if (wasmExports?.vm_jit_init && jitTableBase > 0 && jitTableCapacity > 0) {
     wasmExports.vm_jit_init(jitTableBase >>> 0, jitTableCapacity >>> 0, JIT_DEFAULT_HOT_THRESHOLD);
   }
 }
 
-async function compileAndInstallJitPage(pa, va, codeBytes, expectedBootGen) {
+async function compileAndInstallJitPage(pa, va, expectedBootGen, extraOffsets = []) {
   try {
-    if (typeof jitPageCompiler !== "function" || !jitEnvImports || !wasmTable) {
+    if (
+      !wasmExports?.vm_kirito_compile_page ||
+      !jitEnvImports ||
+      !wasmTable ||
+      !wasmMemory ||
+      !jitEntriesPtr
+    ) {
       return;
     }
-    const wasmBytes = jitPageCompiler(codeBytes, pa, va);
-    if (!wasmBytes || wasmBytes.byteLength === 0) return;
+
+    const extraLen = Math.min(extraOffsets.length, 64);
+    if (extraLen > 0) {
+      const extraView = new Uint32Array(wasmMemory.buffer, jitEntriesPtr, extraLen);
+      for (let i = 0; i < extraLen; i++) {
+        extraView[i] = extraOffsets[i] >>> 0;
+      }
+    }
+
+    const useSmp = wasmIsSmp && activeVcpus > 1;
+    const wasmLen =
+      wasmExports.vm_kirito_compile_page(
+        pa,
+        va,
+        extraLen > 0 ? jitEntriesPtr : 0,
+        extraLen >>> 0,
+        useSmp ? 1 : 0,
+        wasmIsSmp ? SMP_MAX_MEMORY_PAGES : 0,
+      ) | 0;
+    if (wasmLen <= 0) {
+      return;
+    }
+
+    const outPtr = wasmExports.vm_kirito_out_ptr() >>> 0;
+    const entPtr = wasmExports.vm_kirito_entries_ptr() >>> 0;
+    const entLen = wasmExports.vm_kirito_entries_len() >>> 0;
+    const pageHash = wasmExports.vm_kirito_page_hash ? wasmExports.vm_kirito_page_hash() : 0n;
+    if (!outPtr) return;
+
+    // Copy into unshared JS ArrayBuffers BEFORE awaiting async WebAssembly.compile (Safari SAB safe!).
+    const wasmBytes = new Uint8Array(wasmLen);
+    wasmBytes.set(new Uint8Array(wasmMemory.buffer, outPtr, wasmLen));
+    const entries = new Uint32Array(entLen);
+    if (entLen > 0 && entPtr) {
+      entries.set(new Uint32Array(wasmMemory.buffer, entPtr, entLen));
+    }
+
     const mod = await WebAssembly.compile(wasmBytes);
     if (!running || expectedBootGen !== metalBootGen || !wasmExports) return;
     if (!jitInFlightPages.has(pa)) return;
+
     const inst = await WebAssembly.instantiate(mod, jitEnvImports);
     if (!running || expectedBootGen !== metalBootGen || !wasmExports) return;
     if (!jitInFlightPages.has(pa)) return;
+
     const entryFn = inst.exports.run;
     if (typeof entryFn !== "function") return;
-    const slot = allocJitSlot();
+
+    const prev = jitCompiledPages.get(pa);
+    const slot = prev ? prev.slot : allocJitSlot();
     if (slot === 0) return;
+
     wasmTable.set(slot, entryFn);
-    const rc = wasmExports.vm_jit_register_compiled_page(pa, va, slot >>> 0) | 0;
+    const copyLen = Math.min(entries.length, JIT_MAX_ENTRIES_PER_PAGE);
+    if (copyLen > 0) {
+      new Uint32Array(wasmMemory.buffer, jitEntriesPtr, copyLen).set(entries.subarray(0, copyLen));
+    }
+    const rc = wasmExports.vm_jit_register_compiled_page_entries
+      ? wasmExports.vm_jit_register_compiled_page_entries(
+          pa,
+          va,
+          slot >>> 0,
+          copyLen > 0 ? jitEntriesPtr : 0,
+          copyLen >>> 0,
+          pageHash,
+        ) | 0
+      : wasmExports.vm_jit_register_compiled_page(pa, va, slot >>> 0) | 0;
     if (rc !== 0) {
-      freeJitSlot(slot);
+      if (!prev) freeJitSlot(slot);
       return;
     }
-    jitCompiledPages.set(pa, { slot, va, module: mod });
+
+    const mergedOffsets = prev ? Array.from(new Set([...prev.extraOffsets, ...extraOffsets])) : extraOffsets;
+    const record = {
+      pa,
+      va,
+      slot,
+      entries: entries.subarray(0, copyLen),
+      pageHash,
+      module: mod,
+      wasmBytes,
+      extraOffsets: mergedOffsets,
+    };
+    jitCompiledPages.set(pa, record);
+    broadcastKiritoInstall(record);
   } catch {
+    jitCompileErrors++;
     // Non-fatal: interpreter seamlessly continues executing the page.
   } finally {
     jitInFlightPages.delete(pa);
+    const deferred = jitDeferredOffsets.get(pa);
+    if (deferred) {
+      jitDeferredOffsets.delete(pa);
+      if (running && expectedBootGen === metalBootGen && wasmExports) {
+        const cur = jitCompiledPages.get(pa);
+        const curSet = new Set(cur && (cur.va & ~0xfffn) === (deferred.va & ~0xfffn) ? cur.extraOffsets : []);
+        const missing = [];
+        for (const off of deferred.offsets) {
+          if (!curSet.has(off)) missing.push(off);
+        }
+        if (missing.length > 0) {
+          const merged = [...curSet, ...missing];
+          jitInFlightPages.add(pa);
+          void compileAndInstallJitPage(pa, deferred.va, expectedBootGen, merged);
+        }
+      }
+    }
   }
 }
 
@@ -924,22 +1064,28 @@ function pollJitRuntime() {
           }
           jitCompiledPages.clear();
           jitInFlightPages.clear();
+          jitDeferredOffsets.clear();
+          broadcastKiritoInvalidate(0xffffffffffffffffn, 0);
         } else {
           jitInFlightPages.delete(pa);
+          jitDeferredOffsets.delete(pa);
           const existing = jitCompiledPages.get(pa);
           if (existing) {
             jitCompiledPages.delete(pa);
             freeJitSlot(existing.slot);
+            broadcastKiritoInvalidate(pa, existing.slot);
           }
         }
       }
     }
   }
 
-  // 2. Drain hot 4 KiB page compile requests and kick off async WebAssembly.compile.
-  if (wasmExports.vm_jit_poll_compile_request && jitPollPtr) {
+  // 2. Drain hot 4 KiB page compile requests (batching multiple offsets per PA across SMP cores!).
+  if (wasmExports.vm_jit_poll_compile_request && wasmExports.vm_kirito_compile_page && jitPollPtr) {
     const myGen = metalBootGen;
-    for (let i = 0; i < 4; i++) {
+    const batch = new Map();
+    for (let i = 0; i < 32; i++) {
+      if (jitInFlightPages.size + batch.size >= JIT_MAX_INFLIGHT_COMPILES) break;
       const got =
         wasmExports.vm_jit_poll_compile_request(
           jitPollPtr,
@@ -949,21 +1095,48 @@ function pollJitRuntime() {
         ) | 0;
       if (got <= 0) break;
       jitHotPagesObserved++;
-      if (typeof jitPageCompiler !== "function") {
-        continue;
-      }
       const dv = new DataView(wasmMemory.buffer, jitPollPtr, 24);
       const pa = dv.getBigUint64(0, true);
       const va = dv.getBigUint64(8, true);
       const ramPtr = dv.getUint32(16, true);
       const byteLen = dv.getUint32(20, true);
-      if (jitCompiledPages.has(pa) || jitInFlightPages.has(pa) || byteLen === 0 || ramPtr === 0) {
+      if (byteLen === 0 || ramPtr === 0) {
         continue;
       }
-      const codeCopy = new Uint8Array(byteLen);
-      codeCopy.set(new Uint8Array(wasmMemory.buffer, ramPtr, byteLen));
+      const triggerOff = Number(va & 0xffcn) >>> 0;
+      if (jitInFlightPages.has(pa)) {
+        let def = jitDeferredOffsets.get(pa);
+        if (!def || (def.va & ~0xfffn) !== (va & ~0xfffn)) {
+          def = { va, offsets: new Set() };
+          jitDeferredOffsets.set(pa, def);
+        }
+        def.offsets.add(triggerOff);
+        continue;
+      }
+      let item = batch.get(pa);
+      if (!item || (item.va & ~0xfffn) !== (va & ~0xfffn)) {
+        item = { va, offsets: new Set() };
+        batch.set(pa, item);
+      }
+      item.offsets.add(triggerOff);
+    }
+    for (const [pa, item] of batch.entries()) {
+      const existing = jitCompiledPages.get(pa);
+      let extraOffsets = [...item.offsets];
+      if (existing && (existing.va & ~0xfffn) === (item.va & ~0xfffn)) {
+        const curSet = new Set(existing.extraOffsets);
+        let anyNew = false;
+        for (const off of item.offsets) {
+          if (!curSet.has(off)) {
+            curSet.add(off);
+            anyNew = true;
+          }
+        }
+        if (!anyNew) continue;
+        extraOffsets = [...curSet];
+      }
       jitInFlightPages.add(pa);
-      void compileAndInstallJitPage(pa, va, codeCopy, myGen);
+      void compileAndInstallJitPage(pa, item.va, myGen, extraOffsets);
     }
   }
 }
@@ -1020,9 +1193,12 @@ function buildSelfTestJitWasmModule() {
     // type 1: run (i32, i32) -> i32
     0x60, 2, 0x7f, 0x7f, 1, 0x7f,
   ]);
+  const memLimits = wasmIsSmp
+    ? [0x03, 0x01, ...encodeUleb128(SMP_MAX_MEMORY_PAGES)]
+    : [0x00, 0x01];
   const importSection = encodeWasmSection(2, [
     3,
-    ...encodeWasmStr("env"), ...encodeWasmStr("memory"), 0x02, 0x00, 0x01,
+    ...encodeWasmStr("env"), ...encodeWasmStr("memory"), 0x02, ...memLimits,
     ...encodeWasmStr("env"), ...encodeWasmStr("jit_table"), 0x01, 0x70, 0x00, 0x01,
     ...encodeWasmStr("env"), ...encodeWasmStr("jit_slow_load"), 0x00, 0x00,
   ]);
@@ -1058,8 +1234,8 @@ function buildSelfTestJitWasmModule() {
     0x42, ...encodeSleb128(1000),
     0x7c,
     0x37, 0x03, ...encodeUleb128(800),
-    // return 1 (JIT_EXIT_BUDGET)
-    0x41, 0x01,
+    // return 0 (JIT_EXIT_BUDGET)
+    0x41, 0x00,
     0x0b,
   ];
   const codeSection = encodeWasmSection(10, [1, ...encodeUleb128(body.length), ...body]);
@@ -1125,7 +1301,7 @@ async function runJitTableSelfTest(requestId) {
       const insnCount = dv.getBigUint64(800, true);
 
       const ok =
-        exitCode === 1 &&
+        exitCode === 0 &&
         x0 === 42n + 0x1234n &&
         x1 === 0x104n &&
         insnCount === 1000n &&
@@ -1278,7 +1454,8 @@ async function ensureWasm(wasmUrl, precompiledModule, wantSmp = false, smpWasmUr
   jitStatsPtr = wasmExports.wasm_alloc(64) >>> 0;
   jitPollPtr = wasmExports.wasm_alloc(32) >>> 0;
   jitInvPtr = wasmExports.wasm_alloc(512) >>> 0;
-  if (!statsPtr || !jitStatsPtr || !jitPollPtr || !jitInvPtr) {
+  jitEntriesPtr = wasmExports.wasm_alloc(JIT_MAX_ENTRIES_PER_PAGE * 4) >>> 0;
+  if (!statsPtr || !jitStatsPtr || !jitPollPtr || !jitInvPtr || !jitEntriesPtr) {
     throw new Error("wasm_alloc failed for telemetry/JIT buffers");
   }
   initJitTablePool();
@@ -1379,6 +1556,8 @@ function spawnSecondaryWorkers(numVcpus) {
       diskBaseUrl: diskBaseUrl ? diskBaseUrl.href : null,
       chunkPathTemplate,
       originMs: smpSharedOriginMs,
+      jitTableBase,
+      jitTableCapacity,
     });
     secondaryWorkers.push({
       vcpuId,
@@ -1388,6 +1567,11 @@ function spawnSecondaryWorkers(numVcpus) {
       tlsPtr,
       tlsAllocSize,
     });
+  }
+
+  // Replay any already-compiled Kirito pages to newly spawned secondary workers.
+  for (const entry of jitCompiledPages.values()) {
+    broadcastKiritoInstall(entry);
   }
 }
 
@@ -2836,8 +3020,13 @@ function pumpStep() {
     const deadlineNs = wasmExports.vm_next_timer_deadline_ns
       ? wasmExports.vm_next_timer_deadline_ns()
       : -1;
+    const isSmpActive = wasmIsSmp && activeVcpus > 1;
     lastIdleDelayMs =
-      deadlineNs >= 0 ? Math.max(1, Math.min(50, Math.ceil(deadlineNs / 1e6))) : 25;
+      deadlineNs >= 0
+        ? Math.max(1, Math.min(50, Math.ceil(deadlineNs / 1e6)))
+        : isSmpActive
+          ? 4
+          : 25;
     scheduleNextStep(true, lastIdleDelayMs);
   } else {
     scheduleNextStep(false);

@@ -145,6 +145,9 @@ pub(crate) struct RuntimeState {
     pub(crate) last_error: String,
     pub(crate) jit_table_base: u32,
     pub(crate) jit_table_capacity: u32,
+    pub(crate) kirito_wasm_out: Vec<u8>,
+    pub(crate) kirito_entries_out: Vec<u32>,
+    pub(crate) kirito_page_hash: u64,
 }
 
 impl RuntimeState {
@@ -167,6 +170,9 @@ impl RuntimeState {
             last_error: String::new(),
             jit_table_base: 0,
             jit_table_capacity: 0,
+            kirito_wasm_out: Vec::new(),
+            kirito_entries_out: Vec::new(),
+            kirito_page_hash: 0,
         }
     }
 
@@ -3049,6 +3055,7 @@ mod tests {
 
         // Verify slow helpers work cleanly while ACTIVE_JIT_HOST is active during JIT dispatch!
         extern "C" fn mock_jit_page(_cpu_ptr: u32, _pc_off: u32) -> u32 {
+            let page_a = RAM_BASE + 0x1000;
             let data_pa = RAM_BASE + 0x10000;
             let loaded = jit_slow_load(0, data_pa, 8);
             assert_eq!(loaded, 0x1122_3344_5566_7788);
@@ -3060,7 +3067,7 @@ mod tests {
             assert_eq!(jit_slow_store_v128(0, data_pa + 0x20, 2), JIT_EXIT_NONE);
             assert_eq!(jit_dc_zva(0, data_pa + 0x40), JIT_EXIT_NONE);
             // Execute 1 real instruction at current PC via jit_interp_one!
-            assert_eq!(jit_interp_one(0), JIT_EXIT_NONE);
+            assert_eq!(jit_interp_one(0, page_a), JIT_EXIT_NONE);
             JIT_EXIT_BUDGET
         }
 

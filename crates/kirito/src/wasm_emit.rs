@@ -32,7 +32,7 @@ pub struct FuncType {
 
 pub enum ImportDesc {
     Func(u32),
-    Memory { min: u32, max: Option<u32> },
+    Memory { min: u32, max: Option<u32>, shared: bool },
     Table { elem: ValType, min: u32, max: Option<u32> },
 }
 
@@ -123,6 +123,17 @@ fn write_limits(out: &mut Vec<u8>, min: u32, max: Option<u32>) {
             out.push(0x00);
             write_u32_leb(out, min);
         }
+    }
+}
+
+fn write_memory_limits(out: &mut Vec<u8>, min: u32, max: Option<u32>, shared: bool) {
+    match (shared, max) {
+        (true, Some(m)) => {
+            out.push(0x03);
+            write_u32_leb(out, min);
+            write_u32_leb(out, m);
+        }
+        _ => write_limits(out, min, max),
     }
 }
 
@@ -791,6 +802,29 @@ impl FuncBuilder {
     #[inline] pub fn f64x2_div(&mut self) { self.simd_op(0xF3); }
     #[inline] pub fn f64x2_min(&mut self) { self.simd_op(0xF4); }
     #[inline] pub fn f64x2_max(&mut self) { self.simd_op(0xF5); }
+
+    // ---- WebAssembly Threads / Atomics (`0xFE` prefix) ----
+    #[inline]
+    pub fn atomic_fence(&mut self) {
+        self.code.push(0xFE);
+        self.code.push(0x03);
+        self.code.push(0x00);
+    }
+    #[inline]
+    fn atomic_mem(&mut self, subop: u32, align: u32, offset: u32) {
+        self.code.push(0xFE);
+        write_u32_leb(&mut self.code, subop);
+        write_u32_leb(&mut self.code, align);
+        write_u32_leb(&mut self.code, offset);
+    }
+    #[inline] pub fn i32_atomic_load(&mut self, offset: u32) { self.atomic_mem(0x10, 2, offset); }
+    #[inline] pub fn i64_atomic_load(&mut self, offset: u32) { self.atomic_mem(0x11, 3, offset); }
+    #[inline] pub fn i32_atomic_load8_u(&mut self, offset: u32) { self.atomic_mem(0x12, 0, offset); }
+    #[inline] pub fn i32_atomic_load16_u(&mut self, offset: u32) { self.atomic_mem(0x13, 1, offset); }
+    #[inline] pub fn i32_atomic_store(&mut self, offset: u32) { self.atomic_mem(0x17, 2, offset); }
+    #[inline] pub fn i64_atomic_store(&mut self, offset: u32) { self.atomic_mem(0x18, 3, offset); }
+    #[inline] pub fn i32_atomic_store8(&mut self, offset: u32) { self.atomic_mem(0x19, 0, offset); }
+    #[inline] pub fn i32_atomic_store16(&mut self, offset: u32) { self.atomic_mem(0x1A, 1, offset); }
 }
 
 /// Complete WebAssembly binary module builder.
@@ -851,7 +885,19 @@ impl ModuleBuilder {
         self.imports.push(ImportEntry {
             module,
             name,
-            desc: ImportDesc::Memory { min, max },
+            desc: ImportDesc::Memory { min, max, shared: false },
+        });
+    }
+
+    pub fn import_memory_shared(&mut self, module: &'static str, name: &'static str, min: u32, max: u32) {
+        self.imports.push(ImportEntry {
+            module,
+            name,
+            desc: ImportDesc::Memory {
+                min,
+                max: Some(max),
+                shared: true,
+            },
         });
     }
 
@@ -946,9 +992,9 @@ impl ModuleBuilder {
                         sec.push(elem as u8);
                         write_limits(&mut sec, min, max);
                     }
-                    ImportDesc::Memory { min, max } => {
+                    ImportDesc::Memory { min, max, shared } => {
                         sec.push(0x02);
-                        write_limits(&mut sec, min, max);
+                        write_memory_limits(&mut sec, min, max, shared);
                     }
                 }
             }

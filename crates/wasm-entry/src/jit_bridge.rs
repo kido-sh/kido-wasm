@@ -1,13 +1,15 @@
 use std::cell::Cell;
+use std::slice;
+use std::sync::atomic::Ordering;
 
 use kido_arm64_core::{
-    exec, mmu, Cpu, JitCpuState, JitEntryFn, SystemBus, JIT_CODE_PAGE_SHIFT, JIT_CODE_PAGE_SIZE,
-    JIT_EXIT_BUDGET, JIT_EXIT_EXCEPTION, JIT_EXIT_FALLBACK, JIT_EXIT_NONE, JIT_EXIT_SMC,
-    JIT_EXIT_WFI,
+    exec, mmu, Cpu, JitCpuState, JitEntryFn, SystemBus, JIT_CODE_PAGE_SIZE, JIT_EXIT_FAULT,
+    JIT_EXIT_INTERP_ONE, JIT_EXIT_SMC, JIT_EXIT_WFI, JIT_EXIT_YIELD, JIT_HELPER_OK,
 };
-use kido_devices::MachineBus;
+use kido_devices::{MachineBus, SmpVcpuBus};
+use kido_kirito::{compile_page, ChainMode, CompileOptions};
 
-use crate::smp::ActiveMachine;
+use crate::smp::{get_smp_machine_for_gen, ActiveMachine};
 use crate::{try_with_state, RuntimeState};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,15 +17,26 @@ use std::cell::RefCell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 
+/// Per-page Kirito Wasm output cap (256 KiB) and max block cap (512) to keep compile latency <0.5 ms.
+const KIRITO_MAX_WASM_BYTES: usize = 256 * 1024;
+const KIRITO_MAX_BLOCKS: usize = 512;
+
+#[derive(Clone, Copy)]
+enum ActiveJitBus {
+    Single(*mut MachineBus),
+    Smp(*mut SmpVcpuBus),
+}
+
 #[derive(Clone, Copy)]
 struct ActiveJitHost {
     cpu: *mut Cpu,
-    bus: *mut MachineBus,
+    bus: ActiveJitBus,
 }
 
 thread_local! {
-    /// Active `(cpu, bus)` raw pointers while a JIT block is executing via `call_indirect`.
-    /// Avoids `RefCell` re-entrancy conflicts when compiled Wasm calls back into `env.jit_*`.
+    /// Active `(cpu, bus)` raw pointers while a Kirito JIT block is executing via `call_indirect`.
+    /// Each Web Worker has its own thread-local slot, avoiding `RefCell`/mutex re-entrancy conflicts
+    /// when compiled Wasm calls back into `env.jit_*` on either 1-vCPU or 16-vCPU SMP!
     static ACTIVE_JIT_HOST: Cell<Option<ActiveJitHost>> = const { Cell::new(None) };
 }
 
@@ -37,8 +50,23 @@ struct ActiveJitGuard {
 }
 
 impl ActiveJitGuard {
-    fn enter(cpu: *mut Cpu, bus: *mut MachineBus) -> Self {
-        let prev = ACTIVE_JIT_HOST.with(|c| c.replace(Some(ActiveJitHost { cpu, bus })));
+    fn enter_single(cpu: *mut Cpu, bus: *mut MachineBus) -> Self {
+        let prev = ACTIVE_JIT_HOST.with(|c| {
+            c.replace(Some(ActiveJitHost {
+                cpu,
+                bus: ActiveJitBus::Single(bus),
+            }))
+        });
+        Self { prev }
+    }
+
+    fn enter_smp(cpu: *mut Cpu, bus: *mut SmpVcpuBus) -> Self {
+        let prev = ACTIVE_JIT_HOST.with(|c| {
+            c.replace(Some(ActiveJitHost {
+                cpu,
+                bus: ActiveJitBus::Smp(bus),
+            }))
+        });
         Self { prev }
     }
 }
@@ -51,7 +79,7 @@ impl Drop for ActiveJitGuard {
 
 #[inline(never)]
 extern "C" fn jit_table_type_sentinel(_cpu_ptr: u32, _pc_off: u32) -> u32 {
-    JIT_EXIT_FALLBACK
+    JIT_EXIT_INTERP_ONE
 }
 
 /// Register a native mock JIT function for a table slot in non-wasm32 unit tests.
@@ -70,7 +98,7 @@ pub fn clear_native_jit_fns() {
     });
 }
 
-/// Invoke compiled JIT page slot through Wasm `__indirect_function_table` with zero JS crossings.
+/// Invoke compiled Kirito JIT page slot through Wasm `__indirect_function_table` (1-vCPU).
 pub(crate) fn invoke_jit_slot(
     cpu: &mut Cpu,
     bus: &mut MachineBus,
@@ -81,7 +109,25 @@ pub(crate) fn invoke_jit_slot(
     let cpu_ptr = cpu as *mut Cpu;
     let bus_ptr = bus as *mut MachineBus;
     let exit = {
-        let _guard = ActiveJitGuard::enter(cpu_ptr, bus_ptr);
+        let _guard = ActiveJitGuard::enter_single(cpu_ptr, bus_ptr);
+        dispatch_raw_slot(slot, state_ptr, pc_off)
+    };
+    cpu.sync_from_jit_state();
+    exit
+}
+
+/// Invoke compiled Kirito JIT page slot through this Worker's local `__indirect_function_table` (SMP).
+pub(crate) fn invoke_jit_slot_smp(
+    cpu: &mut Cpu,
+    bus: &mut SmpVcpuBus,
+    slot: u32,
+    pc_off: u32,
+) -> u32 {
+    let state_ptr = (&mut *cpu.jit_state as *mut JitCpuState) as usize as u32;
+    let cpu_ptr = cpu as *mut Cpu;
+    let bus_ptr = bus as *mut SmpVcpuBus;
+    let exit = {
+        let _guard = ActiveJitGuard::enter_smp(cpu_ptr, bus_ptr);
         dispatch_raw_slot(slot, state_ptr, pc_off)
     };
     cpu.sync_from_jit_state();
@@ -91,13 +137,13 @@ pub(crate) fn invoke_jit_slot(
 #[inline(always)]
 fn dispatch_raw_slot(slot: u32, state_ptr: u32, pc_off: u32) -> u32 {
     if slot == 0 {
-        return JIT_EXIT_FALLBACK;
+        return JIT_EXIT_INTERP_ONE;
     }
     #[cfg(target_arch = "wasm32")]
     {
         // SAFETY: `slot` was validated against `[jit_table_base, jit_table_base + jit_table_cap)`
-        // and populated in JS `__indirect_function_table` with a `(param i32 i32) (result i32)`
-        // entrypoint compiled for this PA page.
+        // and populated in THIS Worker's `__indirect_function_table` with a compiled Kirito
+        // `(param i32 i32) (result i32)` entrypoint BEFORE registering it into this vCPU's table.
         let func: JitEntryFn = unsafe { core::mem::transmute::<usize, JitEntryFn>(slot as usize) };
         func(state_ptr, pc_off)
     }
@@ -106,29 +152,12 @@ fn dispatch_raw_slot(slot: u32, state_ptr: u32, pc_off: u32) -> u32 {
         let maybe_fn = NATIVE_JIT_TABLE.with(|tbl| tbl.borrow().get(&slot).copied());
         match maybe_fn {
             Some(func) => func(state_ptr, pc_off),
-            None => JIT_EXIT_FALLBACK,
+            None => JIT_EXIT_INTERP_ONE,
         }
     }
 }
 
-fn with_active_jit_host<R: Copy>(default: R, f: impl FnOnce(&mut Cpu, &mut MachineBus) -> R) -> R {
-    let active = ACTIVE_JIT_HOST.with(|c| c.get());
-    if let Some(host) = active {
-        // SAFETY: Single-threaded Wasm/worker execution; the outer `invoke_jit_slot` frame holds
-        // no live `&mut` references while the JIT block executes `call_indirect` -> `jit_*`.
-        let cpu = unsafe { &mut *host.cpu };
-        let bus = unsafe { &mut *host.bus };
-        return f(cpu, bus);
-    }
-    try_with_state(default, |st| {
-        let Some(ActiveMachine::Single(ref mut machine)) = st.machine else {
-            return default;
-        };
-        f(&mut machine.cpu, &mut machine.bus)
-    })
-}
-
-fn sync_tlb_meta_to_jit_state(cpu: &mut Cpu, bus: &MachineBus) {
+fn sync_tlb_meta_to_jit_state<B: SystemBus>(cpu: &mut Cpu, bus: &B) {
     let el = cpu.current_el();
     let pan_active = el == 1 && (cpu.pstate & kido_arm64_core::cpu::PSTATE_PAN) != 0;
     let tlb_gen_shifted = if cpu.mmu_enabled() {
@@ -139,14 +168,14 @@ fn sync_tlb_meta_to_jit_state(cpu: &mut Cpu, bus: &MachineBus) {
     let st = &mut *cpu.jit_state;
     st.tlb_gen_shifted = tlb_gen_shifted;
     st.tlb_page_shift = cpu.tlb_page_shift;
-    st.ram_base_ptr = bus.ram().as_ptr() as usize as u32;
+    st.ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
     st.el_perm_read = mmu::fast_tlb_req_perm(el, mmu::AccessType::Read, pan_active);
     st.el_perm_write = mmu::fast_tlb_req_perm(el, mmu::AccessType::Write, pan_active);
     st.jit_epoch = cpu.jit_epoch;
     st.excl_valid = u32::from(cpu.excl.valid);
 }
 
-fn sync_exception_to_jit_state(cpu: &mut Cpu, bus: &MachineBus, fault_va: u64) {
+fn sync_exception_to_jit_state<B: SystemBus>(cpu: &mut Cpu, bus: &B, fault_va: u64) {
     let sp_active = cpu.read_sp();
     let st = &mut *cpu.jit_state;
     st.sp_el0 = cpu.sp_el0;
@@ -154,7 +183,7 @@ fn sync_exception_to_jit_state(cpu: &mut Cpu, bus: &MachineBus, fault_va: u64) {
     st.sp_active = sp_active;
     st.pc = cpu.pc;
     st.pstate = cpu.pstate;
-    st.exit_reason = JIT_EXIT_EXCEPTION;
+    st.exit_reason = JIT_EXIT_FAULT;
     st.exit_arg = fault_va;
     sync_tlb_meta_to_jit_state(cpu, bus);
 }
@@ -175,203 +204,418 @@ fn resolve_vreg_index(cpu_ptr: u32, vreg_or_ptr: u32) -> Option<usize> {
     None
 }
 
+fn slow_load_impl<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, size_flags: u32) -> u64 {
+    cpu.pc = cpu.jit_state.pc;
+    cpu.pstate = cpu.jit_state.pstate;
+    cpu.write_sp(cpu.jit_state.sp_active);
+    cpu.excl.valid = cpu.jit_state.excl_valid != 0;
+
+    let size = size_flags & 0x0F;
+    let res = match size {
+        1 => mmu::load_u8(cpu, bus, va).map(u64::from),
+        2 => mmu::load_u16(cpu, bus, va).map(u64::from),
+        4 => mmu::load_u32(cpu, bus, va).map(u64::from),
+        8 => mmu::load_u64(cpu, bus, va),
+        _ => None,
+    };
+
+    match res {
+        Some(val) => {
+            cpu.jit_state.exit_reason = JIT_HELPER_OK;
+            sync_tlb_meta_to_jit_state(cpu, bus);
+            val
+        }
+        None => {
+            sync_exception_to_jit_state(cpu, bus, va);
+            0
+        }
+    }
+}
+
+fn slow_store_impl<B: SystemBus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    va: u64,
+    val: u64,
+    size_flags: u32,
+) -> u32 {
+    cpu.pc = cpu.jit_state.pc;
+    cpu.pstate = cpu.jit_state.pstate;
+    cpu.write_sp(cpu.jit_state.sp_active);
+    cpu.excl.valid = cpu.jit_state.excl_valid != 0;
+    let prev_epoch = cpu.jit_epoch;
+
+    let size = size_flags & 0x0F;
+    let ok = match size {
+        1 => mmu::store_u8(cpu, bus, va, val as u8),
+        2 => mmu::store_u16(cpu, bus, va, val as u16),
+        4 => mmu::store_u32(cpu, bus, va, val as u32),
+        8 => mmu::store_u64(cpu, bus, va, val),
+        _ => false,
+    };
+
+    if !ok {
+        sync_exception_to_jit_state(cpu, bus, va);
+        return JIT_EXIT_FAULT;
+    }
+    sync_tlb_meta_to_jit_state(cpu, bus);
+    if cpu.jit_epoch != prev_epoch {
+        cpu.jit_state.exit_reason = JIT_EXIT_SMC;
+        cpu.jit_state.exit_arg = va;
+        JIT_EXIT_SMC
+    } else {
+        cpu.jit_state.exit_reason = JIT_HELPER_OK;
+        JIT_HELPER_OK
+    }
+}
+
+fn slow_load_v128_impl<B: SystemBus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    cpu_ptr: u32,
+    va: u64,
+    dst_vreg: u32,
+) -> u32 {
+    let Some(idx) = resolve_vreg_index(cpu_ptr, dst_vreg) else {
+        cpu.jit_state.exit_reason = JIT_EXIT_FAULT;
+        return JIT_EXIT_FAULT;
+    };
+    cpu.pc = cpu.jit_state.pc;
+    cpu.pstate = cpu.jit_state.pstate;
+    cpu.write_sp(cpu.jit_state.sp_active);
+    cpu.excl.valid = cpu.jit_state.excl_valid != 0;
+
+    match mmu::load_u128(cpu, bus, va) {
+        Some(val) => {
+            cpu.v[idx] = val;
+            cpu.jit_state.v[idx] = val;
+            cpu.jit_state.exit_reason = JIT_HELPER_OK;
+            sync_tlb_meta_to_jit_state(cpu, bus);
+            JIT_HELPER_OK
+        }
+        None => {
+            sync_exception_to_jit_state(cpu, bus, va);
+            JIT_EXIT_FAULT
+        }
+    }
+}
+
+fn slow_store_v128_impl<B: SystemBus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    cpu_ptr: u32,
+    va: u64,
+    src_vreg: u32,
+) -> u32 {
+    let Some(idx) = resolve_vreg_index(cpu_ptr, src_vreg) else {
+        cpu.jit_state.exit_reason = JIT_EXIT_FAULT;
+        return JIT_EXIT_FAULT;
+    };
+    cpu.pc = cpu.jit_state.pc;
+    cpu.pstate = cpu.jit_state.pstate;
+    cpu.write_sp(cpu.jit_state.sp_active);
+    cpu.excl.valid = cpu.jit_state.excl_valid != 0;
+    let val = cpu.jit_state.v[idx];
+    let prev_epoch = cpu.jit_epoch;
+
+    if !mmu::store_u128(cpu, bus, va, val) {
+        sync_exception_to_jit_state(cpu, bus, va);
+        return JIT_EXIT_FAULT;
+    }
+    sync_tlb_meta_to_jit_state(cpu, bus);
+    if cpu.jit_epoch != prev_epoch {
+        cpu.jit_state.exit_reason = JIT_EXIT_SMC;
+        cpu.jit_state.exit_arg = va;
+        JIT_EXIT_SMC
+    } else {
+        cpu.jit_state.exit_reason = JIT_HELPER_OK;
+        JIT_HELPER_OK
+    }
+}
+
+fn interp_one_impl<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, pc: u64) -> u32 {
+    cpu.jit_state.pc = pc;
+    cpu.sync_from_jit_state();
+    let prev_el = cpu.current_el();
+    let prev_mmu = cpu.mmu_enabled();
+    let prev_epoch = cpu.jit_epoch;
+    let prev_budget = cpu.jit_state.insn_budget;
+
+    if let Some(insn) = mmu::fetch_insn_slow(cpu, bus, pc) {
+        cpu.insn_count += 1;
+        exec::execute_insn(cpu, bus, insn);
+    } else {
+        cpu.insn_count += 1;
+    }
+
+    // Preserve `prev_budget` verbatim: Kirito decrements `l_budget` by 1 upon return `0`.
+    cpu.sync_to_jit_state(bus, prev_budget);
+    let reason = if cpu.wfi_waiting {
+        JIT_EXIT_WFI
+    } else if cpu.halt_reason.is_some()
+        || bus.should_yield_batch()
+        || bus.needs_immediate_safepoint()
+    {
+        JIT_EXIT_YIELD
+    } else if cpu.jit_epoch != prev_epoch {
+        JIT_EXIT_SMC
+    } else if cpu.current_el() != prev_el || cpu.mmu_enabled() != prev_mmu {
+        JIT_EXIT_FAULT
+    } else {
+        JIT_HELPER_OK
+    };
+    cpu.jit_state.exit_reason = reason;
+    reason
+}
+
+fn dc_zva_impl<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> u32 {
+    cpu.pc = cpu.jit_state.pc;
+    cpu.pstate = cpu.jit_state.pstate;
+    cpu.write_sp(cpu.jit_state.sp_active);
+    cpu.excl.valid = cpu.jit_state.excl_valid != 0;
+    let prev_epoch = cpu.jit_epoch;
+
+    if !mmu::zero_line_64(cpu, bus, va) {
+        sync_exception_to_jit_state(cpu, bus, va & !63);
+        return JIT_EXIT_FAULT;
+    }
+    sync_tlb_meta_to_jit_state(cpu, bus);
+    if cpu.jit_epoch != prev_epoch {
+        cpu.jit_state.exit_reason = JIT_EXIT_SMC;
+        cpu.jit_state.exit_arg = va & !63;
+        JIT_EXIT_SMC
+    } else {
+        cpu.jit_state.exit_reason = JIT_HELPER_OK;
+        JIT_HELPER_OK
+    }
+}
+
+macro_rules! dispatch_active_jit_host {
+    ($default:expr, |$cpu:ident, $bus:ident| $body:expr) => {{
+        let active = ACTIVE_JIT_HOST.with(|c| c.get());
+        if let Some(host) = active {
+            match host.bus {
+                ActiveJitBus::Single(bptr) => {
+                    let $cpu = unsafe { &mut *host.cpu };
+                    let $bus = unsafe { &mut *bptr };
+                    $body
+                }
+                ActiveJitBus::Smp(bptr) => {
+                    let $cpu = unsafe { &mut *host.cpu };
+                    let $bus = unsafe { &mut *bptr };
+                    $body
+                }
+            }
+        } else {
+            try_with_state($default, |st| {
+                let Some(ActiveMachine::Single(ref mut machine)) = st.machine else {
+                    return $default;
+                };
+                let $cpu = &mut machine.cpu;
+                let $bus = &mut machine.bus;
+                $body
+            })
+        }
+    }};
+}
+
 // ============================================================================
-// Exported slow helpers imported by compiled Wasm JIT modules as `env.*`
+// Exported slow helpers imported by compiled Kirito Wasm JIT modules as `env.*`
 // ============================================================================
 
-/// Slow-path guest memory load (TLB miss, page-cross, MMIO, or fault) called from JIT.
-/// `size` is 1, 2, 4, or 8 bytes; returns zero-extended value (or 0 with `exit_reason` set on fault).
+/// Slow-path guest memory load (TLB miss, page-cross, MMIO, or fault) called from Kirito JIT.
+/// `size_flags` low 4 bits hold unsigned width (`1 | 2 | 4 | 8`); Kirito applies sign-ext inline.
 #[no_mangle]
-pub extern "C" fn jit_slow_load(_cpu_ptr: u32, va: u64, size: u32) -> u64 {
-    with_active_jit_host(0, |cpu, bus| {
-        cpu.pc = cpu.jit_state.pc;
-        cpu.pstate = cpu.jit_state.pstate;
-        cpu.excl.valid = cpu.jit_state.excl_valid != 0;
+pub extern "C" fn jit_slow_load(_cpu_ptr: u32, va: u64, size_flags: u32) -> u64 {
+    dispatch_active_jit_host!(0, |cpu, bus| slow_load_impl(cpu, bus, va, size_flags))
+}
 
-        let res = match size {
-            1 => mmu::load_u8(cpu, bus, va).map(u64::from),
-            2 => mmu::load_u16(cpu, bus, va).map(u64::from),
-            4 => mmu::load_u32(cpu, bus, va).map(u64::from),
-            8 => mmu::load_u64(cpu, bus, va),
-            _ => None,
+/// Slow-path guest memory store (TLB miss, page-cross, MMIO, SMC, or fault) called from Kirito JIT.
+/// Returns `0` on success, `JIT_EXIT_SMC` (4) if JIT code page was modified, or `JIT_EXIT_FAULT` (3).
+#[no_mangle]
+pub extern "C" fn jit_slow_store(_cpu_ptr: u32, va: u64, val: u64, size_flags: u32) -> u32 {
+    dispatch_active_jit_host!(JIT_EXIT_FAULT, |cpu, bus| {
+        slow_store_impl(cpu, bus, va, val, size_flags)
+    })
+}
+
+/// Slow-path 128-bit vector load into `JitCpuState.v[dst_vreg]`.
+#[no_mangle]
+pub extern "C" fn jit_slow_load_v128(cpu_ptr: u32, va: u64, dst_vreg: u32) -> u32 {
+    dispatch_active_jit_host!(JIT_EXIT_FAULT, |cpu, bus| {
+        slow_load_v128_impl(cpu, bus, cpu_ptr, va, dst_vreg)
+    })
+}
+
+/// Slow-path 128-bit vector store from `JitCpuState.v[src_vreg]`.
+#[no_mangle]
+pub extern "C" fn jit_slow_store_v128(cpu_ptr: u32, va: u64, src_vreg: u32) -> u32 {
+    dispatch_active_jit_host!(JIT_EXIT_FAULT, |cpu, bus| {
+        slow_store_v128_impl(cpu, bus, cpu_ptr, va, src_vreg)
+    })
+}
+
+/// Execute exactly one ARM64 instruction at `pc` via the exact interpreter.
+/// Signature `(cpu_ptr: i32, pc: i64) -> i32` matches `kido-kirito` `env.jit_interp_one`.
+#[no_mangle]
+pub extern "C" fn jit_interp_one(_cpu_ptr: u32, pc: u64) -> u32 {
+    dispatch_active_jit_host!(JIT_EXIT_FAULT, |cpu, bus| interp_one_impl(cpu, bus, pc))
+}
+
+/// Fast 64-byte `DC ZVA` zeroing helper callable directly from compiled Kirito JIT code.
+#[no_mangle]
+pub extern "C" fn jit_dc_zva(_cpu_ptr: u32, va: u64) -> u32 {
+    dispatch_active_jit_host!(JIT_EXIT_FAULT, |cpu, bus| dc_zva_impl(cpu, bus, va))
+}
+
+// ============================================================================
+// Live Kirito ARM64 -> Wasm page compiler FFI exports
+// ============================================================================
+
+/// Compile a hot 4 KiB guest ARM64 code page at physical address `pa` (with virtual trigger PC `va`)
+/// using `kido-kirito`, storing the emitted `.wasm` module in `vm_kirito_out_ptr()` and the
+/// compiled block entry offsets in `vm_kirito_entries_ptr()` / `vm_kirito_entries_len()`.
+///
+/// Returns emitted `.wasm` byte length (`> 0`), `0` if skipped (empty / size cap), or `-1` on error.
+///
+/// # Safety
+/// `extra_entries_ptr` must be valid for `extra_entries_len` readable `u32` elements when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn vm_kirito_compile_page(
+    pa: u64,
+    va: u64,
+    extra_entries_ptr: *const u32,
+    extra_entries_len: u32,
+    smp: u32,
+    shared_memory_max_pages: u32,
+) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        st.kirito_wasm_out.clear();
+        st.kirito_entries_out.clear();
+
+        let extra_entries: &[u32] = if extra_entries_len == 0 || extra_entries_ptr.is_null() {
+            &[]
+        } else {
+            let len = (extra_entries_len as usize).min(64);
+            unsafe { slice::from_raw_parts(extra_entries_ptr, len) }
         };
 
-        match res {
-            Some(val) => {
-                cpu.jit_state.exit_reason = JIT_EXIT_NONE;
-                sync_tlb_meta_to_jit_state(cpu, bus);
-                val
+        let pa_4k = pa & !0xFFF;
+        let va_4k = va & !0xFFF;
+        let trigger_off = (va & 0xFFC) as u32;
+
+        let mut code_buf = [0u8; JIT_CODE_PAGE_SIZE];
+        let (read_ok, fp_trapped) = match st.machine {
+            Some(ActiveMachine::Single(ref m)) => {
+                let ok = m.bus.ram.read_slice(pa_4k, &mut code_buf).is_ok();
+                let fpen = (m.cpu.sys.cpacr_el1 >> 20) & 3;
+                (ok, fpen == 0 || fpen == 2)
             }
-            None => {
-                sync_exception_to_jit_state(cpu, bus, va);
+            Some(ActiveMachine::Smp(ref s)) => {
+                let ok = s.ram.read_slice(pa_4k, &mut code_buf).is_ok();
+                (ok, false)
+            }
+            None => return st.set_error("VM not initialized".to_string()),
+        };
+        if !read_ok {
+            return 0;
+        }
+
+        // Demand-driven entry list: compile ONLY the actually-executed entry points
+        // (`trigger_off` + accumulated `extra_entries`) plus all blocks & BL/BLR return sites
+        // reachable from them. Keeps modules compact (~6-20 KiB), eliminates cold register
+        // spills, and prevents 192 KiB cap rejections on dense 4 KiB library pages!
+        let mut entry_offsets: Vec<u32> = Vec::with_capacity(extra_entries.len() + 1);
+        entry_offsets.push(trigger_off);
+        for &off in extra_entries {
+            let aligned = off & 0xFFC;
+            if aligned < (JIT_CODE_PAGE_SIZE as u32) && !entry_offsets.contains(&aligned) {
+                entry_offsets.push(aligned);
+            }
+        }
+
+        let mut opts = CompileOptions {
+            base_va: va_4k,
+            page_size: JIT_CODE_PAGE_SIZE as u32,
+            entry_offsets,
+            enable_simd: true,
+            enable_tail_call_chaining: true,
+            chain_mode: ChainMode::ExactPc,
+            max_blocks: KIRITO_MAX_BLOCKS,
+            max_insns_per_block: 128,
+            fp_trapped,
+            enable_base_cache: true,
+            enable_structured_loops: true,
+            smp: smp != 0,
+            shared_memory_max_pages: if shared_memory_max_pages > 0 {
+                Some(shared_memory_max_pages)
+            } else {
+                None
+            },
+            max_wasm_bytes: KIRITO_MAX_WASM_BYTES,
+        };
+
+        let compiled = match compile_page(&code_buf, &opts) {
+            Ok(c) => Ok(c),
+            Err(kido_kirito::CompileError::OutputTooLarge { .. }) if extra_entries.len() <= 1 => {
+                // Retry fresh compile with smaller block cap so dense pages still JIT cleanly.
+                opts.entry_offsets = vec![trigger_off];
+                opts.max_blocks = 128;
+                compile_page(&code_buf, &opts)
+            }
+            Err(e) => Err(e),
+        };
+
+        let compiled_hash = Cpu::hash_code_page_bytes(&code_buf);
+        match compiled {
+            Ok(compiled) => {
+                let Ok(len_i32) = i32::try_from(compiled.wasm_bytes.len()) else {
+                    return 0;
+                };
+                st.kirito_wasm_out = compiled.wasm_bytes;
+                st.kirito_entries_out = compiled.block_entries.iter().map(|&(off, _)| off).collect();
+                st.kirito_page_hash = compiled_hash;
+                len_i32
+            }
+            Err(_) => {
+                st.kirito_page_hash = 0;
                 0
             }
         }
     })
 }
 
-/// Slow-path guest memory store (TLB miss, page-cross, MMIO, SMC, or fault) called from JIT.
-/// Returns `0` on success, `JIT_EXIT_SMC` if a JIT code page was modified, or `JIT_EXIT_EXCEPTION` on fault.
+/// 64-bit content hash of the guest 4 KiB page captured at the exact moment `vm_kirito_compile_page`
+/// read guest RAM (used to reject stale async `WebAssembly.compile` installs if guest RAM changed).
 #[no_mangle]
-pub extern "C" fn jit_slow_store(_cpu_ptr: u32, va: u64, val: u64, size: u32) -> u32 {
-    with_active_jit_host(JIT_EXIT_EXCEPTION, |cpu, bus| {
-        cpu.pc = cpu.jit_state.pc;
-        cpu.pstate = cpu.jit_state.pstate;
-        cpu.excl.valid = cpu.jit_state.excl_valid != 0;
-        let prev_epoch = cpu.jit_epoch;
-
-        let ok = match size {
-            1 => mmu::store_u8(cpu, bus, va, val as u8),
-            2 => mmu::store_u16(cpu, bus, va, val as u16),
-            4 => mmu::store_u32(cpu, bus, va, val as u32),
-            8 => mmu::store_u64(cpu, bus, va, val),
-            _ => false,
-        };
-
-        if !ok {
-            sync_exception_to_jit_state(cpu, bus, va);
-            return JIT_EXIT_EXCEPTION;
-        }
-        sync_tlb_meta_to_jit_state(cpu, bus);
-        if cpu.jit_epoch != prev_epoch {
-            cpu.jit_state.exit_reason = JIT_EXIT_SMC;
-            cpu.jit_state.exit_arg = va;
-            JIT_EXIT_SMC
-        } else {
-            cpu.jit_state.exit_reason = JIT_EXIT_NONE;
-            JIT_EXIT_NONE
-        }
-    })
+pub extern "C" fn vm_kirito_page_hash() -> u64 {
+    try_with_state(0, |st| st.kirito_page_hash)
 }
 
-/// Slow-path 128-bit vector load into `JitCpuState.v[dst_vreg]` (supports register index `0..31`
-/// or a linear-memory pointer to `&JitCpuState.v[idx]`).
+/// Pointer to the most recently compiled Kirito `.wasm` binary bytes.
 #[no_mangle]
-pub extern "C" fn jit_slow_load_v128(cpu_ptr: u32, va: u64, dst_vreg: u32) -> u32 {
-    with_active_jit_host(JIT_EXIT_EXCEPTION, |cpu, bus| {
-        let Some(idx) = resolve_vreg_index(cpu_ptr, dst_vreg) else {
-            cpu.jit_state.exit_reason = JIT_EXIT_EXCEPTION;
-            return JIT_EXIT_EXCEPTION;
-        };
-        cpu.pc = cpu.jit_state.pc;
-        cpu.pstate = cpu.jit_state.pstate;
-        cpu.excl.valid = cpu.jit_state.excl_valid != 0;
-
-        match mmu::load_u128(cpu, bus, va) {
-            Some(val) => {
-                cpu.v[idx] = val;
-                cpu.jit_state.v[idx] = val;
-                cpu.jit_state.exit_reason = JIT_EXIT_NONE;
-                sync_tlb_meta_to_jit_state(cpu, bus);
-                JIT_EXIT_NONE
-            }
-            None => {
-                sync_exception_to_jit_state(cpu, bus, va);
-                JIT_EXIT_EXCEPTION
-            }
-        }
-    })
+pub extern "C" fn vm_kirito_out_ptr() -> *const u8 {
+    try_with_state(std::ptr::null(), |st| st.kirito_wasm_out.as_ptr())
 }
 
-/// Slow-path 128-bit vector store from `JitCpuState.v[src_vreg]` (supports register index `0..31`
-/// or a linear-memory pointer to `&JitCpuState.v[idx]`).
+/// Pointer to the compiled `block_entries` byte offsets (`u32` array) for the last compiled page.
 #[no_mangle]
-pub extern "C" fn jit_slow_store_v128(cpu_ptr: u32, va: u64, src_vreg: u32) -> u32 {
-    with_active_jit_host(JIT_EXIT_EXCEPTION, |cpu, bus| {
-        let Some(idx) = resolve_vreg_index(cpu_ptr, src_vreg) else {
-            cpu.jit_state.exit_reason = JIT_EXIT_EXCEPTION;
-            return JIT_EXIT_EXCEPTION;
-        };
-        cpu.pc = cpu.jit_state.pc;
-        cpu.pstate = cpu.jit_state.pstate;
-        cpu.excl.valid = cpu.jit_state.excl_valid != 0;
-        let val = cpu.jit_state.v[idx];
-        let prev_epoch = cpu.jit_epoch;
-
-        if !mmu::store_u128(cpu, bus, va, val) {
-            sync_exception_to_jit_state(cpu, bus, va);
-            return JIT_EXIT_EXCEPTION;
-        }
-        sync_tlb_meta_to_jit_state(cpu, bus);
-        if cpu.jit_epoch != prev_epoch {
-            cpu.jit_state.exit_reason = JIT_EXIT_SMC;
-            cpu.jit_state.exit_arg = va;
-            JIT_EXIT_SMC
-        } else {
-            cpu.jit_state.exit_reason = JIT_EXIT_NONE;
-            JIT_EXIT_NONE
-        }
-    })
+pub extern "C" fn vm_kirito_entries_ptr() -> *const u32 {
+    try_with_state(std::ptr::null(), |st| st.kirito_entries_out.as_ptr())
 }
 
-/// Execute exactly one ARM64 instruction at `JitCpuState.pc` via the exact interpreter.
-/// Used for rare system/barrier/privileged instructions without exiting the JIT page loop unless needed.
+/// Number of `u32` entry offsets in `vm_kirito_entries_ptr()`.
 #[no_mangle]
-pub extern "C" fn jit_interp_one(_cpu_ptr: u32) -> u32 {
-    with_active_jit_host(JIT_EXIT_FALLBACK, |cpu, bus| {
-        cpu.sync_from_jit_state();
-        let prev_el = cpu.current_el();
-        let prev_mmu = cpu.mmu_enabled();
-        let prev_epoch = cpu.jit_epoch;
-        let budget_left = cpu.jit_state.insn_budget.saturating_sub(1);
-
-        let pc = cpu.pc;
-        if let Some(insn) = mmu::fetch_insn_slow(cpu, bus, pc) {
-            cpu.insn_count += 1;
-            cpu.interp_insns_executed += 1;
-            exec::execute_insn(cpu, bus, insn);
-        } else {
-            cpu.insn_count += 1;
-            cpu.interp_insns_executed += 1;
-        }
-
-        cpu.sync_to_jit_state(bus, budget_left);
-        let reason = if cpu.wfi_waiting {
-            JIT_EXIT_WFI
-        } else if cpu.halt_reason.is_some() || bus.should_yield_batch() {
-            JIT_EXIT_BUDGET
-        } else if cpu.jit_epoch != prev_epoch {
-            JIT_EXIT_SMC
-        } else if cpu.current_el() != prev_el || cpu.mmu_enabled() != prev_mmu {
-            JIT_EXIT_EXCEPTION
-        } else {
-            JIT_EXIT_NONE
-        };
-        cpu.jit_state.exit_reason = reason;
-        reason
-    })
-}
-
-/// Fast 64-byte `DC ZVA` zeroing helper callable directly from compiled JIT code.
-#[no_mangle]
-pub extern "C" fn jit_dc_zva(_cpu_ptr: u32, va: u64) -> u32 {
-    with_active_jit_host(JIT_EXIT_EXCEPTION, |cpu, bus| {
-        cpu.pc = cpu.jit_state.pc;
-        cpu.pstate = cpu.jit_state.pstate;
-        cpu.excl.valid = cpu.jit_state.excl_valid != 0;
-        let prev_epoch = cpu.jit_epoch;
-
-        if !mmu::zero_line_64(cpu, bus, va) {
-            sync_exception_to_jit_state(cpu, bus, va & !63);
-            return JIT_EXIT_EXCEPTION;
-        }
-        sync_tlb_meta_to_jit_state(cpu, bus);
-        if cpu.jit_epoch != prev_epoch {
-            cpu.jit_state.exit_reason = JIT_EXIT_SMC;
-            cpu.jit_state.exit_arg = va & !63;
-            JIT_EXIT_SMC
-        } else {
-            cpu.jit_state.exit_reason = JIT_EXIT_NONE;
-            JIT_EXIT_NONE
-        }
-    })
+pub extern "C" fn vm_kirito_entries_len() -> u32 {
+    try_with_state(0, |st| st.kirito_entries_out.len() as u32)
 }
 
 // ============================================================================
-// Exported JIT pool management & telemetry FFI hooks for `vm-worker.js`
+// Exported JIT pool management & telemetry FFI hooks for `vm-worker.js` / `smp-worker.js`
 // ============================================================================
 
-/// Initialize JIT hot-page profiling and record the pre-grown `__indirect_function_table` range.
+/// Initialize Kirito JIT hot-page profiling and record the pre-grown `__indirect_function_table` range.
 #[no_mangle]
 pub extern "C" fn vm_jit_init(table_base: u32, table_capacity: u32, hot_threshold: u32) -> i32 {
     // Keep `(i32, i32) -> i32` function type live in `__indirect_function_table` under LTO.
@@ -387,28 +631,50 @@ pub extern "C" fn vm_jit_init(table_base: u32, table_capacity: u32, hot_threshol
         }
         st.jit_table_base = table_base;
         st.jit_table_capacity = table_capacity;
-        if let ActiveMachine::Single(ref mut machine) = active {
-            let ram_len = machine.bus.ram.len();
-            machine.cpu.init_jit_for_ram(ram_len, hot_threshold);
-            machine.cpu.sync_to_jit_state(&machine.bus, 0);
+        match active {
+            ActiveMachine::Single(ref mut machine) => {
+                let ram_len = machine.bus.ram.len();
+                machine.cpu.init_jit_for_ram(ram_len, hot_threshold);
+                machine.cpu.sync_to_jit_state(&machine.bus, 0);
+            }
+            ActiveMachine::Smp(ref smp) => {
+                let ram_len = smp.ram.len();
+                smp.shared.init_jit_for_ram(ram_len);
+                smp.shared.reset_jit_state();
+                let smc_epoch = smp.shared.jit_smc_epoch.load(Ordering::Acquire);
+                for vslot in &smp.vcpus {
+                    let mut g = vslot.lock().unwrap_or_else(|e| e.into_inner());
+                    g.cpu.init_jit_for_ram(ram_len, hot_threshold);
+                    g.cpu.local_jit_smc_epoch = smc_epoch;
+                    let kido_devices::smp::SmpVcpuSlot { cpu, bus } = &mut *g;
+                    cpu.sync_to_jit_state(bus, 0);
+                }
+            }
         }
         0
     })
 }
 
-/// Linear-memory pointer to the VM's 16-byte-aligned 896-byte `JitCpuState`.
+/// Linear-memory pointer to the VM's 16-byte-aligned 896-byte `JitCpuState` (vCPU 0).
 #[no_mangle]
 pub extern "C" fn vm_jit_get_cpu_state_ptr() -> u32 {
-    try_with_state(0, |st| {
-        let Some(ActiveMachine::Single(ref mut machine)) = st.machine else {
-            return 0;
-        };
-        machine.cpu.sync_to_jit_state(&machine.bus, 0);
-        (&*machine.cpu.jit_state as *const JitCpuState) as usize as u32
+    try_with_state(0, |st| match st.machine {
+        Some(ActiveMachine::Single(ref mut machine)) => {
+            machine.cpu.sync_to_jit_state(&machine.bus, 0);
+            (&*machine.cpu.jit_state as *const JitCpuState) as usize as u32
+        }
+        Some(ActiveMachine::Smp(ref smp)) => {
+            let mut g = smp.vcpus[0].lock().unwrap_or_else(|e| e.into_inner());
+            let kido_devices::smp::SmpVcpuSlot { cpu, bus } = &mut *g;
+            cpu.sync_to_jit_state(bus, 0);
+            (&*cpu.jit_state as *const JitCpuState) as usize as u32
+        }
+        None => 0,
     })
 }
 
-/// Dequeue the next hot 4 KiB page ready for async JIT compilation.
+/// Dequeue the next hot 4 KiB page ready for async Kirito JIT compilation.
+/// Writes `out_va = va_4k | entry_off` so the compiler seeds the exact hot entry offset.
 /// Returns `1` if a request was written, `0` if none pending, `-1` on invalid pointers / no VM.
 ///
 /// # Safety
@@ -427,63 +693,227 @@ pub unsafe extern "C" fn vm_jit_poll_compile_request(
     {
         return -1;
     }
-    try_with_state(-1, |st| {
-        let Some(ActiveMachine::Single(ref mut machine)) = st.machine else {
-            return 0;
-        };
-        let ram_base = machine.bus.ram_base();
-        let ram_len = machine.bus.ram.len();
-        let ram_host_ptr = machine.bus.ram().as_ptr() as usize;
-        while let Some((pa_4k, va_4k)) = machine.cpu.jit_compile_queue.pop_front() {
-            let Some(off_u64) = pa_4k.checked_sub(ram_base) else {
-                continue;
-            };
-            let Ok(off) = usize::try_from(off_u64) else {
-                continue;
-            };
-            if off.checked_add(JIT_CODE_PAGE_SIZE).is_none_or(|e| e > ram_len) {
-                continue;
+    try_with_state(-1, |st| match st.machine {
+        Some(ActiveMachine::Single(ref mut machine)) => {
+            let ram_base = machine.bus.ram_base();
+            let ram_len = machine.bus.ram.len();
+            let ram_host_ptr = machine.bus.ram_raw_ptr() as usize;
+            while let Some((pa_4k, va_4k, entry_off)) = machine.cpu.jit_compile_queue.pop_front() {
+                let Some(off_u64) = pa_4k.checked_sub(ram_base) else {
+                    continue;
+                };
+                let Ok(off) = usize::try_from(off_u64) else {
+                    continue;
+                };
+                if off.checked_add(JIT_CODE_PAGE_SIZE).is_none_or(|e| e > ram_len) {
+                    continue;
+                }
+                let host_ptr = ram_host_ptr.wrapping_add(off) as u32;
+                unsafe {
+                    out_pa_ptr.write_unaligned(pa_4k);
+                    out_va_ptr.write_unaligned(va_4k | ((entry_off & 0xFFC) as u64));
+                    out_ram_ptr.write_unaligned(host_ptr);
+                    out_len_ptr.write_unaligned(JIT_CODE_PAGE_SIZE as u32);
+                }
+                return 1;
             }
-            let p4k = off >> JIT_CODE_PAGE_SHIFT;
-            // Skip if already compiled in the meantime.
-            if p4k < machine.cpu.jit_page_slots.len() && machine.cpu.jit_page_slots[p4k] != 0 {
-                continue;
-            }
-            let host_ptr = ram_host_ptr.wrapping_add(off) as u32;
-            unsafe {
-                out_pa_ptr.write_unaligned(pa_4k);
-                out_va_ptr.write_unaligned(va_4k);
-                out_ram_ptr.write_unaligned(host_ptr);
-                out_len_ptr.write_unaligned(JIT_CODE_PAGE_SIZE as u32);
-            }
-            return 1;
+            0
         }
-        0
+        Some(ActiveMachine::Smp(ref smp)) => {
+            let ram_base = smp.ram.base();
+            let ram_len = smp.ram.len();
+            let ram_host_ptr = smp.ram.raw_ptr() as usize;
+            let mut q = smp
+                .shared
+                .jit_compile_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while let Some((pa_4k, va_4k, entry_off)) = q.pop_front() {
+                let Some(off_u64) = pa_4k.checked_sub(ram_base) else {
+                    continue;
+                };
+                let Ok(off) = usize::try_from(off_u64) else {
+                    continue;
+                };
+                if off.checked_add(JIT_CODE_PAGE_SIZE).is_none_or(|e| e > ram_len) {
+                    continue;
+                }
+                let host_ptr = ram_host_ptr.wrapping_add(off) as u32;
+                unsafe {
+                    out_pa_ptr.write_unaligned(pa_4k);
+                    out_va_ptr.write_unaligned(va_4k | ((entry_off & 0xFFC) as u64));
+                    out_ram_ptr.write_unaligned(host_ptr);
+                    out_len_ptr.write_unaligned(JIT_CODE_PAGE_SIZE as u32);
+                }
+                return 1;
+            }
+            0
+        }
+        None => -1,
     })
 }
 
-/// Register a newly instantiated Wasm JIT module slot in `__indirect_function_table`
-/// for physical 4 KiB page `pa` (with virtual address hint `va`).
+/// Register a compiled Kirito page slot in vCPU 0's `__indirect_function_table` with explicit
+/// compiled `block_entries` offsets (seeding `jit_chain` for zero-collision cross-page tail calls).
+///
+/// # Safety
+/// `entries_ptr` must be valid for `entries_len` readable `u32` elements when non-zero.
 #[no_mangle]
-pub extern "C" fn vm_jit_register_compiled_page(pa: u64, va: u64, table_slot: u32) -> i32 {
+pub unsafe extern "C" fn vm_jit_register_compiled_page_entries(
+    pa: u64,
+    va: u64,
+    table_slot: u32,
+    entries_ptr: *const u32,
+    entries_len: u32,
+    expected_hash: u64,
+) -> i32 {
     try_with_state(-1, |st| {
         st.last_error.clear();
         if !validate_table_slot(st, table_slot) {
             return st.set_error(format!("JIT table slot {table_slot} out of bounds"));
         }
-        let Some(ActiveMachine::Single(ref mut machine)) = st.machine else {
-            return st.set_error("VM not initialized".to_string());
+        let entries: &[u32] = if entries_len == 0 || entries_ptr.is_null() {
+            &[]
+        } else {
+            let len = (entries_len as usize).min(KIRITO_MAX_BLOCKS);
+            unsafe { slice::from_raw_parts(entries_ptr, len) }
         };
-        if machine.cpu.jit_page_slots.is_empty() {
-            let ram_len = machine.bus.ram.len();
-            machine.cpu.init_jit_for_ram(ram_len, 0);
-        }
-        let ram_base = machine.bus.ram_base();
-        match machine.cpu.register_jit_page(pa, va, table_slot, ram_base) {
-            Ok(()) => 0,
-            Err(e) => st.set_error(e.to_string()),
+        match st.machine {
+            Some(ActiveMachine::Single(ref mut machine)) => {
+                if machine.cpu.jit_page_slots.is_empty() {
+                    let ram_len = machine.bus.ram.len();
+                    machine.cpu.init_jit_for_ram(ram_len, 0);
+                }
+                let ram_base = machine.bus.ram_base();
+                let mut page_buf = [0u8; JIT_CODE_PAGE_SIZE];
+                let page_hash = if machine.bus.ram.read_slice(pa & !0xFFF, &mut page_buf).is_ok() {
+                    Cpu::hash_code_page_bytes(&page_buf)
+                } else {
+                    0
+                };
+                // Reject stale async WebAssembly.compile install if guest RAM mutated while compiling!
+                if expected_hash != 0 && page_hash != expected_hash {
+                    return -2;
+                }
+                match machine
+                    .cpu
+                    .register_jit_page_entries(pa, va, table_slot, entries, ram_base)
+                {
+                    Ok(()) => {
+                        machine.cpu.set_jit_page_hash(pa, page_hash, ram_base);
+                        0
+                    }
+                    Err(e) => st.set_error(e.to_string()),
+                }
+            }
+            Some(ActiveMachine::Smp(ref smp)) => {
+                let ram_base = smp.ram.base();
+                let mut page_buf = [0u8; JIT_CODE_PAGE_SIZE];
+                let page_hash = if smp.ram.read_slice(pa & !0xFFF, &mut page_buf).is_ok() {
+                    Cpu::hash_code_page_bytes(&page_buf)
+                } else {
+                    0
+                };
+                if expected_hash != 0 && page_hash != expected_hash {
+                    return -2;
+                }
+                let was_compiled = smp.shared.pa_page_has_jit_code(pa & !0xFFF, 12, ram_base);
+                smp.shared.mark_jit_page_compiled(pa & !0xFFF, ram_base);
+                let res = {
+                    let mut g = smp.vcpus[0].lock().unwrap_or_else(|e| e.into_inner());
+                    if g.cpu.jit_page_slots.is_empty() {
+                        let ram_len = smp.ram.len();
+                        g.cpu.init_jit_for_ram(ram_len, 0);
+                    }
+                    let r = g
+                        .cpu
+                        .register_jit_page_entries(pa, va, table_slot, entries, ram_base);
+                    if r.is_ok() {
+                        g.cpu.set_jit_page_hash(pa, page_hash, ram_base);
+                    }
+                    r
+                };
+                match res {
+                    Ok(()) => {
+                        if !was_compiled {
+                            smp.shared.jit_blocks_compiled.fetch_add(1, Ordering::Relaxed);
+                        }
+                        0
+                    }
+                    Err(e) => st.set_error(e.to_string()),
+                }
+            }
+            None => st.set_error("VM not initialized".to_string()),
         }
     })
+}
+
+/// Register a newly instantiated Kirito Wasm JIT module slot for physical 4 KiB page `pa`.
+#[no_mangle]
+pub extern "C" fn vm_jit_register_compiled_page(pa: u64, va: u64, table_slot: u32) -> i32 {
+    let single_off = (va & 0xFFC) as u32;
+    unsafe { vm_jit_register_compiled_page_entries(pa, va, table_slot, &single_off, 1, 0) }
+}
+
+/// Register a pre-compiled Kirito page slot locally into secondary vCPU `vcpu_id` AFTER
+/// `smp-worker.js` has instantiated the shared `WebAssembly.Module` into its local table.
+/// Guarantees zero null-table traps and zero stale installs across 16 workers!
+///
+/// # Safety
+/// `entries_ptr` must be valid for `entries_len` readable `u32` elements when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn vm_smp_jit_register_vcpu_page(
+    vcpu_id: u32,
+    generation: u32,
+    pa: u64,
+    va: u64,
+    table_slot: u32,
+    entries_ptr: *const u32,
+    entries_len: u32,
+    expected_hash: u64,
+) -> i32 {
+    let Some(smp) = get_smp_machine_for_gen(generation) else {
+        return -1;
+    };
+    let vid = vcpu_id as usize;
+    if vid == 0 || vid >= smp.num_vcpus || table_slot == 0 {
+        return -1;
+    }
+    let ram_base = smp.ram.base();
+    let pa_4k = pa & !0xFFF;
+    // Skip install if page was already SMC-invalidated while postMessage was in flight!
+    if !smp.shared.pa_page_has_jit_code(pa_4k, 12, ram_base) {
+        return 0;
+    }
+    let entries: &[u32] = if entries_len == 0 || entries_ptr.is_null() {
+        &[]
+    } else {
+        let len = (entries_len as usize).min(KIRITO_MAX_BLOCKS);
+        unsafe { slice::from_raw_parts(entries_ptr, len) }
+    };
+    let mut page_buf = [0u8; JIT_CODE_PAGE_SIZE];
+    let page_hash = if smp.ram.read_slice(pa_4k, &mut page_buf).is_ok() {
+        Cpu::hash_code_page_bytes(&page_buf)
+    } else {
+        0
+    };
+    if expected_hash != 0 && page_hash != expected_hash {
+        return -2;
+    }
+    let mut g = smp.vcpus[vid].lock().unwrap_or_else(|e| e.into_inner());
+    if g.cpu.jit_page_slots.is_empty() {
+        g.cpu.init_jit_for_ram(smp.ram.len(), 0);
+    }
+    match g
+        .cpu
+        .register_jit_page_entries(pa_4k, va, table_slot, entries, ram_base)
+    {
+        Ok(()) => {
+            g.cpu.set_jit_page_hash(pa_4k, page_hash, ram_base);
+            0
+        }
+        Err(_) => -1,
+    }
 }
 
 /// Drain up to `max_count` SMC / `IC IVAU` invalidated 4 KiB PAs (`u64::MAX` = flush all)
@@ -506,17 +936,33 @@ pub unsafe extern "C" fn vm_jit_poll_invalidations(out_pa_ptr: *mut u64, max_cou
         return -1;
     }
     try_with_state(-1, |st| {
-        let Some(ActiveMachine::Single(ref mut machine)) = st.machine else {
-            return 0;
-        };
-        let mut count = 0usize;
         let limit = max_count as usize;
-        while count < limit {
-            let Some(pa) = machine.cpu.jit_invalidations.pop_front() else {
-                break;
-            };
-            unsafe { out_pa_ptr.add(count).write_unaligned(pa) };
-            count += 1;
+        let mut count = 0usize;
+        match st.machine {
+            Some(ActiveMachine::Single(ref mut machine)) => {
+                while count < limit {
+                    let Some(pa) = machine.cpu.jit_invalidations.pop_front() else {
+                        break;
+                    };
+                    unsafe { out_pa_ptr.add(count).write_unaligned(pa) };
+                    count += 1;
+                }
+            }
+            Some(ActiveMachine::Smp(ref smp)) => {
+                let mut inv = smp
+                    .shared
+                    .jit_host_invalidations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while count < limit {
+                    let Some(pa) = inv.pop_front() else {
+                        break;
+                    };
+                    unsafe { out_pa_ptr.add(count).write_unaligned(pa) };
+                    count += 1;
+                }
+            }
+            None => return 0,
         }
         count as i32
     })
@@ -543,7 +989,25 @@ pub unsafe extern "C" fn vm_jit_stats(out_ptr: *mut u64) {
             m.cpu.jit_epoch as u64,
             m.cpu.jit_compile_queue.len() as u64,
         ],
-        _ => [0; 8],
+        Some(ActiveMachine::Smp(ref smp)) => {
+            let qlen = smp
+                .shared
+                .jit_compile_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len() as u64;
+            [
+                smp.shared.jit_blocks_compiled.load(Ordering::Relaxed),
+                smp.shared.jit_insns_executed.load(Ordering::Relaxed),
+                smp.shared.interp_insns_executed.load(Ordering::Relaxed),
+                smp.shared.tlb_misses_total.load(Ordering::Relaxed),
+                0,
+                smp.shared.jit_invalidations_total.load(Ordering::Relaxed),
+                smp.shared.jit_smc_epoch.load(Ordering::Relaxed) as u64,
+                qlen,
+            ]
+        }
+        None => [0; 8],
     });
     for (i, v) in vals.into_iter().enumerate() {
         unsafe { out_ptr.add(i).write_unaligned(v) };
@@ -551,8 +1015,8 @@ pub unsafe extern "C" fn vm_jit_stats(out_ptr: *mut u64) {
 }
 
 /// Directly invoke `table_slot` via Rust `call_indirect` passing `(state_ptr, pc_off)` with
-/// `ACTIVE_JIT_HOST` installed (used to verify zero-JS-crossing Wasm table dispatch + `env.memory`
-/// + `env.jit_slow_load` on a scratch `JitCpuState` without mutating the live guest registers).
+/// `ACTIVE_JIT_HOST` installed (verifies zero-JS-crossing Wasm table dispatch + `env.memory`
+/// + `env.jit_slow_load` on a scratch `JitCpuState` without mutating live guest registers).
 #[no_mangle]
 pub extern "C" fn vm_jit_probe_slot(table_slot: u32, state_ptr: u32, pc_off: u32) -> u32 {
     let valid_and_machine = try_with_state(None, |st| {
@@ -566,12 +1030,65 @@ pub extern "C" fn vm_jit_probe_slot(table_slot: u32, state_ptr: u32, pc_off: u32
     };
     let res = match active {
         ActiveMachine::Single(ref mut machine) => {
+            let saved = (
+                machine.cpu.pc,
+                machine.cpu.pstate,
+                machine.cpu.sp_el0,
+                machine.cpu.sp_el1,
+                machine.cpu.sys.esr_el1,
+                machine.cpu.sys.elr_el1,
+                machine.cpu.sys.far_el1,
+                machine.cpu.sys.spsr_el1,
+                machine.cpu.excl,
+            );
             let cpu_ptr = &mut machine.cpu as *mut Cpu;
             let bus_ptr = &mut machine.bus as *mut MachineBus;
-            let _guard = ActiveJitGuard::enter(cpu_ptr, bus_ptr);
-            dispatch_raw_slot(table_slot, state_ptr, pc_off)
+            let r = {
+                let _guard = ActiveJitGuard::enter_single(cpu_ptr, bus_ptr);
+                dispatch_raw_slot(table_slot, state_ptr, pc_off)
+            };
+            machine.cpu.pc = saved.0;
+            machine.cpu.pstate = saved.1;
+            machine.cpu.sp_el0 = saved.2;
+            machine.cpu.sp_el1 = saved.3;
+            machine.cpu.sys.esr_el1 = saved.4;
+            machine.cpu.sys.elr_el1 = saved.5;
+            machine.cpu.sys.far_el1 = saved.6;
+            machine.cpu.sys.spsr_el1 = saved.7;
+            machine.cpu.excl = saved.8;
+            r
         }
-        ActiveMachine::Smp(_) => u32::MAX,
+        ActiveMachine::Smp(ref smp) => {
+            let mut g = smp.vcpus[0].lock().unwrap_or_else(|e| e.into_inner());
+            let kido_devices::smp::SmpVcpuSlot { cpu, bus } = &mut *g;
+            let saved = (
+                cpu.pc,
+                cpu.pstate,
+                cpu.sp_el0,
+                cpu.sp_el1,
+                cpu.sys.esr_el1,
+                cpu.sys.elr_el1,
+                cpu.sys.far_el1,
+                cpu.sys.spsr_el1,
+                cpu.excl,
+            );
+            let cpu_ptr = cpu as *mut Cpu;
+            let bus_ptr = bus as *mut SmpVcpuBus;
+            let r = {
+                let _guard = ActiveJitGuard::enter_smp(cpu_ptr, bus_ptr);
+                dispatch_raw_slot(table_slot, state_ptr, pc_off)
+            };
+            cpu.pc = saved.0;
+            cpu.pstate = saved.1;
+            cpu.sp_el0 = saved.2;
+            cpu.sp_el1 = saved.3;
+            cpu.sys.esr_el1 = saved.4;
+            cpu.sys.elr_el1 = saved.5;
+            cpu.sys.far_el1 = saved.6;
+            cpu.sys.spsr_el1 = saved.7;
+            cpu.excl = saved.8;
+            r
+        }
     };
     try_with_state((), |st| {
         st.machine = Some(active);

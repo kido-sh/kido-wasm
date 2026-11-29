@@ -1,10 +1,13 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Condvar, Mutex};
+use std::sync::Condvar;
+use std::sync::{Mutex, OnceLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 use crate::gic::{GicVersion, GIC_NUM_IRQS};
+use crate::jit_abi::{JIT_CODE_PAGE_SHIFT, JIT_SMC_THRASH_LIMIT};
 use crate::timer::{TIMER_FREQ_HZ, TIMER_PPI_PHYS, TIMER_PPI_VIRT};
 
 /// Maximum vCPUs supported by the SMP engine (Aff0 = 0..15, matching GICv3 SGI TargetList).
@@ -1479,6 +1482,26 @@ pub struct SmpShared {
     pub fast_forward_all_wfi: AtomicU32,
     /// 4096-entry striped spinlock + gen table for 128-bit pair atomics (`LDXP`/`STXP`/`CASP`).
     pub stripes: Box<[StripeLock; STRIPED_LOCK_COUNT]>,
+    /// Shared 4 KiB physical page JIT code presence bitmap (for cross-core Fast-TLB SMC trap).
+    pub jit_code_bitmap: OnceLock<Vec<AtomicU64>>,
+    /// Shared 4 KiB physical page queued/compiled/no_jit bitmap (deduplicates across all 16 cores).
+    pub jit_queued_bitmap: OnceLock<Vec<AtomicU64>>,
+    /// Shared per-4K-page SMC invalidation count (thrash breaker: `> JIT_SMC_THRASH_LIMIT` -> `no_jit`).
+    pub jit_smc_counts: OnceLock<Vec<AtomicU8>>,
+    /// Global SMP SMC invalidation epoch (checked lock-free on every vCPU safepoint).
+    pub jit_smc_epoch: AtomicU32,
+    /// Bounded ring of `(epoch, pa_4k)` invalidations so every secondary vCPU stays coherent.
+    pub jit_smc_events: Mutex<VecDeque<(u32, u64)>>,
+    /// Invalidated 4 KiB PAs (`u64::MAX` = flush all) awaiting JS table cleanup across workers.
+    pub jit_host_invalidations: Mutex<VecDeque<u64>>,
+    /// Deduplicated hot-page compile requests `(pa_4k, va_4k, entry_off)` from ANY vCPU.
+    pub jit_compile_queue: Mutex<VecDeque<(u64, u64, u32)>>,
+    /// Aggregate SMP JIT telemetry counters.
+    pub jit_blocks_compiled: AtomicU64,
+    pub jit_insns_executed: AtomicU64,
+    pub interp_insns_executed: AtomicU64,
+    pub jit_invalidations_total: AtomicU64,
+    pub tlb_misses_total: AtomicU64,
 }
 
 impl SmpShared {
@@ -1511,7 +1534,254 @@ impl SmpShared {
             paused_ack_mask: AtomicU32::new(0),
             fast_forward_all_wfi: AtomicU32::new(0),
             stripes,
+            jit_code_bitmap: OnceLock::new(),
+            jit_queued_bitmap: OnceLock::new(),
+            jit_smc_counts: OnceLock::new(),
+            jit_smc_epoch: AtomicU32::new(1),
+            jit_smc_events: Mutex::new(VecDeque::new()),
+            jit_host_invalidations: Mutex::new(VecDeque::new()),
+            jit_compile_queue: Mutex::new(VecDeque::new()),
+            jit_blocks_compiled: AtomicU64::new(0),
+            jit_insns_executed: AtomicU64::new(0),
+            interp_insns_executed: AtomicU64::new(0),
+            jit_invalidations_total: AtomicU64::new(0),
+            tlb_misses_total: AtomicU64::new(0),
         }
+    }
+
+    /// Initialize shared 4 KiB physical page JIT bitmaps & thrash counters for `ram_bytes`.
+    pub fn init_jit_for_ram(&self, ram_bytes: usize) {
+        let num_4k = ram_bytes >> JIT_CODE_PAGE_SHIFT;
+        let words = num_4k.div_ceil(64);
+        let _ = self
+            .jit_code_bitmap
+            .get_or_init(|| (0..words).map(|_| AtomicU64::new(0)).collect());
+        let _ = self
+            .jit_queued_bitmap
+            .get_or_init(|| (0..words).map(|_| AtomicU64::new(0)).collect());
+        let _ = self
+            .jit_smc_counts
+            .get_or_init(|| (0..num_4k).map(|_| AtomicU8::new(0)).collect());
+    }
+
+    /// Reset shared JIT state for a fresh VM / snapshot restore.
+    pub fn reset_jit_state(&self) {
+        if let Some(bm) = self.jit_code_bitmap.get() {
+            for w in bm {
+                w.store(0, Ordering::Release);
+            }
+        }
+        if let Some(bm) = self.jit_queued_bitmap.get() {
+            for w in bm {
+                w.store(0, Ordering::Release);
+            }
+        }
+        if let Some(cnts) = self.jit_smc_counts.get() {
+            for c in cnts {
+                c.store(0, Ordering::Relaxed);
+            }
+        }
+        self.jit_smc_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.jit_host_invalidations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.jit_compile_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.jit_blocks_compiled.store(0, Ordering::Relaxed);
+        self.jit_insns_executed.store(0, Ordering::Relaxed);
+        self.interp_insns_executed.store(0, Ordering::Relaxed);
+        self.jit_invalidations_total.store(0, Ordering::Relaxed);
+        self.tlb_misses_total.store(0, Ordering::Relaxed);
+        self.jit_smc_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline(always)]
+    pub fn pa_page_has_jit_code(&self, pa_page: u64, page_shift: u32, ram_base: u64) -> bool {
+        let Some(bm) = self.jit_code_bitmap.get() else {
+            return false;
+        };
+        let Some(off) = pa_page.checked_sub(ram_base) else {
+            return false;
+        };
+        let start_4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
+        let word = start_4k >> 6;
+        if word >= bm.len() {
+            return false;
+        }
+        let count_4k = 1usize << page_shift.saturating_sub(JIT_CODE_PAGE_SHIFT);
+        let mask = if count_4k >= 64 {
+            u64::MAX
+        } else {
+            ((1u64 << count_4k) - 1) << (start_4k & 63)
+        };
+        (bm[word].load(Ordering::Acquire) & mask) != 0
+    }
+
+    #[inline]
+    pub fn mark_jit_page_compiled(&self, pa_4k: u64, ram_base: u64) {
+        let Some(off) = pa_4k.checked_sub(ram_base) else {
+            return;
+        };
+        let p4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
+        let word = p4k >> 6;
+        let bit = 1u64 << (p4k & 63);
+        if let Some(bm) = self.jit_code_bitmap.get() {
+            if word < bm.len() {
+                bm[word].fetch_or(bit, Ordering::Release);
+            }
+        }
+        if let Some(qb) = self.jit_queued_bitmap.get() {
+            if word < qb.len() {
+                qb[word].fetch_or(bit, Ordering::Release);
+            }
+        }
+    }
+
+    /// Deduplicated hot-page compile enqueue from any vCPU (`0..num_vcpus`).
+    pub fn enqueue_jit_compile(&self, pa_4k: u64, va_4k: u64, entry_off: u32, ram_base: u64) {
+        let Some(qb) = self.jit_queued_bitmap.get() else {
+            return;
+        };
+        let Some(off) = pa_4k.checked_sub(ram_base) else {
+            return;
+        };
+        let p4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
+        let word = p4k >> 6;
+        let bit = 1u64 << (p4k & 63);
+        if word >= qb.len() {
+            return;
+        }
+        if (qb[word].fetch_or(bit, Ordering::AcqRel) & bit) != 0 {
+            return;
+        }
+        let mut q = self
+            .jit_compile_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if q.len() < 256 {
+            q.push_back((pa_4k, va_4k, entry_off & 0xFFC));
+        } else {
+            qb[word].fetch_and(!bit, Ordering::Release);
+        }
+    }
+
+    /// Invalidate a single 4 KiB physical page across ALL vCPUs (SMC write or `IC IVAU`).
+    /// Returns `true` if the page actually held JIT code.
+    pub fn invalidate_jit_pa(&self, pa: u64, ram_base: u64) -> bool {
+        let Some(bm) = self.jit_code_bitmap.get() else {
+            return false;
+        };
+        let Some(off) = pa.checked_sub(ram_base) else {
+            return false;
+        };
+        let p4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
+        let word = p4k >> 6;
+        let bit = 1u64 << (p4k & 63);
+        if word >= bm.len() {
+            return false;
+        }
+        if (bm[word].fetch_and(!bit, Ordering::AcqRel) & bit) == 0 {
+            return false;
+        }
+        let thrashing = if let Some(cnts) = self.jit_smc_counts.get() {
+            if p4k < cnts.len() {
+                let prev = cnts[p4k].fetch_add(1, Ordering::Relaxed);
+                prev.saturating_add(1) > JIT_SMC_THRASH_LIMIT
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        // If not thrashing, allow future re-enqueue; if thrashing (>8 SMC hits), keep `no_jit` permanently!
+        if !thrashing {
+            if let Some(qb) = self.jit_queued_bitmap.get() {
+                if word < qb.len() {
+                    qb[word].fetch_and(!bit, Ordering::Release);
+                }
+            }
+        }
+        let pa_4k = pa & !0xFFF;
+        let new_epoch = self.jit_smc_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        {
+            let mut ev = self
+                .jit_smc_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ev.len() >= 1024 {
+                ev.pop_front();
+            }
+            ev.push_back((new_epoch, pa_4k));
+        }
+        {
+            let mut inv = self
+                .jit_host_invalidations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inv.push_back(pa_4k);
+        }
+        self.jit_invalidations_total.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Flush all JIT code across ALL vCPUs (`IC IALLUIS`).
+    pub fn invalidate_jit_all(&self) {
+        let Some(bm) = self.jit_code_bitmap.get() else {
+            return;
+        };
+        let mut had_any = false;
+        for w in bm {
+            if w.swap(0, Ordering::AcqRel) != 0 {
+                had_any = true;
+            }
+        }
+        if !had_any {
+            return;
+        }
+        if let Some(qb) = self.jit_queued_bitmap.get() {
+            let cnts = self.jit_smc_counts.get();
+            for (wi, w) in qb.iter().enumerate() {
+                // Keep thrashing `no_jit` bits set across flush-all.
+                let mut keep = 0u64;
+                if let Some(c) = cnts {
+                    for b in 0..64 {
+                        let p4k = (wi << 6) | b;
+                        if p4k < c.len() && c[p4k].load(Ordering::Relaxed) > JIT_SMC_THRASH_LIMIT {
+                            keep |= 1u64 << b;
+                        }
+                    }
+                }
+                w.store(keep, Ordering::Release);
+            }
+        }
+        self.jit_compile_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let new_epoch = self.jit_smc_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        {
+            let mut ev = self
+                .jit_smc_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ev.clear();
+            ev.push_back((new_epoch, u64::MAX));
+        }
+        {
+            let mut inv = self
+                .jit_host_invalidations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inv.clear();
+            inv.push_back(u64::MAX);
+        }
+        self.jit_invalidations_total.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -1852,7 +2122,7 @@ impl SmpShared {
 
 // ---- SMP Hardware / Wasm Atomics & Striped 128-bit Pair Helpers ----
 
-use std::sync::atomic::{fence, AtomicU16, AtomicU8};
+use std::sync::atomic::{fence, AtomicU16};
 
 use crate::cpu::Cpu;
 use crate::mmu::{self, AccessType};
@@ -2035,8 +2305,10 @@ pub fn exec_lse_atomic_smp<B: SystemBus>(
         }
     };
 
+    let page_mask = cpu.tlb_page_mask;
+    let page_size = cpu.tlb_page_size;
     if ram_off != usize::MAX && (pa & align_mask) == 0 {
-        let off = ram_off + (pa & 0xFFF) as usize;
+        let off = ram_off + (pa & page_mask) as usize;
         // SAFETY: `ram_raw_ptr` is page-aligned and `pa` is aligned to `width`, so `ptr` is aligned and in-bounds.
         let old = unsafe {
             let ptr = bus.ram_raw_ptr().add(off);
@@ -2051,7 +2323,7 @@ pub fn exec_lse_atomic_smp<B: SystemBus>(
     }
 
     // Unaligned or MMIO fallback guarded by striped spinlock.
-    if ((addr & 0xFFF) as usize) + width > 4096 {
+    if ((addr & page_mask) as usize) + width > page_size {
         if let Err(f) = mmu::translate(
             cpu,
             bus,
@@ -2114,10 +2386,12 @@ pub fn exec_cas_smp<B: SystemBus>(
     let expected = cpu.reg(rs);
     let new_val = cpu.reg(rt);
 
+    let page_mask = cpu.tlb_page_mask;
+    let page_size = cpu.tlb_page_size;
     match mmu::translate(cpu, bus, addr, el, AccessType::Write) {
         Ok((pa, ram_off)) => {
             if ram_off != usize::MAX && (pa & align_mask) == 0 {
-                let off = ram_off + (pa & 0xFFF) as usize;
+                let off = ram_off + (pa & page_mask) as usize;
                 // SAFETY: naturally aligned RAM address inside guest RAM.
                 let res = unsafe {
                     let ptr = bus.ram_raw_ptr().add(off);
@@ -2133,7 +2407,7 @@ pub fn exec_cas_smp<B: SystemBus>(
                 cpu.pc = cpu.pc.wrapping_add(4);
                 return;
             }
-            if ((addr & 0xFFF) as usize) + width > 4096 {
+            if ((addr & page_mask) as usize) + width > page_size {
                 if let Err(f) = mmu::translate(
                     cpu,
                     bus,
@@ -2221,12 +2495,13 @@ pub fn exec_ldar_stlr_smp<B: SystemBus>(
     addr: u64,
 ) {
     let el = cpu.current_el();
+    let page_mask = cpu.tlb_page_mask;
     let width = 1usize << size;
     let align_mask = (width - 1) as u64;
     if is_load {
         match mmu::translate(cpu, bus, addr, el, AccessType::Read) {
             Ok((pa, ram_off)) if ram_off != usize::MAX && (pa & align_mask) == 0 => {
-                let off = ram_off + (pa & 0xFFF) as usize;
+                let off = ram_off + (pa & page_mask) as usize;
                 let val = unsafe { atomic_load_aligned(bus.ram_raw_ptr().add(off), size, Ordering::Acquire) };
                 cpu.set_reg(rt, val);
                 cpu.pc = cpu.pc.wrapping_add(4);
@@ -2251,7 +2526,7 @@ pub fn exec_ldar_stlr_smp<B: SystemBus>(
                 if cpu.excl.valid && (pa & !0x3F) == cpu.excl.pa_granule {
                     cpu.excl.valid = false;
                 }
-                let off = ram_off + (pa & 0xFFF) as usize;
+                let off = ram_off + (pa & page_mask) as usize;
                 unsafe { atomic_store_aligned(bus.ram_raw_ptr().add(off), size, val, Ordering::Release) };
                 cpu.pc = cpu.pc.wrapping_add(4);
             }
@@ -2283,6 +2558,7 @@ pub fn exec_excl_single_smp<B: SystemBus>(
     addr: u64,
 ) {
     let el = cpu.current_el();
+    let page_mask = cpu.tlb_page_mask;
     let width = 1usize << size;
     let align_mask = (width - 1) as u64;
 
@@ -2295,7 +2571,7 @@ pub fn exec_excl_single_smp<B: SystemBus>(
             }
         };
         let val = if ram_off != usize::MAX && (pa & align_mask) == 0 {
-            let off = ram_off + (pa & 0xFFF) as usize;
+            let off = ram_off + (pa & page_mask) as usize;
             unsafe { atomic_load_aligned(bus.ram_raw_ptr().add(off), size, Ordering::Acquire) }
         } else {
             let v = match size {
@@ -2341,7 +2617,7 @@ pub fn exec_excl_single_smp<B: SystemBus>(
 
     let new_val = cpu.reg(rt);
     if ram_off != usize::MAX && (pa & align_mask) == 0 {
-        let off = ram_off + (pa & 0xFFF) as usize;
+        let off = ram_off + (pa & page_mask) as usize;
         let res = unsafe { atomic_cas_aligned(bus.ram_raw_ptr().add(off), size, expected, new_val) };
         cpu.set_reg(rs, if res.is_ok() { 0 } else { 1 });
         cpu.pc = cpu.pc.wrapping_add(4);
@@ -2406,6 +2682,7 @@ pub fn exec_excl_pair_smp<B: SystemBus>(
     addr: u64,
 ) {
     let el = cpu.current_el();
+    let page_mask = cpu.tlb_page_mask;
     let half: u64 = if is_64 { 8 } else { 4 };
     let half_size: u32 = if is_64 { 3 } else { 2 };
     let access = if is_load {
@@ -2438,8 +2715,8 @@ pub fn exec_excl_pair_smp<B: SystemBus>(
 
     if is_load {
         let (v1, v2) = if aligned_ram {
-            let p0 = unsafe { bus.ram_raw_ptr().add(ram0 + (pa0 & 0xFFF) as usize) };
-            let p1 = unsafe { bus.ram_raw_ptr().add(ram1 + (pa1 & 0xFFF) as usize) };
+            let p0 = unsafe { bus.ram_raw_ptr().add(ram0 + (pa0 & page_mask) as usize) };
+            let p1 = unsafe { bus.ram_raw_ptr().add(ram1 + (pa1 & page_mask) as usize) };
             unsafe {
                 (
                     atomic_load_aligned(p0, half_size, Ordering::Acquire),
@@ -2498,8 +2775,8 @@ pub fn exec_excl_pair_smp<B: SystemBus>(
     }
 
     let (cur1, cur2) = if aligned_ram {
-        let p0 = unsafe { bus.ram_raw_ptr().add(ram0 + (pa0 & 0xFFF) as usize) };
-        let p1 = unsafe { bus.ram_raw_ptr().add(ram1 + (pa1 & 0xFFF) as usize) };
+        let p0 = unsafe { bus.ram_raw_ptr().add(ram0 + (pa0 & page_mask) as usize) };
+        let p1 = unsafe { bus.ram_raw_ptr().add(ram1 + (pa1 & page_mask) as usize) };
         unsafe {
             (
                 atomic_load_aligned(p0, half_size, Ordering::Acquire),
@@ -2520,8 +2797,8 @@ pub fn exec_excl_pair_smp<B: SystemBus>(
         let new1 = cpu.reg(rt);
         let new2 = cpu.reg(rt2);
         if aligned_ram {
-            let p0 = unsafe { bus.ram_raw_ptr().add(ram0 + (pa0 & 0xFFF) as usize) };
-            let p1 = unsafe { bus.ram_raw_ptr().add(ram1 + (pa1 & 0xFFF) as usize) };
+            let p0 = unsafe { bus.ram_raw_ptr().add(ram0 + (pa0 & page_mask) as usize) };
+            let p1 = unsafe { bus.ram_raw_ptr().add(ram1 + (pa1 & page_mask) as usize) };
             unsafe {
                 atomic_store_aligned(p0, half_size, new1, Ordering::Release);
                 atomic_store_aligned(p1, half_size, new2, Ordering::Release);
@@ -2559,6 +2836,7 @@ pub fn exec_casp_smp<B: SystemBus>(
     addr: u64,
 ) {
     let el = cpu.current_el();
+    let page_mask = cpu.tlb_page_mask;
     let half: u64 = if is_64 { 8 } else { 4 };
     let half_size: u32 = if is_64 { 3 } else { 2 };
 
@@ -2585,8 +2863,8 @@ pub fn exec_casp_smp<B: SystemBus>(
         && (pa1 & (half - 1)) == 0;
 
     let (m0, m1) = if aligned_ram {
-        let p0 = unsafe { bus.ram_raw_ptr().add(ram0 + (pa0 & 0xFFF) as usize) };
-        let p1 = unsafe { bus.ram_raw_ptr().add(ram1 + (pa1 & 0xFFF) as usize) };
+        let p0 = unsafe { bus.ram_raw_ptr().add(ram0 + (pa0 & page_mask) as usize) };
+        let p1 = unsafe { bus.ram_raw_ptr().add(ram1 + (pa1 & page_mask) as usize) };
         unsafe {
             (
                 atomic_load_aligned(p0, half_size, Ordering::Acquire),
@@ -2610,8 +2888,8 @@ pub fn exec_casp_smp<B: SystemBus>(
         let new0 = cpu.reg(rt);
         let new1 = cpu.reg(rt + 1);
         if aligned_ram {
-            let p0 = unsafe { bus.ram_raw_ptr().add(ram0 + (pa0 & 0xFFF) as usize) };
-            let p1 = unsafe { bus.ram_raw_ptr().add(ram1 + (pa1 & 0xFFF) as usize) };
+            let p0 = unsafe { bus.ram_raw_ptr().add(ram0 + (pa0 & page_mask) as usize) };
+            let p1 = unsafe { bus.ram_raw_ptr().add(ram1 + (pa1 & page_mask) as usize) };
             unsafe {
                 atomic_store_aligned(p0, half_size, new0, Ordering::Release);
                 atomic_store_aligned(p1, half_size, new1, Ordering::Release);

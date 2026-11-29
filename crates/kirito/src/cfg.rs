@@ -240,8 +240,13 @@ fn classify_nzcv(insn: u32, enable_simd: bool, fp_trapped: bool) -> (bool, bool)
                         // BR/BLR/RET: doesn't read NZCV inside itself, page exit handles live-out
                         (false, false)
                     } else if bit24 == 1 {
-                        // System: hints/barriers/DC ZVA/DC maint don't touch NZCV; MSR/MRS might!
-                        if is_pure_nop_sys(insn) || is_dc_zva(insn) || is_clrex(insn) {
+                        // System: hints/barriers/DC ZVA/DC maint/TPIDR reads don't touch NZCV; other MSR/MRS might!
+                        if is_pure_nop_sys(insn)
+                            || is_dc_zva(insn)
+                            || is_clrex(insn)
+                            || is_mrs_tpidr_el1(insn)
+                            || is_mrs_tpidrro_el0(insn)
+                        {
                             (false, false)
                         } else {
                             // MSR/MRS/TLBI/etc. calls jit_interp_one -> conservatively reads NZCV!
@@ -329,7 +334,37 @@ pub fn is_clrex(insn: u32) -> bool {
 }
 
 #[inline]
+pub fn is_dmb(insn: u32) -> bool {
+    (insn & 0xFFFF_F0FF) == 0xD503_30BF
+}
+
+#[inline]
+pub fn is_dsb(insn: u32) -> bool {
+    (insn & 0xFFFF_F0FF) == 0xD503_309F
+}
+
+#[inline]
+pub fn is_sev(insn: u32) -> bool {
+    insn == 0xD503_209F
+}
+
+#[inline]
+pub fn is_mrs_tpidr_el1(insn: u32) -> bool {
+    (insn & 0xFFFF_FFE0) == 0xD538_D080
+}
+
+#[inline]
+pub fn is_mrs_tpidrro_el0(insn: u32) -> bool {
+    (insn & 0xFFFF_FFE0) == 0xD53B_D060
+}
+
+#[inline]
 pub fn is_pure_nop_sys(insn: u32) -> bool {
+    is_pure_nop_sys_for(insn, false)
+}
+
+#[inline]
+pub fn is_pure_nop_sys_for(insn: u32, smp: bool) -> bool {
     // System group: 0xD500_0000..0xD5FF_FFFF
     if (insn & 0xFF00_0000) != 0xD500_0000 {
         return false;
@@ -343,12 +378,20 @@ pub fn is_pure_nop_sys(insn: u32) -> bool {
     let rt = insn & 0x1F;
     if op0 == 0 && l == 0 && op1 == 3 && rt == 31 {
         if crn == 2 {
-            // Hints except WFI (crm=0, op2=3) and WFE (crm=0, op2=2)
-            return !(crm == 0 && (op2 == 2 || op2 == 3));
+            // Hints except WFI (crm=0, op2=3) and WFE (crm=0, op2=2);
+            // in SMP mode, SEV (crm=0, op2=4) must wake sleeping WFE peers.
+            if crm == 0 && (op2 == 2 || op2 == 3 || (smp && op2 == 4)) {
+                return false;
+            }
+            return true;
         }
         if crn == 3 {
-            // DSB/DMB/ISB/SB (not CLREX op2==2)
-            return op2 != 2;
+            // In SMP mode, DMB (op2=5) emits atomic.fence and DSB (op2=4) waits for TLBI *IS.
+            // CLREX (op2=2) is handled explicitly in both modes.
+            if op2 == 2 || (smp && (op2 == 4 || op2 == 5)) {
+                return false;
+            }
+            return true;
         }
     }
     // DC maintenance ops (CVAC, CIVAC, CVAU, IVAC, CSW, CISW, ISW): coherent no-op in arm64-core
@@ -356,6 +399,59 @@ pub fn is_pure_nop_sys(insn: u32) -> bool {
         return matches!(crm, 6 | 10 | 11 | 12 | 13 | 14);
     }
     false
+}
+
+/// Scan a guest ARM64 code page to seed `trigger_off` plus likely function prologues
+/// (`PACIBSP`/`PACIASP`/`BTI` and post-`RET` stack-frame prologues) so a single page
+/// compile covers multiple hot functions sharing a 4 KiB page.
+pub fn discover_page_entries(
+    code: &[u8],
+    page_size: u32,
+    trigger_off: u32,
+    extra_entries: &[u32],
+    max_entries: usize,
+) -> Vec<u32> {
+    let limit = (code.len() as u32).min(page_size) & !3;
+    let mut entries = Vec::with_capacity(max_entries.min(64));
+    let mut seen = BTreeSet::new();
+
+    let mut push = |off: u32| {
+        if off < limit && (off & 3) == 0 && entries.len() < max_entries && seen.insert(off) {
+            entries.push(off);
+        }
+    };
+
+    push(trigger_off & !3);
+    for &off in extra_entries {
+        push(off & !3);
+    }
+
+    let mut prev_was_boundary = true;
+    let mut off = 0u32;
+    while off < limit && seen.len() < max_entries {
+        let w = read_insn(code, off);
+        let is_pac_or_bti = w == 0xD503_237F // PACIBSP
+            || w == 0xD503_233F // PACIASP
+            || (w & 0xFFFF_FF3F) == 0xD503_241F; // BTI
+        let is_prologue_stack = (w & 0xFFC0_03FF) == 0xD100_03FF // SUB SP, SP, #imm
+            || (w & 0xFFC0_03E0) == 0xA980_03E0 // STP Xt1, Xt2, [SP, #imm]!
+            || (w & 0xFFC0_7FFF) == 0xA900_7BFD; // STP X29, X30, [SP, #imm]
+        if (is_pac_or_bti || (prev_was_boundary && is_prologue_stack))
+            && seen.insert(off)
+        {
+            entries.push(off);
+        }
+        prev_was_boundary = w == 0
+            || w == 0xD65F_03C0 // RET
+            || w == 0xD65F_0BFF // RETAA
+            || w == 0xD65F_0FFF // RETAB
+            || w == 0xD503_201F // NOP (alignment pad)
+            || (w & 0xFC00_0000) == 0x1400_0000 // B
+            || (w & 0xFFE0_001F) == 0xD420_0000; // BRK
+        off += 4;
+    }
+
+    entries
 }
 
 /// Scan register usage & memory / FMA properties of a single instruction.
@@ -466,6 +562,9 @@ fn scan_insn_usage(
                         let rt = insn & 0x1F;
                         rd_gpr(rt, used_gprs);
                         note_mem_base(rt, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                    } else if bit24 == 1 && (is_mrs_tpidr_el1(insn) || is_mrs_tpidrro_el0(insn)) {
+                        let rt = insn & 0x1F;
+                        wr_gpr(rt, used_gprs, written_gprs);
                     }
                 }
                 _ => {}

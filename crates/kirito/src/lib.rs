@@ -12,7 +12,7 @@ pub mod wasm_emit;
 
 pub use abi::{
     FastTlbEntry, JitChainEntry, JitCpuState, EXIT_BRANCH_MISS, EXIT_BUDGET_EXPIRED,
-    EXIT_FAULT_OR_TRAP, EXIT_INTERP_ONE, EXIT_SMC_WRITE, FAST_TLB_MASK, FAST_TLB_SIZE,
-    JIT_CHAIN_MASK, JIT_CHAIN_SIZE,
+    EXIT_FAULT_OR_TRAP, EXIT_INTERP_ONE, EXIT_SMC_WRITE, EXIT_WFI, EXIT_YIELD, FAST_TLB_MASK,
+    FAST_TLB_SIZE, JIT_CHAIN_MASK, JIT_CHAIN_SIZE,
 };
 pub use compile::{compile_page, ChainMode, CompileError, CompileOptions, CompileStats, CompiledPage};

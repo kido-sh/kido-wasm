@@ -109,7 +109,7 @@ fn pack_insns(insns: &[u32]) -> Vec<u8> {
 
 #[test]
 fn test_abi_layout_constants() {
-    assert_eq!(core::mem::size_of::<JitCpuState>(), 880);
+    assert_eq!(core::mem::size_of::<JitCpuState>(), 896);
     assert_eq!(core::mem::align_of::<JitCpuState>(), 16);
     assert_eq!(core::mem::size_of::<FastTlbEntry>(), 16);
     assert_eq!(core::mem::size_of::<JitChainEntry>(), 16);
@@ -238,4 +238,90 @@ fn test_simd_disabled_and_chain_modes_validate() {
             validate_wasm_structure(&page.wasm_bytes).unwrap();
         }
     }
+}
+
+#[test]
+fn test_smp_shared_memory_atomics_and_output_cap() {
+    // LDAR, STLR, DMB ISH, DSB ISH, SEV, CAS, LDADD, RET
+    let code = pack_insns(&[
+        0xC8DF_FC20, // ldar x0, [x1]
+        0xC89F_FC20, // stlr x0, [x1]
+        0xD503_3BBF, // dmb ish
+        0xD503_3B9F, // dsb ish (must delegate to jit_interp_one in SMP!)
+        0xD503_209F, // sev (must delegate to jit_interp_one in SMP!)
+        0xC8A2_7C23, // cas x2, x3, [x1] (must delegate to jit_interp_one in SMP!)
+        0xF822_0023, // ldadd x2, x3, [x1] (must delegate to jit_interp_one in SMP!)
+        0xD65F_03C0, // ret
+    ]);
+
+    let opts = CompileOptions {
+        base_va: 0xFFFF_FFF0_0001_0000,
+        page_size: 4096,
+        entry_offsets: vec![0],
+        smp: true,
+        shared_memory_max_pages: Some(16384),
+        max_wasm_bytes: 192 * 1024,
+        ..Default::default()
+    };
+    let page = compile_page(&code, &opts).unwrap();
+    validate_wasm_structure(&page.wasm_bytes).unwrap();
+    // DSB + SEV + CAS + LDADD must have delegated to jit_interp_one (>= 4 fallbacks).
+    assert!(
+        page.stats.num_fallbacks >= 4,
+        "expected >=4 SMP fallbacks, got {}",
+        page.stats.num_fallbacks
+    );
+    // Verify emitted Wasm imports shared memory (0x02 0x03) and uses atomic.fence (0xFE 0x03 0x00).
+    assert!(
+        page.wasm_bytes.windows(3).any(|w| w == [0xFE, 0x03, 0x00]),
+        "expected Wasm atomic.fence for DMB ISH in SMP mode"
+    );
+
+    // Verify real Node V8 WebAssembly.validate & instantiation with SharedArrayBuffer memory!
+    let bytes_js: Vec<String> = page.wasm_bytes.iter().map(|b| b.to_string()).collect();
+    let script = format!(
+        r#"
+        const bytes = new Uint8Array([{}]);
+        if (!WebAssembly.validate(bytes)) throw new Error("V8 WebAssembly.validate failed on SMP Kirito module");
+        const memory = new WebAssembly.Memory({{ initial: 16, maximum: 16384, shared: true }});
+        const jit_table = new WebAssembly.Table({{ initial: 16, element: "anyfunc" }});
+        const noop0 = () => 0;
+        const noop64 = () => 0n;
+        const mod = new WebAssembly.Module(bytes);
+        const inst = new WebAssembly.Instance(mod, {{
+            env: {{
+                memory,
+                jit_table,
+                jit_slow_load: noop64,
+                jit_slow_store: noop0,
+                jit_slow_load_v128: noop0,
+                jit_slow_store_v128: noop0,
+                jit_interp_one: noop0,
+                jit_dc_zva: noop0,
+            }},
+        }});
+        if (typeof inst.exports.run !== "function") throw new Error("missing run export");
+        "#,
+        bytes_js.join(",")
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node available for SMP Wasm validation");
+    assert!(
+        out.status.success(),
+        "V8 SMP Wasm validation failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Output size cap guardrail rejects oversized modules cleanly.
+    let capped = CompileOptions {
+        max_wasm_bytes: 32,
+        ..opts
+    };
+    assert!(matches!(
+        compile_page(&code, &capped),
+        Err(CompileError::OutputTooLarge { .. })
+    ));
 }

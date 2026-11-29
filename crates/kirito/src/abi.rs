@@ -19,6 +19,8 @@ pub const EXIT_INTERP_ONE: u32 = 1;
 pub const EXIT_BRANCH_MISS: u32 = 2;
 pub const EXIT_FAULT_OR_TRAP: u32 = 3;
 pub const EXIT_SMC_WRITE: u32 = 4;
+pub const EXIT_WFI: u32 = 5;
+pub const EXIT_YIELD: u32 = 6;
 
 // `FastTlbEntry.meta` bit layout: `(tlb_gen_24 << 8) | (has_jit_code << 7) | perms_u7`.
 pub const TLB_META_GEN_MASK: u32 = 0xFFFF_FF00;
@@ -66,7 +68,9 @@ pub const OFF_JIT_EPOCH: u32 = 860;
 pub const OFF_FPCR: u32 = 864;
 pub const OFF_FPSR: u32 = 868;
 pub const OFF_EXCL_VALID: u32 = 872;
-pub const JIT_CPU_STATE_SIZE: usize = 880;
+pub const OFF_TPIDR_EL1: u32 = 880;
+pub const OFF_TPIDRRO_EL0: u32 = 888;
+pub const JIT_CPU_STATE_SIZE: usize = 896;
 
 // Fixed byte offsets within `FastTlbEntry` (16 bytes).
 pub const TLB_OFF_VA_PAGE: u32 = 0;
@@ -109,6 +113,8 @@ pub struct JitCpuState {
     pub fpsr: u32,
     pub excl_valid: u32,
     pub _pad_876: u32,
+    pub tpidr_el1: u64,
+    pub tpidrro_el0: u64,
 }
 
 impl Default for JitCpuState {
@@ -139,6 +145,8 @@ impl Default for JitCpuState {
             fpsr: 0,
             excl_valid: 0,
             _pad_876: 0,
+            tpidr_el1: 0,
+            tpidrro_el0: 0,
         }
     }
 }

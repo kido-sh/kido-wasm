@@ -1289,7 +1289,7 @@ fn jit_hot_page_profiling_dispatch_and_smc_invalidation() {
     let out1 = cpu.step_batch(&mut bus, 20);
     assert_eq!(out1.reason, ExitReason::StepLimit);
     assert!(
-        cpu.jit_compile_queue.iter().any(|&(pa, _)| pa == page_a),
+        cpu.jit_compile_queue.iter().any(|&(pa, _, _)| pa == page_a),
         "hot page_a must be enqueued for JIT compilation"
     );
 

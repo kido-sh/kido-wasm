@@ -117,7 +117,7 @@ impl ActiveMachine {
                 if let Some(now_ns) = host_now_ns {
                     s.shared.clock.update_host_ms((now_ns as f64) / 1_000_000.0);
                 }
-                s.step_vcpu(0, max_steps, 0)
+                s.step_vcpu_with_jit(0, max_steps, 0, &mut crate::jit_bridge::invoke_jit_slot_smp)
             }
         }
     }
@@ -278,7 +278,12 @@ pub extern "C" fn vm_smp_worker_step(
     if smp.shared.halt_requested.load(Ordering::Acquire) != 0 {
         return -1;
     }
-    let out = smp.step_vcpu(vcpu_id as usize, max_insns as u64, max_wait_ms as u64);
+    let out = smp.step_vcpu_with_jit(
+        vcpu_id as usize,
+        max_insns as u64,
+        max_wait_ms as u64,
+        &mut crate::jit_bridge::invoke_jit_slot_smp,
+    );
     if matches!(
         out.reason,
         ExitReason::SystemOff

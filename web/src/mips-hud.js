@@ -361,7 +361,9 @@ export class MipsHudController {
 
     if (this.elEngine) {
       this.elEngine.textContent =
-        this.smpMode && this.activeVcpus > 1 ? `Wasm SMP (${this.activeVcpus}w)` : "Wasm 1c";
+        this.smpMode && this.activeVcpus > 1
+          ? `Kirito JIT + Wasm SMP (${this.activeVcpus}w)`
+          : "Kirito JIT (1w)";
     }
 
     if (this.toggleBtn) {
@@ -525,7 +527,37 @@ export class MipsHudController {
 
     if (this.elJitBlocks) {
       const blocks = Number(stats.jitBlocks || 0);
-      this.elJitBlocks.textContent = blocks > 0 ? formatCompactCount(blocks) : "0 (interp)";
+      const jitInsns = Number(stats.jitInsns || 0);
+      const interpInsns = Number(stats.interpInsns || 0);
+      const totalInsns = jitInsns + interpInsns;
+      if (blocks > 0 && totalInsns > 0) {
+        const hitPct = Math.min(100, Math.round((jitInsns / totalInsns) * 100));
+        this.elJitBlocks.textContent = `${formatCompactCount(blocks)} (${hitPct}%)`;
+        this.elJitBlocks.title = `Kirito JIT: ${blocks} compiled blocks (${hitPct}% hit)`;
+      } else if (blocks > 0) {
+        this.elJitBlocks.textContent = `${formatCompactCount(blocks)} Kirito`;
+        this.elJitBlocks.title = `Kirito JIT: ${blocks} compiled blocks`;
+      } else if (Number(stats.jitTableCapacity || 0) > 0) {
+        this.elJitBlocks.textContent = "0 (Kirito)";
+        this.elJitBlocks.title = "Kirito JIT armed";
+      } else {
+        this.elJitBlocks.textContent = "0 (interp)";
+        this.elJitBlocks.title = "Interpreter mode";
+      }
+    }
+    if (this.elEngine) {
+      const hasKirito = Number(stats.jitTableCapacity || 0) > 0 || Number(stats.jitBlocks || 0) > 0;
+      if (this.smpMode && this.activeVcpus > 1) {
+        this.elEngine.textContent = hasKirito
+          ? `Kirito SMP ${this.activeVcpus}w`
+          : `Wasm SMP ${this.activeVcpus}w`;
+        this.elEngine.title = hasKirito
+          ? `Kirito JIT + Wasm SMP (${this.activeVcpus} workers)`
+          : `Wasm SMP (${this.activeVcpus} workers)`;
+      } else {
+        this.elEngine.textContent = hasKirito ? "Kirito JIT 1w" : "Wasm 1c";
+        this.elEngine.title = hasKirito ? "Kirito JIT (1 worker)" : "Wasm interpreter (1 worker)";
+      }
     }
     if (this.elRam && Number(stats.ramMib) > 0) {
       this.elRam.textContent = `${Math.round(Number(stats.ramMib))} MiB`;

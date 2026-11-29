@@ -352,10 +352,10 @@ pub fn translate_va_to_pa_nofault<B: SystemBus>(
     let page_shift = cpu.tlb_page_shift;
     let page_mask = (1u64 << page_shift) - 1;
     let va = untag_va(cpu.sys.tcr_el1, raw_va, false);
-    let va_page = va & !page_mask;
-    let idx = ((va >> page_shift) as usize) & TLB_MASK;
+    let va_vpn = va >> page_shift;
+    let idx = (va_vpn as usize) & TLB_MASK;
     let entry = cpu.fast_tlb[idx];
-    if entry.va_page == va_page && (entry.meta & FAST_TLB_GEN_MASK) == (cpu.tlb_gen << 8) {
+    if entry.va_page == va_vpn && (entry.meta & FAST_TLB_GEN_MASK) == (cpu.tlb_gen << 8) {
         let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
         let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
         return Some(
@@ -415,16 +415,16 @@ pub fn translate<B: SystemBus>(
         let off = bus
             .ram_offset(pa & !page_mask, page_size)
             .unwrap_or(usize::MAX);
-        if access == AccessType::Write && off != usize::MAX && !cpu.jit_code_bitmap.is_empty() {
-            cpu.invalidate_jit_code_pa(pa, bus.ram_base());
+        if access == AccessType::Write && off != usize::MAX {
+            cpu.invalidate_jit_code_pa_with_bus(bus, pa);
         }
         return Ok((pa, off));
     }
 
     let is_exec = access == AccessType::Exec;
     let va = untag_va(cpu.sys.tcr_el1, raw_va, is_exec);
-    let va_page = va & !page_mask;
-    let idx = ((va >> page_shift) as usize) & TLB_MASK;
+    let va_vpn = va >> page_shift;
+    let idx = (va_vpn as usize) & TLB_MASK;
     let pan_active = el == 1 && !is_exec && (cpu.pstate & PSTATE_PAN) != 0;
     let tlb_gen_shifted = cpu.tlb_gen_shifted;
     let fast_req = fast_tlb_req_perm(el, access, pan_active);
@@ -439,7 +439,7 @@ pub fn translate<B: SystemBus>(
     };
     let expected = tlb_gen_shifted | fast_req;
 
-    if entry.va_page == va_page && (entry.meta & check_mask) == expected {
+    if entry.va_page == va_vpn && (entry.meta & check_mask) == expected {
         let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
         let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
         let pa = bus
@@ -449,7 +449,8 @@ pub fn translate<B: SystemBus>(
         return Ok((pa, ram_off));
     }
 
-    translate_slow(cpu, bus, raw_va, va, va_page, idx, el, access, pan_active)
+    let va_page = va & !page_mask;
+    translate_slow(cpu, bus, raw_va, va, va_page, va_vpn, idx, el, access, pan_active)
 }
 
 #[cold]
@@ -460,6 +461,7 @@ fn translate_slow<B: SystemBus>(
     raw_va: u64,
     va: u64,
     va_page: u64,
+    va_vpn: u64,
     idx: usize,
     el: u8,
     access: AccessType,
@@ -475,7 +477,7 @@ fn translate_slow<B: SystemBus>(
     if access == AccessType::Write {
         let entry = cpu.fast_tlb[idx];
         let smc_mask = FAST_TLB_GEN_MASK | fast_req;
-        if entry.va_page == va_page
+        if entry.va_page == va_vpn
             && (entry.meta & smc_mask) == (tlb_gen_shifted | fast_req)
             && (entry.meta & FAST_TLB_FLAG_HAS_JIT_CODE) != 0
         {
@@ -483,8 +485,8 @@ fn translate_slow<B: SystemBus>(
             let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
             let pa_page = bus.ram_base().wrapping_add(ram_off as u64);
             let pa = pa_page.wrapping_add(va & page_mask);
-            cpu.invalidate_jit_code_pa(pa, bus.ram_base());
-            if !cpu.pa_page_has_jit_code(pa_page, page_shift, bus.ram_base()) {
+            cpu.invalidate_jit_code_pa_with_bus(bus, pa);
+            if !cpu.pa_page_has_jit_code_with_bus(bus, pa_page, page_shift) {
                 cpu.fast_tlb[idx].meta &= !FAST_TLB_FLAG_HAS_JIT_CODE;
             }
             return Ok((pa, ram_off));
@@ -507,6 +509,11 @@ fn translate_slow<B: SystemBus>(
 
     // 3. True TLB miss -> full Stage-1 page table walk.
     cpu.tlb_misses += 1;
+    if let Some(shared) = bus.smp_shared() {
+        shared
+            .tlb_misses_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let res = walk_stage1(cpu, bus, raw_va, el, access)?;
     let pa_page = res.pa & !page_mask;
     let ram_off = bus.ram_offset(pa_page, page_size).unwrap_or(usize::MAX);
@@ -524,16 +531,16 @@ fn translate_slow<B: SystemBus>(
     cpu.set_non_global_tlb_slot(idx, !res.global);
 
     if ram_off != usize::MAX {
-        if access == AccessType::Write && !cpu.jit_code_bitmap.is_empty() {
-            cpu.invalidate_jit_code_pa(res.pa, bus.ram_base());
+        if access == AccessType::Write {
+            cpu.invalidate_jit_code_pa_with_bus(bus, res.pa);
         }
-        let has_jit = cpu.pa_page_has_jit_code(pa_page, page_shift, bus.ram_base());
+        let has_jit = cpu.pa_page_has_jit_code_with_bus(bus, pa_page, page_shift);
         let host_ram_ptr = (bus.ram_raw_ptr() as usize).wrapping_add(ram_off) as u32;
         let meta = tlb_gen_shifted
             | if has_jit { FAST_TLB_FLAG_HAS_JIT_CODE } else { 0 }
             | encode_fast_tlb_perms(res.perms);
         cpu.fast_tlb[idx] = FastTlbEntry {
-            va_page,
+            va_page: va_vpn,
             host_ram_ptr,
             meta,
         };
@@ -558,8 +565,8 @@ pub fn fetch_insn_slow<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, pc: u64) -> Opt
                 let pa_tlb_page = pa & !tlb_mask;
                 // If any 4 KiB subpage in this 16 KiB TLB page carries compiled JIT code, clamp
                 // the fetch cache window to 4 KiB so crossing into that 4 KiB page dispatches JIT.
-                let fmask = if cpu.jit_blocks_compiled > 0
-                    && cpu.pa_page_has_jit_code(pa_tlb_page, cpu.tlb_page_shift, bus.ram_base())
+                let fmask = if cpu.jit_enabled
+                    && cpu.pa_page_has_jit_code_with_bus(bus, pa_tlb_page, cpu.tlb_page_shift)
                 {
                     0xFFF
                 } else {

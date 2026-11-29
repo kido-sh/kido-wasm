@@ -735,25 +735,27 @@ pub fn sys_op<B: SystemBus>(
             cpu.invalidate_ic_va(bus, va);
             cpu.pc = cpu.pc.wrapping_add(4);
         }
-        // IC IALLUIS (op1=0, CRn=7, CRm=1, op2=0): inner-shareable invalidate all instruction caches + JIT
+        // IC IALLUIS (op1=0, CRn=7, CRm=1, op2=0): inner-shareable invalidate instruction caches.
+        // Uses O(compiled_pages) content-hash verification so XNU's 50+ execve `IC IALLUIS` calls
+        // never wipe unchanged kernel / dyld shared cache JIT pages while catching any DMA/SMC edit!
         (0, 7, 1, 0) => {
             if cpu.current_el() == 0 {
                 trap_sysreg(cpu, 1, op1, crn, crm, op2, rt, false);
                 return;
             }
-            cpu.invalidate_ic_all();
+            cpu.verify_ic_all(bus);
             if bus.is_smp() {
                 bus.smp_tlbi_broadcast(cpu);
             }
             cpu.pc = cpu.pc.wrapping_add(4);
         }
-        // IC IALLU (op1=0, CRn=7, CRm=5, op2=0): local invalidate all instruction caches + JIT
+        // IC IALLU (op1=0, CRn=7, CRm=5, op2=0): local invalidate instruction caches.
         (0, 7, 5, 0) => {
             if cpu.current_el() == 0 {
                 trap_sysreg(cpu, 1, op1, crn, crm, op2, rt, false);
                 return;
             }
-            cpu.invalidate_ic_all();
+            cpu.verify_ic_all(bus);
             cpu.pc = cpu.pc.wrapping_add(4);
         }
         // Other IC instructions (CRn=7, CRm=1 inner-shareable or CRm=5 local): invalidate fetch cache

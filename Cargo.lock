@@ -507,6 +507,7 @@ dependencies = [
  "air2-naga",
  "kido-arm64-core",
  "kido-devices",
+ "kido-kirito",
  "kido-snapshot",
  "kido-virtio-metal",
  "kido-virtio-net",

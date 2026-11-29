@@ -804,6 +804,10 @@ impl SystemBus for SmpVcpuBus {
                 .tlb_ack_epoch
                 .store(epoch, Ordering::Release);
         }
+        let jit_smc = self.shared.jit_smc_epoch.load(Ordering::Acquire);
+        if jit_smc != cpu.local_jit_smc_epoch {
+            cpu.sync_smp_jit_invalidations(&self.shared, self.ram.base());
+        }
         self.last_seen_epoch = epoch;
         self.tlb_resync_needed = false;
     }
@@ -832,6 +836,10 @@ impl SystemBus for SmpVcpuBus {
                 .tlb_ack_epoch
                 .store(cur, Ordering::Release);
             self.last_seen_epoch = cur;
+        }
+        let jit_smc = self.shared.jit_smc_epoch.load(Ordering::Acquire);
+        if jit_smc != cpu.local_jit_smc_epoch {
+            cpu.sync_smp_jit_invalidations(&self.shared, self.ram.base());
         }
         self.shared.vcpus[self.vcpu_id]
             .insn_count_shared
@@ -1061,6 +1069,22 @@ impl SmpMachine {
     /// using `memory.atomic.wait32` (Wasm) or `Condvar` (native), waking in microseconds on
     /// `PSCI_CPU_ON`, `ICC_SGI0R_EL1`/`ICC_SGI1R_EL1`, routed SPIs, pause, or halt.
     pub fn step_vcpu(&self, vcpu_id: usize, max_steps: u64, max_wait_ms: u64) -> StepOutcome {
+        self.step_vcpu_with_jit(vcpu_id, max_steps, max_wait_ms, &mut |_cpu, _bus, _slot, _off| {
+            kido_arm64_core::JIT_EXIT_INTERP_ONE
+        })
+    }
+
+    /// Execute one batch on `vcpu_id` with a per-worker Kirito JIT dispatch callback.
+    pub fn step_vcpu_with_jit<F>(
+        &self,
+        vcpu_id: usize,
+        max_steps: u64,
+        max_wait_ms: u64,
+        jit_invoke: &mut F,
+    ) -> StepOutcome
+    where
+        F: FnMut(&mut Cpu, &mut SmpVcpuBus, u32, u32) -> u32,
+    {
         if vcpu_id >= self.num_vcpus {
             return StepOutcome {
                 executed: 0,
@@ -1198,7 +1222,7 @@ impl SmpMachine {
         let outcome = {
             let mut slot = self.vcpus[vcpu_id].lock().unwrap_or_else(|e| e.into_inner());
             let SmpVcpuSlot { cpu, bus } = &mut *slot;
-            let out = cpu.step_batch(bus, max_steps);
+            let out = cpu.step_batch_with_time_and_jit(bus, max_steps, None, jit_invoke);
             match out.reason {
                 ExitReason::WfiIdle => {
                     cb.state.store(VCPU_STATE_WFI, Ordering::Release);

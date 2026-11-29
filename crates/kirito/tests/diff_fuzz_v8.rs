@@ -1530,3 +1530,76 @@ fn diff_randomized_instruction_fuzz() {
         );
     }
 }
+
+/// Regression test for XNU `_vfs_get_statfs64` lazy-flag bug:
+/// 1. `tst w8, w10` -> `stp q0, q0, [sp, #0x40]` -> `b.eq` (must preserve NZCV across SIMD STP fast-TLB hit!)
+/// 2. `cmp x0, x1` -> `ldp x0, x2, [sp, #0x40]` -> `b.eq` (must detach lazy lhs on BOTH hot & cold TLB paths!)
+#[test]
+fn diff_lazy_flags_across_simd_stp_and_int_ldp() {
+    // Part 1: exact XNU `_vfs_get_statfs64` pattern with initial Z=1 in PSTATE!
+    //   0: movi v0.2d, #0            (0x6F00_E400)
+    //   4: tst w8, w10               (0x6A0A_011F)  ; Z=0 (nonzero!)
+    //   8: stp q0, q0, [sp, #0x40]   (0xAD02_03E0)  ; SIMD STP fast-TLB hit!
+    //  12: b.eq +12 (off 24)         (0x5400_0060)  ; MUST NOT branch!
+    //  16: mov x11, #1               (0xD280_002B)
+    //  20: b +8 (off 28)             (0x1400_0002)
+    //  24: mov x11, #0xBAD           (0xD281_75AB)
+    //  28: nop                       (0xD503_201F)
+    let simd_stp_insns = [
+        0x6F00_E400,
+        0x6A0A_011F,
+        0xAD02_03E0,
+        0x5400_0060,
+        0xD280_002B,
+        0x1400_0002,
+        0xD281_75AB,
+        0xD503_201F,
+    ];
+    let jit1 = assert_diff_exact(
+        "lazy_flags_simd_stp_hot_tlb",
+        &simd_stp_insns,
+        |cpu, bus| {
+            // Start with Z=1 in PSTATE so stale l_nzcv would falsely trigger `b.eq`!
+            cpu.pstate = PSTATE_EL1H_MASKED | (1 << 30);
+            cpu.sp_el1 = GUEST_RAM_BASE + 0x1_8000;
+            cpu.x[8] = 0x100; // bit 8 set
+            cpu.x[10] = 0x121; // (1<<0)|(1<<5)|(1<<8) -> w8 & w10 != 0 -> Z=0!
+            cpu.v[0] = u128::MAX;
+            bus.ram[0x1_8040..0x1_8060].fill(0xAA);
+        },
+        |_| {},
+        0x1_8040,
+        32,
+        true,
+    );
+    assert_eq!(jit1.x[11], 1);
+
+    // Part 2: `cmp x0, x1` -> `ldp x0, x2, [sp, #0x40]` -> `b.eq` on BOTH hot and cold TLB!
+    let int_ldp_insns = [
+        0xEB01_001F, // cmp x0, x1               (x0==x1 -> Z=1)
+        0xA944_0BE0, // ldp x0, x2, [sp, #0x40]  (overwrites x0 = lazy lhs!)
+        0x5400_0060, // b.eq +12                 (MUST branch!)
+        0xD281_75AC, // mov x12, #0xBAD
+        0x1400_0002, // b +8
+        0xD280_004C, // mov x12, #2
+        0xD503_201F, // nop
+    ];
+    for &prepopulate_tlb in &[true, false] {
+        let jit2 = assert_diff_exact(
+            if prepopulate_tlb { "lazy_flags_int_ldp_hot_tlb" } else { "lazy_flags_int_ldp_cold_tlb" },
+            &int_ldp_insns,
+            |cpu, bus| {
+                cpu.pstate = PSTATE_EL1H_MASKED; // Z=0 initially
+                cpu.sp_el1 = GUEST_RAM_BASE + 0x1_8000;
+                cpu.x[0] = 0x1234_5678;
+                cpu.x[1] = 0x1234_5678;
+                bus.ram[0x1_8040..0x1_8050].fill(0x55);
+            },
+            |_| {},
+            0x1_8040,
+            16,
+            prepopulate_tlb,
+        );
+        assert_eq!(jit2.x[12], 2);
+    }
+}

@@ -1,5 +1,5 @@
 //! Shared C-ABI structures between `kido-arm64-core`, `kido-wasm-entry`, and
-//! dynamically-compiled ARM64-to-Wasm JIT modules (`kido-arm64-jit`).
+//! dynamically-compiled ARM64-to-Wasm JIT modules (`kido-kirito`).
 //!
 //! Every struct layout and field offset is verified at compile time so Rust and
 //! emitted Wasm code agree byte-for-byte on `wasm32` and native test hosts.
@@ -22,9 +22,17 @@ pub const FAST_TLB_GEN_MASK: u32 = 0xFFFF_FF00;
 /// Maximum valid 24-bit TLB generation (wraps back to 1 on overflow).
 pub const FAST_TLB_MAX_GEN: u32 = 0x00FF_FFFF;
 
-/// Number of entries in the direct-mapped inter-page JIT chain table (32 KiB).
-pub const JIT_CHAIN_SIZE: usize = 2048;
+/// Number of entries in the direct-mapped inter-page JIT chain table (64 KiB, matches `kido-kirito`).
+pub const JIT_CHAIN_SIZE: usize = 4096;
 pub const JIT_CHAIN_MASK: u32 = (JIT_CHAIN_SIZE - 1) as u32;
+
+/// Direct-mapped index into `[JitChainEntry; JIT_CHAIN_SIZE]` for exact-PC chaining.
+/// Mixes 16 KiB page number (`va >> 14`) with prime stride `131` so nearby 16 KiB pages never collide.
+#[inline(always)]
+pub const fn jit_chain_index_pc(va: u64) -> usize {
+    (((va >> 2) as u32).wrapping_add(((va >> 14) as u32).wrapping_mul(131)) as usize)
+        & (JIT_CHAIN_SIZE - 1)
+}
 
 /// Default physical page granularity (4 KiB) used for PA-keyed JIT code cache
 /// and per-page SMC / `IC IVAU` dirty tracking.
@@ -33,16 +41,29 @@ pub const JIT_CODE_PAGE_SIZE: usize = 1 << JIT_CODE_PAGE_SHIFT;
 
 /// Default hot-page execution threshold before enqueuing a 4 KiB page for async
 /// JIT compilation.
-pub const JIT_DEFAULT_HOT_THRESHOLD: u32 = 64;
+pub const JIT_DEFAULT_HOT_THRESHOLD: u32 = 4;
 
-/// Exit reasons written to `JitCpuState::exit_reason` and returned by JIT blocks.
+/// Per-page SMC invalidation thrash limit: if a physical 4 KiB page is SMC-invalidated
+/// more than this many times, permanently mark it `no_jit` so self-modifying / BEAM code
+/// never loops endlessly recompiling.
+pub const JIT_SMC_THRASH_LIMIT: u8 = 8;
+
+/// Slow-helper success return code (`env.jit_slow_*`, `env.jit_interp_one`, `env.jit_dc_zva`).
+pub const JIT_HELPER_OK: u32 = 0;
+
+/// Exit reasons written to `JitCpuState::exit_reason` and returned by Kirito `run(cpu_ptr, off)`.
+/// Matches `kido_kirito::abi::EXIT_*` numerically byte-for-byte!
 pub const JIT_EXIT_NONE: u32 = 0;
-pub const JIT_EXIT_BUDGET: u32 = 1;
-pub const JIT_EXIT_FALLBACK: u32 = 2;
-pub const JIT_EXIT_EXCEPTION: u32 = 3;
-pub const JIT_EXIT_WFI: u32 = 4;
-pub const JIT_EXIT_SMC: u32 = 5;
-pub const JIT_EXIT_CHAIN_MISS: u32 = 6;
+pub const JIT_EXIT_BUDGET: u32 = 0;
+pub const JIT_EXIT_INTERP_ONE: u32 = 1;
+pub const JIT_EXIT_FALLBACK: u32 = JIT_EXIT_INTERP_ONE;
+pub const JIT_EXIT_BRANCH_MISS: u32 = 2;
+pub const JIT_EXIT_CHAIN_MISS: u32 = JIT_EXIT_BRANCH_MISS;
+pub const JIT_EXIT_FAULT: u32 = 3;
+pub const JIT_EXIT_EXCEPTION: u32 = JIT_EXIT_FAULT;
+pub const JIT_EXIT_SMC: u32 = 4;
+pub const JIT_EXIT_WFI: u32 = 5;
+pub const JIT_EXIT_YIELD: u32 = 6;
 
 /// Function signature of compiled JIT page entrypoints stored in Wasm
 /// `__indirect_function_table`: `(cpu_state_ptr, entry_pc_offset) -> exit_reason`.
@@ -53,7 +74,7 @@ pub type JitEntryFn = extern "C" fn(u32, u32) -> u32;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastTlbEntry {
-    /// Page-aligned virtual address (`va & !((1 << tlb_page_shift) - 1)`).
+    /// Guest virtual page number (`va >> tlb_page_shift`), matching `kido-kirito`.
     pub va_page: u64,
     /// Linear memory base pointer of the translated guest RAM page (`ram_base_ptr + ram_off`).
     pub host_ram_ptr: u32,
@@ -125,7 +146,9 @@ pub struct JitCpuState {
     pub fpcr: u32,
     pub fpsr: u32,
     pub excl_valid: u32,
-    pub _pad1: [u32; 5],
+    pub _pad1: u32,
+    pub tpidr_el1: u64,
+    pub tpidrro_el0: u64,
 }
 
 impl Default for JitCpuState {
@@ -161,7 +184,9 @@ impl JitCpuState {
             fpcr: 0,
             fpsr: 0,
             excl_valid: 0,
-            _pad1: [0; 5],
+            _pad1: 0,
+            tpidr_el1: 0,
+            tpidrro_el0: 0,
         }
     }
 }
@@ -207,4 +232,6 @@ const _: () = {
     assert!(offset_of!(JitCpuState, fpsr) == 868);
     assert!(offset_of!(JitCpuState, excl_valid) == 872);
     assert!(offset_of!(JitCpuState, _pad1) == 876);
+    assert!(offset_of!(JitCpuState, tpidr_el1) == 880);
+    assert!(offset_of!(JitCpuState, tpidrro_el0) == 888);
 };

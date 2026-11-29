@@ -2,12 +2,13 @@ use std::collections::VecDeque;
 
 use crate::exception::{self, ExceptionClass};
 use crate::jit_abi::{
-    FastTlbEntry, JitChainEntry, JitCpuState, FAST_TLB_FLAG_HAS_JIT_CODE, FAST_TLB_MAX_GEN,
-    JIT_CHAIN_MASK, JIT_CHAIN_SIZE, JIT_CODE_PAGE_SHIFT, JIT_DEFAULT_HOT_THRESHOLD,
-    JIT_EXIT_BUDGET, JIT_EXIT_EXCEPTION, JIT_EXIT_FALLBACK, JIT_EXIT_NONE, JIT_EXIT_SMC,
-    JIT_EXIT_WFI,
+    jit_chain_index_pc, FastTlbEntry, JitChainEntry, JitCpuState, FAST_TLB_FLAG_HAS_JIT_CODE,
+    FAST_TLB_MAX_GEN, JIT_CHAIN_SIZE, JIT_CODE_PAGE_SHIFT, JIT_DEFAULT_HOT_THRESHOLD,
+    JIT_EXIT_BRANCH_MISS, JIT_EXIT_BUDGET, JIT_EXIT_FAULT, JIT_EXIT_INTERP_ONE, JIT_EXIT_NONE,
+    JIT_EXIT_SMC, JIT_EXIT_WFI, JIT_EXIT_YIELD, JIT_SMC_THRASH_LIMIT,
 };
 use crate::mmu::{self, AccessType, TlbAux, TLB_MASK, TLB_SIZE};
+use crate::smp::SmpShared;
 use crate::sysreg::SysRegs;
 use crate::timer::{GenericTimer, TimerSnapshot, TIMER_FREQ_HZ};
 use crate::SystemBus;
@@ -31,7 +32,8 @@ pub const PSTATE_EL1H_MASKED: u64 =
 /// Timer/IRQ check interval inside the interpreter hot loop (1024 insns -> +5% MIPS, ~6 us latency).
 const CHECK_COUNTDOWN_INTERVAL: u32 = 1024;
 /// Maximum JIT instruction budget per entry before returning to Rust for timer/IRQ/yield checks.
-const JIT_MAX_BUDGET_INSNS: u64 = 4096;
+const JIT_MAX_BUDGET_INSNS_SINGLE: u64 = 65_536;
+const JIT_MAX_BUDGET_INSNS_SMP: u64 = 32_768;
 /// Maximum timer warp (100 ms at 24 MHz) allowed for the 0 ms interactive console RX WFI wake trick.
 const CONSOLE_WFI_WAKE_MAX_TICKS: u64 = TIMER_FREQ_HZ / 10;
 /// Cap on queued hot-page compile requests awaiting JS/JIT compilation.
@@ -158,15 +160,30 @@ pub struct Cpu {
     pub jit_chain: Box<[JitChainEntry; JIT_CHAIN_SIZE]>,
     pub jit_enabled: bool,
     pub jit_epoch: u32,
+    pub local_jit_smc_epoch: u32,
     pub jit_hot_threshold: u16,
     /// 1 bit per 4 KiB physical RAM page indicating compiled JIT code presence (for SMC & IC IVAU).
     pub jit_code_bitmap: Vec<u64>,
     /// Wasm `__indirect_function_table` slot per 4 KiB physical RAM page (0 = not compiled).
     pub jit_page_slots: Vec<u32>,
-    /// Hotness execution counter per 4 KiB physical RAM page (`u16::MAX` = queued or compiled).
+    /// Compiled guest virtual base address (`va & !0xFFF`) per 4 KiB physical RAM page (VA-alias guard).
+    pub jit_page_vas: Vec<u64>,
+    /// 64-bit content hash of each compiled 4 KiB physical RAM page (`0` = unhashed/test mock).
+    /// Used by `verify_ic_all` on `IC IALLU` / `IC IALLUIS` to retain unchanged code pages.
+    pub jit_page_hashes: Vec<u64>,
+    /// Dense list of currently compiled 4 KiB page indices for O(compiled_pages) `IC IALLUIS` checks.
+    pub jit_compiled_p4ks: Vec<usize>,
+    /// Per-compiled-page 1024-bit entry offset bitmap (128 bytes allocated ONLY for compiled pages)
+    /// so uncompiled mid-page offsets skip `sync_to_jit_state` + `call_indirect` in O(1) with 0 memcpy!
+    pub jit_entry_bitmaps: Vec<Option<Box<[u64; 16]>>>,
+    /// Hotness execution counter per 4 KiB physical RAM page (`u16::MAX` = queued, compiled, or no_jit).
     pub jit_hot_counts: Vec<u16>,
-    /// Queue of `(pa_4k, va_4k)` pages awaiting async JIT compilation.
-    pub jit_compile_queue: VecDeque<(u64, u64)>,
+    /// Per-4K-page SMC invalidation count (thrash breaker: `> JIT_SMC_THRASH_LIMIT` -> permanent no_jit).
+    pub jit_smc_counts: Vec<u8>,
+    /// Per-4K-page miss-offset recompile counter (caps recompiles for extra entry points at 4).
+    pub jit_page_recompiles: Vec<u8>,
+    /// Queue of `(pa_4k, va_4k, entry_off)` pages awaiting async JIT compilation.
+    pub jit_compile_queue: VecDeque<(u64, u64, u32)>,
     /// Queue of invalidated 4 KiB PAs (`u64::MAX` = flush all) to recycle table slots in JS.
     pub jit_invalidations: VecDeque<u64>,
 
@@ -236,10 +253,17 @@ impl Cpu {
             jit_chain: Box::new([JitChainEntry::empty(); JIT_CHAIN_SIZE]),
             jit_enabled: false,
             jit_epoch: 1,
+            local_jit_smc_epoch: 1,
             jit_hot_threshold: JIT_DEFAULT_HOT_THRESHOLD as u16,
             jit_code_bitmap: Vec::new(),
             jit_page_slots: Vec::new(),
+            jit_page_vas: Vec::new(),
+            jit_page_hashes: Vec::new(),
+            jit_compiled_p4ks: Vec::new(),
+            jit_entry_bitmaps: Vec::new(),
             jit_hot_counts: Vec::new(),
+            jit_smc_counts: Vec::new(),
+            jit_page_recompiles: Vec::new(),
             jit_compile_queue: VecDeque::new(),
             jit_invalidations: VecDeque::new(),
             jit_blocks_compiled: 0,
@@ -287,7 +311,12 @@ impl Cpu {
         self.tlb_page_mask = 0xFFF;
         self.fetch_page_mask = 0xFFF;
         self.flush_tlb_all();
-        self.invalidate_ic_all();
+        if vcpu_id == 0 {
+            self.invalidate_ic_all();
+        } else {
+            self.invalidate_fetch_cache();
+            self.bump_jit_epoch();
+        }
         self.insn_count = 0;
         self.halt_reason = None;
         self.wfi_waiting = false;
@@ -507,10 +536,12 @@ impl Cpu {
                 self.fast_tlb[idx] = FastTlbEntry::empty();
                 self.tlb_aux[idx] = TlbAux::empty();
                 self.set_non_global_tlb_slot(idx, false);
-                if self.jit_enabled {
-                    self.bump_jit_epoch();
-                }
             }
+        }
+        // Always bump `jit_epoch` on `TLBI VAE1*` even if the VA was evicted from the 2048-entry
+        // TLB, because the 4096-entry `jit_chain` table may still cache a mapping for `va_page`.
+        if self.jit_enabled {
+            self.bump_jit_epoch();
         }
         if self.fetch_va_page == va_page {
             self.invalidate_fetch_cache();
@@ -520,7 +551,6 @@ impl Cpu {
     /// Targeted ASID invalidation (`TLBI ASIDE1*`).
     /// Invalidates ONLY non-global entries matching `target_asid`, leaving global kernel entries hot.
     pub fn flush_tlb_asid(&mut self, target_asid: u16) {
-        let mut invalidated_any = false;
         for word_idx in 0..self.non_global_tlb_mask.len() {
             let mut bits = self.non_global_tlb_mask[word_idx];
             while bits != 0 {
@@ -536,12 +566,11 @@ impl Cpu {
                     self.fast_tlb[idx] = FastTlbEntry::empty();
                     self.tlb_aux[idx] = TlbAux::empty();
                     self.non_global_tlb_mask[word_idx] &= !(1u64 << bit);
-                    invalidated_any = true;
                 }
             }
         }
         self.invalidate_fetch_cache();
-        if invalidated_any && self.jit_enabled {
+        if self.jit_enabled {
             self.bump_jit_epoch();
         }
     }
@@ -549,7 +578,6 @@ impl Cpu {
     /// Invalidate all non-global TLB entries on `TTBR0_EL1` ASID switch while keeping
     /// global kernel `TTBR1` entries hot in `FastTlbEntry`.
     pub fn flush_tlb_non_global(&mut self) {
-        let mut invalidated_any = false;
         for word_idx in 0..self.non_global_tlb_mask.len() {
             let mut bits = self.non_global_tlb_mask[word_idx];
             if bits == 0 {
@@ -562,10 +590,11 @@ impl Cpu {
                 let idx = (word_idx << 6) | bit;
                 self.fast_tlb[idx] = FastTlbEntry::empty();
                 self.tlb_aux[idx] = TlbAux::empty();
-                invalidated_any = true;
             }
         }
-        if invalidated_any && self.jit_enabled {
+        // Always bump `jit_epoch` on `TTBR0_EL1` address-space switch so no stale user VA
+        // remains reachable in `jit_chain` even when the prior process had 0 active TLB slots.
+        if self.jit_enabled {
             self.bump_jit_epoch();
         }
     }
@@ -579,8 +608,19 @@ impl Cpu {
         self.jit_code_bitmap.resize(num_4k.div_ceil(64), 0);
         self.jit_page_slots.clear();
         self.jit_page_slots.resize(num_4k, 0);
+        self.jit_page_vas.clear();
+        self.jit_page_vas.resize(num_4k, u64::MAX);
+        self.jit_page_hashes.clear();
+        self.jit_page_hashes.resize(num_4k, 0);
+        self.jit_compiled_p4ks.clear();
+        self.jit_entry_bitmaps.clear();
+        self.jit_entry_bitmaps.resize(num_4k, None);
         self.jit_hot_counts.clear();
         self.jit_hot_counts.resize(num_4k, 0);
+        self.jit_smc_counts.clear();
+        self.jit_smc_counts.resize(num_4k, 0);
+        self.jit_page_recompiles.clear();
+        self.jit_page_recompiles.resize(num_4k, 0);
         self.jit_compile_queue.clear();
         self.jit_invalidations.clear();
         for e in self.jit_chain.iter_mut() {
@@ -601,7 +641,26 @@ impl Cpu {
     }
 
     /// Returns true if ANY 4 KiB subpage within the `1 << page_shift` physical page at `pa_page`
-    /// currently has compiled JIT code.
+    /// currently has compiled JIT code (checking both local CPU and shared SMP bitmap).
+    #[inline(always)]
+    pub fn pa_page_has_jit_code_with_bus<B: SystemBus>(
+        &self,
+        bus: &B,
+        pa_page: u64,
+        page_shift: u32,
+    ) -> bool {
+        let ram_base = bus.ram_base();
+        if self.pa_page_has_jit_code(pa_page, page_shift, ram_base) {
+            return true;
+        }
+        if let Some(shared) = bus.smp_shared() {
+            return shared.pa_page_has_jit_code(pa_page, page_shift, ram_base);
+        }
+        false
+    }
+
+    /// Returns true if ANY 4 KiB subpage within the `1 << page_shift` physical page at `pa_page`
+    /// currently has compiled JIT code locally.
     #[inline(always)]
     pub fn pa_page_has_jit_code(&self, pa_page: u64, page_shift: u32, ram_base: u64) -> bool {
         if self.jit_code_bitmap.is_empty() {
@@ -624,13 +683,15 @@ impl Cpu {
         (self.jit_code_bitmap[word] & mask) != 0
     }
 
-    /// Register a compiled Wasm JIT page at physical 4 KiB page `pa` (with virtual hint `va`)
-    /// mapped to `__indirect_function_table` index `table_slot`.
-    pub fn register_jit_page(
+    /// Register a compiled Wasm JIT page at physical 4 KiB page `pa` (with virtual base `va`)
+    /// mapped to `__indirect_function_table` index `table_slot`, seeding `entry_offsets` into
+    /// `jit_chain` using `jit_chain_index_pc` for zero-collision cross-page tail calls.
+    pub fn register_jit_page_entries(
         &mut self,
         pa: u64,
         va: u64,
         table_slot: u32,
+        entry_offsets: &[u32],
         ram_base: u64,
     ) -> Result<(), &'static str> {
         if table_slot == 0 {
@@ -644,18 +705,44 @@ impl Cpu {
             return Err("JIT page PA out of guest RAM range");
         }
 
+        let va_4k = va & !0xFFF;
+        let was_compiled = self.jit_page_slots[p4k] != 0;
         self.jit_page_slots[p4k] = table_slot;
+        self.jit_page_vas[p4k] = va_4k;
         self.jit_hot_counts[p4k] = u16::MAX;
         self.jit_code_bitmap[p4k >> 6] |= 1u64 << (p4k & 63);
-        self.jit_blocks_compiled += 1;
+        if !was_compiled {
+            self.jit_blocks_compiled += 1;
+            self.jit_compiled_p4ks.push(p4k);
+        }
 
-        let va_4k = va & !0xFFF;
-        let chain_idx = ((va_4k >> 12) as usize) & (JIT_CHAIN_SIZE - 1);
-        self.jit_chain[chain_idx] = JitChainEntry {
-            va: va_4k,
-            slot: table_slot,
-            epoch: self.jit_epoch,
-        };
+        let mut entry_bits = Box::new([0u64; 16]);
+        if entry_offsets.is_empty() {
+            entry_bits.fill(u64::MAX);
+            let entry_va = va;
+            let chain_idx = jit_chain_index_pc(entry_va);
+            self.jit_chain[chain_idx] = JitChainEntry {
+                va: entry_va,
+                slot: table_slot,
+                epoch: self.jit_epoch,
+            };
+        } else {
+            for &entry_off in entry_offsets {
+                let aligned = (entry_off & 0xFFC) as usize;
+                let bit_idx = aligned >> 2;
+                entry_bits[bit_idx >> 6] |= 1u64 << (bit_idx & 63);
+                let entry_va = va_4k.wrapping_add(aligned as u64);
+                let chain_idx = jit_chain_index_pc(entry_va);
+                self.jit_chain[chain_idx] = JitChainEntry {
+                    va: entry_va,
+                    slot: table_slot,
+                    epoch: self.jit_epoch,
+                };
+            }
+        }
+        if p4k < self.jit_entry_bitmaps.len() {
+            self.jit_entry_bitmaps[p4k] = Some(entry_bits);
+        }
 
         // Mark FAST_TLB_FLAG_HAS_JIT_CODE on any active TLB entry covering this PA so future
         // stores to this page (including aliased writable VAs) trap cleanly for SMC invalidation.
@@ -673,10 +760,46 @@ impl Cpu {
         Ok(())
     }
 
+    /// Backwards-compatible wrapper registering a single entry point at `va`.
+    pub fn register_jit_page(
+        &mut self,
+        pa: u64,
+        va: u64,
+        table_slot: u32,
+        ram_base: u64,
+    ) -> Result<(), &'static str> {
+        let entry_off = (va & 0xFFC) as u32;
+        self.register_jit_page_entries(pa, va, table_slot, &[entry_off], ram_base)
+    }
+
+    /// Invalidate a single 4 KiB physical page on both local CPU and shared SMP registry.
+    #[inline]
+    pub fn invalidate_jit_code_pa_with_bus<B: SystemBus>(&mut self, bus: &B, pa: u64) -> bool {
+        let ram_base = bus.ram_base();
+        let local = self.invalidate_jit_code_pa_inner(pa, ram_base, bus.smp_shared().is_none());
+        let shared = bus
+            .smp_shared()
+            .is_some_and(|s| s.invalidate_jit_pa(pa, ram_base));
+        if shared && !local {
+            self.bump_jit_epoch();
+            self.invalidate_fetch_cache();
+        }
+        local || shared
+    }
+
     /// Invalidate compiled JIT code for the single 4 KiB physical page containing `pa`.
     /// Returns `true` if the page actually had JIT code (zero-cost no-op for non-JIT pages!).
     #[inline]
     pub fn invalidate_jit_code_pa(&mut self, pa: u64, ram_base: u64) -> bool {
+        self.invalidate_jit_code_pa_inner(pa, ram_base, true)
+    }
+
+    fn invalidate_jit_code_pa_inner(
+        &mut self,
+        pa: u64,
+        ram_base: u64,
+        enqueue_host_invalidation: bool,
+    ) -> bool {
         if self.jit_code_bitmap.is_empty() {
             return false;
         }
@@ -691,28 +814,105 @@ impl Cpu {
         }
         self.jit_code_bitmap[word] &= !bit;
         self.jit_page_slots[p4k] = 0;
-        self.jit_hot_counts[p4k] = 0;
-        self.jit_invalidations.push_back(pa & !0xFFF);
+        self.jit_page_vas[p4k] = u64::MAX;
+        if p4k < self.jit_page_hashes.len() {
+            self.jit_page_hashes[p4k] = 0;
+        }
+        if p4k < self.jit_entry_bitmaps.len() {
+            self.jit_entry_bitmaps[p4k] = None;
+        }
+        let thrashing = if p4k < self.jit_smc_counts.len() {
+            let next = self.jit_smc_counts[p4k].saturating_add(1);
+            self.jit_smc_counts[p4k] = next;
+            next > JIT_SMC_THRASH_LIMIT
+        } else {
+            false
+        };
+        // Thrash breaker: after > 8 SMC invalidations, permanently pin `u16::MAX` (`no_jit`).
+        self.jit_hot_counts[p4k] = if thrashing { u16::MAX } else { 0 };
+        if enqueue_host_invalidation {
+            self.jit_invalidations.push_back(pa & !0xFFF);
+        }
         self.jit_invalidations_total += 1;
         self.bump_jit_epoch();
         self.invalidate_fetch_cache();
         true
     }
 
+    /// Apply any missed cross-core SMP SMC invalidations onto this vCPU's local tables.
+    pub fn sync_smp_jit_invalidations(&mut self, shared: &SmpShared, ram_base: u64) {
+        let cur = shared
+            .jit_smc_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        if cur == self.local_jit_smc_epoch {
+            return;
+        }
+        let prev = self.local_jit_smc_epoch;
+        let mut flush_all = false;
+        let mut pas: Vec<u64> = Vec::new();
+        {
+            let ev = shared
+                .jit_smc_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&(first_ep, _)) = ev.front() {
+                if cur.wrapping_sub(prev) > (ev.len() as u32) && prev < first_ep {
+                    flush_all = true;
+                } else {
+                    for &(ep, pa_4k) in ev.iter() {
+                        if ep > prev {
+                            if pa_4k == u64::MAX {
+                                flush_all = true;
+                                break;
+                            }
+                            pas.push(pa_4k);
+                        }
+                    }
+                }
+            }
+        }
+        self.local_jit_smc_epoch = cur;
+        if flush_all {
+            self.invalidate_ic_all_local();
+            return;
+        }
+        for pa_4k in pas {
+            if self.invalidate_jit_code_pa_inner(pa_4k, ram_base, false) {
+                let page_shift = self.tlb_page_shift;
+                let page_mask = (1u64 << page_shift) - 1;
+                let tlb_pa_page = pa_4k & !page_mask;
+                if !self.pa_page_has_jit_code(tlb_pa_page, page_shift, ram_base)
+                    && !shared.pa_page_has_jit_code(tlb_pa_page, page_shift, ram_base)
+                {
+                    for i in 0..TLB_SIZE {
+                        if self.tlb_aux[i].gen == self.tlb_gen
+                            && self.tlb_aux[i].pa_page == tlb_pa_page
+                        {
+                            self.fast_tlb[i].meta &= !FAST_TLB_FLAG_HAS_JIT_CODE;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Handle `IC IVAU, Xt`: translate VA -> PA without faulting and invalidate ONLY that
     /// 4 KiB physical page if it has compiled JIT code (BEAM issues 30k+ `IC IVAU` across ~7 pages).
     pub fn invalidate_ic_va<B: SystemBus>(&mut self, bus: &mut B, va: u64) {
         self.invalidate_fetch_cache();
-        if self.jit_code_bitmap.is_empty() {
+        let has_any = !self.jit_code_bitmap.is_empty()
+            || bus
+                .smp_shared()
+                .is_some_and(|s| s.jit_code_bitmap.get().is_some());
+        if !has_any {
             return;
         }
         if let Some(pa) = mmu::translate_va_to_pa_nofault(self, bus, va) {
-            let ram_base = bus.ram_base();
-            if self.invalidate_jit_code_pa(pa, ram_base) {
+            if self.invalidate_jit_code_pa_with_bus(bus, pa) {
                 let page_shift = self.tlb_page_shift;
                 let page_mask = (1u64 << page_shift) - 1;
                 let tlb_pa_page = pa & !page_mask;
-                if !self.pa_page_has_jit_code(tlb_pa_page, page_shift, ram_base) {
+                if !self.pa_page_has_jit_code_with_bus(bus, tlb_pa_page, page_shift) {
                     let va_untagged = mmu::untag_va(self.sys.tcr_el1, va, false);
                     let idx = ((va_untagged >> page_shift) as usize) & TLB_MASK;
                     if self.tlb_aux[idx].gen == self.tlb_gen
@@ -725,21 +925,126 @@ impl Cpu {
         }
     }
 
-    /// Handle `IC IALLU` / `IC IALLUIS`: invalidate fetch cache and flush all compiled JIT pages.
-    pub fn invalidate_ic_all(&mut self) {
+    fn invalidate_ic_all_local(&mut self) {
         self.invalidate_fetch_cache();
         if self.jit_code_bitmap.iter().any(|&w| w != 0) {
             self.jit_code_bitmap.fill(0);
             self.jit_page_slots.fill(0);
-            self.jit_hot_counts.fill(0);
+            self.jit_page_vas.fill(u64::MAX);
+            self.jit_page_hashes.fill(0);
+            self.jit_compiled_p4ks.clear();
+            self.jit_entry_bitmaps.fill(None);
+            for (i, cnt) in self.jit_hot_counts.iter_mut().enumerate() {
+                if i < self.jit_smc_counts.len() && self.jit_smc_counts[i] > JIT_SMC_THRASH_LIMIT {
+                    *cnt = u16::MAX;
+                } else {
+                    *cnt = 0;
+                }
+            }
             self.jit_compile_queue.clear();
-            self.jit_invalidations.clear();
-            self.jit_invalidations.push_back(u64::MAX);
-            self.jit_invalidations_total += 1;
             self.bump_jit_epoch();
             for e in self.fast_tlb.iter_mut() {
                 e.meta &= !FAST_TLB_FLAG_HAS_JIT_CODE;
             }
+        }
+    }
+
+    /// Compute a fast non-zero 64-bit content hash over a 4 KiB guest RAM code page.
+    #[inline]
+    pub fn hash_code_page_bytes(page: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut i = 0usize;
+        while i + 8 <= page.len() {
+            let w = u64::from_le_bytes([
+                page[i],
+                page[i + 1],
+                page[i + 2],
+                page[i + 3],
+                page[i + 4],
+                page[i + 5],
+                page[i + 6],
+                page[i + 7],
+            ]);
+            h = (h ^ w).wrapping_mul(0x1000_0000_01b3);
+            i += 8;
+        }
+        if h == 0 {
+            1
+        } else {
+            h
+        }
+    }
+
+    /// Compute the same 64-bit content hash directly from guest RAM via `SystemBus`.
+    #[inline]
+    pub fn hash_code_page_bus<B: SystemBus>(bus: &B, ram_off_4k: usize) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut off = ram_off_4k;
+        for _ in 0..512 {
+            let w = bus.ram_read_u64(off);
+            h = (h ^ w).wrapping_mul(0x1000_0000_01b3);
+            off += 8;
+        }
+        if h == 0 {
+            1
+        } else {
+            h
+        }
+    }
+
+    /// Record the verified 64-bit content hash for a compiled 4 KiB physical page.
+    #[inline]
+    pub fn set_jit_page_hash(&mut self, pa: u64, hash: u64, ram_base: u64) {
+        if let Some(off) = pa.checked_sub(ram_base) {
+            let p4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
+            if p4k < self.jit_page_hashes.len() {
+                self.jit_page_hashes[p4k] = hash;
+            }
+        }
+    }
+
+    /// Handle `IC IALLU` / `IC IALLUIS` without needlessly wiping unchanged kernel / shared-cache
+    /// JIT pages (XNU emits 50+ `IC IALLUIS` per `execve` while faulting in fresh pages).
+    /// Verifies the 64-bit content hash of each compiled 4 KiB page in O(compiled_pages) and
+    /// invalidates ONLY pages whose RAM contents actually changed (or unhashed mock pages).
+    pub fn verify_ic_all<B: SystemBus>(&mut self, bus: &B) {
+        self.invalidate_fetch_cache();
+        if self.jit_compiled_p4ks.is_empty() {
+            return;
+        }
+        let ram_base = bus.ram_base();
+        let ram_len = bus.ram_len();
+        let mut stale: Vec<u64> = Vec::new();
+        let mut kept: Vec<usize> = Vec::with_capacity(self.jit_compiled_p4ks.len());
+        for &p4k in &self.jit_compiled_p4ks {
+            if p4k >= self.jit_page_slots.len() || self.jit_page_slots[p4k] == 0 {
+                continue;
+            }
+            let stored = self.jit_page_hashes.get(p4k).copied().unwrap_or(0);
+            let ram_off = p4k << JIT_CODE_PAGE_SHIFT;
+            let unchanged = stored != 0
+                && ram_off + 4096 <= ram_len
+                && Self::hash_code_page_bus(bus, ram_off) == stored;
+            if unchanged {
+                kept.push(p4k);
+            } else {
+                stale.push(ram_base.wrapping_add(ram_off as u64));
+            }
+        }
+        self.jit_compiled_p4ks = kept;
+        for pa_4k in stale {
+            self.invalidate_jit_code_pa_with_bus(bus, pa_4k);
+        }
+    }
+
+    /// Handle `IC IALLU` / `IC IALLUIS` (full flush, used on reset/snapshot restore).
+    pub fn invalidate_ic_all(&mut self) {
+        let had = self.jit_code_bitmap.iter().any(|&w| w != 0);
+        self.invalidate_ic_all_local();
+        if had {
+            self.jit_invalidations.clear();
+            self.jit_invalidations.push_back(u64::MAX);
+            self.jit_invalidations_total += 1;
         }
     }
 
@@ -787,6 +1092,8 @@ impl Cpu {
         st.fpcr = self.fpcr;
         st.fpsr = self.fpsr;
         st.excl_valid = u32::from(self.excl.valid);
+        st.tpidr_el1 = self.sys.tpidr_el1;
+        st.tpidrro_el0 = self.sys.tpidrro_el0;
     }
 
     /// Copy modified architectural state from `self.jit_state` back into `Cpu`
@@ -863,7 +1170,7 @@ impl Cpu {
     /// (backwards-compatible default for CLI runner and unit tests).
     pub fn step_batch<B: SystemBus>(&mut self, bus: &mut B, max_steps: u64) -> StepOutcome {
         self.step_batch_inner(bus, max_steps, None, &mut |_cpu, _bus, _slot, _pc_off| {
-            JIT_EXIT_FALLBACK
+            JIT_EXIT_INTERP_ONE
         })
     }
 
@@ -879,7 +1186,7 @@ impl Cpu {
             bus,
             max_steps,
             Some(host_now_ns),
-            &mut |_cpu, _bus, _slot, _pc_off| JIT_EXIT_FALLBACK,
+            &mut |_cpu, _bus, _slot, _pc_off| JIT_EXIT_INTERP_ONE,
         )
     }
 
@@ -946,13 +1253,19 @@ impl Cpu {
 
             check_countdown -= 1;
             if check_countdown == 0 {
-                check_countdown = if bus.is_smp() {
+                let is_smp = bus.is_smp();
+                check_countdown = if is_smp {
                     64
                 } else {
                     CHECK_COUNTDOWN_INTERVAL
                 };
                 bus.smp_safepoint(self);
                 bus.sync_timer_to_gic(self);
+                if self.jit_enabled {
+                    // Periodically re-enter page-entry JIT dispatcher so tight single-page loops
+                    // get profiled, compiled, and promoted to Kirito without per-instruction checks!
+                    self.invalidate_fetch_cache();
+                }
                 if bus.should_yield_batch() {
                     break ExitReason::StepLimit;
                 }
@@ -1036,54 +1349,128 @@ impl Cpu {
                     }
                 };
 
-                // Page-entry JIT dispatch & hot-page profiler (runs ONLY on page transition!).
+                // Page-entry JIT dispatch & hot-page profiler (runs ONLY on page transition or safepoint!).
                 if self.jit_enabled
                     && !self.jit_page_slots.is_empty()
                     && self.fetch_ram_off != usize::MAX
                 {
                     let pa = self.fetch_pa_page.wrapping_add(pc & self.fetch_page_mask);
                     let pa_4k = pa & !0xFFF;
+                    let va_4k = pc & !0xFFF;
+                    let pc_off = (pc & 0xFFF) as u32;
                     let ram_base = bus.ram_base();
                     if let Some(off_4k) = pa_4k.checked_sub(ram_base) {
                         let p4k = (off_4k >> JIT_CODE_PAGE_SHIFT) as usize;
                         if p4k < self.jit_page_slots.len() {
                             let slot = self.jit_page_slots[p4k];
-                            if slot != 0 {
-                                let remaining = target_count.saturating_sub(self.insn_count);
-                                let budget = remaining.min(JIT_MAX_BUDGET_INSNS) as i32;
-                                self.sync_to_jit_state(bus, budget);
-                                let pre_insns = self.insn_count;
-                                let pc_off = (pc & 0xFFF) as u32;
-                                let exit = jit_invoke(self, bus, slot, pc_off);
-                                let ran = self.insn_count.saturating_sub(pre_insns);
-                                batch_jit_insns += ran;
-                                // Invalidate fetch cache so next loop entry checks target page's JIT slot.
-                                self.invalidate_fetch_cache();
-                                if exit == JIT_EXIT_WFI {
-                                    self.wfi_waiting = true;
-                                    check_countdown = 1;
-                                    continue;
-                                }
-                                if exit != JIT_EXIT_FALLBACK && ran > 0 {
-                                    if matches!(
-                                        exit,
-                                        JIT_EXIT_BUDGET | JIT_EXIT_EXCEPTION | JIT_EXIT_SMC
-                                    ) || bus.should_yield_batch()
+                            if slot != 0 && self.jit_page_vas[p4k] == va_4k {
+                                // O(1) entry-bitmap pre-check: if `pc_off` isn't compiled in this
+                                // page module yet, avoid copying 896B `JitCpuState` twice or
+                                // thrashing `fetch_insn_slow`! Queue a deduplicated recompile once.
+                                let bit_idx = ((pc_off & 0xFFC) >> 2) as usize;
+                                let has_entry = self
+                                    .jit_entry_bitmaps
+                                    .get(p4k)
+                                    .and_then(|opt| opt.as_deref())
+                                    .is_none_or(|bits| (bits[bit_idx >> 6] & (1u64 << (bit_idx & 63))) != 0);
+                                if !has_entry {
+                                    if p4k < self.jit_page_recompiles.len()
+                                        && self.jit_page_recompiles[p4k] < 24
                                     {
-                                        check_countdown = 1;
+                                        let req = (pa_4k, va_4k, pc_off);
+                                        if let Some(shared) = bus.smp_shared() {
+                                            let mut q = shared
+                                                .jit_compile_queue
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if q.len() < JIT_MAX_COMPILE_QUEUE && !q.contains(&req) {
+                                                self.jit_page_recompiles[p4k] += 1;
+                                                q.push_back(req);
+                                            }
+                                        } else if self.jit_compile_queue.len()
+                                            < JIT_MAX_COMPILE_QUEUE
+                                            && !self.jit_compile_queue.contains(&req)
+                                        {
+                                            self.jit_page_recompiles[p4k] += 1;
+                                            self.jit_compile_queue.push_back(req);
+                                        }
                                     }
-                                    continue;
+                                    // Keep fetch cache HOT so interpreter runs at full 125+ MIPS!
+                                } else {
+                                    let remaining = target_count.saturating_sub(self.insn_count);
+                                    let cap = if bus.is_smp() {
+                                        JIT_MAX_BUDGET_INSNS_SMP
+                                    } else {
+                                        JIT_MAX_BUDGET_INSNS_SINGLE
+                                    };
+                                    let budget = remaining.min(cap) as i32;
+                                    self.sync_to_jit_state(bus, budget);
+                                    let pre_insns = self.insn_count;
+                                    let pre_epoch = self.jit_epoch;
+                                    let exit = jit_invoke(self, bus, slot, pc_off);
+                                    let ran = self.insn_count.saturating_sub(pre_insns);
+                                    batch_jit_insns += ran;
+                                    // Lazily self-heal `jit_chain` after any `jit_epoch` bump (TLBI/ASID/SMC)
+                                    // so cross-page `return_call_indirect` + 2-way inline PICs stay hot!
+                                    if ran > 0
+                                        && self.jit_epoch == pre_epoch
+                                        && self.jit_page_slots[p4k] == slot
+                                    {
+                                        let cidx = jit_chain_index_pc(pc);
+                                        self.jit_chain[cidx] = JitChainEntry {
+                                            va: pc,
+                                            slot,
+                                            epoch: pre_epoch,
+                                        };
+                                    }
+                                    if exit == JIT_EXIT_WFI {
+                                        self.invalidate_fetch_cache();
+                                        self.wfi_waiting = true;
+                                        check_countdown = 1;
+                                        continue;
+                                    }
+                                    if exit == JIT_EXIT_BRANCH_MISS && ran == 0 && self.pc == pc {
+                                        // Keep fetch cache HOT on miss!
+                                    } else if exit == JIT_EXIT_FAULT
+                                        || exit == JIT_EXIT_YIELD
+                                        || exit == JIT_EXIT_SMC
+                                        || self.pc != pc
+                                        || (exit != JIT_EXIT_INTERP_ONE && ran > 0)
+                                    {
+                                        self.invalidate_fetch_cache();
+                                        if matches!(
+                                            exit,
+                                            JIT_EXIT_BUDGET
+                                                | JIT_EXIT_FAULT
+                                                | JIT_EXIT_SMC
+                                                | JIT_EXIT_YIELD
+                                        ) || bus.should_yield_batch()
+                                            || bus.needs_immediate_safepoint()
+                                        {
+                                            check_countdown = 1;
+                                        }
+                                        continue;
+                                    }
+                                    // Fallback (`JIT_EXIT_INTERP_ONE`) with ran == 0 and PC unchanged:
+                                    // execute `fetched` once in interpreter (keeping fetch cache valid).
                                 }
-                                // Fallback or ran == 0: fall through and execute `fetched` once in interpreter.
-                            } else {
+                            } else if slot == 0 {
                                 let cnt = self.jit_hot_counts[p4k];
                                 if cnt != u16::MAX {
                                     let next = cnt.saturating_add(1);
-                                    if next >= self.jit_hot_threshold
-                                        && self.jit_compile_queue.len() < JIT_MAX_COMPILE_QUEUE
-                                    {
-                                        self.jit_hot_counts[p4k] = u16::MAX;
-                                        self.jit_compile_queue.push_back((pa_4k, pc & !0xFFF));
+                                    if next >= self.jit_hot_threshold {
+                                        if let Some(shared) = bus.smp_shared() {
+                                            self.jit_hot_counts[p4k] = u16::MAX;
+                                            shared.enqueue_jit_compile(
+                                                pa_4k, va_4k, pc_off, ram_base,
+                                            );
+                                        } else if self.jit_compile_queue.len()
+                                            < JIT_MAX_COMPILE_QUEUE
+                                        {
+                                            self.jit_hot_counts[p4k] = u16::MAX;
+                                            self.jit_compile_queue
+                                                .push_back((pa_4k, va_4k, pc_off));
+                                        }
                                     } else {
                                         self.jit_hot_counts[p4k] = next;
                                     }
@@ -1105,8 +1492,21 @@ impl Cpu {
         };
 
         let total_batch_insns = self.insn_count - start_count;
+        let batch_interp_insns = total_batch_insns.saturating_sub(batch_jit_insns);
         self.jit_insns_executed += batch_jit_insns;
-        self.interp_insns_executed += total_batch_insns.saturating_sub(batch_jit_insns);
+        self.interp_insns_executed += batch_interp_insns;
+        if let Some(shared) = bus.smp_shared() {
+            if batch_jit_insns > 0 {
+                shared
+                    .jit_insns_executed
+                    .fetch_add(batch_jit_insns, std::sync::atomic::Ordering::Relaxed);
+            }
+            if batch_interp_insns > 0 {
+                shared
+                    .interp_insns_executed
+                    .fetch_add(batch_interp_insns, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
 
         if host_now_ns.is_some() {
             self.timer.end_wall_clock_batch(self.insn_count);
@@ -1175,7 +1575,7 @@ impl Cpu {
     }
 }
 
-/// Sentinel referencing `JIT_CHAIN_MASK` so shared ABI constants stay linked and verified.
+/// Sentinel referencing `jit_chain_index_pc` so shared ABI constants stay linked and verified.
 pub const fn jit_chain_index_for_va(va: u64) -> usize {
-    (((va >> 12) as u32) & JIT_CHAIN_MASK) as usize
+    jit_chain_index_pc(va)
 }
