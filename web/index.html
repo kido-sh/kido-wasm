@@ -84,12 +84,13 @@
         </div>
 
         <div class="actions">
+          <button type="button" class="btn btn-subtle" id="btn-save-ws" disabled title="Save private Darwin workspace to local OPFS (auto-resumes on reload)">Save</button>
           <button type="button" class="btn btn-subtle" id="btn-snapshot" disabled title="Save live VM 1 checkpoint in browser memory">Snapshot</button>
           <button type="button" class="btn btn-subtle" id="btn-restore" disabled title="Take a snapshot first">Restore</button>
           <button type="button" class="btn btn-primary" id="btn-fork" disabled title="Clone live VM 1 into a second browser worker. Playground caps at 2 VMs for tab RAM, while native kido fork scales with OS copy-on-write.">Fork</button>
           <span class="actions-sep" aria-hidden="true"></span>
           <button type="button" class="btn btn-subtle" id="btn-cold-boot" title="Boot unmodified Apple XNU from instruction 0">Cold Boot</button>
-          <button type="button" class="btn btn-subtle" id="btn-reset" title="Restore fresh warm snapshot">Reset</button>
+          <button type="button" class="btn btn-subtle" id="btn-reset" title="Wipe saved local OPFS workspace and restore fresh warm snapshot">Reset</button>
         </div>
 
         <nav class="ext-links" aria-label="External links">

@@ -9,6 +9,7 @@ import {
 import {
   PLAYGROUND_PROFILE,
   buildWebGpuTierPopover,
+  canSaveWorkspace,
   canStartFork,
   canStartRestore,
   canStartSnapshot,
@@ -16,6 +17,8 @@ import {
   detectBrowserFamily,
   formatMiB,
   formatMs,
+  formatOpfsResumeBadge,
+  formatOpfsSavedBadge,
   formatSnapshotFilename,
   normalizeFocusedVmId,
   normalizePlaygroundProfile,
@@ -120,6 +123,7 @@ const elCmdChipsMinimal = document.getElementById("cmd-chips");
 const elCmdChipsEmlx = document.getElementById("cmd-chips-emlx");
 const btnChipMetal3d = document.getElementById("chip-metal-3d");
 
+const btnSaveWs = document.getElementById("btn-save-ws");
 const btnSnapshot = document.getElementById("btn-snapshot");
 const btnRestore = document.getElementById("btn-restore");
 const btnFork = document.getElementById("btn-fork");
@@ -206,6 +210,15 @@ let primaryBootInfo = null;
 let savedSnapshot = null;
 let vmOpInFlight = null;
 let snapNoticeTimer = null;
+let workspaceAvailable = true;
+let workspaceDirty = false;
+let workspaceSavedAt = 0;
+let workspaceBytes = 0;
+let workspaceResumeMs = 0;
+let resumedFromWorkspace = false;
+let lastAutoSaveAt = 0;
+let lastSavedDirtyBlocks = 0;
+const AUTO_SAVE_COOLDOWN_MS = 10000;
 let nextRequestId = 1;
 const pendingPrimaryRequests = new Map();
 const pendingForkRequests = new Map();
@@ -966,6 +979,7 @@ function getUiState() {
     hasPrimaryBootInfo: Boolean(primaryBootInfo),
     savedSnapshot,
     vmOpInFlight,
+    workspaceAvailable,
   };
 }
 
@@ -1011,6 +1025,12 @@ function updateActionButtons() {
   elPaneFork.classList.toggle("is-active", ui.panes.forkActive);
   elPanePrimaryFocus.hidden = !ui.panes.primaryShowFocusedBadge;
   elPaneForkFocus.hidden = !ui.panes.forkShowFocusedBadge;
+
+  if (btnSaveWs) {
+    btnSaveWs.disabled = ui.saveWorkspace.disabled;
+    btnSaveWs.textContent = ui.saveWorkspace.label;
+    btnSaveWs.title = ui.saveWorkspace.title;
+  }
 
   btnSnapshot.disabled = ui.snapshot.disabled;
   btnSnapshot.textContent = ui.snapshot.label;
@@ -1134,6 +1154,7 @@ function appendForkTranscript(str) {
 
 function sendPrimaryInput(str) {
   if (!worker || !vmReady || !str) return;
+  workspaceDirty = true;
   const bytes = encoder.encode(str);
   worker.postMessage({ type: "input", data: bytes }, [bytes.buffer]);
 }
@@ -1255,6 +1276,124 @@ function openSplitPaneUi() {
   });
 }
 
+async function handleSaveWorkspaceClick({ auto = false } = {}) {
+  const uiState = getUiState();
+  if (!canSaveWorkspace(uiState) || !worker) return null;
+
+  const primaryGen = bootGeneration;
+  const myOp = { op: "save-workspace", vmId: 1 };
+  vmOpInFlight = myOp;
+  if (!auto) {
+    updateActionButtons();
+  }
+  try {
+    const screenText = serializeTerminalScreen(term) || primaryTranscriptRing.toString();
+    const res = await requestPrimaryWorker({
+      type: "save-workspace",
+      screenText,
+      auto,
+    });
+    if (primaryGen !== bootGeneration) return null;
+
+    workspaceAvailable = Boolean(res.available);
+    if (!res.available) {
+      if (!auto) {
+        showInlineSnapshotNotice("OPFS unavailable in this browser", true);
+      }
+      return { ok: false, available: false };
+    }
+    workspaceDirty = false;
+    workspaceSavedAt = Number(res.savedAt) || Date.now();
+    workspaceBytes = Number(res.bytes) || 0;
+    lastSavedDirtyBlocks = Number(res.dirtyBlocks) || latestStats.dirtyBlocks || 0;
+    lastAutoSaveAt = Date.now();
+
+    elPanePrimaryBadge.textContent = formatOpfsSavedBadge(workspaceBytes, res.totalMs);
+    elPanePrimaryBadge.hidden = false;
+    elStatCache.hidden = false;
+    elStatCache.title = "Private Darwin workspace saved locally in OPFS";
+    if (!auto) {
+      showInlineSnapshotNotice(
+        `Saved OPFS ${formatMs(res.totalMs)} (${formatMiB(workspaceBytes)})`,
+        false,
+      );
+    }
+    return {
+      ok: true,
+      available: true,
+      captureMs: res.captureMs,
+      writeMs: res.writeMs,
+      totalMs: res.totalMs,
+      bytes: workspaceBytes,
+      dirtyBlocks: res.dirtyBlocks,
+      hasGpu: Boolean(res.hasGpu),
+      fileName: res.fileName,
+    };
+  } catch (err) {
+    if (primaryGen !== bootGeneration) return null;
+    if (!auto) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showInlineSnapshotNotice(`OPFS save failed: ${msg.slice(0, 56)}`, true);
+    }
+    return null;
+  } finally {
+    if (vmOpInFlight === myOp) {
+      vmOpInFlight = null;
+    }
+    if (primaryGen === bootGeneration) {
+      updateActionButtons();
+      if (!auto) {
+        focusActiveTerminal();
+      }
+    }
+  }
+}
+
+async function handleClearWorkspace() {
+  if (!worker) return { ok: false, available: workspaceAvailable, removed: 0 };
+  try {
+    const res = await requestPrimaryWorker({
+      type: "clear-workspace",
+      profile: activeProfile,
+    });
+    workspaceSavedAt = 0;
+    workspaceBytes = 0;
+    resumedFromWorkspace = false;
+    workspaceResumeMs = 0;
+    return res;
+  } catch {
+    return { ok: false, available: workspaceAvailable, removed: 0 };
+  }
+}
+
+function maybeAutoSaveWorkspace(trigger) {
+  if (!vmReady || !worker || vmOpInFlight !== null || workspaceAvailable === false) return;
+  const hasNewDirtyBlocks = (latestStats.dirtyBlocks || 0) > lastSavedDirtyBlocks;
+  if (!workspaceDirty && !hasNewDirtyBlocks) return;
+  const now = Date.now();
+  if (trigger === "visibilitychange") {
+    // Only auto-checkpoint on tab hide when idle and outside cooldown so active compute never stalls.
+    if (!latestStats.idle) return;
+    if (now - lastAutoSaveAt < AUTO_SAVE_COOLDOWN_MS) return;
+    lastAutoSaveAt = now;
+    void handleSaveWorkspaceClick({ auto: true });
+    return;
+  }
+  if (trigger === "pagehide") {
+    if (now - lastAutoSaveAt < 2500) return;
+    // Only fire on idle or modest dirty state; avoid stalling active heavy compute.
+    if (!latestStats.idle && !hasNewDirtyBlocks) return;
+    lastAutoSaveAt = now;
+    const screenText = serializeTerminalScreen(term) || primaryTranscriptRing.toString();
+    worker.postMessage({
+      type: "save-workspace",
+      requestId: 0,
+      screenText,
+      auto: true,
+    });
+  }
+}
+
 async function handleSnapshotClick(explicitVmId = null) {
   const uiState = getUiState();
   const targetVmId = resolveTargetVmId(uiState, explicitVmId);
@@ -1301,6 +1440,7 @@ async function handleSnapshotClick(explicitVmId = null) {
       vmId: targetVmId,
       captureMs: res.captureMs,
       snapshotBytes: res.snapshotBytes,
+      hasGpu: Boolean(res.hasGpu),
       filename,
     };
   } catch (err) {
@@ -1516,6 +1656,8 @@ async function handleForkClick() {
             captureMs,
             restoreMs: bootRestoreMs,
             snapshotBytes: snapshotBytesLen,
+            hasGpu: Boolean(msg.hasGpu),
+            gpuRestoreSummary: msg.gpuRestoreSummary || null,
           });
           break;
         }
@@ -1756,13 +1898,21 @@ function handleDownloadSnapshotClick() {
   return filename;
 }
 
-async function spawnBoot(mode) {
+async function spawnBoot(mode, { resetWorkspace = false } = {}) {
   const gen = ++bootGeneration;
   rejectPendingMap(pendingPrimaryRequests, "VM rebooted");
   vmReady = false;
   vmOpInFlight = null;
   primaryBootInfo = null;
   savedSnapshot = null;
+  workspaceDirty = false;
+  resumedFromWorkspace = false;
+  workspaceResumeMs = 0;
+  lastSavedDirtyBlocks = 0;
+  if (resetWorkspace) {
+    workspaceSavedAt = 0;
+    workspaceBytes = 0;
+  }
   primaryTranscriptRing.clear();
   decoder = new TextDecoder("utf-8", { fatal: false });
   const targetCpus = cpuPlan.effectiveVcpus;
@@ -1965,12 +2115,34 @@ async function spawnBoot(mode) {
         };
 
         elStatCache.hidden = !msg.cached;
+        if (typeof msg.workspaceAvailable === "boolean") {
+          workspaceAvailable = msg.workspaceAvailable;
+        }
+        resumedFromWorkspace = Boolean(msg.resumedFromWorkspace);
+        workspaceResumeMs = Number(msg.workspaceResumeMs || 0);
+        if (resumedFromWorkspace) {
+          workspaceSavedAt = Number(msg.workspaceSavedAt || 0);
+          workspaceBytes = Number(msg.workspaceBytes || 0);
+          lastSavedDirtyBlocks = Number(msg.dirtyBlocks || 0);
+          elPanePrimaryBadge.textContent = formatOpfsResumeBadge(workspaceResumeMs);
+          elPanePrimaryBadge.hidden = false;
+          elStatCache.hidden = false;
+          elStatCache.title = "Private Darwin workspace resumed locally from OPFS";
+        } else {
+          elStatCache.title = "Warm snapshot loaded from local OPFS cache";
+        }
         const cpuMeta = latestStats.numVcpus > 1 ? `${latestStats.numVcpus} vCPUs / ` : "";
         elTermMeta.textContent = msg.ramMib ? `${cpuMeta}${msg.ramMib} MiB` : "";
         const safePrompt = sanitizeTerminalText(msg.prompt || "# ");
         if (msg.mode === "instant") {
-          term.write(safePrompt);
-          appendPrimaryTranscript(safePrompt);
+          const initialText =
+            resumedFromWorkspace &&
+            typeof msg.workspaceScreenText === "string" &&
+            msg.workspaceScreenText.length > 0
+              ? msg.workspaceScreenText
+              : safePrompt;
+          term.write(initialText);
+          appendPrimaryTranscript(initialText);
         }
         updateActionButtons();
         setActivePane("primary");
@@ -2060,6 +2232,37 @@ async function spawnBoot(mode) {
         }
         break;
       }
+      case "workspace-saved": {
+        const pending = pendingPrimaryRequests.get(msg.requestId);
+        if (pending) {
+          pendingPrimaryRequests.delete(msg.requestId);
+          pending.resolve(msg);
+        } else if (msg.ok && msg.available) {
+          workspaceDirty = false;
+          workspaceSavedAt = Number(msg.savedAt) || Date.now();
+          workspaceBytes = Number(msg.bytes) || 0;
+          lastSavedDirtyBlocks = Number(msg.dirtyBlocks) || latestStats.dirtyBlocks || 0;
+        }
+        break;
+      }
+      case "workspace-error": {
+        const pending = pendingPrimaryRequests.get(msg.requestId);
+        if (pending) {
+          pendingPrimaryRequests.delete(msg.requestId);
+          const err = new Error(msg.message || "OPFS workspace save failed");
+          err.code = msg.code || "error";
+          pending.reject(err);
+        }
+        break;
+      }
+      case "workspace-cleared": {
+        const pending = pendingPrimaryRequests.get(msg.requestId);
+        if (pending) {
+          pendingPrimaryRequests.delete(msg.requestId);
+          pending.resolve(msg);
+        }
+        break;
+      }
       case "restored": {
         const pending = pendingPrimaryRequests.get(msg.requestId);
         if (pending) {
@@ -2116,6 +2319,8 @@ async function spawnBoot(mode) {
     smpWasmModule: precompiledSmpWasm,
     cpus: targetCpus,
     cpuSelection: cpuPlan.selection,
+    profile: activeProfile,
+    resetWorkspace: Boolean(resetWorkspace),
   });
 }
 
@@ -2183,6 +2388,12 @@ async function bootUi() {
     setFocusedVm(2, { focusTerminal: false });
   });
 
+  if (btnSaveWs) {
+    btnSaveWs.addEventListener("click", () => {
+      void handleSaveWorkspaceClick();
+    });
+  }
+
   btnSnapshot.addEventListener("click", () => {
     void handleSnapshotClick();
   });
@@ -2216,7 +2427,17 @@ async function bootUi() {
   }
 
   btnReset.addEventListener("click", () => {
-    void spawnBoot("instant");
+    void spawnBoot("instant", { resetWorkspace: true });
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      maybeAutoSaveWorkspace("visibilitychange");
+    }
+  });
+
+  window.addEventListener("pagehide", () => {
+    maybeAutoSaveWorkspace("pagehide");
   });
 
   btnColdBoot.addEventListener("click", () => {
@@ -2335,6 +2556,12 @@ async function bootUi() {
       activePane,
       vmOpInFlight: vmOpInFlight ? vmOpInFlight.op : null,
       vmOpTargetVmId: vmOpInFlight ? vmOpInFlight.vmId : null,
+      resumedFromWorkspace,
+      workspaceResumeMs,
+      workspaceSavedAt,
+      workspaceBytes,
+      workspaceAvailable,
+      workspaceDirty,
     }),
     getForkStats: () => ({ ...forkStats }),
     getGpuCanvasState: () => ({ ...gpuCanvasState, visible: gpuCanvasVisible }),
@@ -2342,9 +2569,11 @@ async function bootUi() {
     setProfile: (profile) => handleProfileSwitch(profile),
     setCpus: (sel) => handleCpuSelectionChange(sel),
     setHudVisible: (visible) => mipsHud?.setVisible(visible),
-    reset: () => spawnBoot("instant"),
+    reset: () => spawnBoot("instant", { resetWorkspace: true }),
     coldBoot: () => spawnBoot("cold"),
     instantBoot: () => spawnBoot("instant"),
+    saveWorkspace: () => handleSaveWorkspaceClick(),
+    clearWorkspace: () => handleClearWorkspace(),
     snapshot: (vmId) => handleSnapshotClick(vmId),
     restore: (vmId) => handleRestoreClick(vmId),
     downloadSnapshot: () => handleDownloadSnapshotClick(),

@@ -210,6 +210,17 @@ export function formatMs(ms) {
   return `${rounded} ms`;
 }
 
+export function formatOpfsResumeBadge(ms) {
+  return `Resumed from local OPFS in ${formatMs(ms)}`;
+}
+
+export function formatOpfsSavedBadge(bytesLen, ms = 0) {
+  if (bytesLen > 0) {
+    return `Saved OPFS (${formatMiB(bytesLen)})`;
+  }
+  return `Saved OPFS in ${formatMs(ms)}`;
+}
+
 function pad2(n) {
   return String(n).padStart(2, "0");
 }
@@ -263,6 +274,12 @@ export function canStartRestore(state, explicitVmId = null) {
   return canStartSnapshot(state, explicitVmId);
 }
 
+export function canSaveWorkspace(state) {
+  if (state.vmOpInFlight) return false;
+  if (state.workspaceAvailable === false) return false;
+  return Boolean(state.vm1Ready);
+}
+
 export function computeToolbarState(state) {
   const forkOpen = Boolean(state.forkOpen);
   const vm1Ready = Boolean(state.vm1Ready);
@@ -273,6 +290,14 @@ export function computeToolbarState(state) {
   const busy = op !== null;
   const saved = state.savedSnapshot || null;
   const savedSourceVmId = saved && saved.sourceVmId === 2 ? 2 : 1;
+  const wsAvailable = state.workspaceAvailable !== false;
+
+  const saveWsLabel = op && op.op === "save-workspace" ? "Saving..." : "Save";
+  const saveWsTitle = !wsAvailable
+    ? "Local OPFS storage is unavailable in this browser context"
+    : vm1Ready
+      ? "Save private Darwin workspace to local OPFS (auto-resumes on reload)"
+      : "VM 1 is not ready to save";
 
   const snapshotLabel =
     op && op.op === "snapshot"
@@ -321,6 +346,11 @@ export function computeToolbarState(state) {
 
   return {
     targetVmId,
+    saveWorkspace: {
+      disabled: !canSaveWorkspace(state),
+      label: saveWsLabel,
+      title: saveWsTitle,
+    },
     snapshot: {
       disabled: busy || !targetReady,
       label: snapshotLabel,

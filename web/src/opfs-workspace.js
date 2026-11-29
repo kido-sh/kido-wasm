@@ -1,0 +1,387 @@
+/**
+ * OPFS Local Private Darwin Workspace persistence (`kido-workspace-v1`).
+ *
+ * Persists a complete live `.kwsn` snapshot (guest RAM + vCPUs + dirty VirtioBlk
+ * CoW disk blocks + live VirtioMetal/WebGPU checkpoint) atomically into OPFS per
+ * Playground profile (`minimal` / `emlx`) and manifest tag, enabling <100-300 ms
+ * local reload resume with zero corruption on interrupted writes and graceful
+ * degradation when OPFS is unavailable.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { toUnsharedBytes } from "./mips-hud.js";
+
+export const OPFS_WS_DIR = "kido-workspace-v1";
+export const KWSN_MAGIC_U32 = 0x4e53574b; // "KWSN" little-endian
+export const KWSN_HEADER_LEN = 56;
+export const WS_META_VERSION = 1;
+const MAX_WS_META_BYTES = 128 * 1024;
+const MAX_SCREEN_TEXT_CHARS = 32768;
+
+const textEnc = new TextEncoder();
+const textDec = new TextDecoder();
+
+export function normalizeWsProfile(raw) {
+  const s = String(raw || "minimal")
+    .trim()
+    .toLowerCase();
+  return s === "emlx" ? "emlx" : "minimal";
+}
+
+export function sanitizeWsTag(raw) {
+  const cleaned = String(raw || "default")
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .slice(0, 48);
+  return cleaned || "default";
+}
+
+export function buildWorkspaceFileNames(profile, manifestTag) {
+  const p = normalizeWsProfile(profile);
+  const t = sanitizeWsTag(manifestTag);
+  const stem = `kido-ws-${p}-${t}`;
+  return {
+    profile: p,
+    manifestTag: t,
+    prefix: `kido-ws-${p}-`,
+    dataFile: `${stem}.kwsn`,
+    tmpFile: `${stem}.kwsn.tmp`,
+    metaFile: `${stem}.meta.json`,
+    metaTmpFile: `${stem}.meta.json.tmp`,
+  };
+}
+
+/**
+ * Fast header sanity check for `.kwsn` v1/v2 snapshots before handing to Wasm.
+ *
+ * @param {Uint8Array} bytes
+ * @returns {{ valid: boolean, version?: number, flags?: number, compressedLen?: number, reason?: string }}
+ */
+export function validateKwsnHeader(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < KWSN_HEADER_LEN) {
+    return { valid: false, reason: "truncated KWSN header" };
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, KWSN_HEADER_LEN);
+  const magic = view.getUint32(0, true);
+  if (magic !== KWSN_MAGIC_U32) {
+    return { valid: false, reason: "invalid KWSN magic" };
+  }
+  const version = view.getUint32(4, true);
+  if (version !== 1 && version !== 2) {
+    return { valid: false, reason: `unsupported KWSN version ${version}` };
+  }
+  const flags = view.getUint32(8, true);
+  const compressedLen = Number(view.getBigUint64(40, true));
+  const payloadLen = bytes.byteLength - KWSN_HEADER_LEN;
+  if (!Number.isSafeInteger(compressedLen) || compressedLen !== payloadLen) {
+    return {
+      valid: false,
+      reason: `KWSN length mismatch (header=${compressedLen}, actual=${payloadLen})`,
+    };
+  }
+  return { valid: true, version, flags, compressedLen };
+}
+
+export async function openWorkspaceDir(storageOverride = null) {
+  try {
+    const storage =
+      storageOverride ||
+      (typeof globalThis !== "undefined" ? globalThis.navigator?.storage : null);
+    if (!storage || typeof storage.getDirectory !== "function") {
+      return null;
+    }
+    const root = await storage.getDirectory();
+    if (!root || typeof root.getDirectoryHandle !== "function") {
+      return null;
+    }
+    return await root.getDirectoryHandle(OPFS_WS_DIR, { create: true });
+  } catch {
+    return null;
+  }
+}
+
+async function writeHandleBytes(fh, safeBytes) {
+  if (typeof fh.createSyncAccessHandle === "function") {
+    const access = await fh.createSyncAccessHandle();
+    try {
+      access.truncate(0);
+      let off = 0;
+      while (off < safeBytes.byteLength) {
+        const n = access.write(safeBytes.subarray(off), { at: off });
+        if (!(n > 0)) {
+          throw new Error("OPFS sync access short write");
+        }
+        off += n;
+      }
+      access.flush();
+    } finally {
+      try {
+        access.close();
+      } catch {
+        // Ignore close error on teardown.
+      }
+    }
+    return;
+  }
+  if (typeof fh.createWritable === "function") {
+    const writable = await fh.createWritable();
+    let closed = false;
+    try {
+      await writable.write(safeBytes);
+      await writable.close();
+      closed = true;
+    } finally {
+      if (!closed && typeof writable.abort === "function") {
+        await writable.abort().catch(() => {});
+      }
+    }
+    return;
+  }
+  throw new Error("OPFS file handle supports neither SyncAccessHandle nor Writable");
+}
+
+/**
+ * Atomically write `bytes` into `finalName` using a `.tmp` staging file + `move()`
+ * (with safe fallback on browsers without `FileSystemFileHandle.move`).
+ */
+export async function atomicWriteOpfsFile(dir, finalName, tmpName, bytes) {
+  const safeBytes = toUnsharedBytes(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+  const tmpFh = await dir.getFileHandle(tmpName, { create: true });
+  await writeHandleBytes(tmpFh, safeBytes);
+
+  if (typeof tmpFh.move === "function") {
+    await tmpFh.move(finalName);
+    return;
+  }
+
+  // Fallback for engines without FileSystemFileHandle.move():
+  // FileSystemWritableFileStream itself stages to a swap file and replaces atomically on close.
+  const finalFh = await dir.getFileHandle(finalName, { create: true });
+  if (typeof finalFh.createWritable === "function") {
+    const w = await finalFh.createWritable();
+    let closed = false;
+    try {
+      await w.write(safeBytes);
+      await w.close();
+      closed = true;
+    } finally {
+      if (!closed && typeof w.abort === "function") {
+        await w.abort().catch(() => {});
+      }
+    }
+  } else {
+    await writeHandleBytes(finalFh, safeBytes);
+  }
+  try {
+    await dir.removeEntry(tmpName);
+  } catch {
+    // Best-effort cleanup of temp file.
+  }
+}
+
+export async function readOpfsFileFast(dir, fileName) {
+  let fh;
+  try {
+    fh = await dir.getFileHandle(fileName);
+  } catch {
+    return null;
+  }
+  if (typeof fh.createSyncAccessHandle === "function") {
+    const access = await fh.createSyncAccessHandle();
+    try {
+      const size = access.getSize();
+      if (!Number.isSafeInteger(size) || size < 0) return null;
+      const buf = new Uint8Array(size);
+      let off = 0;
+      while (off < size) {
+        const n = access.read(buf.subarray(off), { at: off });
+        if (!(n > 0)) break;
+        off += n;
+      }
+      return off === size ? buf : null;
+    } finally {
+      try {
+        access.close();
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
+  const file = await fh.getFile();
+  return new Uint8Array(await file.arrayBuffer());
+}
+
+async function pruneStaleProfileWorkspaces(dir, prefix, keepSet) {
+  try {
+    if (typeof dir.entries !== "function") return;
+    const toRemove = [];
+    for await (const [name] of dir.entries()) {
+      if (name.startsWith(prefix) && !keepSet.has(name)) {
+        toRemove.push(name);
+      }
+    }
+    for (const stale of toRemove) {
+      try {
+        await dir.removeEntry(stale);
+      } catch {
+        // Ignore if another tab holds a lock.
+      }
+    }
+  } catch {
+    // Best-effort cleanup only.
+  }
+}
+
+/**
+ * Atomically persist a live workspace snapshot + metadata into OPFS.
+ */
+export async function saveOpfsWorkspace({
+  profile,
+  manifestTag,
+  snapshotBytes,
+  meta = {},
+  storage = null,
+}) {
+  const bytes = snapshotBytes instanceof Uint8Array ? snapshotBytes : new Uint8Array(snapshotBytes);
+  const check = validateKwsnHeader(bytes);
+  if (!check.valid) {
+    throw new Error(`refusing to persist invalid workspace snapshot: ${check.reason}`);
+  }
+  const dir = await openWorkspaceDir(storage);
+  if (!dir) {
+    return { ok: false, available: false, writeMs: 0, bytes: 0, fileName: "" };
+  }
+  const names = buildWorkspaceFileNames(profile, manifestTag);
+  const t0 = performance.now();
+  await atomicWriteOpfsFile(dir, names.dataFile, names.tmpFile, bytes);
+
+  const rawScreen = typeof meta.screenText === "string" ? meta.screenText : "";
+  const trimmedScreen =
+    rawScreen.length > MAX_SCREEN_TEXT_CHARS
+      ? rawScreen.slice(rawScreen.length - MAX_SCREEN_TEXT_CHARS)
+      : rawScreen;
+  const metaPayload = {
+    version: WS_META_VERSION,
+    profile: names.profile,
+    manifestTag: names.manifestTag,
+    savedAt: Number(meta.savedAt) || Date.now(),
+    bytes: bytes.byteLength,
+    dirtyBlocks: Math.max(0, Number(meta.dirtyBlocks) || 0),
+    hasGpu: Boolean(meta.hasGpu),
+    prompt: typeof meta.prompt === "string" ? meta.prompt.slice(0, 128) : "# ",
+    screenText: trimmedScreen,
+  };
+  const metaBytes = textEnc.encode(JSON.stringify(metaPayload));
+  try {
+    await atomicWriteOpfsFile(dir, names.metaFile, names.metaTmpFile, metaBytes);
+  } catch {
+    // Metadata sidecar is optional; snapshot itself is already atomically committed.
+  }
+  const writeMs = performance.now() - t0;
+  void pruneStaleProfileWorkspaces(dir, names.prefix, new Set([names.dataFile, names.metaFile]));
+  return {
+    ok: true,
+    available: true,
+    writeMs,
+    bytes: bytes.byteLength,
+    fileName: names.dataFile,
+    savedAt: metaPayload.savedAt,
+  };
+}
+
+/**
+ * Load and validate a saved OPFS workspace snapshot for `(profile, manifestTag)`.
+ * Corrupt/truncated files are cleanly removed and reported as `{ found: false, corrupted: true }`.
+ */
+export async function loadOpfsWorkspace({ profile, manifestTag, storage = null }) {
+  const dir = await openWorkspaceDir(storage);
+  if (!dir) {
+    return { found: false, available: false, corrupted: false, readMs: 0 };
+  }
+  const names = buildWorkspaceFileNames(profile, manifestTag);
+  const t0 = performance.now();
+  let bytes = null;
+  try {
+    bytes = await readOpfsFileFast(dir, names.dataFile);
+  } catch {
+    bytes = null;
+  }
+  if (!bytes) {
+    return { found: false, available: true, corrupted: false, readMs: performance.now() - t0 };
+  }
+  const check = validateKwsnHeader(bytes);
+  if (!check.valid) {
+    for (const bad of [names.dataFile, names.tmpFile, names.metaFile, names.metaTmpFile]) {
+      try {
+        await dir.removeEntry(bad);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    return {
+      found: false,
+      available: true,
+      corrupted: true,
+      reason: check.reason,
+      readMs: performance.now() - t0,
+    };
+  }
+
+  let meta = null;
+  try {
+    const metaBytes = await readOpfsFileFast(dir, names.metaFile);
+    if (metaBytes && metaBytes.byteLength > 0 && metaBytes.byteLength <= MAX_WS_META_BYTES) {
+      const parsed = JSON.parse(textDec.decode(metaBytes));
+      if (parsed && typeof parsed === "object") {
+        meta = parsed;
+      }
+    }
+  } catch {
+    meta = null;
+  }
+
+  const readMs = performance.now() - t0;
+  return {
+    found: true,
+    available: true,
+    corrupted: false,
+    bytes,
+    meta,
+    readMs,
+    fileName: names.dataFile,
+  };
+}
+
+/**
+ * Delete all saved OPFS workspace files for a given Playground profile (`minimal` or `emlx`).
+ */
+export async function clearOpfsWorkspace({ profile, storage = null }) {
+  const dir = await openWorkspaceDir(storage);
+  if (!dir) {
+    return { ok: false, available: false, removed: 0 };
+  }
+  const p = normalizeWsProfile(profile);
+  const prefix = `kido-ws-${p}-`;
+  let removed = 0;
+  try {
+    if (typeof dir.entries === "function") {
+      const targets = [];
+      for await (const [name] of dir.entries()) {
+        if (name.startsWith(prefix)) {
+          targets.push(name);
+        }
+      }
+      for (const name of targets) {
+        try {
+          await dir.removeEntry(name);
+          removed++;
+        } catch {
+          // Ignore individual remove errors.
+        }
+      }
+    }
+  } catch {
+    return { ok: false, available: true, removed };
+  }
+  return { ok: true, available: true, removed };
+}

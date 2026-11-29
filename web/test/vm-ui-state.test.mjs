@@ -9,11 +9,14 @@ import {
   METAL_3D_DEMO_CHIP,
   PLAYGROUND_PROFILE,
   buildWebGpuTierPopover,
+  canSaveWorkspace,
   canStartFork,
   canStartRestore,
   canStartSnapshot,
   computeToolbarState,
   detectBrowserFamily,
+  formatOpfsResumeBadge,
+  formatOpfsSavedBadge,
   formatSnapshotFilename,
   normalizeFocusedVmId,
   normalizePlaygroundProfile,
@@ -309,6 +312,26 @@ assert.equal(
   true,
 );
 
+// 10c. OPFS workspace Save button & badge formatting.
+assert.equal(canSaveWorkspace(makeState({ vm1Ready: true, workspaceAvailable: true })), true);
+assert.equal(canSaveWorkspace(makeState({ vm1Ready: true, workspaceAvailable: false })), false);
+assert.equal(canSaveWorkspace(makeState({ vm1Ready: false, workspaceAvailable: true })), false);
+assert.equal(
+  canSaveWorkspace(makeState({ vm1Ready: true, vmOpInFlight: { op: "save-workspace", vmId: 1 } })),
+  false,
+);
+const wsSavingUi = computeToolbarState(
+  makeState({ vm1Ready: true, vmOpInFlight: { op: "save-workspace", vmId: 1 } }),
+);
+assert.equal(wsSavingUi.saveWorkspace.disabled, true);
+assert.equal(wsSavingUi.saveWorkspace.label, "Saving...");
+const wsUnavailUi = computeToolbarState(makeState({ vm1Ready: true, workspaceAvailable: false }));
+assert.equal(wsUnavailUi.saveWorkspace.disabled, true);
+const wsResumeBadge = formatOpfsResumeBadge(184.6);
+assert.equal(wsResumeBadge, "Resumed from local OPFS in 185 ms");
+const wsSavedBadge = formatOpfsSavedBadge(25 * 1024 * 1024, 210);
+assert.equal(wsSavedBadge, "Saved OPFS (25.0 MB)");
+
 // 11. Plain ASCII punctuation check on UI strings (no em-dash, en-dash, or middle dot).
 const forbiddenRe = /[\u2013\u2014\u00b7]/;
 for (const sample of [
@@ -317,6 +340,11 @@ for (const sample of [
   METAL_3D_DEMO_CHIP.label,
   METAL_3D_DEMO_CHIP.cmd,
   METAL_3D_DEMO_CHIP.title,
+  single.saveWorkspace.label,
+  single.saveWorkspace.title,
+  wsUnavailUi.saveWorkspace.title,
+  wsResumeBadge,
+  wsSavedBadge,
   single.snapshot.title,
   single.restore.title,
   splitVm2.snapshot.label,
