@@ -43,6 +43,7 @@ struct WgpuMetalFn {
 
 struct WgpuCompiledPso {
     pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
     compiled: CompiledWgsl,
 }
 
@@ -58,6 +59,7 @@ pub struct WgpuMetalBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
     caps: DeviceCaps,
+    hw_min_offset_align: u64,
     epoch: Instant,
     buffers: BTreeMap<u64, WgpuMetalBuffer>,
     libraries: BTreeMap<u64, Arc<Vec<u8>>>,
@@ -78,8 +80,35 @@ impl WgpuMetalBackend {
         .map_err(|e| format!("failed to obtain WebGPU adapter: {e}"))?;
 
         let info = adapter.get_info();
+        let adapter_features = adapter.features();
+        let adapter_limits = adapter.limits();
+        let mut required_features = wgpu::Features::empty();
+        if adapter_features.contains(wgpu::Features::SUBGROUP) && info.subgroup_min_size >= 32 {
+            required_features |= wgpu::Features::SUBGROUP;
+        }
+        // Apple MLX copy/binary kernels require 1024 threads per threadgroup; request up to
+        // 1024 invocations/X/Y and 32 KiB workgroup storage clamped to adapter limits.
+        let mut required_limits = wgpu::Limits::default();
+        required_limits.max_compute_invocations_per_workgroup = adapter_limits
+            .max_compute_invocations_per_workgroup
+            .min(1024)
+            .max(required_limits.max_compute_invocations_per_workgroup);
+        required_limits.max_compute_workgroup_size_x = adapter_limits
+            .max_compute_workgroup_size_x
+            .min(1024)
+            .max(required_limits.max_compute_workgroup_size_x);
+        required_limits.max_compute_workgroup_size_y = adapter_limits
+            .max_compute_workgroup_size_y
+            .min(1024)
+            .max(required_limits.max_compute_workgroup_size_y);
+        required_limits.max_compute_workgroup_storage_size = adapter_limits
+            .max_compute_workgroup_storage_size
+            .min(MAX_DYNAMIC_TG_BYTES)
+            .max(required_limits.max_compute_workgroup_storage_size);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("kido-wasm-cli-wgpu"),
+            required_features,
+            required_limits,
             ..Default::default()
         }))
         .map_err(|e| format!("failed to create WebGPU device: {e}"))?;
@@ -100,8 +129,10 @@ impl WgpuMetalBackend {
         caps.max_threadgroup_memory_length = limits
             .max_compute_workgroup_storage_size
             .clamp(min_tg_mem, MAX_DYNAMIC_TG_BYTES);
-        caps.min_buffer_offset_alignment =
-            (limits.min_storage_buffer_offset_alignment as u64).max(4);
+        let hw_min_offset_align = (limits.min_storage_buffer_offset_alignment as u64).max(4);
+        // Metal allows 1-byte aligned SetBuffer offsets (used by Apple MLX bool/u8/f16 sub-tensors);
+        // offsets not aligned to hw_min_offset_align are transparently shadowed.
+        caps.min_buffer_offset_alignment = 1;
         caps.max_workgroups_per_dimension = limits.max_compute_workgroups_per_dimension.max(1);
         caps.max_buffer_length = limits
             .max_buffer_size
@@ -112,6 +143,7 @@ impl WgpuMetalBackend {
             device,
             queue,
             caps,
+            hw_min_offset_align,
             epoch: Instant::now(),
             buffers: BTreeMap::new(),
             libraries: BTreeMap::new(),
@@ -204,11 +236,40 @@ impl WgpuMetalBackend {
                 label: Some(&compiled.entry_point),
                 source: wgpu::ShaderSource::Wgsl(compiled.wgsl.as_str().into()),
             });
+        let bgl_entries: Vec<wgpu::BindGroupLayoutEntry> = compiled
+            .bindings
+            .iter()
+            .map(|b| wgpu::BindGroupLayoutEntry {
+                binding: b.binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage {
+                        read_only: b.read_only,
+                    },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            })
+            .collect();
+        let bind_group_layout =
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(&compiled.entry_point),
+                    entries: &bgl_entries,
+                });
+        let pipeline_layout =
+            self.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(&compiled.entry_point),
+                    bind_group_layouts: &[Some(&bind_group_layout)],
+                    immediate_size: 0,
+                });
         let pipeline = self
             .device
             .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(&compiled.entry_point),
-                layout: None,
+                layout: Some(&pipeline_layout),
                 module: &shader,
                 entry_point: Some(&compiled.entry_point),
                 compilation_options: Default::default(),
@@ -220,8 +281,14 @@ impl WgpuMetalBackend {
                 pso.cache.remove(&oldest);
             }
         }
-        pso.cache
-            .insert(cache_key, WgpuCompiledPso { pipeline, compiled });
+        pso.cache.insert(
+            cache_key,
+            WgpuCompiledPso {
+                pipeline,
+                bind_group_layout,
+                compiled,
+            },
+        );
         Ok(())
     }
 
@@ -535,27 +602,151 @@ impl MetalBackend for WgpuMetalBackend {
                         .compiled
                         .bindings
                         .clone();
+                    // Detect buffers bound as both read-only and read-write in the same
+                    // dispatch (common with MLX MTLHeap sub-allocations at distinct offsets).
+                    // WebGPU forbids combining STORAGE_READ_ONLY and STORAGE_READ_WRITE on
+                    // the same GPUBuffer in one dispatch, so shadow read-only aliased slices
+                    // on the GPU via copy_buffer_to_buffer before begin_compute_pass.
+                    let mut writable_in_dispatch: BTreeSet<u64> = BTreeSet::new();
+                    for binfo in &bindings_meta {
+                        if !binfo.read_only {
+                            if let Some(SlotBinding::Buf { handle, .. }) = slots.get(&binfo.binding)
+                            {
+                                writable_in_dispatch.insert(*handle);
+                            }
+                        }
+                    }
+
                     let mut bound_refs: Vec<(u32, Option<u64>, u64, usize)> = Vec::new();
+                    let mut post_copybacks: Vec<(usize, u64, u64, u64)> = Vec::new();
+                    let mut unaligned_writebacks: Vec<(usize, u64, u64, u64)> = Vec::new();
                     for binfo in &bindings_meta {
                         let slot = slots.get(&binfo.binding).ok_or_else(|| {
                             BackendError::new(KmtlStatus::ErrInval, "missing buffer binding")
                         })?;
                         match slot {
                             SlotBinding::Buf { handle, offset } => {
+                                let brec_meta = self.buffers.get(handle).ok_or_else(|| {
+                                    BackendError::new(KmtlStatus::ErrNoent, "unknown buffer")
+                                })?;
+                                let brec_size = brec_meta.size;
+                                let brec_shm_off = brec_meta.shm_offset;
+                                let unaligned_hw = (*offset % self.hw_min_offset_align) != 0;
+                                let sub4 = (*offset % 4) != 0;
+                                let ro_aliased =
+                                    binfo.read_only && writable_in_dispatch.contains(handle);
+
+                                // Sub-4-byte offsets (e.g. MLX bool/u8 slices at offset=1) cannot use
+                                // copy_buffer_to_buffer; flush prior GPU writes to SHM if needed, then
+                                // upload the sliced bytes into an aligned shadow buffer.
+                                if sub4 && writable_touched.contains(handle) {
+                                    self.flush_gpu_batch(
+                                        &mut encoder,
+                                        &mut uploaded_in_batch,
+                                        &mut writable_touched,
+                                        shm,
+                                    )?;
+                                }
                                 let brec = self.buffers.get(handle).ok_or_else(|| {
                                     BackendError::new(KmtlStatus::ErrNoent, "unknown buffer")
                                 })?;
-                                if uploaded_in_batch.insert(*handle) {
-                                    let mut raw = vec![0u8; brec.size as usize];
-                                    shm.read_bytes(brec.shm_offset, &mut raw).map_err(|_| {
+                                if !sub4 && uploaded_in_batch.insert(*handle) {
+                                    let mut raw = vec![0u8; brec_size as usize];
+                                    shm.read_bytes(brec_shm_off, &mut raw).map_err(|_| {
                                         BackendError::new(KmtlStatus::ErrIo, "shm read OOB")
                                     })?;
                                     self.queue.write_buffer(&brec.gpu_buf, 0, &raw);
                                 }
-                                if !binfo.read_only {
+                                if !binfo.read_only && !sub4 {
                                     writable_touched.insert(*handle);
                                 }
-                                bound_refs.push((binfo.binding, Some(*handle), *offset, 0));
+                                if sub4 {
+                                    let copy_size = brec_size.saturating_sub(*offset);
+                                    if copy_size == 0 {
+                                        return Err(BackendError::new(
+                                            KmtlStatus::ErrInval,
+                                            "sub-4 shadow buffer offset out of bounds",
+                                        ));
+                                    }
+                                    let aligned_copy = copy_size.next_multiple_of(4);
+                                    let mut slice_buf = vec![0u8; aligned_copy as usize];
+                                    shm.read_bytes(
+                                        brec_shm_off + *offset,
+                                        &mut slice_buf[..copy_size as usize],
+                                    )
+                                    .map_err(|_| {
+                                        BackendError::new(KmtlStatus::ErrIo, "shm read OOB")
+                                    })?;
+                                    let usage = if binfo.read_only {
+                                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+                                    } else {
+                                        wgpu::BufferUsages::STORAGE
+                                            | wgpu::BufferUsages::COPY_DST
+                                            | wgpu::BufferUsages::COPY_SRC
+                                    };
+                                    let shadow = self.device.create_buffer(&wgpu::BufferDescriptor {
+                                        label: Some("kmtl-sub4-shadow-buf"),
+                                        size: aligned_copy,
+                                        usage,
+                                        mapped_at_creation: false,
+                                    });
+                                    self.queue.write_buffer(&shadow, 0, &slice_buf);
+                                    let tidx = temp_bufs.len();
+                                    temp_bufs.push(shadow);
+                                    if !binfo.read_only {
+                                        unaligned_writebacks.push((
+                                            tidx,
+                                            brec_shm_off + *offset,
+                                            copy_size,
+                                            *handle,
+                                        ));
+                                    }
+                                    bound_refs.push((binfo.binding, None, 0, tidx));
+                                } else if unaligned_hw || ro_aliased {
+                                    let copy_size = brec_size.saturating_sub(*offset);
+                                    if copy_size == 0 {
+                                        return Err(BackendError::new(
+                                            KmtlStatus::ErrInval,
+                                            "shadow buffer offset out of bounds",
+                                        ));
+                                    }
+                                    let aligned_copy = copy_size.next_multiple_of(4);
+                                    let usage = if binfo.read_only {
+                                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+                                    } else {
+                                        wgpu::BufferUsages::STORAGE
+                                            | wgpu::BufferUsages::COPY_DST
+                                            | wgpu::BufferUsages::COPY_SRC
+                                    };
+                                    let shadow = self.device.create_buffer(&wgpu::BufferDescriptor {
+                                        label: Some("kmtl-shadow-buf"),
+                                        size: aligned_copy,
+                                        usage,
+                                        mapped_at_creation: false,
+                                    });
+                                    let enc = encoder.get_or_insert_with(|| {
+                                        self.device.create_command_encoder(
+                                            &wgpu::CommandEncoderDescriptor {
+                                                label: Some("kmtl-commit"),
+                                            },
+                                        )
+                                    });
+                                    enc.copy_buffer_to_buffer(
+                                        &brec.gpu_buf,
+                                        *offset,
+                                        &shadow,
+                                        0,
+                                        copy_size,
+                                    );
+                                    let tidx = temp_bufs.len();
+                                    temp_bufs.push(shadow);
+                                    if !binfo.read_only {
+                                        post_copybacks.push((tidx, *handle, *offset, copy_size));
+                                    }
+                                    bound_refs.push((binfo.binding, None, 0, tidx));
+                                } else {
+                                    bound_refs.push((binfo.binding, Some(*handle), *offset, 0));
+                                }
                             }
                             SlotBinding::Bytes(data) => {
                                 let aligned = data.len().max(4).next_multiple_of(4);
@@ -582,7 +773,8 @@ impl MetalBackend for WgpuMetalBackend {
                                 label: Some("kmtl-commit"),
                             })
                     });
-                    let pso = &self.pipelines[&pso_h].cache[&cache_key].pipeline;
+                    let compiled_pso = &self.pipelines[&pso_h].cache[&cache_key];
+                    let pso = &compiled_pso.pipeline;
                     let entries: Vec<wgpu::BindGroupEntry<'_>> = bound_refs
                         .iter()
                         .map(|&(binding, buf_h, off, tidx)| {
@@ -604,19 +796,73 @@ impl MetalBackend for WgpuMetalBackend {
                             }
                         })
                         .collect();
-                    let bgl = pso.get_bind_group_layout(0);
                     let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("kmtl-bg"),
-                        layout: &bgl,
+                        layout: &compiled_pso.bind_group_layout,
                         entries: &entries,
                     });
-                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("kmtl-pass"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(pso);
-                    pass.set_bind_group(0, &bg, &[]);
-                    pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                    {
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("kmtl-pass"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(pso);
+                        pass.set_bind_group(0, &bg, &[]);
+                        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                    }
+                    for (tidx, handle, dst_off, copy_size) in post_copybacks {
+                        let brec = &self.buffers[&handle];
+                        enc.copy_buffer_to_buffer(
+                            &temp_bufs[tidx],
+                            0,
+                            &brec.gpu_buf,
+                            dst_off,
+                            copy_size,
+                        );
+                    }
+                    if !unaligned_writebacks.is_empty() {
+                        let mut sub4_staging = Vec::new();
+                        for (tidx, dst_shm_off, copy_size, handle) in unaligned_writebacks {
+                            let aligned_copy = copy_size.next_multiple_of(4);
+                            let sb = self.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("kmtl-sub4-readback"),
+                                size: aligned_copy,
+                                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            });
+                            enc.copy_buffer_to_buffer(&temp_bufs[tidx], 0, &sb, 0, aligned_copy);
+                            sub4_staging.push((dst_shm_off, copy_size as usize, handle, sb));
+                        }
+                        self.flush_gpu_batch(
+                            &mut encoder,
+                            &mut uploaded_in_batch,
+                            &mut writable_touched,
+                            shm,
+                        )?;
+                        for (dst_shm_off, copy_len, handle, sb) in sub4_staging {
+                            let slice = sb.slice(..);
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            slice.map_async(wgpu::MapMode::Read, move |r| {
+                                let _ = tx.send(r);
+                            });
+                            self.device
+                                .poll(wgpu::PollType::wait_indefinitely())
+                                .map_err(|e| BackendError::new(KmtlStatus::ErrGpu, e.to_string()))?;
+                            rx.recv()
+                                .map_err(|_| {
+                                    BackendError::new(KmtlStatus::ErrGpu, "readback channel closed")
+                                })?
+                                .map_err(|e| BackendError::new(KmtlStatus::ErrGpu, e.to_string()))?;
+                            let view = slice
+                                .get_mapped_range()
+                                .map_err(|e| BackendError::new(KmtlStatus::ErrGpu, e.to_string()))?;
+                            shm.write_bytes(dst_shm_off, &view[..copy_len])
+                                .map_err(|_| BackendError::new(KmtlStatus::ErrIo, "shm write OOB"))?;
+                            drop(view);
+                            sb.unmap();
+                            uploaded_in_batch.remove(&handle);
+                        }
+                    }
                 }
                 KmtlCmd::BlitCopyBuffer {
                     src_handle,

@@ -31,10 +31,17 @@ const MAX_COLD_INITRD_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FFI_SLICE_LEN: usize = 640 * 1024 * 1024;
 const MAX_WISP_FFI_FRAME_BYTES: usize = 65_536;
 const MAX_METALLIB_FFI_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CACHED_METAL_LIBS: usize = 32;
+const MAX_TOTAL_CACHED_METAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_METAL_CONSTS_FFI_BYTES: usize = 64 * 1024;
 const MAX_DYNAMIC_TG_BYTES: u32 = 32 * 1024;
 const MAX_METAL_SHM_MIB: usize = 256;
 const MIN_METAL_SHM_MIB: usize = 16;
+
+/// WebGPU matrix capability tiers negotiated by the browser worker.
+pub const WEBGPU_MATRIX_TIER_SUBGROUP_MATRIX: u32 = 0;
+pub const WEBGPU_MATRIX_TIER_SUBGROUPS: u32 = 1;
+pub const WEBGPU_MATRIX_TIER_BASELINE: u32 = 2;
 
 /// Generic failure return code for `vm_save_snapshot`.
 pub const VM_SNAPSHOT_ERR_GENERIC: i32 = -1;
@@ -120,6 +127,7 @@ struct RuntimeState {
     wisp_tx_staging: Vec<u8>,
     metal_req_staging: Vec<u8>,
     metal_compile_out: Vec<u8>,
+    metal_libraries: BTreeMap<u64, Vec<u8>>,
     snapshot_staging: Vec<u8>,
     last_error: String,
 }
@@ -138,6 +146,7 @@ impl RuntimeState {
             wisp_tx_staging: Vec::new(),
             metal_req_staging: Vec::new(),
             metal_compile_out: Vec::new(),
+            metal_libraries: BTreeMap::new(),
             snapshot_staging: Vec::new(),
             last_error: String::new(),
         }
@@ -376,6 +385,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
         st.wisp_tx_staging.clear();
         st.metal_req_staging.clear();
         st.metal_compile_out.clear();
+        st.metal_libraries.clear();
         st.halted = false;
         st.last_exit_code = 0;
 
@@ -458,6 +468,7 @@ pub unsafe extern "C" fn vm_cold_boot(
         st.wisp_tx_staging.clear();
         st.metal_req_staging.clear();
         st.metal_compile_out.clear();
+        st.metal_libraries.clear();
         st.halted = false;
         st.last_exit_code = 0;
 
@@ -921,6 +932,212 @@ fn parse_wasm_function_constants(
     Ok(map)
 }
 
+fn list_metallib_names_nul(data: &[u8]) -> Result<Vec<u8>, String> {
+    let names = list_metallib_compute_kernels(data).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for name in names {
+        if name.is_empty() || out.len().saturating_add(name.len() + 1) > KMTL_MAX_OUT_PAYLOAD {
+            break;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+    }
+    Ok(out)
+}
+
+fn compile_metallib_slice_to_json(
+    data: &[u8],
+    name: &str,
+    wg_x: u32,
+    wg_y: u32,
+    wg_z: u32,
+    consts_raw: &[u8],
+    dynamic_threadgroup_bytes: u32,
+    matrix_tier: u32,
+) -> Result<Vec<u8>, String> {
+    if wg_x == 0
+        || wg_y == 0
+        || wg_z == 0
+        || wg_x > 1024
+        || wg_y > 1024
+        || wg_z > 64
+        || (wg_x as u64)
+            .saturating_mul(wg_y as u64)
+            .saturating_mul(wg_z as u64)
+            > 1024
+    {
+        return Err("workgroup size dimensions out of valid range".to_string());
+    }
+    if dynamic_threadgroup_bytes > MAX_DYNAMIC_TG_BYTES {
+        return Err(format!(
+            "dynamic threadgroup memory {dynamic_threadgroup_bytes} exceeds {MAX_DYNAMIC_TG_BYTES} bytes"
+        ));
+    }
+    if matrix_tier > WEBGPU_MATRIX_TIER_BASELINE {
+        return Err(format!("invalid WebGPU matrix tier {matrix_tier}"));
+    }
+    let normalized_tg_bytes = if dynamic_threadgroup_bytes == 0 {
+        0
+    } else {
+        dynamic_threadgroup_bytes.next_multiple_of(4)
+    };
+    let function_constants = parse_wasm_function_constants(consts_raw)?;
+    // Integration hook for air2-naga MLX matrix-tier lowering:
+    // once air2-naga exposes matrix_tier on CompileOptions, forward matrix_tier
+    // (0 = subgroup-matrix, 1 = subgroups, 2 = baseline) directly here.
+    let opts = CompileOptions {
+        workgroup_size: [wg_x, wg_y, wg_z],
+        function_constants,
+        dynamic_threadgroup_bytes: normalized_tg_bytes,
+        ..Default::default()
+    };
+    let compiled = compile_metallib_kernel_to_wgsl(data, name, &opts).map_err(|e| e.to_string())?;
+
+    let mut json = String::with_capacity(compiled.wgsl.len() + 256);
+    json.push_str("{\"entryPoint\":");
+    push_json_escaped(&mut json, &compiled.entry_point);
+    let _ = write!(
+        json,
+        ",\"matrixTier\":{},\"workgroupSize\":[{},{},{}],\"bindings\":[",
+        matrix_tier,
+        compiled.workgroup_size[0],
+        compiled.workgroup_size[1],
+        compiled.workgroup_size[2]
+    );
+    for (i, b) in compiled.bindings.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        let _ = write!(
+            json,
+            "{{\"group\":{},\"binding\":{},\"readOnly\":{},\"atomic\":{}}}",
+            b.group, b.binding, b.read_only, b.atomic
+        );
+    }
+    json.push_str("],\"wgsl\":");
+    push_json_escaped(&mut json, &compiled.wgsl);
+    json.push('}');
+    Ok(json.into_bytes())
+}
+
+/// Register and cache an Apple `.metallib` blob under `handle` in Wasm memory,
+/// returning its NUL-separated compute kernel list in `vm_metal_compile_out_ptr()`.
+/// Avoids copying multi-megabyte libraries across the JS/Wasm boundary on every compile.
+///
+/// # Safety
+/// `data_ptr` must be valid for `data_len` readable bytes when `data_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vm_metal_register_library(
+    handle: u64,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        st.metal_compile_out.clear();
+        if data_len == 0 {
+            return st.set_error("empty metallib payload".to_string());
+        }
+        let data = match unsafe { checked_slice(data_ptr, data_len, MAX_METALLIB_FFI_BYTES) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let replacing_len = st.metal_libraries.get(&handle).map_or(0, Vec::len);
+        if replacing_len == 0 && st.metal_libraries.len() >= MAX_CACHED_METAL_LIBS {
+            return st.set_error(format!(
+                "cached metallib limit ({MAX_CACHED_METAL_LIBS}) exceeded"
+            ));
+        }
+        let cur_total: usize = st.metal_libraries.values().map(Vec::len).sum();
+        let next_total = cur_total.saturating_sub(replacing_len).saturating_add(data.len());
+        if next_total > MAX_TOTAL_CACHED_METAL_BYTES {
+            return st.set_error(format!(
+                "cached metallib memory {next_total} exceeds {MAX_TOTAL_CACHED_METAL_BYTES} bytes"
+            ));
+        }
+        let out = match list_metallib_names_nul(data) {
+            Ok(v) => v,
+            Err(e) => return st.set_error(e),
+        };
+        let Ok(len_i32) = i32::try_from(out.len()) else {
+            return st.set_error("kernel name list exceeds i32".to_string());
+        };
+        st.metal_libraries.insert(handle, data.to_vec());
+        st.metal_compile_out = out;
+        len_i32
+    })
+}
+
+/// Release a cached Apple `.metallib` previously registered with `vm_metal_register_library`.
+#[no_mangle]
+pub extern "C" fn vm_metal_unregister_library(handle: u64) {
+    try_with_state((), |st| {
+        st.metal_libraries.remove(&handle);
+    });
+}
+
+/// Compile a compute kernel from a cached `.metallib` registered under `lib_handle`
+/// with explicit function constants and negotiated WebGPU `matrix_tier` (0=T0, 1=T1, 2=T2).
+/// Returns JSON byte length (`>= 0`) stored in `vm_metal_compile_out_ptr()`, or `-1` on error.
+///
+/// # Safety
+/// All non-zero-length pointer/length pairs must point to valid readable linear memory.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vm_metal_compile_library_kernel(
+    lib_handle: u64,
+    name_ptr: *const u8,
+    name_len: usize,
+    wg_x: u32,
+    wg_y: u32,
+    wg_z: u32,
+    consts_ptr: *const u8,
+    consts_len: usize,
+    dynamic_threadgroup_bytes: u32,
+    matrix_tier: u32,
+) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        st.metal_compile_out.clear();
+        if name_len == 0 {
+            return st.set_error("empty kernel name".to_string());
+        }
+        let name_bytes = match unsafe { checked_slice(name_ptr, name_len, 256) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let Ok(name) = std::str::from_utf8(name_bytes) else {
+            return st.set_error("kernel name is not valid UTF-8".to_string());
+        };
+        let consts_raw =
+            match unsafe { checked_slice(consts_ptr, consts_len, MAX_METAL_CONSTS_FFI_BYTES) } {
+                Ok(s) => s,
+                Err(e) => return st.set_error(e.to_string()),
+            };
+        let Some(data) = st.metal_libraries.get(&lib_handle) else {
+            return st.set_error(format!("unknown cached metallib handle {lib_handle}"));
+        };
+        let bytes = match compile_metallib_slice_to_json(
+            data,
+            name,
+            wg_x,
+            wg_y,
+            wg_z,
+            consts_raw,
+            dynamic_threadgroup_bytes,
+            matrix_tier,
+        ) {
+            Ok(b) => b,
+            Err(e) => return st.set_error(e),
+        };
+        let Ok(len_i32) = i32::try_from(bytes.len()) else {
+            return st.set_error("compiled JSON exceeds i32".to_string());
+        };
+        st.metal_compile_out = bytes;
+        len_i32
+    })
+}
+
 /// List all compute kernel names inside an Apple `.metallib` as NUL-separated UTF-8 bytes.
 /// Returns byte length (`>= 0`) stored in `vm_metal_compile_out_ptr()`, or `-1` on error.
 ///
@@ -941,18 +1158,10 @@ pub unsafe extern "C" fn vm_metal_list_metallib_kernels(
             Ok(s) => s,
             Err(e) => return st.set_error(e.to_string()),
         };
-        let names = match list_metallib_compute_kernels(data) {
-            Ok(n) => n,
-            Err(e) => return st.set_error(e.to_string()),
+        let out = match list_metallib_names_nul(data) {
+            Ok(v) => v,
+            Err(e) => return st.set_error(e),
         };
-        let mut out = Vec::new();
-        for name in names {
-            if name.is_empty() || out.len().saturating_add(name.len() + 1) > KMTL_MAX_OUT_PAYLOAD {
-                break;
-            }
-            out.extend_from_slice(name.as_bytes());
-            out.push(0);
-        }
         let Ok(len_i32) = i32::try_from(out.len()) else {
             return st.set_error("kernel name list exceeds i32".to_string());
         };
@@ -986,29 +1195,6 @@ pub unsafe extern "C" fn vm_metal_compile_metallib(
         if data_len == 0 || name_len == 0 {
             return st.set_error("empty metallib or kernel name".to_string());
         }
-        if wg_x == 0
-            || wg_y == 0
-            || wg_z == 0
-            || wg_x > 1024
-            || wg_y > 1024
-            || wg_z > 64
-            || (wg_x as u64)
-                .saturating_mul(wg_y as u64)
-                .saturating_mul(wg_z as u64)
-                > 1024
-        {
-            return st.set_error("workgroup size dimensions out of valid range".to_string());
-        }
-        if dynamic_threadgroup_bytes > MAX_DYNAMIC_TG_BYTES {
-            return st.set_error(format!(
-                "dynamic threadgroup memory {dynamic_threadgroup_bytes} exceeds {MAX_DYNAMIC_TG_BYTES} bytes"
-            ));
-        }
-        let normalized_tg_bytes = if dynamic_threadgroup_bytes == 0 {
-            0
-        } else {
-            dynamic_threadgroup_bytes.next_multiple_of(4)
-        };
         let data = match unsafe { checked_slice(data_ptr, data_len, MAX_METALLIB_FFI_BYTES) } {
             Ok(s) => s,
             Err(e) => return st.set_error(e.to_string()),
@@ -1025,44 +1211,19 @@ pub unsafe extern "C" fn vm_metal_compile_metallib(
                 Ok(s) => s,
                 Err(e) => return st.set_error(e.to_string()),
             };
-        let function_constants = match parse_wasm_function_constants(consts_raw) {
-            Ok(m) => m,
+        let bytes = match compile_metallib_slice_to_json(
+            data,
+            name,
+            wg_x,
+            wg_y,
+            wg_z,
+            consts_raw,
+            dynamic_threadgroup_bytes,
+            WEBGPU_MATRIX_TIER_BASELINE,
+        ) {
+            Ok(b) => b,
             Err(e) => return st.set_error(e),
         };
-        let opts = CompileOptions {
-            workgroup_size: [wg_x, wg_y, wg_z],
-            function_constants,
-            dynamic_threadgroup_bytes: normalized_tg_bytes,
-            ..Default::default()
-        };
-        let compiled = match compile_metallib_kernel_to_wgsl(data, name, &opts) {
-            Ok(c) => c,
-            Err(e) => return st.set_error(e.to_string()),
-        };
-
-        let mut json = String::with_capacity(compiled.wgsl.len() + 256);
-        json.push_str("{\"entryPoint\":");
-        push_json_escaped(&mut json, &compiled.entry_point);
-        let _ = write!(
-            json,
-            ",\"workgroupSize\":[{},{},{}],\"bindings\":[",
-            compiled.workgroup_size[0], compiled.workgroup_size[1], compiled.workgroup_size[2]
-        );
-        for (i, b) in compiled.bindings.iter().enumerate() {
-            if i > 0 {
-                json.push(',');
-            }
-            let _ = write!(
-                json,
-                "{{\"group\":{},\"binding\":{},\"readOnly\":{},\"atomic\":{}}}",
-                b.group, b.binding, b.read_only, b.atomic
-            );
-        }
-        json.push_str("],\"wgsl\":");
-        push_json_escaped(&mut json, &compiled.wgsl);
-        json.push('}');
-
-        let bytes = json.into_bytes();
         let Ok(len_i32) = i32::try_from(bytes.len()) else {
             return st.set_error("compiled JSON exceeds i32".to_string());
         };
@@ -1145,6 +1306,7 @@ pub extern "C" fn vm_destroy() {
         st.wisp_tx_staging.clear();
         st.metal_req_staging.clear();
         st.metal_compile_out.clear();
+        st.metal_libraries.clear();
         st.snapshot_staging.clear();
         st.snapshot_staging.shrink_to_fit();
         st.halted = false;
@@ -1766,6 +1928,91 @@ mod tests {
             assert_eq!(&ram_got, b"RAM_V1_MARKER");
         });
 
+        vm_destroy();
+    }
+
+    #[test]
+    fn wasm_entry_cached_metallib_register_compile_and_tier_validation() {
+        vm_destroy();
+        let lib_handle = 42u64;
+        let list_len = unsafe {
+            vm_metal_register_library(lib_handle, FIXTURE_METALLIB.as_ptr(), FIXTURE_METALLIB.len())
+        };
+        assert!(list_len > 0, "expected kernel list from register_library");
+        let list_ptr = vm_metal_compile_out_ptr();
+        let list_raw = unsafe { slice::from_raw_parts(list_ptr, list_len as usize) };
+        let names: Vec<&str> = list_raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| std::str::from_utf8(s).unwrap())
+            .collect();
+        assert!(!names.is_empty());
+
+        let kernel = names[0].to_string();
+        // Compile with each valid WebGPU matrix tier (T0=0, T1=1, T2=2).
+        for tier in [
+            WEBGPU_MATRIX_TIER_SUBGROUP_MATRIX,
+            WEBGPU_MATRIX_TIER_SUBGROUPS,
+            WEBGPU_MATRIX_TIER_BASELINE,
+        ] {
+            let json_len = unsafe {
+                vm_metal_compile_library_kernel(
+                    lib_handle,
+                    kernel.as_ptr(),
+                    kernel.len(),
+                    64,
+                    1,
+                    1,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    tier,
+                )
+            };
+            assert!(json_len > 0, "expected WGSL JSON for tier {tier}");
+            let json_ptr = vm_metal_compile_out_ptr();
+            let json = std::str::from_utf8(unsafe {
+                slice::from_raw_parts(json_ptr, json_len as usize)
+            })
+            .unwrap();
+            assert!(json.contains(&format!("\"matrixTier\":{tier}")));
+            assert!(json.contains("@compute"));
+        }
+
+        // Invalid matrix tier (> 2) must fail cleanly.
+        let bad_tier = unsafe {
+            vm_metal_compile_library_kernel(
+                lib_handle,
+                kernel.as_ptr(),
+                kernel.len(),
+                64,
+                1,
+                1,
+                std::ptr::null(),
+                0,
+                0,
+                3,
+            )
+        };
+        assert_eq!(bad_tier, -1);
+
+        // Unregistering releases the cached library so subsequent compiles return -1.
+        vm_metal_unregister_library(lib_handle);
+        let after_unreg = unsafe {
+            vm_metal_compile_library_kernel(
+                lib_handle,
+                kernel.as_ptr(),
+                kernel.len(),
+                64,
+                1,
+                1,
+                std::ptr::null(),
+                0,
+                0,
+                WEBGPU_MATRIX_TIER_BASELINE,
+            )
+        };
+        assert_eq!(after_unreg, -1);
         vm_destroy();
     }
 }

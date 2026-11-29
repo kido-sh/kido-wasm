@@ -33,7 +33,7 @@ const MAX_TOTAL_LIB_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LIB_BYTES_PER_CLIENT: usize = 32 * 1024 * 1024;
 const MAX_MACRO_KEY_LEN: usize = 128;
 const MAX_MACRO_VAL_LEN: usize = 4096;
-const MAX_FUNC_NAME_LEN: usize = 127;
+const MAX_FUNC_NAME_LEN: usize = 256;
 const MAX_CREATE_FUNC_PAYLOAD: usize = 64 * 1024;
 const MAX_CREATE_LIB_SRC_PAYLOAD: usize = KMTL_MAX_LIB_SOURCE_BYTES + 4 * 1024 * 1024;
 
@@ -233,7 +233,7 @@ fn normalize_caps(mut caps: DeviceCaps, shm_size: u64) -> (DeviceCaps, [u8; KMTL
         .max(16384)
         .min(shm_size);
     caps.recommended_max_working_set_size = caps.recommended_max_working_set_size.min(shm_size);
-    caps.min_buffer_offset_alignment = caps.min_buffer_offset_alignment.max(4);
+    caps.min_buffer_offset_alignment = caps.min_buffer_offset_alignment.max(1);
     caps.max_threads_per_threadgroup[0] = caps.max_threads_per_threadgroup[0].max(1);
     caps.max_threads_per_threadgroup[1] = caps.max_threads_per_threadgroup[1].max(1);
     caps.max_threads_per_threadgroup[2] = caps.max_threads_per_threadgroup[2].max(1);
