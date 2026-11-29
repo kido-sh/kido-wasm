@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use kido_devices::pci::SharedMemoryRegion;
 
 use crate::graphics_proto::{
-    KmtlDepthStencilDesc, KmtlRenderPipelineDesc, KmtlSamplerDesc, KmtlTexRegionReq,
-    KmtlTextureDesc, TextureInfo, KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL, KMTL_FN_TYPE_VERTEX,
-    KMTL_TEX_DESC_FLAG_VIEW,
+    clamp_surface_drawable_count, KmtlDepthStencilDesc, KmtlRenderPipelineDesc, KmtlSamplerDesc,
+    KmtlSurfaceDesc, KmtlSurfaceInfo, KmtlTexRegionReq, KmtlTextureDesc, TextureInfo,
+    KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL, KMTL_FN_TYPE_VERTEX,
+    KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY, KMTL_TEX_DESC_FLAG_VIEW,
 };
 use crate::proto::{
     KmtlCmd, KmtlMacro, KmtlStatus, KMTL_FAM_COMMON1, KMTL_FAM_COMMON2, KMTL_FAM_COMMON3,
-    KMTL_FAM_METAL3, KMTL_FEAT_GRAPHICS, KMTL_FEAT_NATIVE_METALLIB, KMTL_FEAT_UNIFIED_MEMORY,
+    KMTL_FAM_METAL3, KMTL_FEAT_DISPLAY, KMTL_FEAT_GRAPHICS, KMTL_FEAT_NATIVE_METALLIB,
+    KMTL_FEAT_UNIFIED_MEMORY,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +61,10 @@ impl Default for DeviceCaps {
             max_threads_per_threadgroup: [256, 256, 64],
             max_threadgroup_memory_length: 16384,
             host_page_size: 16384,
-            flags: KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_NATIVE_METALLIB | KMTL_FEAT_GRAPHICS,
+            flags: KMTL_FEAT_UNIFIED_MEMORY
+                | KMTL_FEAT_NATIVE_METALLIB
+                | KMTL_FEAT_GRAPHICS
+                | KMTL_FEAT_DISPLAY,
             subgroup_size: 32,
             min_buffer_offset_alignment: 256,
             max_workgroups_per_dimension: 65535,
@@ -255,6 +260,49 @@ pub trait MetalBackend: Send {
 
     fn destroy_render_pipeline(&mut self, _handle: u64) {}
 
+    // Stage G2 display presentation methods (default ErrUnsupp for headless backends).
+    fn create_surface(
+        &mut self,
+        _handle: u64,
+        _desc: &KmtlSurfaceDesc,
+        _tex_handles: &[u64],
+    ) -> Result<KmtlSurfaceInfo, BackendError> {
+        Err(BackendError::new(
+            KmtlStatus::ErrUnsupp,
+            "display presentation not supported by this backend",
+        ))
+    }
+
+    fn destroy_surface(&mut self, _handle: u64) {}
+
+    fn configure_surface(
+        &mut self,
+        _handle: u64,
+        _desc: &KmtlSurfaceDesc,
+        _new_tex_handles: &[u64],
+        _old_tex_handles: &[u64],
+    ) -> Result<KmtlSurfaceInfo, BackendError> {
+        Err(BackendError::new(
+            KmtlStatus::ErrUnsupp,
+            "display presentation not supported by this backend",
+        ))
+    }
+
+    fn present_drawable(
+        &mut self,
+        _surface_handle: u64,
+        _tex_handle: u64,
+        _drawable_id: u64,
+        _flags: u32,
+        _target_time_ns: u64,
+        _min_duration_ns: u64,
+    ) -> Result<(u64, u32), BackendError> {
+        Err(BackendError::new(
+            KmtlStatus::ErrUnsupp,
+            "display presentation not supported by this backend",
+        ))
+    }
+
     fn reset(&mut self);
 }
 
@@ -282,6 +330,8 @@ pub struct MockMetalBackend {
     samplers: BTreeSet<u64>,
     depth_stencils: BTreeSet<u64>,
     render_pipelines: BTreeSet<u64>,
+    surfaces: BTreeMap<u64, (KmtlSurfaceInfo, Vec<u64>)>,
+    pub presented_drawables: Vec<(u64, u64, u64, u32)>,
     pub committed_batches: Vec<(u64, Vec<KmtlCmd>)>,
     clock_ns: u64,
 }
@@ -607,6 +657,131 @@ impl MetalBackend for MockMetalBackend {
         self.render_pipelines.remove(&handle);
     }
 
+    fn create_surface(
+        &mut self,
+        handle: u64,
+        desc: &KmtlSurfaceDesc,
+        tex_handles: &[u64],
+    ) -> Result<KmtlSurfaceInfo, BackendError> {
+        let w = if desc.width > 0 { desc.width } else { 1280 };
+        let h = if desc.height > 0 { desc.height } else { 720 };
+        let pf = if desc.pixel_format > 0 {
+            desc.pixel_format
+        } else {
+            80
+        };
+        let dcount = clamp_surface_drawable_count(desc.drawable_count);
+        let fb_only = (desc.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) != 0;
+        let td = KmtlTextureDesc {
+            texture_type: 2,
+            pixel_format: pf,
+            width: w,
+            height: h,
+            depth: 1,
+            mipmap_level_count: 1,
+            sample_count: 1,
+            array_length: 1,
+            storage_mode: if fb_only { 2 } else { 0 },
+            usage: 0x5,
+            ..KmtlTextureDesc::default()
+        };
+        for &th in tex_handles {
+            let _ = self.create_texture(th, &td)?;
+        }
+        let info = KmtlSurfaceInfo {
+            width: w,
+            height: h,
+            window_width: w,
+            window_height: h,
+            scale_milli: 2000,
+            pixel_format: pf,
+            drawable_count: dcount,
+            state_flags: 0,
+        };
+        self.surfaces.insert(handle, (info, tex_handles.to_vec()));
+        Ok(info)
+    }
+
+    fn destroy_surface(&mut self, handle: u64) {
+        if let Some((_, texs)) = self.surfaces.remove(&handle) {
+            for th in texs {
+                self.textures.remove(&th);
+            }
+        }
+    }
+
+    fn configure_surface(
+        &mut self,
+        handle: u64,
+        desc: &KmtlSurfaceDesc,
+        new_tex_handles: &[u64],
+        old_tex_handles: &[u64],
+    ) -> Result<KmtlSurfaceInfo, BackendError> {
+        let (mut info, _) = self.surfaces.get(&handle).cloned().ok_or_else(|| {
+            BackendError::new(KmtlStatus::ErrNoent, "unknown surface handle")
+        })?;
+        if !new_tex_handles.is_empty() {
+            for &th in old_tex_handles {
+                self.textures.remove(&th);
+            }
+            let w = if desc.width > 0 { desc.width } else { info.width };
+            let h = if desc.height > 0 {
+                desc.height
+            } else {
+                info.height
+            };
+            let pf = if desc.pixel_format > 0 {
+                desc.pixel_format
+            } else {
+                info.pixel_format
+            };
+            let fb_only = (desc.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) != 0;
+            let td = KmtlTextureDesc {
+                texture_type: 2,
+                pixel_format: pf,
+                width: w,
+                height: h,
+                depth: 1,
+                mipmap_level_count: 1,
+                sample_count: 1,
+                array_length: 1,
+                storage_mode: if fb_only { 2 } else { 0 },
+                usage: 0x5,
+                ..KmtlTextureDesc::default()
+            };
+            for &th in new_tex_handles {
+                let _ = self.create_texture(th, &td)?;
+            }
+            info.width = w;
+            info.height = h;
+            info.pixel_format = pf;
+            info.drawable_count = new_tex_handles.len() as u32;
+            self.surfaces.insert(handle, (info, new_tex_handles.to_vec()));
+        }
+        Ok(info)
+    }
+
+    fn present_drawable(
+        &mut self,
+        surface_handle: u64,
+        tex_handle: u64,
+        drawable_id: u64,
+        flags: u32,
+        _target_time_ns: u64,
+        _min_duration_ns: u64,
+    ) -> Result<(u64, u32), BackendError> {
+        if !self.surfaces.contains_key(&surface_handle) {
+            return Err(BackendError::new(
+                KmtlStatus::ErrNoent,
+                "unknown surface handle",
+            ));
+        }
+        self.clock_ns = self.clock_ns.saturating_add(16_666_667);
+        self.presented_drawables
+            .push((surface_handle, tex_handle, drawable_id, flags));
+        Ok((self.clock_ns, 0))
+    }
+
     fn commit(
         &mut self,
         queue_handle: u64,
@@ -708,6 +883,8 @@ impl MetalBackend for MockMetalBackend {
         self.samplers.clear();
         self.depth_stencils.clear();
         self.render_pipelines.clear();
+        self.surfaces.clear();
+        self.presented_drawables.clear();
         self.committed_batches.clear();
     }
 }

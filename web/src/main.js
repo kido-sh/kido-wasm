@@ -365,7 +365,8 @@ function attachFreshOffscreenCanvas(targetWorker) {
   }
   try {
     const offscreen = fresh.transferControlToOffscreen();
-    targetWorker.postMessage({ type: "attach-canvas", canvas: offscreen }, [offscreen]);
+    const scaleMilli = Math.max(1000, Math.round((window.devicePixelRatio || 1) * 1000));
+    targetWorker.postMessage({ type: "attach-canvas", canvas: offscreen, scaleMilli }, [offscreen]);
   } catch {
     // Non-fatal fallback if OffscreenCanvas transfer is unavailable.
   }

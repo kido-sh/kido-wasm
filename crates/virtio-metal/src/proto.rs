@@ -44,6 +44,7 @@ pub const KMTL_FEAT_DMA_COHERENT: u32 = 1 << 4;
 pub const KMTL_FEAT_MULTI_DEVICE: u32 = 1 << 5;
 pub const KMTL_FEAT_GRAPHICS: u32 = 1 << 6;
 pub const KMTL_FEAT_COMPLETION_PAGE: u32 = 1 << 7;
+pub const KMTL_FEAT_DISPLAY: u32 = 1 << 8;
 
 pub const KMTL_COMMIT_WAIT_COMPLETED: u64 = 1 << 0;
 pub const KMTL_COMMIT_WAIT_SCHEDULED: u64 = 1 << 1;
@@ -66,9 +67,10 @@ pub const KMTL_FAM_METAL3: u64 = 1 << 24;
 pub const KMTL_FAM_METAL4: u64 = 1 << 25;
 
 use crate::graphics_proto::{
-    KmtlBeginRenderPass, KmtlBlitBufTex, KmtlBlitTexTex, KmtlRpColorAttach, KmtlRpDepthAttach,
-    KmtlRpStencilAttach, KmtlScissorData, KmtlViewportData, KMTL_MAX_COLOR_ATTACHMENTS,
-    KMTL_MAX_SAMPLER_SLOTS, KMTL_MAX_SCISSORS, KMTL_MAX_TEXTURE_SLOTS, KMTL_MAX_VIEWPORTS,
+    KmtlBeginRenderPass, KmtlBlitBufTex, KmtlBlitTexTex, KmtlCmdPresentDrawable,
+    KmtlRpColorAttach, KmtlRpDepthAttach, KmtlRpStencilAttach, KmtlScissorData, KmtlViewportData,
+    KMTL_MAX_COLOR_ATTACHMENTS, KMTL_MAX_SAMPLER_SLOTS, KMTL_MAX_SCISSORS, KMTL_MAX_TEXTURE_SLOTS,
+    KMTL_MAX_VIEWPORTS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +103,12 @@ pub enum KmtlOpcode {
     DestroyDepthStencil = 57,
     CreateRenderPipeline = 58,
     DestroyRenderPipeline = 59,
+    // Stage G2 display presentation opcodes (gated by KMTL_FEAT_DISPLAY).
+    CreateSurface = 60,
+    DestroySurface = 61,
+    ConfigureSurface = 62,
+    AcquireDrawable = 63,
+    PresentDrawable = 64,
 }
 
 impl KmtlOpcode {
@@ -132,6 +140,11 @@ impl KmtlOpcode {
             57 => Some(Self::DestroyDepthStencil),
             58 => Some(Self::CreateRenderPipeline),
             59 => Some(Self::DestroyRenderPipeline),
+            60 => Some(Self::CreateSurface),
+            61 => Some(Self::DestroySurface),
+            62 => Some(Self::ConfigureSurface),
+            63 => Some(Self::AcquireDrawable),
+            64 => Some(Self::PresentDrawable),
             _ => None,
         }
     }
@@ -149,6 +162,17 @@ impl KmtlOpcode {
                 | Self::DestroyDepthStencil
                 | Self::CreateRenderPipeline
                 | Self::DestroyRenderPipeline
+        )
+    }
+
+    pub fn is_display(self) -> bool {
+        matches!(
+            self,
+            Self::CreateSurface
+                | Self::DestroySurface
+                | Self::ConfigureSurface
+                | Self::AcquireDrawable
+                | Self::PresentDrawable
         )
     }
 }
@@ -225,6 +249,9 @@ pub enum KmtlCmdOp {
     DrawIndexedPrimitives = 71,
     DrawPrimitivesIndirect = 72,
     DrawIndexedPrimitivesIndirect = 73,
+
+    // Stage G2 display presentation command (gated by KMTL_FEAT_DISPLAY).
+    PresentDrawable = 80,
 }
 
 impl KmtlCmdOp {
@@ -278,6 +305,7 @@ impl KmtlCmdOp {
             71 => Some(Self::DrawIndexedPrimitives),
             72 => Some(Self::DrawPrimitivesIndirect),
             73 => Some(Self::DrawIndexedPrimitivesIndirect),
+            80 => Some(Self::PresentDrawable),
             _ => None,
         }
     }
@@ -880,6 +908,7 @@ pub enum KmtlCmd {
         indirect_buf_handle: u64,
         indirect_buf_offset: u64,
     },
+    PresentDrawable(KmtlCmdPresentDrawable),
 }
 
 fn encode_blit_buf_tex(out: &mut Vec<u8>, c: &KmtlBlitBufTex) {
@@ -1334,6 +1363,15 @@ impl KmtlCmd {
                 out.extend_from_slice(&index_buf_offset.to_le_bytes());
                 out.extend_from_slice(&indirect_buf_handle.to_le_bytes());
                 out.extend_from_slice(&indirect_buf_offset.to_le_bytes());
+            }
+            Self::PresentDrawable(p) => {
+                push_hdr(&mut out, KmtlCmdOp::PresentDrawable, 48);
+                out.extend_from_slice(&p.surface_handle.to_le_bytes());
+                out.extend_from_slice(&p.drawable_id.to_le_bytes());
+                out.extend_from_slice(&p.flags.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&p.target_time_ns.to_le_bytes());
+                out.extend_from_slice(&p.min_duration_ns.to_le_bytes());
             }
         }
         out
@@ -1895,6 +1933,18 @@ impl KmtlCmd {
                         indirect_buf_offset: read_u64_le(rec, 40)
                             .ok_or("bad DrawIndexedIndirect")?,
                     }
+                }
+                KmtlCmdOp::PresentDrawable => {
+                    if size < 48 {
+                        return Err("truncated PresentDrawable command");
+                    }
+                    Self::PresentDrawable(KmtlCmdPresentDrawable {
+                        surface_handle: read_u64_le(rec, 8).ok_or("bad PresentDrawable")?,
+                        drawable_id: read_u64_le(rec, 16).ok_or("bad PresentDrawable")?,
+                        flags: read_u32_le(rec, 24).ok_or("bad PresentDrawable")?,
+                        target_time_ns: read_u64_le(rec, 32).ok_or("bad PresentDrawable")?,
+                        min_duration_ns: read_u64_le(rec, 40).ok_or("bad PresentDrawable")?,
+                    })
                 }
             };
             cmds.push(cmd);

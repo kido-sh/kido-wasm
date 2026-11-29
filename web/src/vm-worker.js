@@ -52,6 +52,11 @@ const HOST_METAL_OP = Object.freeze({
   CREATE_RENDER_PIPELINE: 20,
   DESTROY_RENDER_PIPELINE: 21,
   CREATE_LIBRARY_SOURCE: 22,
+  CREATE_SURFACE: 23,
+  DESTROY_SURFACE: 24,
+  CONFIGURE_SURFACE: 25,
+  ACQUIRE_DRAWABLE: 26,
+  PRESENT_DRAWABLE: 27,
 });
 
 const COMPRESSION_ID = {
@@ -131,6 +136,7 @@ let metalLastResetGen = 0n;
 let metalBootGen = 0;
 let pendingForkPrepare = null;
 let pendingOffscreenCanvas = null;
+let pendingCanvasScaleMilli = 1000;
 
 const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
 
@@ -1096,11 +1102,30 @@ function buildMetalBridgeOptions() {
 }
 
 function attachPendingCanvasToBridge() {
-  if (!metalBridge || !pendingOffscreenCanvas) return;
+  if (!metalBridge) return false;
+  if (!pendingOffscreenCanvas) {
+    try {
+      metalBridge.attachCanvas(null, pendingCanvasScaleMilli);
+    } catch {
+      // Ignore detach error.
+    }
+    return false;
+  }
   try {
-    metalBridge.attachCanvas(pendingOffscreenCanvas);
+    return metalBridge.attachCanvas(pendingOffscreenCanvas, pendingCanvasScaleMilli);
   } catch {
     // Non-fatal: keep headless compute/offscreen rendering working if swapchain configure fails.
+    return false;
+  }
+}
+
+function syncMetalDisplayFeature() {
+  if (!wasmExports || !wasmExports.vm_configure_metal_display) return;
+  const enabled = Boolean(metalBridge && metalBridge.hasDisplayCanvas());
+  try {
+    wasmExports.vm_configure_metal_display(enabled ? 1 : 0);
+  } catch {
+    // Non-fatal if VM has not been configured yet.
   }
 }
 
@@ -1152,6 +1177,7 @@ async function initWebGpuMetal() {
   }
   if (!metalBridge) {
     wasmExports.vm_configure_metal(0, 0, 0, 64, 0n, 0, 0, 0, 0, 0, 0);
+    syncMetalDisplayFeature();
     emitMetalInfo();
     return null;
   }
@@ -1176,12 +1202,14 @@ async function initWebGpuMetal() {
     if (rc !== 0) {
       metalBridge = null;
       wasmExports.vm_configure_metal(0, 0, 0, 64, 0n, 0, 0, 0, 0, 0, 0);
+      syncMetalDisplayFeature();
       emitMetalInfo();
       return null;
     }
   } finally {
     if (namePtr) wasmExports.wasm_dealloc(namePtr, nameBytes.byteLength);
   }
+  syncMetalDisplayFeature();
   emitMetalInfo();
   return lim.name;
 }
@@ -1357,6 +1385,7 @@ async function executeOneHostMetalReq(reqBuf) {
           let dss = [];
           let samps = [];
           let texs = [];
+          let surfs = [];
           if (pos < view.byteLength) {
             const rpRes = readU64List(view, pos);
             pos = rpRes.nextPos;
@@ -1368,9 +1397,24 @@ async function executeOneHostMetalReq(reqBuf) {
             pos = sRes.nextPos;
             samps = sRes.list;
             const tRes = readU64List(view, pos);
+            pos = tRes.nextPos;
             texs = tRes.list;
+            if (pos < view.byteLength) {
+              const surfRes = readU64List(view, pos);
+              surfs = surfRes.list;
+            }
           }
-          metalBridge.closeClient(ps.list, fs.list, ls.list, bs.list, rps, dss, samps, texs);
+          metalBridge.closeClient(
+            ps.list,
+            fs.list,
+            ls.list,
+            bs.list,
+            rps,
+            dss,
+            samps,
+            texs,
+            surfs,
+          );
           break;
         }
         case HOST_METAL_OP.CREATE_TEXTURE: {
@@ -1421,6 +1465,51 @@ async function executeOneHostMetalReq(reqBuf) {
         case HOST_METAL_OP.DESTROY_RENDER_PIPELINE:
           metalBridge.destroyRenderPipeline(handle);
           break;
+        case HOST_METAL_OP.CREATE_SURFACE: {
+          assertReqBytes(reqBuf, 24 + 32 + 4, "CREATE_SURFACE");
+          const descBytes = reqBuf.subarray(24, 56);
+          const texList = readU64List(view, 56);
+          const info = metalBridge.createSurface(handle, descBytes, texList.list);
+          extra = info.infoBytes;
+          arg0 = BigInt(info.width >>> 0) | (BigInt(info.height >>> 0) << 32n);
+          arg1 = BigInt(info.scaleMilli >>> 0) | (BigInt(info.stateFlags >>> 0) << 32n);
+          break;
+        }
+        case HOST_METAL_OP.DESTROY_SURFACE:
+          metalBridge.destroySurface(handle);
+          break;
+        case HOST_METAL_OP.CONFIGURE_SURFACE: {
+          assertReqBytes(reqBuf, 24 + 32 + 4, "CONFIGURE_SURFACE");
+          const descBytes = reqBuf.subarray(24, 56);
+          const newTexList = readU64List(view, 56);
+          const info = metalBridge.configureSurface(
+            handle,
+            descBytes,
+            newTexList.list.length > 0 ? newTexList.list : null,
+          );
+          extra = info.infoBytes;
+          arg0 = BigInt(info.width >>> 0) | (BigInt(info.height >>> 0) << 32n);
+          arg1 = BigInt(info.scaleMilli >>> 0) | (BigInt(info.stateFlags >>> 0) << 32n);
+          break;
+        }
+        case HOST_METAL_OP.ACQUIRE_DRAWABLE: {
+          assertReqBytes(reqBuf, 24 + 24, "ACQUIRE_DRAWABLE");
+          const drawableId = view.getBigUint64(24, true);
+          const texHandle = view.getBigUint64(32, true);
+          const flags = Number(view.getBigUint64(40, true) & 0xffffffffn);
+          const dinfo = metalBridge.acquireDrawable(handle, flags, drawableId, texHandle);
+          arg0 = dinfo.drawableId;
+          arg1 = BigInt(dinfo.stateFlags >>> 0);
+          break;
+        }
+        case HOST_METAL_OP.PRESENT_DRAWABLE: {
+          assertReqBytes(reqBuf, 24 + 32 + 8, "PRESENT_DRAWABLE");
+          const reqBytes = reqBuf.subarray(24, 56);
+          const res = await metalBridge.presentDrawable(handle, reqBytes);
+          arg0 = res.presentedTimeNs;
+          arg1 = BigInt(res.stateFlags >>> 0);
+          break;
+        }
         default:
           status = KMTL_STATUS.ERR_UNSUPP;
           extra = textEncoder.encode(`unsupported host metal op ${op}`);
@@ -1462,9 +1551,11 @@ async function syncMetalResetGen() {
           buildMetalBridgeOptions(),
         );
         attachPendingCanvasToBridge();
+        syncMetalDisplayFeature();
         emitMetalInfo();
       } catch {
         metalBridge = null;
+        syncMetalDisplayFeature();
       }
     } else {
       metalBridge?.reset();
@@ -2336,7 +2427,11 @@ self.onmessage = async (event) => {
 
   if (msg.type === "attach-canvas") {
     pendingOffscreenCanvas = msg.canvas || null;
+    if (typeof msg.scaleMilli === "number" && msg.scaleMilli > 0) {
+      pendingCanvasScaleMilli = Math.round(msg.scaleMilli);
+    }
     attachPendingCanvasToBridge();
+    syncMetalDisplayFeature();
     return;
   }
 

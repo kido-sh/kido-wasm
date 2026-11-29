@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 
 import {
   KMTL_GFX_CMD,
+  KMTL_PRESENT_FLAG_DISCARD,
+  KMTL_SURFACE_FLAG_DISPLAY_SYNC,
+  KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY,
+  KMTL_SURFACE_FLAG_QUERY_ONLY,
   MTL_FUNCTION_TYPE,
   alignUp256,
   mapMetalColorWriteMask,
@@ -11,6 +15,7 @@ import {
 } from "../src/webgpu-graphics.js";
 import {
   KMTL_CMD,
+  KMTL_STATUS,
   WebGpuMetalBridge,
   decodeKmtlCmdStream,
 } from "../src/webgpu-metal-bridge.js";
@@ -532,6 +537,187 @@ assert.equal(mockStats.texturesDestroyed, 2);
 assert.equal(bridge.graphics.textures.size, 0);
 assert.equal(bridge.graphics.renderPipelines.size, 0);
 
+// 4. Stage G2 Display Surface, Swapchain Protection, Discard, Resize & KMTL_CMD_PRESENT_DRAWABLE (80).
+assert.equal(KMTL_GFX_CMD.PRESENT_DRAWABLE, 80);
+assert.equal(KMTL_CMD.PRESENT_DRAWABLE, 80);
+assert.equal(mapMetalPixelFormat(94).format, "rgb10a2unorm");
+
+function encodeSurfaceDesc({
+  width = 0,
+  height = 0,
+  pixelFormat = 80,
+  drawableCount = 0,
+  flags = 0,
+}) {
+  const b = new Uint8Array(32);
+  const v = new DataView(b.buffer);
+  v.setUint32(0, width, true);
+  v.setUint32(4, height, true);
+  v.setUint32(8, pixelFormat, true);
+  v.setUint32(12, drawableCount, true);
+  v.setUint32(16, flags, true);
+  return b;
+}
+
+function encodePresentReq({ drawableId, flags = 0, targetTimeNs = 0n, minDurationNs = 0n }) {
+  const b = new Uint8Array(32);
+  const v = new DataView(b.buffer);
+  v.setBigUint64(0, BigInt(drawableId), true);
+  v.setUint32(8, flags, true);
+  v.setBigUint64(16, BigInt(targetTimeNs), true);
+  v.setBigUint64(24, BigInt(minDurationNs), true);
+  return b;
+}
+
+function makePresentDrawableCmd(surfaceHandle, drawableId, flags = 0) {
+  const b = new Uint8Array(48);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, KMTL_GFX_CMD.PRESENT_DRAWABLE, true);
+  v.setUint32(4, 48, true);
+  v.setBigUint64(8, BigInt(surfaceHandle), true);
+  v.setBigUint64(16, BigInt(drawableId), true);
+  v.setUint32(24, flags, true);
+  return b;
+}
+
+const presentedFrames = [];
+let mockCanvasConfigCount = 0;
+const mockSwapTex = {
+  createView() {
+    return { swap: true };
+  },
+};
+const mockCanvas = {
+  width: 640,
+  height: 480,
+  getContext(kind) {
+    assert.equal(kind, "webgpu");
+    return {
+      configure() {
+        mockCanvasConfigCount++;
+      },
+      getCurrentTexture() {
+        return mockSwapTex;
+      },
+    };
+  },
+};
+
+const displayBridge = new WebGpuMetalBridge(
+  mockDevice,
+  "Mock Display WebGPU",
+  () => shm,
+  () => {
+    throw new Error("unused");
+  },
+  () => new Uint8Array(0),
+  {
+    onFramePresented(info) {
+      presentedFrames.push(info);
+    },
+  },
+);
+assert.equal(displayBridge.hasDisplayCanvas(), false);
+assert.equal(displayBridge.attachCanvas(mockCanvas, 2000), true);
+assert.equal(displayBridge.hasDisplayCanvas(), true);
+assert.equal(mockCanvasConfigCount, 1);
+
+// CREATE_SURFACE with width=0, height=0 defaults to live canvas dims (640x480) and scaleMilli=2000.
+const surfInfo = displayBridge.createSurface(
+  100n,
+  encodeSurfaceDesc({
+    width: 0,
+    height: 0,
+    pixelFormat: 80,
+    drawableCount: 2,
+    flags: KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY | KMTL_SURFACE_FLAG_DISPLAY_SYNC,
+  }),
+  [101n, 102n],
+);
+assert.equal(surfInfo.width, 640);
+assert.equal(surfInfo.height, 480);
+assert.equal(surfInfo.windowWidth, 640);
+assert.equal(surfInfo.windowHeight, 480);
+assert.equal(surfInfo.scaleMilli, 2000);
+assert.equal(surfInfo.drawableCount, 2);
+assert.equal(surfInfo.infoBytes.byteLength, 32);
+
+// Manual DESTROY_TEXTURE on swapchain texture MUST fail with KMTL_STATUS.ERR_PERM (-1)!
+assert.throws(
+  () => displayBridge.destroyTexture(101n),
+  (err) => err?.kmtlStatus === KMTL_STATUS.ERR_PERM,
+  "manual destroyTexture on swapchain texture must throw ERR_PERM",
+);
+
+// Acquire both swapchain drawables; third acquire MUST fail with ERR_BUSY (-16)!
+const d1 = displayBridge.acquireDrawable(100n);
+const d2 = displayBridge.acquireDrawable(100n);
+assert.equal(d1.textureHandle, 101n);
+assert.equal(d2.textureHandle, 102n);
+assert.throws(
+  () => displayBridge.acquireDrawable(100n),
+  (err) => err?.kmtlStatus === KMTL_STATUS.ERR_BUSY,
+  "exhausted swapchain ring must throw ERR_BUSY",
+);
+
+// Present d2 with DISCARD flag: releases slot without presenting to canvas!
+const discardRes = await displayBridge.presentDrawable(
+  100n,
+  encodePresentReq({ drawableId: d2.drawableId, flags: KMTL_PRESENT_FLAG_DISCARD }),
+);
+assert.equal(discardRes.discarded, true);
+assert.equal(discardRes.presentedTimeNs, 0n);
+assert.equal(presentedFrames.length, 0);
+
+// Present d1 via binary Stage G2 KMTL_CMD_PRESENT_DRAWABLE (80) in command stream!
+const presentStream = decodeKmtlCmdStream(
+  concatBytes([
+    makeBeginRenderPass(d1.textureHandle, 0n),
+    makeSimple(KMTL_CMD.END_ENCODER),
+    makePresentDrawableCmd(100n, d1.drawableId, 0),
+  ]),
+);
+assert.equal(presentStream[2].op, KMTL_CMD.PRESENT_DRAWABLE);
+assert.equal(presentStream[2].surfaceHandle, 100n);
+assert.equal(presentStream[2].drawableId, d1.drawableId);
+await displayBridge.commit(presentStream);
+assert.equal(presentedFrames.length, 1);
+assert.equal(presentedFrames[0].width, 640);
+assert.equal(presentedFrames[0].height, 480);
+
+// Slot d1 is now free again and can be re-acquired.
+const d3 = displayBridge.acquireDrawable(100n);
+assert.ok(d3.drawableId > d2.drawableId);
+
+// CONFIGURE_SURFACE query-only returns current surface without destroying textures.
+const destroyedBeforeQuery = mockStats.texturesDestroyed;
+const qInfo = displayBridge.configureSurface(
+  100n,
+  encodeSurfaceDesc({ flags: KMTL_SURFACE_FLAG_QUERY_ONLY }),
+);
+assert.equal(qInfo.width, 640);
+assert.equal(mockStats.texturesDestroyed, destroyedBeforeQuery);
+
+// CONFIGURE_SURFACE resize destroys old 2 swapchain textures and builds 3 new ones.
+const resizeInfo = displayBridge.configureSurface(
+  100n,
+  encodeSurfaceDesc({ width: 320, height: 240, pixelFormat: 70, drawableCount: 3 }),
+  [201n, 202n, 203n],
+);
+assert.equal(resizeInfo.width, 320);
+assert.equal(resizeInfo.height, 240);
+assert.equal(resizeInfo.drawableCount, 3);
+assert.equal(mockStats.texturesDestroyed, destroyedBeforeQuery + 2);
+assert.equal(displayBridge.graphics.textures.has(101n), false);
+assert.equal(displayBridge.graphics.textures.has(201n), true);
+
+// Client close cleans up surface and all 3 swapchain textures without throwing ERR_PERM!
+const destroyedBeforeClose = mockStats.texturesDestroyed;
+displayBridge.closeClient([], [], [], [], [], [], [], [], [100n]);
+assert.equal(mockStats.texturesDestroyed, destroyedBeforeClose + 3);
+assert.equal(displayBridge.graphics.surfaces.size, 0);
+assert.equal(displayBridge.graphics.textures.size, 0);
+
 console.log(
-  "web/test/webgpu-graphics.test.mjs: format mapping, writeMask, WGSL reflection, Stage G1 decode, pipeline variants, unaligned readback, and cleanup tests PASSED",
+  "web/test/webgpu-graphics.test.mjs: format mapping, writeMask, WGSL reflection, Stage G1 decode, pipeline variants, unaligned readback, Stage G2 display swapchain, and cleanup tests PASSED",
 );

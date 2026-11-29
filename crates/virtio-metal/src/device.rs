@@ -15,23 +15,27 @@ use crate::backend::{
     UnavailableMetalBackend,
 };
 use crate::graphics_proto::{
-    validate_depth_stencil_desc, validate_sampler_desc, validate_texture_desc,
-    KmtlDepthStencilDesc, KmtlRenderPipelineDesc, KmtlSamplerDesc, KmtlTexRegionReq,
-    KmtlTextureDesc, KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL, KMTL_FN_TYPE_VERTEX,
-    KMTL_MAX_DEPTH_STENCILS_PER_CLIENT, KMTL_MAX_RENDER_PSOS_PER_CLIENT,
-    KMTL_MAX_SAMPLERS_PER_CLIENT, KMTL_MAX_TEXTURES_PER_CLIENT, KMTL_TEX_DESC_FLAG_VIEW,
+    clamp_surface_drawable_count, is_valid_surface_pixel_format, validate_depth_stencil_desc,
+    validate_sampler_desc, validate_texture_desc, KmtlDepthStencilDesc, KmtlDrawableInfo,
+    KmtlPresentReq, KmtlRenderPipelineDesc, KmtlSamplerDesc, KmtlSurfaceDesc, KmtlSurfaceInfo,
+    KmtlTexRegionReq, KmtlTextureDesc, KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL,
+    KMTL_FN_TYPE_VERTEX, KMTL_MAX_DEPTH_STENCILS_PER_CLIENT, KMTL_MAX_RENDER_PSOS_PER_CLIENT,
+    KMTL_MAX_SAMPLERS_PER_CLIENT, KMTL_MAX_SURFACES_PER_CLIENT, KMTL_MAX_TEXTURES_PER_CLIENT,
+    KMTL_PRESENT_FLAG_DISCARD, KMTL_SURFACE_FLAG_DISPLAY_SYNC,
+    KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY, KMTL_SURFACE_FLAG_QUERY_ONLY, KMTL_SURFACE_MAX_DIM,
+    KMTL_TEX_DESC_FLAG_VIEW,
 };
 use crate::proto::{
     align_up_u64, align_up_usize, KmtlCmd, KmtlCompileOpts, KmtlDeviceConfig, KmtlDeviceInfo,
     KmtlFuncConst, KmtlFunctionReq, KmtlMacro, KmtlOpcode, KmtlReqHdr, KmtlRespHdr, KmtlStatus,
-    KMTL_COMMIT_WAIT_COMPLETED, KMTL_COMMIT_WAIT_SCHEDULED, KMTL_DEV_CFG_LEN, KMTL_FEAT_GRAPHICS,
-    KMTL_MAGIC, KMTL_MAX_BUFFERS_PER_CLIENT, KMTL_MAX_BUFFER_SLOTS, KMTL_MAX_CLIENTS,
-    KMTL_MAX_CMD_PAYLOAD, KMTL_MAX_DISPATCHES_PER_COMMIT, KMTL_MAX_FNS_PER_CLIENT,
-    KMTL_MAX_FUNC_CONSTANTS, KMTL_MAX_IN_PAYLOAD, KMTL_MAX_LIBS_PER_CLIENT,
-    KMTL_MAX_LIB_BINARY_BYTES, KMTL_MAX_LIB_SOURCE_BYTES, KMTL_MAX_MACROS, KMTL_MAX_OUT_PAYLOAD,
-    KMTL_MAX_PSOS_PER_CLIENT, KMTL_MAX_QUEUES_PER_CLIENT, KMTL_PCI_CLASS_CODE,
-    KMTL_PCI_DEVICE_ID, KMTL_PROTO_VERSION, KMTL_REQ_HDR_LEN, KMTL_RESP_HDR_LEN,
-    KMTL_VIRTIO_DEVICE_ID,
+    KMTL_COMMIT_WAIT_COMPLETED, KMTL_COMMIT_WAIT_SCHEDULED, KMTL_DEV_CFG_LEN, KMTL_FEAT_DISPLAY,
+    KMTL_FEAT_GRAPHICS, KMTL_MAGIC, KMTL_MAX_BUFFERS_PER_CLIENT, KMTL_MAX_BUFFER_SLOTS,
+    KMTL_MAX_CLIENTS, KMTL_MAX_CMD_PAYLOAD, KMTL_MAX_DISPATCHES_PER_COMMIT,
+    KMTL_MAX_FNS_PER_CLIENT, KMTL_MAX_FUNC_CONSTANTS, KMTL_MAX_IN_PAYLOAD,
+    KMTL_MAX_LIBS_PER_CLIENT, KMTL_MAX_LIB_BINARY_BYTES, KMTL_MAX_LIB_SOURCE_BYTES,
+    KMTL_MAX_MACROS, KMTL_MAX_OUT_PAYLOAD, KMTL_MAX_PSOS_PER_CLIENT, KMTL_MAX_QUEUES_PER_CLIENT,
+    KMTL_PCI_CLASS_CODE, KMTL_PCI_DEVICE_ID, KMTL_PROTO_VERSION, KMTL_REQ_HDR_LEN,
+    KMTL_RESP_HDR_LEN, KMTL_VIRTIO_DEVICE_ID,
 };
 use crate::shm_alloc::ShmAllocator;
 
@@ -73,6 +77,12 @@ pub enum HostMetalOp {
     CreateRenderPipeline = 20,
     DestroyRenderPipeline = 21,
     CreateLibrarySource = 22,
+    // Stage G2 display presentation host operations.
+    CreateSurface = 23,
+    DestroySurface = 24,
+    ConfigureSurface = 25,
+    AcquireDrawable = 26,
+    PresentDrawable = 27,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +114,73 @@ struct PipelineMeta {
 struct TextureMeta {
     client_id: u32,
     storage_mode: u32,
+    is_swapchain: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SwapSlot {
+    tex_handle: u64,
+    drawable_id: u64,
+    acquired: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SurfaceMeta {
+    client_id: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+    drawable_count: u32,
+    framebuffer_only: bool,
+    display_sync: bool,
+    next_drawable_id: u64,
+    cursor: usize,
+    slots: Vec<SwapSlot>,
+}
+
+impl SurfaceMeta {
+    fn acquire(&mut self) -> Option<(u64, u64)> {
+        let n = self.slots.len();
+        if n == 0 {
+            return None;
+        }
+        for k in 0..n {
+            let idx = (self.cursor + k) % n;
+            if !self.slots[idx].acquired {
+                self.next_drawable_id = self.next_drawable_id.wrapping_add(1).max(1);
+                let did = self.next_drawable_id;
+                self.slots[idx].acquired = true;
+                self.slots[idx].drawable_id = did;
+                self.cursor = (idx + 1) % n;
+                return Some((did, self.slots[idx].tex_handle));
+            }
+        }
+        None
+    }
+
+    fn validate_acquired(&self, drawable_id: u64) -> Option<u64> {
+        if drawable_id == 0 {
+            return None;
+        }
+        self.slots
+            .iter()
+            .find(|s| s.acquired && s.drawable_id == drawable_id)
+            .map(|s| s.tex_handle)
+    }
+
+    fn release_drawable(&mut self, drawable_id: u64) -> Option<u64> {
+        if drawable_id == 0 {
+            return None;
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.acquired && s.drawable_id == drawable_id)?;
+        let th = slot.tex_handle;
+        slot.acquired = false;
+        slot.drawable_id = 0;
+        Some(th)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -196,12 +273,58 @@ enum PendingMetalAction {
     DestroyRenderPipeline {
         client_id: u32,
     },
+    CreateSurface {
+        client_id: u32,
+        session_gen: u64,
+        handle: u64,
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        drawable_count: u32,
+        framebuffer_only: bool,
+        display_sync: bool,
+        tex_handles: Vec<u64>,
+    },
+    DestroySurface {
+        client_id: u32,
+    },
+    ConfigureSurface {
+        client_id: u32,
+        session_gen: u64,
+        handle: u64,
+        query_only: bool,
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        drawable_count: u32,
+        framebuffer_only: bool,
+        display_sync: bool,
+        new_tex_handles: Vec<u64>,
+    },
+    AcquireDrawable {
+        client_id: u32,
+        session_gen: u64,
+        surface_handle: u64,
+        drawable_id: u64,
+        tex_handle: u64,
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+    },
+    PresentDrawable {
+        client_id: u32,
+        session_gen: u64,
+        surface_handle: u64,
+        drawable_id: u64,
+        discard: bool,
+    },
     Commit {
         client_id: u32,
         session_gen: u64,
         queue_handle: u64,
         seq: u64,
         wait_completed: bool,
+        presents: Vec<(u64, u64)>,
     },
     WaitQueue {
         client_id: u32,
@@ -240,6 +363,11 @@ impl PendingMetalAction {
             | Self::DestroyDepthStencil { client_id }
             | Self::CreateRenderPipeline { client_id, .. }
             | Self::DestroyRenderPipeline { client_id }
+            | Self::CreateSurface { client_id, .. }
+            | Self::DestroySurface { client_id }
+            | Self::ConfigureSurface { client_id, .. }
+            | Self::AcquireDrawable { client_id, .. }
+            | Self::PresentDrawable { client_id, .. }
             | Self::Commit { client_id, .. }
             | Self::WaitQueue { client_id, .. }
             | Self::DestroyQueue { client_id }
@@ -361,6 +489,7 @@ pub struct VirtioMetal {
     samplers: BTreeMap<u64, ClientObjMeta>,
     depth_stencils: BTreeMap<u64, ClientObjMeta>,
     render_pipelines: BTreeMap<u64, ClientObjMeta>,
+    surfaces: BTreeMap<u64, SurfaceMeta>,
 }
 
 impl VirtioMetal {
@@ -389,6 +518,7 @@ impl VirtioMetal {
             samplers: BTreeMap::new(),
             depth_stencils: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
         }
     }
 
@@ -419,6 +549,7 @@ impl VirtioMetal {
             samplers: BTreeMap::new(),
             depth_stencils: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
         }
     }
 
@@ -454,6 +585,7 @@ impl VirtioMetal {
             samplers: BTreeMap::new(),
             depth_stencils: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
         })
     }
 
@@ -508,6 +640,7 @@ impl VirtioMetal {
             || !self.samplers.is_empty()
             || !self.depth_stencils.is_empty()
             || !self.render_pipelines.is_empty()
+            || !self.surfaces.is_empty()
             || self.shm_alloc.used_bytes() != 0
             || self.total_lib_bytes != 0
             || self.pending_lib_bytes != 0
@@ -668,6 +801,23 @@ impl VirtioMetal {
             self.samplers.remove(&h);
             if let MetalMode::Sync(ref mut backend) = self.mode {
                 backend.destroy_sampler(h);
+            }
+        }
+
+        let surf_handles: Vec<u64> = self
+            .surfaces
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for h in surf_handles {
+            if let Some(s) = self.surfaces.remove(&h) {
+                for slot in s.slots {
+                    self.textures.remove(&slot.tex_handle);
+                }
+            }
+            if let MetalMode::Sync(ref mut backend) = self.mode {
+                backend.destroy_surface(h);
             }
         }
 
@@ -876,6 +1026,33 @@ impl VirtioMetal {
                     }
                     KmtlOpcode::DestroyRenderPipeline => {
                         self.handle_destroy_render_pipeline(req, out_cap)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            KmtlOpcode::CreateSurface
+            | KmtlOpcode::DestroySurface
+            | KmtlOpcode::ConfigureSurface
+            | KmtlOpcode::AcquireDrawable
+            | KmtlOpcode::PresentDrawable => {
+                if (self.caps.flags & KMTL_FEAT_DISPLAY) == 0 {
+                    return Self::err_response(
+                        KmtlStatus::ErrUnsupp,
+                        "display presentation disabled on GPU",
+                        out_cap,
+                    );
+                }
+                match op {
+                    KmtlOpcode::CreateSurface => {
+                        self.handle_create_surface(req, in_payload, out_cap)
+                    }
+                    KmtlOpcode::DestroySurface => self.handle_destroy_surface(req, out_cap),
+                    KmtlOpcode::ConfigureSurface => {
+                        self.handle_configure_surface(req, in_payload, out_cap)
+                    }
+                    KmtlOpcode::AcquireDrawable => self.handle_acquire_drawable(req, out_cap),
+                    KmtlOpcode::PresentDrawable => {
+                        self.handle_present_drawable(req, in_payload, out_cap)
                     }
                     _ => unreachable!(),
                 }
@@ -1557,6 +1734,7 @@ impl VirtioMetal {
             TextureMeta {
                 client_id: req.client_id,
                 storage_mode,
+                is_swapchain: false,
             },
         );
         let arg1 = (info.mipmap_level_count as u64) | ((info.sample_count as u64) << 32);
@@ -1573,6 +1751,13 @@ impl VirtioMetal {
         };
         if meta.client_id != req.client_id {
             return Self::err_response(KmtlStatus::ErrNoent, "unknown texture handle", out_cap);
+        }
+        if meta.is_swapchain {
+            return Self::err_response(
+                KmtlStatus::ErrPerm,
+                "cannot manually destroy swapchain texture",
+                out_cap,
+            );
         }
         self.textures.remove(&req.handle);
         if let MetalMode::Sync(ref mut backend) = self.mode {
@@ -1942,6 +2127,373 @@ impl VirtioMetal {
         Self::ok_response(0, 0, 0, Vec::new(), out_cap)
     }
 
+    fn alloc_handles(&mut self, count: usize) -> Result<Vec<u64>, (KmtlStatus, &'static str)> {
+        if self.next_handle.checked_add(count as u64).is_none() {
+            return Err((KmtlStatus::ErrNomem, "handle space exhausted"));
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let h = self.peek_handle()?;
+            self.commit_handle();
+            out.push(h);
+        }
+        Ok(out)
+    }
+
+    fn handle_create_surface(
+        &mut self,
+        req: &KmtlReqHdr,
+        in_payload: &[u8],
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        if !self.clients.contains_key(&req.client_id) {
+            return Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+        }
+        let count = self
+            .surfaces
+            .values()
+            .filter(|s| s.client_id == req.client_id)
+            .count();
+        if count >= KMTL_MAX_SURFACES_PER_CLIENT {
+            return Self::err_response(KmtlStatus::ErrNomem, "surface limit reached", out_cap);
+        }
+        if in_payload.len() != KmtlSurfaceDesc::WIRE_LEN {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "truncated surface descriptor",
+                out_cap,
+            );
+        }
+        let Some(sd) = KmtlSurfaceDesc::decode(in_payload) else {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "malformed surface descriptor",
+                out_cap,
+            );
+        };
+        if sd.width > KMTL_SURFACE_MAX_DIM || sd.height > KMTL_SURFACE_MAX_DIM {
+            return Self::err_response(KmtlStatus::ErrInval, "invalid surface dimensions", out_cap);
+        }
+        let pf = if sd.pixel_format == 0 {
+            80
+        } else {
+            sd.pixel_format
+        };
+        if !is_valid_surface_pixel_format(pf) {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "unsupported display surface pixel format",
+                out_cap,
+            );
+        }
+        let dcount = clamp_surface_drawable_count(sd.drawable_count);
+        let fb_only = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) != 0;
+        let disp_sync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) != 0;
+        let handles = match self.alloc_handles(1 + dcount as usize) {
+            Ok(v) => v,
+            Err((st, msg)) => return Self::err_response(st, msg, out_cap),
+        };
+        let shandle = handles[0];
+        let tex_handles = &handles[1..];
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        let info = match backend.create_surface(shandle, &sd, tex_handles) {
+            Ok(i) => i,
+            Err(e) => return Self::err_response(e.status, &e.message, out_cap),
+        };
+        let storage_mode = if fb_only { 2 } else { 0 };
+        let mut slots = Vec::with_capacity(tex_handles.len());
+        for &th in tex_handles {
+            self.textures.insert(
+                th,
+                TextureMeta {
+                    client_id: req.client_id,
+                    storage_mode,
+                    is_swapchain: true,
+                },
+            );
+            slots.push(SwapSlot {
+                tex_handle: th,
+                drawable_id: 0,
+                acquired: false,
+            });
+        }
+        self.surfaces.insert(
+            shandle,
+            SurfaceMeta {
+                client_id: req.client_id,
+                width: info.width,
+                height: info.height,
+                pixel_format: info.pixel_format,
+                drawable_count: info.drawable_count,
+                framebuffer_only: fb_only,
+                display_sync: disp_sync,
+                next_drawable_id: 0,
+                cursor: 0,
+                slots,
+            },
+        );
+        let arg0 = (info.width as u64) | ((info.height as u64) << 32);
+        let arg1 = (info.scale_milli as u64) | ((info.state_flags as u64) << 32);
+        let extra = if out_cap >= KmtlSurfaceInfo::WIRE_LEN {
+            info.encode().to_vec()
+        } else {
+            Vec::new()
+        };
+        Self::ok_response(shandle, arg0, arg1, extra, out_cap)
+    }
+
+    fn handle_destroy_surface(
+        &mut self,
+        req: &KmtlReqHdr,
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        let Some(meta) = self.surfaces.get(&req.handle) else {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown surface handle", out_cap);
+        };
+        if meta.client_id != req.client_id {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown surface handle", out_cap);
+        }
+        if let Some(s) = self.surfaces.remove(&req.handle) {
+            for slot in s.slots {
+                self.textures.remove(&slot.tex_handle);
+            }
+        }
+        if let MetalMode::Sync(ref mut backend) = self.mode {
+            backend.destroy_surface(req.handle);
+        }
+        Self::ok_response(0, 0, 0, Vec::new(), out_cap)
+    }
+
+    fn handle_configure_surface(
+        &mut self,
+        req: &KmtlReqHdr,
+        in_payload: &[u8],
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        let Some(cur) = self.surfaces.get(&req.handle).cloned() else {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown surface handle", out_cap);
+        };
+        if cur.client_id != req.client_id {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown surface handle", out_cap);
+        }
+        if in_payload.len() != KmtlSurfaceDesc::WIRE_LEN {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "truncated surface configure descriptor",
+                out_cap,
+            );
+        }
+        let Some(sd) = KmtlSurfaceDesc::decode(in_payload) else {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "malformed surface configure descriptor",
+                out_cap,
+            );
+        };
+        let query_only = (sd.flags & KMTL_SURFACE_FLAG_QUERY_ONLY) != 0;
+        let mut new_tex_handles = Vec::new();
+        let old_tex_handles: Vec<u64> = cur.slots.iter().map(|s| s.tex_handle).collect();
+        let mut target_fb_only = cur.framebuffer_only;
+        let mut target_disp_sync = cur.display_sync;
+
+        if !query_only {
+            let w = if sd.width > 0 { sd.width } else { cur.width };
+            let h = if sd.height > 0 { sd.height } else { cur.height };
+            if w == 0 || h == 0 || w > KMTL_SURFACE_MAX_DIM || h > KMTL_SURFACE_MAX_DIM {
+                return Self::err_response(
+                    KmtlStatus::ErrInval,
+                    "invalid surface dimensions",
+                    out_cap,
+                );
+            }
+            let pf = if sd.pixel_format > 0 {
+                sd.pixel_format
+            } else {
+                cur.pixel_format
+            };
+            if !is_valid_surface_pixel_format(pf) {
+                return Self::err_response(
+                    KmtlStatus::ErrInval,
+                    "unsupported display surface pixel format",
+                    out_cap,
+                );
+            }
+            let dcount = if sd.drawable_count > 0 {
+                clamp_surface_drawable_count(sd.drawable_count)
+            } else {
+                cur.drawable_count
+            };
+            target_fb_only = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) != 0;
+            target_disp_sync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) != 0;
+            let need_rebuild = w != cur.width
+                || h != cur.height
+                || pf != cur.pixel_format
+                || dcount != cur.drawable_count
+                || target_fb_only != cur.framebuffer_only;
+            if need_rebuild {
+                new_tex_handles = match self.alloc_handles(dcount as usize) {
+                    Ok(v) => v,
+                    Err((st, msg)) => return Self::err_response(st, msg, out_cap),
+                };
+            }
+        }
+
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        let info = match backend.configure_surface(
+            req.handle,
+            &sd,
+            &new_tex_handles,
+            if new_tex_handles.is_empty() {
+                &[]
+            } else {
+                &old_tex_handles
+            },
+        ) {
+            Ok(i) => i,
+            Err(e) => return Self::err_response(e.status, &e.message, out_cap),
+        };
+        if !query_only {
+            if !new_tex_handles.is_empty() {
+                for &old_h in &old_tex_handles {
+                    self.textures.remove(&old_h);
+                }
+                let storage_mode = if target_fb_only { 2 } else { 0 };
+                let mut slots = Vec::with_capacity(new_tex_handles.len());
+                for &th in &new_tex_handles {
+                    self.textures.insert(
+                        th,
+                        TextureMeta {
+                            client_id: req.client_id,
+                            storage_mode,
+                            is_swapchain: true,
+                        },
+                    );
+                    slots.push(SwapSlot {
+                        tex_handle: th,
+                        drawable_id: 0,
+                        acquired: false,
+                    });
+                }
+                if let Some(s) = self.surfaces.get_mut(&req.handle) {
+                    s.width = info.width;
+                    s.height = info.height;
+                    s.pixel_format = info.pixel_format;
+                    s.drawable_count = info.drawable_count;
+                    s.framebuffer_only = target_fb_only;
+                    s.display_sync = target_disp_sync;
+                    s.cursor = 0;
+                    s.slots = slots;
+                }
+            } else if let Some(s) = self.surfaces.get_mut(&req.handle) {
+                s.display_sync = target_disp_sync;
+            }
+        }
+        let arg0 = (info.width as u64) | ((info.height as u64) << 32);
+        let arg1 = (info.scale_milli as u64) | ((info.state_flags as u64) << 32);
+        let extra = if out_cap >= KmtlSurfaceInfo::WIRE_LEN {
+            info.encode().to_vec()
+        } else {
+            Vec::new()
+        };
+        Self::ok_response(req.handle, arg0, arg1, extra, out_cap)
+    }
+
+    fn handle_acquire_drawable(
+        &mut self,
+        req: &KmtlReqHdr,
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        let Some(surface) = self
+            .surfaces
+            .get_mut(&req.handle)
+            .filter(|s| s.client_id == req.client_id)
+        else {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown surface handle", out_cap);
+        };
+        let Some((did, tex_handle)) = surface.acquire() else {
+            return Self::err_response(
+                KmtlStatus::ErrBusy,
+                "all swapchain drawables are currently acquired",
+                out_cap,
+            );
+        };
+        let dinfo = KmtlDrawableInfo {
+            drawable_id: did,
+            texture_handle: tex_handle,
+            width: surface.width,
+            height: surface.height,
+            pixel_format: surface.pixel_format,
+            state_flags: 0,
+        };
+        let arg1 = (surface.width as u64) | ((surface.height as u64) << 32);
+        let extra = if out_cap >= KmtlDrawableInfo::WIRE_LEN {
+            dinfo.encode().to_vec()
+        } else {
+            Vec::new()
+        };
+        Self::ok_response(did, tex_handle, arg1, extra, out_cap)
+    }
+
+    fn handle_present_drawable(
+        &mut self,
+        req: &KmtlReqHdr,
+        in_payload: &[u8],
+        out_cap: usize,
+    ) -> (KmtlRespHdr, Vec<u8>) {
+        if in_payload.len() != KmtlPresentReq::WIRE_LEN {
+            return Self::err_response(KmtlStatus::ErrInval, "truncated present request", out_cap);
+        }
+        let Some(pr) = KmtlPresentReq::decode(in_payload) else {
+            return Self::err_response(KmtlStatus::ErrInval, "malformed present request", out_cap);
+        };
+        let Some(surface) = self
+            .surfaces
+            .get_mut(&req.handle)
+            .filter(|s| s.client_id == req.client_id)
+        else {
+            return Self::err_response(KmtlStatus::ErrNoent, "unknown surface handle", out_cap);
+        };
+        if (pr.flags & KMTL_PRESENT_FLAG_DISCARD) != 0 {
+            if surface.release_drawable(pr.drawable_id).is_none() {
+                return Self::err_response(
+                    KmtlStatus::ErrInval,
+                    "invalid drawable handle for discard",
+                    out_cap,
+                );
+            }
+            return Self::ok_response(0, 0, 0, Vec::new(), out_cap);
+        }
+        let Some(tex_handle) = surface.validate_acquired(pr.drawable_id) else {
+            return Self::err_response(
+                KmtlStatus::ErrInval,
+                "invalid or already presented drawable",
+                out_cap,
+            );
+        };
+        let MetalMode::Sync(ref mut backend) = self.mode else {
+            return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
+        };
+        let (presented_ns, state_flags) = match backend.present_drawable(
+            req.handle,
+            tex_handle,
+            pr.drawable_id,
+            pr.flags,
+            pr.target_time_ns,
+            pr.min_duration_ns,
+        ) {
+            Ok(v) => v,
+            Err(e) => return Self::err_response(e.status, &e.message, out_cap),
+        };
+        if let Some(s) = self.surfaces.get_mut(&req.handle) {
+            let _ = s.release_drawable(pr.drawable_id);
+        }
+        Self::ok_response(0, presented_ns, state_flags as u64, Vec::new(), out_cap)
+    }
+
     fn validate_tg_dims(&self, pso: &PipelineMeta, threads: [u64; 3]) -> bool {
         let [tx, ty, tz] = threads;
         if tx == 0 || ty == 0 || tz == 0 {
@@ -1980,6 +2532,8 @@ impl VirtioMetal {
         let max_groups = self.caps.max_workgroups_per_dimension as u64;
         let mut dispatch_count = 0usize;
         let gfx_enabled = (self.caps.flags & KMTL_FEAT_GRAPHICS) != 0;
+        let display_enabled = (self.caps.flags & KMTL_FEAT_DISPLAY) != 0;
+        let mut seen_presents = BTreeSet::new();
 
         for cmd in cmds {
             match cmd {
@@ -2579,6 +3133,29 @@ impl VirtioMetal {
                         return Err("indexed indirect draw buffer offset out of bounds");
                     }
                 }
+                KmtlCmd::PresentDrawable(p) => {
+                    if !display_enabled {
+                        return Err("display presentation disabled on GPU");
+                    }
+                    if in_compute || in_blit || in_render {
+                        return Err("PresentDrawable must be outside active command encoder");
+                    }
+                    let surface = self
+                        .surfaces
+                        .get(&p.surface_handle)
+                        .filter(|s| s.client_id == client_id)
+                        .ok_or("unknown surface handle in PresentDrawable")?;
+                    let tex_handle = surface
+                        .validate_acquired(p.drawable_id)
+                        .ok_or("invalid or already presented drawable in PresentDrawable")?;
+                    self.textures
+                        .get(&tex_handle)
+                        .filter(|t| t.client_id == client_id)
+                        .ok_or("swapchain texture missing in PresentDrawable")?;
+                    if !seen_presents.insert((p.surface_handle, p.drawable_id)) {
+                        return Err("duplicate PresentDrawable for same drawable");
+                    }
+                }
             }
         }
         if in_compute || in_blit || in_render {
@@ -2619,6 +3196,18 @@ impl VirtioMetal {
         if let Err(msg) = self.validate_command_stream(req.client_id, &cmds) {
             return Self::err_response(KmtlStatus::ErrInval, msg, out_cap);
         }
+        let mut pending_presents = Vec::new();
+        for cmd in &cmds {
+            if let KmtlCmd::PresentDrawable(p) = cmd {
+                if let Some(tex_h) = self
+                    .surfaces
+                    .get(&p.surface_handle)
+                    .and_then(|s| s.validate_acquired(p.drawable_id))
+                {
+                    pending_presents.push((*p, tex_h));
+                }
+            }
+        }
         let wait_completed = (req.arg0 & KMTL_COMMIT_WAIT_COMPLETED) != 0;
         let (Some(ref shm), MetalMode::Sync(ref mut backend)) = (&self.shm, &mut self.mode) else {
             return Self::err_response(KmtlStatus::ErrIo, "async mode requires VQ0", out_cap);
@@ -2627,6 +3216,23 @@ impl VirtioMetal {
             Ok(t) => t,
             Err(e) => return Self::err_response(e.status, &e.message, out_cap),
         };
+        for (p, tex_h) in &pending_presents {
+            if (p.flags & KMTL_PRESENT_FLAG_DISCARD) == 0 {
+                let _ = backend.present_drawable(
+                    p.surface_handle,
+                    *tex_h,
+                    p.drawable_id,
+                    p.flags,
+                    p.target_time_ns,
+                    p.min_duration_ns,
+                );
+            }
+        }
+        for (p, _) in &pending_presents {
+            if let Some(s) = self.surfaces.get_mut(&p.surface_handle) {
+                let _ = s.release_drawable(p.drawable_id);
+            }
+        }
 
         let q = self.queues.get_mut(&req.handle).unwrap();
         q.submitted_seq = q.submitted_seq.saturating_add(1);
@@ -2836,11 +3442,23 @@ impl VirtioMetal {
         (texs, samps, dss, rpsos)
     }
 
+    fn inflight_surfaces(&self, client_id: u32) -> usize {
+        match self.mode {
+            MetalMode::AsyncHost(ref a) => a
+                .in_flight
+                .values()
+                .filter(|j| matches!(j.action, PendingMetalAction::CreateSurface { client_id: c, .. } if c == client_id))
+                .count(),
+            MetalMode::Sync(_) => 0,
+        }
+    }
+
     #[allow(clippy::type_complexity)]
     fn collect_client_close_for_async(
         &mut self,
         client_id: u32,
     ) -> (
+        Vec<u64>,
         Vec<u64>,
         Vec<u64>,
         Vec<u64>,
@@ -2925,6 +3543,20 @@ impl VirtioMetal {
             self.samplers.remove(h);
         }
 
+        let surf_handles: Vec<u64> = self
+            .surfaces
+            .iter()
+            .filter(|(_, m)| m.client_id == client_id)
+            .map(|(&h, _)| h)
+            .collect();
+        for &h in &surf_handles {
+            if let Some(s) = self.surfaces.remove(&h) {
+                for slot in s.slots {
+                    self.textures.remove(&slot.tex_handle);
+                }
+            }
+        }
+
         let t_handles: Vec<u64> = self
             .textures
             .iter()
@@ -2956,6 +3588,7 @@ impl VirtioMetal {
             ds_handles,
             s_handles,
             t_handles,
+            surf_handles,
             shm_spans,
         )
     }
@@ -3017,7 +3650,7 @@ impl VirtioMetal {
                     return AsyncDispatchOutcome::Immediate(h, e);
                 }
                 if self.clients.contains_key(&req.client_id) {
-                    let (ps, fs, ls, bs, rps, dss, samps, texs, spans) =
+                    let (ps, fs, ls, bs, rps, dss, samps, texs, surfs, spans) =
                         self.collect_client_close_for_async(req.client_id);
                     let has_inflight = self.has_inflight_for_client(req.client_id);
                     if ps.is_empty()
@@ -3028,6 +3661,7 @@ impl VirtioMetal {
                         && dss.is_empty()
                         && samps.is_empty()
                         && texs.is_empty()
+                        && surfs.is_empty()
                         && !has_inflight
                     {
                         let gen = self.alloc_client_gen();
@@ -3044,7 +3678,7 @@ impl VirtioMetal {
                         HostMetalOp::ClientClose,
                         req.client_id as u64,
                         |buf| {
-                            for list in [&ps, &fs, &ls, &bs, &rps, &dss, &samps, &texs] {
+                            for list in [&ps, &fs, &ls, &bs, &rps, &dss, &samps, &texs, &surfs] {
                                 buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
                                 for &h in list {
                                     buf.extend_from_slice(&h.to_le_bytes());
@@ -3073,7 +3707,7 @@ impl VirtioMetal {
             }
 
             KmtlOpcode::ClientClose => {
-                let (ps, fs, ls, bs, rps, dss, samps, texs, spans) =
+                let (ps, fs, ls, bs, rps, dss, samps, texs, surfs, spans) =
                     self.collect_client_close_for_async(req.client_id);
                 let has_inflight = self.has_inflight_for_client(req.client_id);
                 if ps.is_empty()
@@ -3084,6 +3718,7 @@ impl VirtioMetal {
                     && dss.is_empty()
                     && samps.is_empty()
                     && texs.is_empty()
+                    && surfs.is_empty()
                     && !has_inflight
                 {
                     let (h, e) = Self::ok_response(0, 0, 0, Vec::new(), out_cap);
@@ -3097,7 +3732,7 @@ impl VirtioMetal {
                     HostMetalOp::ClientClose,
                     req.client_id as u64,
                     |buf| {
-                        for list in [&ps, &fs, &ls, &bs, &rps, &dss, &samps, &texs] {
+                        for list in [&ps, &fs, &ls, &bs, &rps, &dss, &samps, &texs, &surfs] {
                             buf.extend_from_slice(&(list.len() as u32).to_le_bytes());
                             for &h in list {
                                 buf.extend_from_slice(&h.to_le_bytes());
@@ -3755,6 +4390,13 @@ impl VirtioMetal {
                     q.submitted_seq = q.submitted_seq.saturating_add(1);
                     q.submitted_seq
                 };
+                let presents: Vec<(u64, u64)> = cmds
+                    .iter()
+                    .filter_map(|c| match c {
+                        KmtlCmd::PresentDrawable(p) => Some((p.surface_handle, p.drawable_id)),
+                        _ => None,
+                    })
+                    .collect();
                 let wait_completed = (req.arg0 & KMTL_COMMIT_WAIT_COMPLETED) != 0;
                 let flags = req.arg0;
                 self.enqueue_async_job(
@@ -3774,6 +4416,7 @@ impl VirtioMetal {
                         queue_handle: req.handle,
                         seq,
                         wait_completed,
+                        presents,
                     },
                 );
                 AsyncDispatchOutcome::Deferred
@@ -3957,6 +4600,14 @@ impl VirtioMetal {
                             let (h, e) = Self::err_response(
                                 KmtlStatus::ErrNoent,
                                 "unknown texture handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if meta.is_swapchain {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrPerm,
+                                "cannot manually destroy swapchain texture",
                                 out_cap,
                             );
                             return AsyncDispatchOutcome::Immediate(h, e);
@@ -4443,6 +5094,398 @@ impl VirtioMetal {
                     _ => unreachable!(),
                 }
             }
+
+            KmtlOpcode::CreateSurface
+            | KmtlOpcode::DestroySurface
+            | KmtlOpcode::ConfigureSurface
+            | KmtlOpcode::AcquireDrawable
+            | KmtlOpcode::PresentDrawable => {
+                if (self.caps.flags & KMTL_FEAT_DISPLAY) == 0 {
+                    let (h, e) = Self::err_response(
+                        KmtlStatus::ErrUnsupp,
+                        "display presentation disabled on GPU",
+                        out_cap,
+                    );
+                    return AsyncDispatchOutcome::Immediate(h, e);
+                }
+                match op {
+                    KmtlOpcode::CreateSurface => {
+                        let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                            let (h, e) =
+                                Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let count = self
+                            .surfaces
+                            .values()
+                            .filter(|s| s.client_id == req.client_id)
+                            .count()
+                            .saturating_add(self.inflight_surfaces(req.client_id));
+                        if count >= KMTL_MAX_SURFACES_PER_CLIENT {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNomem,
+                                "surface limit reached",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if in_payload.len() != KmtlSurfaceDesc::WIRE_LEN {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "truncated surface descriptor",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let Some(sd) = KmtlSurfaceDesc::decode(in_payload) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "malformed surface descriptor",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if sd.width > KMTL_SURFACE_MAX_DIM || sd.height > KMTL_SURFACE_MAX_DIM {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "invalid surface dimensions",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let pf = if sd.pixel_format == 0 {
+                            80
+                        } else {
+                            sd.pixel_format
+                        };
+                        if !is_valid_surface_pixel_format(pf) {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "unsupported display surface pixel format",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let dcount = clamp_surface_drawable_count(sd.drawable_count);
+                        let fb_only = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) != 0;
+                        let disp_sync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) != 0;
+                        let handles = match self.alloc_handles(1 + dcount as usize) {
+                            Ok(v) => v,
+                            Err((st, msg)) => {
+                                let (h, e) = Self::err_response(st, msg, out_cap);
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            }
+                        };
+                        let shandle = handles[0];
+                        let tex_handles = handles[1..].to_vec();
+                        let tex_handles_wire = tex_handles.clone();
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::CreateSurface,
+                            shandle,
+                            |buf| {
+                                buf.extend_from_slice(in_payload);
+                                buf.extend_from_slice(&(tex_handles_wire.len() as u32).to_le_bytes());
+                                for &th in &tex_handles_wire {
+                                    buf.extend_from_slice(&th.to_le_bytes());
+                                }
+                            },
+                            PendingMetalAction::CreateSurface {
+                                client_id: req.client_id,
+                                session_gen,
+                                handle: shandle,
+                                width: sd.width,
+                                height: sd.height,
+                                pixel_format: pf,
+                                drawable_count: dcount,
+                                framebuffer_only: fb_only,
+                                display_sync: disp_sync,
+                                tex_handles,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::DestroySurface => {
+                        let Some(meta) = self.surfaces.get(&req.handle) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown surface handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if meta.client_id != req.client_id {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown surface handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if let Some(s) = self.surfaces.remove(&req.handle) {
+                            for slot in s.slots {
+                                self.textures.remove(&slot.tex_handle);
+                            }
+                        }
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::DestroySurface,
+                            req.handle,
+                            |_| {},
+                            PendingMetalAction::DestroySurface {
+                                client_id: req.client_id,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::ConfigureSurface => {
+                        let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                            let (h, e) =
+                                Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let Some(cur) = self.surfaces.get(&req.handle).cloned() else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown surface handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if cur.client_id != req.client_id {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown surface handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        if in_payload.len() != KmtlSurfaceDesc::WIRE_LEN {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "truncated surface configure descriptor",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let Some(sd) = KmtlSurfaceDesc::decode(in_payload) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "malformed surface configure descriptor",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let query_only = (sd.flags & KMTL_SURFACE_FLAG_QUERY_ONLY) != 0;
+                        let mut new_tex_handles = Vec::new();
+                        let mut target_w = cur.width;
+                        let mut target_h = cur.height;
+                        let mut target_pf = cur.pixel_format;
+                        let mut target_dcount = cur.drawable_count;
+                        let mut target_fb_only = cur.framebuffer_only;
+                        let mut target_disp_sync = cur.display_sync;
+                        if !query_only {
+                            if sd.width > KMTL_SURFACE_MAX_DIM || sd.height > KMTL_SURFACE_MAX_DIM {
+                                let (h, e) = Self::err_response(
+                                    KmtlStatus::ErrInval,
+                                    "invalid surface dimensions",
+                                    out_cap,
+                                );
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            }
+                            target_w = if sd.width > 0 { sd.width } else { cur.width };
+                            target_h = if sd.height > 0 { sd.height } else { cur.height };
+                            target_pf = if sd.pixel_format > 0 {
+                                sd.pixel_format
+                            } else {
+                                cur.pixel_format
+                            };
+                            if !is_valid_surface_pixel_format(target_pf) {
+                                let (h, e) = Self::err_response(
+                                    KmtlStatus::ErrInval,
+                                    "unsupported display surface pixel format",
+                                    out_cap,
+                                );
+                                return AsyncDispatchOutcome::Immediate(h, e);
+                            }
+                            target_dcount = if sd.drawable_count > 0 {
+                                clamp_surface_drawable_count(sd.drawable_count)
+                            } else {
+                                cur.drawable_count
+                            };
+                            target_fb_only = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) != 0;
+                            target_disp_sync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) != 0;
+                            let need_rebuild = sd.width == 0
+                                || sd.height == 0
+                                || target_w != cur.width
+                                || target_h != cur.height
+                                || target_pf != cur.pixel_format
+                                || target_dcount != cur.drawable_count
+                                || target_fb_only != cur.framebuffer_only;
+                            if need_rebuild {
+                                new_tex_handles = match self.alloc_handles(target_dcount as usize) {
+                                    Ok(v) => v,
+                                    Err((st, msg)) => {
+                                        let (h, e) = Self::err_response(st, msg, out_cap);
+                                        return AsyncDispatchOutcome::Immediate(h, e);
+                                    }
+                                };
+                            }
+                        }
+                        let new_tex_wire = new_tex_handles.clone();
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::ConfigureSurface,
+                            req.handle,
+                            |buf| {
+                                buf.extend_from_slice(in_payload);
+                                buf.extend_from_slice(&(new_tex_wire.len() as u32).to_le_bytes());
+                                for &th in &new_tex_wire {
+                                    buf.extend_from_slice(&th.to_le_bytes());
+                                }
+                            },
+                            PendingMetalAction::ConfigureSurface {
+                                client_id: req.client_id,
+                                session_gen,
+                                handle: req.handle,
+                                query_only,
+                                width: target_w,
+                                height: target_h,
+                                pixel_format: target_pf,
+                                drawable_count: target_dcount,
+                                framebuffer_only: target_fb_only,
+                                display_sync: target_disp_sync,
+                                new_tex_handles,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::AcquireDrawable => {
+                        let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                            let (h, e) =
+                                Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let Some(surface) = self
+                            .surfaces
+                            .get_mut(&req.handle)
+                            .filter(|s| s.client_id == req.client_id)
+                        else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown surface handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let Some((drawable_id, tex_handle)) = surface.acquire() else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrBusy,
+                                "all swapchain drawables are currently acquired",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let sw = surface.width;
+                        let sh = surface.height;
+                        let spf = surface.pixel_format;
+                        let flags = req.arg0;
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::AcquireDrawable,
+                            req.handle,
+                            |buf| {
+                                buf.extend_from_slice(&drawable_id.to_le_bytes());
+                                buf.extend_from_slice(&tex_handle.to_le_bytes());
+                                buf.extend_from_slice(&flags.to_le_bytes());
+                            },
+                            PendingMetalAction::AcquireDrawable {
+                                client_id: req.client_id,
+                                session_gen,
+                                surface_handle: req.handle,
+                                drawable_id,
+                                tex_handle,
+                                width: sw,
+                                height: sh,
+                                pixel_format: spf,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    KmtlOpcode::PresentDrawable => {
+                        let Some(&session_gen) = self.clients.get(&req.client_id) else {
+                            let (h, e) =
+                                Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        if in_payload.len() != KmtlPresentReq::WIRE_LEN {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "truncated present request",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        }
+                        let Some(pr) = KmtlPresentReq::decode(in_payload) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "malformed present request",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let Some(surface) = self
+                            .surfaces
+                            .get(&req.handle)
+                            .filter(|s| s.client_id == req.client_id)
+                        else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrNoent,
+                                "unknown surface handle",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let Some(tex_handle) = surface.validate_acquired(pr.drawable_id) else {
+                            let (h, e) = Self::err_response(
+                                KmtlStatus::ErrInval,
+                                "invalid or already presented drawable",
+                                out_cap,
+                            );
+                            return AsyncDispatchOutcome::Immediate(h, e);
+                        };
+                        let discard = (pr.flags & KMTL_PRESENT_FLAG_DISCARD) != 0;
+                        self.enqueue_async_job(
+                            head_index,
+                            out_segs,
+                            out_cap,
+                            HostMetalOp::PresentDrawable,
+                            req.handle,
+                            |buf| {
+                                buf.extend_from_slice(in_payload);
+                                buf.extend_from_slice(&tex_handle.to_le_bytes());
+                            },
+                            PendingMetalAction::PresentDrawable {
+                                client_id: req.client_id,
+                                session_gen,
+                                surface_handle: req.handle,
+                                drawable_id: pr.drawable_id,
+                                discard,
+                            },
+                        );
+                        AsyncDispatchOutcome::Deferred
+                    }
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 
@@ -4473,6 +5516,8 @@ fn max_payload_for_opcode(op: KmtlOpcode) -> usize {
         KmtlOpcode::CreateSampler => KmtlSamplerDesc::WIRE_LEN,
         KmtlOpcode::CreateDepthStencil => KmtlDepthStencilDesc::WIRE_LEN,
         KmtlOpcode::CreateRenderPipeline => MAX_CREATE_RENDER_PSO_PAYLOAD,
+        KmtlOpcode::CreateSurface | KmtlOpcode::ConfigureSurface => KmtlSurfaceDesc::WIRE_LEN,
+        KmtlOpcode::PresentDrawable => KmtlPresentReq::WIRE_LEN,
         _ => 0,
     }
 }
@@ -4756,6 +5801,7 @@ impl VirtioDevice for VirtioMetal {
         self.samplers.clear();
         self.depth_stencils.clear();
         self.render_pipelines.clear();
+        self.surfaces.clear();
         self.next_handle = 1;
         self.total_lib_bytes = 0;
         self.pending_lib_bytes = 0;
@@ -4931,7 +5977,8 @@ impl VirtioDevice for VirtioMetal {
             | PendingMetalAction::DestroyTexture { .. }
             | PendingMetalAction::DestroySampler { .. }
             | PendingMetalAction::DestroyDepthStencil { .. }
-            | PendingMetalAction::DestroyRenderPipeline { .. } => {
+            | PendingMetalAction::DestroyRenderPipeline { .. }
+            | PendingMetalAction::DestroySurface { .. } => {
                 Self::ok_response(0, 0, 0, Vec::new(), cap)
             }
 
@@ -4981,6 +6028,7 @@ impl VirtioDevice for VirtioMetal {
                         TextureMeta {
                             client_id,
                             storage_mode,
+                            is_swapchain: false,
                         },
                     );
                     Self::ok_response(handle, arg0, arg1, Vec::new(), cap)
@@ -5159,18 +6207,262 @@ impl VirtioDevice for VirtioMetal {
                 }
             }
 
+            PendingMetalAction::CreateSurface {
+                client_id,
+                session_gen,
+                handle,
+                width,
+                height,
+                pixel_format,
+                drawable_count,
+                framebuffer_only,
+                display_sync,
+                tex_handles,
+            } => {
+                if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
+                    let info = KmtlSurfaceInfo::decode(extra_clamped).unwrap_or(KmtlSurfaceInfo {
+                        width: width.max(1),
+                        height: height.max(1),
+                        window_width: width.max(1),
+                        window_height: height.max(1),
+                        scale_milli: 1000,
+                        pixel_format,
+                        drawable_count,
+                        state_flags: 0,
+                    });
+                    let storage_mode = if framebuffer_only { 2 } else { 0 };
+                    let mut slots = Vec::with_capacity(tex_handles.len());
+                    for &th in &tex_handles {
+                        self.textures.insert(
+                            th,
+                            TextureMeta {
+                                client_id,
+                                storage_mode,
+                                is_swapchain: true,
+                            },
+                        );
+                        slots.push(SwapSlot {
+                            tex_handle: th,
+                            drawable_id: 0,
+                            acquired: false,
+                        });
+                    }
+                    self.surfaces.insert(
+                        handle,
+                        SurfaceMeta {
+                            client_id,
+                            width: info.width,
+                            height: info.height,
+                            pixel_format: info.pixel_format,
+                            drawable_count: info.drawable_count,
+                            framebuffer_only,
+                            display_sync,
+                            next_drawable_id: 0,
+                            cursor: 0,
+                            slots,
+                        },
+                    );
+                    let resp_arg0 = (info.width as u64) | ((info.height as u64) << 32);
+                    let resp_arg1 = (info.scale_milli as u64) | ((info.state_flags as u64) << 32);
+                    let resp_extra = if cap >= KmtlSurfaceInfo::WIRE_LEN {
+                        info.encode().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    Self::ok_response(handle, resp_arg0, resp_arg1, resp_extra, cap)
+                } else if is_ok {
+                    orphan_cleanup = Some((HostMetalOp::DestroySurface, handle));
+                    Self::err_response(KmtlStatus::ErrPerm, "client closed", cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::ConfigureSurface {
+                client_id,
+                session_gen,
+                handle,
+                query_only,
+                width,
+                height,
+                pixel_format,
+                drawable_count,
+                framebuffer_only,
+                display_sync,
+                new_tex_handles,
+            } => {
+                if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
+                    let info = KmtlSurfaceInfo::decode(extra_clamped).unwrap_or(KmtlSurfaceInfo {
+                        width: width.max(1),
+                        height: height.max(1),
+                        window_width: width.max(1),
+                        window_height: height.max(1),
+                        scale_milli: 1000,
+                        pixel_format,
+                        drawable_count,
+                        state_flags: 0,
+                    });
+                    if !query_only {
+                        if let Some(s) = self.surfaces.get_mut(&handle) {
+                            if !new_tex_handles.is_empty() {
+                                for slot in &s.slots {
+                                    self.textures.remove(&slot.tex_handle);
+                                }
+                                let storage_mode = if framebuffer_only { 2 } else { 0 };
+                                let mut slots = Vec::with_capacity(new_tex_handles.len());
+                                for &th in &new_tex_handles {
+                                    self.textures.insert(
+                                        th,
+                                        TextureMeta {
+                                            client_id,
+                                            storage_mode,
+                                            is_swapchain: true,
+                                        },
+                                    );
+                                    slots.push(SwapSlot {
+                                        tex_handle: th,
+                                        drawable_id: 0,
+                                        acquired: false,
+                                    });
+                                }
+                                s.width = info.width;
+                                s.height = info.height;
+                                s.pixel_format = info.pixel_format;
+                                s.drawable_count = info.drawable_count;
+                                s.framebuffer_only = framebuffer_only;
+                                s.display_sync = display_sync;
+                                s.cursor = 0;
+                                s.slots = slots;
+                            } else {
+                                s.display_sync = display_sync;
+                            }
+                        }
+                    }
+                    let resp_arg0 = (info.width as u64) | ((info.height as u64) << 32);
+                    let resp_arg1 = (info.scale_milli as u64) | ((info.state_flags as u64) << 32);
+                    let resp_extra = if cap >= KmtlSurfaceInfo::WIRE_LEN {
+                        info.encode().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    Self::ok_response(handle, resp_arg0, resp_arg1, resp_extra, cap)
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::AcquireDrawable {
+                client_id,
+                session_gen,
+                surface_handle,
+                drawable_id,
+                tex_handle,
+                width,
+                height,
+                pixel_format,
+            } => {
+                if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
+                    let state_flags = (arg1 & 0xFFFF_FFFF) as u32;
+                    let dinfo = KmtlDrawableInfo {
+                        drawable_id,
+                        texture_handle: tex_handle,
+                        width,
+                        height,
+                        pixel_format,
+                        state_flags,
+                    };
+                    let resp_arg1 = (width as u64) | ((height as u64) << 32);
+                    let resp_extra = if cap >= KmtlDrawableInfo::WIRE_LEN {
+                        dinfo.encode().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    Self::ok_response(drawable_id, tex_handle, resp_arg1, resp_extra, cap)
+                } else {
+                    if let Some(s) = self.surfaces.get_mut(&surface_handle) {
+                        let _ = s.release_drawable(drawable_id);
+                    }
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
+            PendingMetalAction::PresentDrawable {
+                client_id,
+                session_gen,
+                surface_handle,
+                drawable_id,
+                discard,
+            } => {
+                if self.clients.get(&client_id) == Some(&session_gen) {
+                    if let Some(s) = self.surfaces.get_mut(&surface_handle) {
+                        let _ = s.release_drawable(drawable_id);
+                    }
+                }
+                if is_ok {
+                    if discard {
+                        Self::ok_response(0, 0, 0, Vec::new(), cap)
+                    } else {
+                        Self::ok_response(0, arg0, arg1, Vec::new(), cap)
+                    }
+                } else {
+                    (
+                        KmtlRespHdr {
+                            status,
+                            extra_len: extra_clamped.len() as u32,
+                            handle: 0,
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                        extra_clamped.to_vec(),
+                    )
+                }
+            }
+
             PendingMetalAction::Commit {
                 client_id,
                 session_gen,
                 queue_handle,
                 seq,
                 wait_completed,
+                presents,
             } => {
                 let timing = CommitTiming {
                     gpu_start_ns: arg0,
                     gpu_end_ns: arg1,
                 };
                 if self.clients.get(&client_id) == Some(&session_gen) {
+                    for (shandle, did) in presents {
+                        if let Some(s) = self.surfaces.get_mut(&shandle) {
+                            let _ = s.release_drawable(did);
+                        }
+                    }
                     if let Some(q) = self
                         .queues
                         .get_mut(&queue_handle)

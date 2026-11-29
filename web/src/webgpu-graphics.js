@@ -1,9 +1,9 @@
 /**
- * Modular WebGPU 3D graphics engine for `kido-wasm` Stage G3.
+ * Modular WebGPU 3D graphics engine for `kido-wasm` Stage G3 + Stage G2 display.
  *
  * Implements Stage G1 `kmtl_proto` graphics resources, render passes, texture blits,
- * GPU mipmap generation, 256-byte row alignment repacking, and live `OffscreenCanvas`
- * presentation using the shared Stage G3 binding ABI:
+ * GPU mipmap generation, 256-byte row alignment repacking, and Stage G2 live
+ * `OffscreenCanvas` surface swapchain presentation using the shared Stage G3 binding ABI:
  *   - Group 0 (Vertex / Compute): buffers 0..30, textures 32..47, samplers 48..63
  *   - Group 1 (Fragment):         buffers 0..30, textures 32..47, samplers 48..63
  *   - Vertex attributes:          [[attribute(i)]] -> @location(i)
@@ -46,7 +46,46 @@ export const KMTL_GFX_CMD = Object.freeze({
   DRAW_INDEXED_PRIMITIVES: 71,
   DRAW_PRIMITIVES_INDIRECT: 72,
   DRAW_INDEXED_PRIMITIVES_INDIRECT: 73,
+  PRESENT_DRAWABLE: 80,
 });
+
+export const KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY = 1 << 0;
+export const KMTL_SURFACE_FLAG_DISPLAY_SYNC = 1 << 1;
+export const KMTL_SURFACE_FLAG_QUERY_ONLY = 1 << 2;
+export const KMTL_SURFACE_FLAG_ALLOW_TIMEOUT = 1 << 3;
+
+export const KMTL_SURFACE_STATE_CLOSED = 1 << 0;
+export const KMTL_SURFACE_STATE_RESIZED = 1 << 1;
+export const KMTL_SURFACE_STATE_HIDDEN = 1 << 2;
+
+export const KMTL_PRESENT_FLAG_AT_TIME = 1 << 0;
+export const KMTL_PRESENT_FLAG_AFTER_MIN_DUR = 1 << 1;
+export const KMTL_PRESENT_FLAG_DISCARD = 1 << 2;
+
+export const KMTL_SURFACE_MAX_DIM = 16384;
+export const KMTL_SURFACE_DEFAULT_DRAWABLES = 3;
+
+const GFX_ERR_PERM = -1;
+const GFX_ERR_NOENT = -2;
+const GFX_ERR_BUSY = -16;
+const GFX_ERR_INVAL = -22;
+
+function kmtlError(status, message) {
+  const err = new Error(message);
+  err.kmtlStatus = status;
+  return err;
+}
+
+const VALID_SURFACE_PIXEL_FORMATS = new Set([70, 71, 80, 81, 90, 94, 115]);
+
+export function isValidSurfacePixelFormat(pf) {
+  return VALID_SURFACE_PIXEL_FORMATS.has(pf);
+}
+
+export function clampSurfaceDrawableCount(raw) {
+  if (!raw) return KMTL_SURFACE_DEFAULT_DRAWABLES;
+  return Math.max(2, Math.min(4, raw | 0));
+}
 
 export const MTL_FUNCTION_TYPE = Object.freeze({
   VERTEX: 1,
@@ -120,6 +159,7 @@ const MTL_PIXEL_FORMAT_TABLE = Object.freeze({
   91: { format: "rgb10a2uint", bpp: 4, renderable: true, int: true },
   92: { format: "rg11b10ufloat", bpp: 4, renderable: true, filterable: true },
   93: { format: "rgb9e5ufloat", bpp: 4, renderable: false, filterable: true },
+  94: { format: "rgb10a2unorm", bpp: 4, renderable: true, filterable: true },
   103: { format: "rg32uint", bpp: 8, renderable: true, int: true, storage: true },
   104: { format: "rg32sint", bpp: 8, renderable: true, int: true, storage: true },
   105: { format: "rg32float", bpp: 8, renderable: true, filterable: false, storage: true },
@@ -579,8 +619,73 @@ export function decodeRenderPipelineDesc(bytes) {
 }
 
 /**
- * Decode a single Stage G1 graphics / texture-blit command record from a command stream.
- * Returns null if `op` is not a Stage G1 graphics command.
+ * Decode Stage G2 `struct kmtl_surface_desc` (32 bytes).
+ */
+export function decodeSurfaceDesc(bytes) {
+  if (bytes.byteLength < 32) {
+    throw kmtlError(GFX_ERR_INVAL, "truncated kmtl_surface_desc");
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    width: v.getUint32(0, true),
+    height: v.getUint32(4, true),
+    pixelFormat: v.getUint32(8, true),
+    drawableCount: v.getUint32(12, true),
+    flags: v.getUint32(16, true),
+  };
+}
+
+/**
+ * Encode Stage G2 `struct kmtl_surface_info` (32 bytes).
+ */
+export function encodeSurfaceInfo(info) {
+  const out = new Uint8Array(32);
+  const v = new DataView(out.buffer);
+  v.setUint32(0, info.width >>> 0, true);
+  v.setUint32(4, info.height >>> 0, true);
+  v.setUint32(8, info.windowWidth >>> 0, true);
+  v.setUint32(12, info.windowHeight >>> 0, true);
+  v.setUint32(16, info.scaleMilli >>> 0, true);
+  v.setUint32(20, info.pixelFormat >>> 0, true);
+  v.setUint32(24, info.drawableCount >>> 0, true);
+  v.setUint32(28, info.stateFlags >>> 0, true);
+  return out;
+}
+
+/**
+ * Encode Stage G2 `struct kmtl_drawable_info` (32 bytes).
+ */
+export function encodeDrawableInfo(info) {
+  const out = new Uint8Array(32);
+  const v = new DataView(out.buffer);
+  v.setBigUint64(0, BigInt(info.drawableId), true);
+  v.setBigUint64(8, BigInt(info.textureHandle), true);
+  v.setUint32(16, info.width >>> 0, true);
+  v.setUint32(20, info.height >>> 0, true);
+  v.setUint32(24, info.pixelFormat >>> 0, true);
+  v.setUint32(28, info.stateFlags >>> 0, true);
+  return out;
+}
+
+/**
+ * Decode Stage G2 `struct kmtl_present_req` (32 bytes).
+ */
+export function decodePresentReq(bytes) {
+  if (bytes.byteLength < 32) {
+    throw kmtlError(GFX_ERR_INVAL, "truncated kmtl_present_req");
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    drawableId: v.getBigUint64(0, true),
+    flags: v.getUint32(8, true),
+    targetTimeNs: v.getBigUint64(16, true),
+    minDurationNs: v.getBigUint64(24, true),
+  };
+}
+
+/**
+ * Decode a single Stage G1/G2 graphics, texture-blit, or display command record from a command stream.
+ * Returns null if `op` is not a graphics/display command.
  */
 export function decodeGraphicsCmd(op, flags, size, view, bytes, pos) {
   switch (op) {
@@ -879,6 +984,16 @@ export function decodeGraphicsCmd(op, flags, size, view, bytes, pos) {
         indirectBufHandle: view.getBigUint64(pos + 32, true),
         indirectBufOffset: toSafeNum(view.getBigUint64(pos + 40, true), "indirect offset"),
       };
+    case KMTL_GFX_CMD.PRESENT_DRAWABLE:
+      if (size < 48) throw new RangeError("truncated PRESENT_DRAWABLE");
+      return {
+        op,
+        surfaceHandle: view.getBigUint64(pos + 8, true),
+        drawableId: view.getBigUint64(pos + 16, true),
+        flags: view.getUint32(pos + 24, true),
+        targetTimeNs: view.getBigUint64(pos + 32, true),
+        minDurationNs: view.getBigUint64(pos + 40, true),
+      };
     default:
       return null;
   }
@@ -1174,6 +1289,7 @@ export class WebGpuGraphicsEngine {
     this.samplers = new Map();
     this.depthStencils = new Map();
     this.renderPipelines = new Map();
+    this.surfaces = new Map();
 
     // Internal mipmap / canvas blit helper caches.
     this._blitModule = null;
@@ -1185,6 +1301,12 @@ export class WebGpuGraphicsEngine {
     this._canvas = null;
     this._canvasCtx = null;
     this._canvasFormat = "bgra8unorm";
+    this._displayWidth = 512;
+    this._displayHeight = 512;
+    this._displayScaleMilli = 1000;
+    this._displayResized = false;
+    this._displayHidden = false;
+    this._nextLocalHandle = 0x1_0000_0000n;
     this._frameCount = 0;
     this._fpsWindowStart = 0;
     this._fpsWindowFrames = 0;
@@ -1214,9 +1336,12 @@ export class WebGpuGraphicsEngine {
   /**
    * Attach a transferred OffscreenCanvas (or HTMLCanvasElement) for live GPU presentation.
    */
-  attachCanvas(canvas) {
+  attachCanvas(canvas, scaleMilli = 1000) {
     this._canvas = canvas || null;
     this._canvasCtx = null;
+    if (Number.isFinite(scaleMilli) && scaleMilli > 0) {
+      this._displayScaleMilli = Math.round(scaleMilli);
+    }
     if (!canvas) return false;
     const ctx = canvas.getContext("webgpu");
     if (!ctx) {
@@ -1233,7 +1358,36 @@ export class WebGpuGraphicsEngine {
       alphaMode: "opaque",
     });
     this._canvasCtx = ctx;
+    if (canvas.width > 0 && canvas.height > 0) {
+      this._displayWidth = Math.max(1, canvas.width | 0);
+      this._displayHeight = Math.max(1, canvas.height | 0);
+    }
     return true;
+  }
+
+  hasDisplayCanvas() {
+    return Boolean(this._canvas && this._canvasCtx);
+  }
+
+  updateDisplayGeometry(width, height, scaleMilli = 0) {
+    const w = Math.max(1, width | 0);
+    const h = Math.max(1, height | 0);
+    if (w !== this._displayWidth || h !== this._displayHeight) {
+      this._displayWidth = w;
+      this._displayHeight = h;
+      this._displayResized = true;
+    }
+    if (Number.isFinite(scaleMilli) && scaleMilli > 0) {
+      const nextScale = Math.round(scaleMilli);
+      if (nextScale !== this._displayScaleMilli) {
+        this._displayScaleMilli = nextScale;
+        this._displayResized = true;
+      }
+    }
+  }
+
+  setDisplayHidden(hidden) {
+    this._displayHidden = Boolean(hidden);
   }
 
   _ensureBlitPipeline(targetFormat) {
@@ -1387,6 +1541,353 @@ export class WebGpuGraphicsEngine {
       }
     }
     return info;
+  }
+
+  // --- Stage G2 Display Surfaces & Swapchain Drawables ---
+
+  _currentSurfaceStateFlags() {
+    let flags = 0;
+    if (this._displayResized) flags |= KMTL_SURFACE_STATE_RESIZED;
+    if (this._displayHidden) flags |= KMTL_SURFACE_STATE_HIDDEN;
+    return flags;
+  }
+
+  _liveCanvasDims() {
+    const w =
+      this._canvas && this._canvas.width > 0
+        ? Math.max(1, this._canvas.width | 0)
+        : Math.max(1, this._displayWidth | 0);
+    const h =
+      this._canvas && this._canvas.height > 0
+        ? Math.max(1, this._canvas.height | 0)
+        : Math.max(1, this._displayHeight | 0);
+    return { width: w, height: h };
+  }
+
+  _buildSurfaceInfo(surface) {
+    const live = this._liveCanvasDims();
+    const stateFlags = this._currentSurfaceStateFlags();
+    const info = {
+      width: surface.width,
+      height: surface.height,
+      windowWidth: live.width,
+      windowHeight: live.height,
+      scaleMilli: this._displayScaleMilli,
+      pixelFormat: surface.pixelFormat,
+      drawableCount: surface.drawableCount,
+      stateFlags,
+    };
+    return {
+      ...info,
+      infoBytes: encodeSurfaceInfo(info),
+    };
+  }
+
+  _allocateSwapchainTexture(handle, width, height, pixelFormat, framebufferOnly) {
+    const fmtInfo = mapMetalPixelFormat(pixelFormat, this.device);
+    const tu = this._textureUsageBits();
+    // Swapchain textures always carry TEXTURE_BINDING so presentTexture can blit them
+    // onto the OffscreenCanvas swapchain even when framebufferOnly is requested.
+    let usage = tu.RENDER_ATTACHMENT | tu.TEXTURE_BINDING | tu.COPY_SRC | tu.COPY_DST;
+    if (!framebufferOnly && fmtInfo.storage) {
+      usage |= tu.STORAGE_BINDING;
+    }
+    this.destroyTexture(handle, { allowSwapchain: true });
+    const gpuTexture = this.device.createTexture({
+      label: `kmtl-swapchain-tex-${handle}`,
+      size: {
+        width,
+        height,
+        depthOrArrayLayers: 1,
+      },
+      mipLevelCount: 1,
+      sampleCount: 1,
+      dimension: "2d",
+      format: fmtInfo.format,
+      usage,
+    });
+    const defaultView = gpuTexture.createView({ dimension: "2d" });
+    const allocatedSize = BigInt(width) * BigInt(height) * BigInt(fmtInfo.bpp);
+    this.textures.set(handle, {
+      isView: false,
+      isSwapchain: true,
+      gpuTexture,
+      defaultView,
+      format: fmtInfo.format,
+      fmtInfo,
+      mtlPixelFormat: pixelFormat,
+      textureType: 2, // MTLTextureType2D
+      dimension: "2d",
+      viewDimension: "2d",
+      width,
+      height,
+      depth: 1,
+      layers: 1,
+      mipLevelCount: 1,
+      sampleCount: 1,
+      baseLevel: 0,
+      baseSlice: 0,
+      storageMode: framebufferOnly ? 2 : 0,
+      allocatedSize,
+    });
+  }
+
+  createSurface(handle, descBytes, texHandles = null) {
+    this.bridge._assertAlive();
+    const sd = descBytes instanceof Uint8Array ? decodeSurfaceDesc(descBytes) : descBytes;
+    if (sd.width > KMTL_SURFACE_MAX_DIM || sd.height > KMTL_SURFACE_MAX_DIM) {
+      throw kmtlError(GFX_ERR_INVAL, "invalid surface dimensions");
+    }
+    const pf = sd.pixelFormat === 0 ? 80 : sd.pixelFormat;
+    if (!isValidSurfacePixelFormat(pf)) {
+      throw kmtlError(GFX_ERR_INVAL, `unsupported display surface pixel format ${pf}`);
+    }
+    const live = this._liveCanvasDims();
+    const width = sd.width > 0 ? sd.width : live.width;
+    const height = sd.height > 0 ? sd.height : live.height;
+    const dcount = clampSurfaceDrawableCount(sd.drawableCount);
+    const framebufferOnly = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) !== 0;
+    const displaySync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) !== 0;
+
+    let allocatedTexHandles;
+    if (Array.isArray(texHandles) && texHandles.length > 0) {
+      if (texHandles.length !== dcount) {
+        throw kmtlError(GFX_ERR_INVAL, "surface texture handle count mismatch");
+      }
+      allocatedTexHandles = texHandles.map((h) => BigInt(h));
+    } else {
+      allocatedTexHandles = [];
+      for (let i = 0; i < dcount; i++) {
+        allocatedTexHandles.push(this._nextLocalHandle++);
+      }
+    }
+
+    if (this.surfaces.has(handle)) {
+      this.destroySurface(handle);
+    }
+
+    const slots = [];
+    for (const th of allocatedTexHandles) {
+      this._allocateSwapchainTexture(th, width, height, pf, framebufferOnly);
+      slots.push({ texHandle: th, drawableId: 0n, acquired: false });
+    }
+    this._displayResized = false;
+    const surface = {
+      handle,
+      width,
+      height,
+      pixelFormat: pf,
+      drawableCount: dcount,
+      framebufferOnly,
+      displaySync,
+      nextDrawableId: 0n,
+      cursor: 0,
+      slots,
+    };
+    this.surfaces.set(handle, surface);
+    return {
+      handle,
+      texHandles: allocatedTexHandles,
+      ...this._buildSurfaceInfo(surface),
+    };
+  }
+
+  destroySurface(handle) {
+    const surface = this.surfaces.get(handle);
+    if (!surface) return;
+    for (const slot of surface.slots) {
+      this.destroyTexture(slot.texHandle, { allowSwapchain: true });
+    }
+    this.surfaces.delete(handle);
+  }
+
+  configureSurface(handle, descBytes, newTexHandles = null) {
+    this.bridge._assertAlive();
+    const surface = this.surfaces.get(handle);
+    if (!surface) {
+      throw kmtlError(GFX_ERR_NOENT, `unknown surface handle ${handle}`);
+    }
+    const sd = descBytes instanceof Uint8Array ? decodeSurfaceDesc(descBytes) : descBytes;
+    const queryOnly = (sd.flags & KMTL_SURFACE_FLAG_QUERY_ONLY) !== 0;
+    if (queryOnly) {
+      return {
+        handle,
+        texHandles: surface.slots.map((s) => s.texHandle),
+        ...this._buildSurfaceInfo(surface),
+      };
+    }
+
+    if (sd.width > KMTL_SURFACE_MAX_DIM || sd.height > KMTL_SURFACE_MAX_DIM) {
+      throw kmtlError(GFX_ERR_INVAL, "invalid surface dimensions");
+    }
+    const live = this._liveCanvasDims();
+    const width = sd.width > 0 ? sd.width : live.width;
+    const height = sd.height > 0 ? sd.height : live.height;
+    const pf = sd.pixelFormat > 0 ? sd.pixelFormat : surface.pixelFormat;
+    if (!isValidSurfacePixelFormat(pf)) {
+      throw kmtlError(GFX_ERR_INVAL, `unsupported display surface pixel format ${pf}`);
+    }
+    const dcount = sd.drawableCount > 0 ? clampSurfaceDrawableCount(sd.drawableCount) : surface.drawableCount;
+    const framebufferOnly = (sd.flags & KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY) !== 0;
+    const displaySync = (sd.flags & KMTL_SURFACE_FLAG_DISPLAY_SYNC) !== 0;
+
+    const forcedRebuild = Array.isArray(newTexHandles) && newTexHandles.length > 0;
+    const needRebuild =
+      forcedRebuild ||
+      width !== surface.width ||
+      height !== surface.height ||
+      pf !== surface.pixelFormat ||
+      dcount !== surface.drawableCount ||
+      framebufferOnly !== surface.framebufferOnly;
+
+    if (needRebuild) {
+      let nextHandles;
+      if (forcedRebuild) {
+        if (newTexHandles.length !== dcount) {
+          throw kmtlError(GFX_ERR_INVAL, "surface reconfigure texture handle count mismatch");
+        }
+        nextHandles = newTexHandles.map((h) => BigInt(h));
+      } else {
+        nextHandles = [];
+        for (let i = 0; i < dcount; i++) {
+          nextHandles.push(this._nextLocalHandle++);
+        }
+      }
+      for (const oldSlot of surface.slots) {
+        this.destroyTexture(oldSlot.texHandle, { allowSwapchain: true });
+      }
+      const slots = [];
+      for (const th of nextHandles) {
+        this._allocateSwapchainTexture(th, width, height, pf, framebufferOnly);
+        slots.push({ texHandle: th, drawableId: 0n, acquired: false });
+      }
+      surface.width = width;
+      surface.height = height;
+      surface.pixelFormat = pf;
+      surface.drawableCount = dcount;
+      surface.framebufferOnly = framebufferOnly;
+      surface.displaySync = displaySync;
+      surface.cursor = 0;
+      surface.slots = slots;
+      this._displayResized = false;
+    } else {
+      surface.displaySync = displaySync;
+    }
+
+    return {
+      handle,
+      texHandles: surface.slots.map((s) => s.texHandle),
+      ...this._buildSurfaceInfo(surface),
+    };
+  }
+
+  acquireDrawable(surfaceHandle, flags = 0, forcedDrawableId = 0n, forcedTexHandle = 0n) {
+    this.bridge._assertAlive();
+    const surface = this.surfaces.get(surfaceHandle);
+    if (!surface) {
+      throw kmtlError(GFX_ERR_NOENT, `unknown surface handle ${surfaceHandle}`);
+    }
+    let chosenSlot = null;
+    let drawableId = 0n;
+    const forcedDid = BigInt(forcedDrawableId || 0n);
+    const forcedTex = BigInt(forcedTexHandle || 0n);
+
+    if (forcedDid !== 0n && forcedTex !== 0n) {
+      chosenSlot = surface.slots.find((s) => s.texHandle === forcedTex) || null;
+      if (!chosenSlot) {
+        throw kmtlError(GFX_ERR_INVAL, `unknown swapchain texture handle ${forcedTex}`);
+      }
+      chosenSlot.acquired = true;
+      chosenSlot.drawableId = forcedDid;
+      drawableId = forcedDid;
+      if (forcedDid > surface.nextDrawableId) {
+        surface.nextDrawableId = forcedDid;
+      }
+    } else {
+      const n = surface.slots.length;
+      for (let i = 0; i < n; i++) {
+        const idx = (surface.cursor + i) % n;
+        const slot = surface.slots[idx];
+        if (!slot.acquired) {
+          surface.nextDrawableId += 1n;
+          drawableId = surface.nextDrawableId;
+          slot.acquired = true;
+          slot.drawableId = drawableId;
+          surface.cursor = (idx + 1) % n;
+          chosenSlot = slot;
+          break;
+        }
+      }
+      if (!chosenSlot) {
+        throw kmtlError(GFX_ERR_BUSY, "all swapchain drawables are currently acquired");
+      }
+    }
+
+    const stateFlags = this._currentSurfaceStateFlags();
+    const info = {
+      drawableId,
+      textureHandle: chosenSlot.texHandle,
+      width: surface.width,
+      height: surface.height,
+      pixelFormat: surface.pixelFormat,
+      stateFlags,
+    };
+    return {
+      ...info,
+      infoBytes: encodeDrawableInfo(info),
+    };
+  }
+
+  presentSurfaceDrawable(
+    surfaceHandle,
+    drawableId,
+    flags = 0,
+    targetTimeNs = 0n,
+    minDurationNs = 0n,
+  ) {
+    this.bridge._assertAlive();
+    const surface = this.surfaces.get(surfaceHandle);
+    if (!surface) {
+      throw kmtlError(GFX_ERR_NOENT, `unknown surface handle ${surfaceHandle}`);
+    }
+    const did = BigInt(drawableId);
+    const slot = surface.slots.find((s) => s.acquired && s.drawableId === did) || null;
+    if (!slot) {
+      throw kmtlError(GFX_ERR_INVAL, `invalid or already presented drawable ${did}`);
+    }
+    slot.acquired = false;
+    slot.drawableId = 0n;
+
+    if ((flags & KMTL_PRESENT_FLAG_DISCARD) !== 0) {
+      return {
+        presentedTimeNs: 0n,
+        stateFlags: 0,
+        discarded: true,
+        frameInfo: null,
+      };
+    }
+
+    const frameInfo = this.presentTexture(slot.texHandle, surface.width, surface.height);
+    const presentedTimeNs = BigInt(
+      Math.max(1, Math.round((performance.now() - this.bridge._epochMs) * 1e6)),
+    );
+    return {
+      presentedTimeNs,
+      stateFlags: this._currentSurfaceStateFlags(),
+      discarded: false,
+      frameInfo,
+    };
+  }
+
+  presentDrawable(surfaceHandle, reqBytes) {
+    const pr = reqBytes instanceof Uint8Array ? decodePresentReq(reqBytes) : reqBytes;
+    return this.presentSurfaceDrawable(
+      surfaceHandle,
+      pr.drawableId,
+      pr.flags,
+      pr.targetTimeNs,
+      pr.minDurationNs,
+    );
   }
 
   // --- Textures ---
@@ -1550,9 +2051,12 @@ export class WebGpuGraphicsEngine {
     };
   }
 
-  destroyTexture(handle) {
+  destroyTexture(handle, { allowSwapchain = false } = {}) {
     const rec = this.textures.get(handle);
     if (rec) {
+      if (rec.isSwapchain && !allowSwapchain) {
+        throw kmtlError(GFX_ERR_PERM, "cannot manually destroy swapchain texture");
+      }
       if (!rec.isView && rec.gpuTexture && typeof rec.gpuTexture.destroy === "function") {
         rec.gpuTexture.destroy();
       }
@@ -2651,11 +3155,19 @@ export class WebGpuGraphicsEngine {
     }
   }
 
-  closeClient(renderPipelines = [], depthStencils = [], samplers = [], textures = []) {
+  closeClient(
+    renderPipelines = [],
+    depthStencils = [],
+    samplers = [],
+    textures = [],
+    surfaces = [],
+  ) {
     for (const h of renderPipelines) this.destroyRenderPipeline(h);
     for (const h of depthStencils) this.destroyDepthStencil(h);
     for (const h of samplers) this.destroySampler(h);
-    for (const h of textures) this.destroyTexture(h);
+    // Destroy surfaces before remaining textures so swapchain textures are released cleanly.
+    for (const h of surfaces) this.destroySurface(h);
+    for (const h of textures) this.destroyTexture(h, { allowSwapchain: true });
   }
 
   reset() {
@@ -2664,6 +3176,7 @@ export class WebGpuGraphicsEngine {
         rec.gpuTexture.destroy();
       }
     }
+    this.surfaces.clear();
     this.textures.clear();
     this.samplers.clear();
     this.depthStencils.clear();

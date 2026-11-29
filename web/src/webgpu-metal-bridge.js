@@ -45,6 +45,7 @@ export const KMTL_STATUS = Object.freeze({
   ERR_NOENT: -2,
   ERR_IO: -5,
   ERR_NOMEM: -12,
+  ERR_BUSY: -16,
   ERR_INVAL: -22,
   ERR_NOSPC: -28,
   ERR_UNSUPP: -95,
@@ -878,14 +879,39 @@ export class WebGpuMetalBridge {
     this.functions.delete(handle);
   }
 
-  // --- Stage G3 Graphics & Live Canvas Delegation ---
+  // --- Stage G3 Graphics & Stage G2 Live Canvas Display Delegation ---
 
-  attachCanvas(canvas) {
-    return this.graphics.attachCanvas(canvas);
+  attachCanvas(canvas, scaleMilli = 1000) {
+    return this.graphics.attachCanvas(canvas, scaleMilli);
+  }
+
+  hasDisplayCanvas() {
+    return this.graphics.hasDisplayCanvas();
   }
 
   presentTexture(texHandle, width = 0, height = 0) {
     return this.graphics.presentTexture(texHandle, width, height);
+  }
+
+  createSurface(handle, descBytes, texHandles = null) {
+    return this.graphics.createSurface(handle, descBytes, texHandles);
+  }
+
+  destroySurface(handle) {
+    return this.graphics.destroySurface(handle);
+  }
+
+  configureSurface(handle, descBytes, newTexHandles = null) {
+    return this.graphics.configureSurface(handle, descBytes, newTexHandles);
+  }
+
+  acquireDrawable(surfaceHandle, flags = 0, forcedDrawableId = 0n, forcedTexHandle = 0n) {
+    return this.graphics.acquireDrawable(surfaceHandle, flags, forcedDrawableId, forcedTexHandle);
+  }
+
+  async presentDrawable(surfaceHandle, reqBytes) {
+    await this.waitQueue();
+    return this.graphics.presentDrawable(surfaceHandle, reqBytes);
   }
 
   createTexture(handle, descBytes) {
@@ -963,8 +989,9 @@ export class WebGpuMetalBridge {
     depthStencils = [],
     samplers = [],
     textures = [],
+    surfaces = [],
   ) {
-    this.graphics.closeClient(renderPipelines, depthStencils, samplers, textures);
+    this.graphics.closeClient(renderPipelines, depthStencils, samplers, textures, surfaces);
     for (const h of pipelines) this.destroyPipeline(h);
     for (const h of functions) this.destroyFunction(h);
     for (const h of libraries) this.destroyLibrary(h);
@@ -1795,6 +1822,17 @@ export class WebGpuMetalBridge {
           case KMTL_CMD.BLIT_GENERATE_MIPMAPS: {
             ensureEncoder();
             this.graphics.encodeGenerateMipmaps(encoder, cmd.texHandle);
+            break;
+          }
+          case KMTL_CMD.PRESENT_DRAWABLE: {
+            await flushGpuBatch();
+            this.graphics.presentSurfaceDrawable(
+              cmd.surfaceHandle,
+              cmd.drawableId,
+              cmd.flags,
+              cmd.targetTimeNs,
+              cmd.minDurationNs,
+            );
             break;
           }
           default:

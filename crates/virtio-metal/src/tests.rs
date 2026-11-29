@@ -1053,3 +1053,235 @@ fn virtio_metal_stage_g1_graphics_opcodes_and_command_stream() {
     );
     assert!(dev.check_idle_for_snapshot().is_ok());
 }
+
+#[test]
+fn virtio_metal_stage_g2_display_surface_and_present_flow() {
+    use crate::graphics_proto::{
+        KmtlBeginRenderPass, KmtlCmdPresentDrawable, KmtlDrawableInfo, KmtlPresentReq,
+        KmtlRpColorAttach, KmtlRpDepthAttach, KmtlRpStencilAttach, KmtlSurfaceDesc,
+        KmtlSurfaceInfo, KMTL_PRESENT_FLAG_DISCARD, KMTL_SURFACE_FLAG_DISPLAY_SYNC,
+        KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY, KMTL_SURFACE_FLAG_QUERY_ONLY,
+    };
+    use crate::proto::KMTL_FEAT_DISPLAY;
+
+    let shm = SharedMemoryRegion::new(2 * 1024 * 1024).unwrap();
+    let mut dev = VirtioMetal::new(shm, Box::new(MockMetalBackend::default()));
+
+    // Verify KMTL_FEAT_DISPLAY is advertised by default on MockMetalBackend.
+    let (r_info, info_bytes) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::GetDeviceInfo, 0, 0, 0, 0),
+        &[],
+        256,
+    );
+    assert_eq!(r_info.status, 0);
+    let dev_flags = u32::from_le_bytes(info_bytes[188..192].try_into().unwrap());
+    assert_ne!(dev_flags & KMTL_FEAT_DISPLAY, 0);
+
+    assert_eq!(
+        dev.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::ClientOpen, 12, 0, 0, 0), &[], 0)
+            .0
+            .status,
+        0
+    );
+
+    // Create 2-drawable display surface (BGRA8Unorm = 80, 640x480).
+    let sd = KmtlSurfaceDesc {
+        width: 640,
+        height: 480,
+        pixel_format: 80,
+        drawable_count: 2,
+        flags: KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY | KMTL_SURFACE_FLAG_DISPLAY_SYNC,
+    };
+    let (r_surf, s_extra) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateSurface, 12, 0, 0, 0),
+        &sd.encode(),
+        64,
+    );
+    assert_eq!(r_surf.status, 0);
+    let surf_h = r_surf.handle;
+    assert_ne!(surf_h, 0);
+    let sinfo = KmtlSurfaceInfo::decode(&s_extra).unwrap();
+    assert_eq!((sinfo.width, sinfo.height, sinfo.drawable_count), (640, 480, 2));
+    assert_eq!(sinfo.scale_milli, 2000);
+
+    // Acquire both swapchain drawables; third acquire must return ERR_BUSY.
+    let (r_d1, d1_extra) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::AcquireDrawable, 12, surf_h, 0, 0),
+        &[],
+        64,
+    );
+    assert_eq!(r_d1.status, 0);
+    let d1 = KmtlDrawableInfo::decode(&d1_extra).unwrap();
+    assert_eq!(d1.drawable_id, r_d1.handle);
+    assert_eq!(d1.texture_handle, r_d1.arg0);
+
+    // Manual DESTROY_TEXTURE on a swapchain texture must be rejected with ERR_PERM!
+    let (r_del_swap, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::DestroyTexture, 12, d1.texture_handle, 0, 0),
+        &[],
+        64,
+    );
+    assert_eq!(r_del_swap.status, KmtlStatus::ErrPerm as i32);
+
+    let (r_d2, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::AcquireDrawable, 12, surf_h, 0, 0),
+        &[],
+        64,
+    );
+    assert_eq!(r_d2.status, 0);
+    let d2_id = r_d2.handle;
+
+    let (r_busy, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::AcquireDrawable, 12, surf_h, 0, 0),
+        &[],
+        64,
+    );
+    assert_eq!(r_busy.status, KmtlStatus::ErrBusy as i32);
+
+    // Discard drawable 2 via standalone PRESENT_DRAWABLE with KMTL_PRESENT_FLAG_DISCARD.
+    let discard_req = KmtlPresentReq {
+        drawable_id: d2_id,
+        flags: KMTL_PRESENT_FLAG_DISCARD,
+        target_time_ns: 0,
+        min_duration_ns: 0,
+    };
+    let (r_disc, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::PresentDrawable, 12, surf_h, 0, 0),
+        &discard_req.encode(),
+        64,
+    );
+    assert_eq!(r_disc.status, 0);
+
+    // Render to drawable 1's texture and present via KMTL_CMD_PRESENT_DRAWABLE = 80!
+    let (r_q, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateQueue, 12, 0, 0, 0),
+        &[],
+        0,
+    );
+    let q_h = r_q.handle;
+    let rp = KmtlBeginRenderPass {
+        flags: 0,
+        rt_width: 640,
+        rt_height: 480,
+        rt_array_length: 1,
+        default_sample_count: 1,
+        depth: KmtlRpDepthAttach::default(),
+        stencil: KmtlRpStencilAttach::default(),
+        colors: vec![KmtlRpColorAttach {
+            tex_handle: d1.texture_handle,
+            load_action: 2,
+            store_action: 1,
+            clear_r: 0.1,
+            clear_g: 0.2,
+            clear_b: 0.3,
+            clear_a: 1.0,
+            ..KmtlRpColorAttach::default()
+        }],
+    };
+    let cmds = vec![
+        KmtlCmd::BeginRenderPass(rp),
+        KmtlCmd::EndEncoder,
+        KmtlCmd::PresentDrawable(KmtlCmdPresentDrawable {
+            surface_handle: surf_h,
+            drawable_id: d1.drawable_id,
+            flags: 0,
+            target_time_ns: 0,
+            min_duration_ns: 0,
+        }),
+    ];
+    let mut stream = Vec::new();
+    for c in &cmds {
+        stream.extend_from_slice(&c.encode());
+    }
+    assert_eq!(KmtlCmd::decode_stream(&stream).unwrap(), cmds);
+
+    let (r_commit, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(
+            KmtlOpcode::CommitCommandBuffer,
+            12,
+            q_h,
+            KMTL_COMMIT_WAIT_COMPLETED,
+            0,
+        ),
+        &stream,
+        64,
+    );
+    assert_eq!(r_commit.status, 0);
+
+    // Presenting the same drawable a second time must fail with ERR_INVAL.
+    let (r_dup, _) = dev.handle_rpc(
+        &KmtlReqHdr::new(
+            KmtlOpcode::CommitCommandBuffer,
+            12,
+            q_h,
+            KMTL_COMMIT_WAIT_COMPLETED,
+            0,
+        ),
+        &stream,
+        64,
+    );
+    assert_eq!(r_dup.status, KmtlStatus::ErrInval as i32);
+
+    // ConfigureSurface QUERY_ONLY returns current dims; resize rebuilds swapchain.
+    let query_sd = KmtlSurfaceDesc {
+        flags: KMTL_SURFACE_FLAG_QUERY_ONLY,
+        ..KmtlSurfaceDesc::default()
+    };
+    let (r_qcfg, q_extra) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::ConfigureSurface, 12, surf_h, 0, 0),
+        &query_sd.encode(),
+        64,
+    );
+    assert_eq!(r_qcfg.status, 0);
+    assert_eq!(KmtlSurfaceInfo::decode(&q_extra).unwrap().width, 640);
+
+    let resize_sd = KmtlSurfaceDesc {
+        width: 800,
+        height: 600,
+        pixel_format: 70,
+        drawable_count: 3,
+        flags: KMTL_SURFACE_FLAG_DISPLAY_SYNC,
+    };
+    let (r_rcfg, r_extra) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::ConfigureSurface, 12, surf_h, 0, 0),
+        &resize_sd.encode(),
+        64,
+    );
+    assert_eq!(r_rcfg.status, 0);
+    let rinfo = KmtlSurfaceInfo::decode(&r_extra).unwrap();
+    assert_eq!((rinfo.width, rinfo.height, rinfo.drawable_count), (800, 600, 3));
+
+    // DestroySurface + ClientClose leaves device snapshot-idle.
+    assert_eq!(
+        dev.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::DestroySurface, 12, surf_h, 0, 0), &[], 0)
+            .0
+            .status,
+        0
+    );
+    assert_eq!(
+        dev.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::ClientClose, 12, 0, 0, 0), &[], 0)
+            .0
+            .status,
+        0
+    );
+    assert!(dev.check_idle_for_snapshot().is_ok());
+
+    // Verify display opcodes are rejected with ERR_UNSUPP when KMTL_FEAT_DISPLAY is cleared.
+    let mut headless_caps = DeviceCaps::default();
+    headless_caps.flags &= !KMTL_FEAT_DISPLAY;
+    let shm2 = SharedMemoryRegion::new(2 * 1024 * 1024).unwrap();
+    let mut headless = VirtioMetal::new(shm2, Box::new(MockMetalBackend::new(headless_caps)));
+    assert_eq!(
+        headless
+            .handle_rpc(&KmtlReqHdr::new(KmtlOpcode::ClientOpen, 1, 0, 0, 0), &[], 0)
+            .0
+            .status,
+        0
+    );
+    let (r_unsupp, _) = headless.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::CreateSurface, 1, 0, 0, 0),
+        &sd.encode(),
+        64,
+    );
+    assert_eq!(r_unsupp.status, KmtlStatus::ErrUnsupp as i32);
+}

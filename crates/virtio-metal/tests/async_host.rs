@@ -896,3 +896,224 @@ fn async_host_stage_g1_graphics_opcodes_and_cleanup() {
     vm.complete_metal_req(req_id, 0, 0, 0, &[]).unwrap();
     assert_eq!(read_resp(&vm, r_gpa, r_tot).0.status, 0);
 }
+
+#[test]
+fn async_host_stage_g2_display_surface_and_present() {
+    use kido_virtio_metal::{
+        KmtlBeginRenderPass, KmtlCmd, KmtlCmdPresentDrawable, KmtlDrawableInfo, KmtlPresentReq,
+        KmtlRpColorAttach, KmtlRpDepthAttach, KmtlRpStencilAttach, KmtlStatus, KmtlSurfaceDesc,
+        KmtlSurfaceInfo, KMTL_COMMIT_WAIT_COMPLETED, KMTL_PRESENT_FLAG_DISCARD,
+        KMTL_SURFACE_FLAG_DISPLAY_SYNC, KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY,
+    };
+
+    let shm = SharedMemoryRegion::new(4 * 1024 * 1024).unwrap();
+    let shm_cfg = ShmBarConfig::from_region(&shm).unwrap();
+    let caps = test_caps("Chrome WebGPU Display Test");
+    let vdev = VirtioMetal::new_async(shm.clone(), caps);
+    let mut vm = setup_machine_with_metal(vdev, shm_cfg);
+    let mut avail = 0u16;
+
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        0,
+        &KmtlReqHdr::new(KmtlOpcode::ClientOpen, 5, 0, 0, 0),
+        &[],
+        0,
+    );
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.status, 0);
+
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        1,
+        &KmtlReqHdr::new(KmtlOpcode::CreateQueue, 5, 0, 0, 0),
+        &[],
+        0,
+    );
+    let q_h = read_resp(&vm, r_gpa, r_tot).0.handle;
+
+    // CreateSurface (2 drawables, 512x512 BGRA8Unorm)
+    let sd = KmtlSurfaceDesc {
+        width: 512,
+        height: 512,
+        pixel_format: 80,
+        drawable_count: 2,
+        flags: KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY | KMTL_SURFACE_FLAG_DISPLAY_SYNC,
+    };
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        2,
+        &KmtlReqHdr::new(KmtlOpcode::CreateSurface, 5, 0, 0, 0),
+        &sd.encode(),
+        64,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, surf_h) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::CreateSurface as u32);
+    let tex_count = u32::from_le_bytes(pkt[56..60].try_into().unwrap());
+    assert_eq!(tex_count, 2);
+    let sinfo = KmtlSurfaceInfo {
+        width: 512,
+        height: 512,
+        window_width: 512,
+        window_height: 512,
+        scale_milli: 2000,
+        pixel_format: 80,
+        drawable_count: 2,
+        state_flags: 0,
+    };
+    vm.complete_metal_req(req_id, 0, 0, 0, &sinfo.encode())
+        .unwrap();
+    let (hdr, extra) = read_resp(&vm, r_gpa, r_tot);
+    assert_eq!(hdr.status, 0);
+    assert_eq!(hdr.handle, surf_h);
+    assert_eq!(KmtlSurfaceInfo::decode(&extra).unwrap().scale_milli, 2000);
+
+    // AcquireDrawable -> returns drawable_id & swapchain texture handle.
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        3,
+        &KmtlReqHdr::new(KmtlOpcode::AcquireDrawable, 5, surf_h, 0, 0),
+        &[],
+        64,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, h) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::AcquireDrawable as u32);
+    assert_eq!(h, surf_h);
+    vm.complete_metal_req(req_id, 0, 0, 0, &[]).unwrap();
+    let (hdr, extra) = read_resp(&vm, r_gpa, r_tot);
+    assert_eq!(hdr.status, 0);
+    let dinfo = KmtlDrawableInfo::decode(&extra).unwrap();
+    assert_eq!(dinfo.drawable_id, hdr.handle);
+    assert_eq!(dinfo.texture_handle, hdr.arg0);
+
+    // Manual DestroyTexture on swapchain texture rejected immediately with ERR_PERM!
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        4,
+        &KmtlReqHdr::new(KmtlOpcode::DestroyTexture, 5, dinfo.texture_handle, 0, 0),
+        &[],
+        64,
+    );
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.status, KmtlStatus::ErrPerm as i32);
+
+    // Commit render pass + KMTL_CMD_PRESENT_DRAWABLE = 80
+    let rp = KmtlBeginRenderPass {
+        flags: 0,
+        rt_width: 512,
+        rt_height: 512,
+        rt_array_length: 1,
+        default_sample_count: 1,
+        depth: KmtlRpDepthAttach::default(),
+        stencil: KmtlRpStencilAttach::default(),
+        colors: vec![KmtlRpColorAttach {
+            tex_handle: dinfo.texture_handle,
+            load_action: 2,
+            store_action: 1,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 1.0,
+            ..KmtlRpColorAttach::default()
+        }],
+    };
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&KmtlCmd::BeginRenderPass(rp).encode());
+    stream.extend_from_slice(&KmtlCmd::EndEncoder.encode());
+    stream.extend_from_slice(
+        &KmtlCmd::PresentDrawable(KmtlCmdPresentDrawable {
+            surface_handle: surf_h,
+            drawable_id: dinfo.drawable_id,
+            flags: 0,
+            target_time_ns: 0,
+            min_duration_ns: 0,
+        })
+        .encode(),
+    );
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        5,
+        &KmtlReqHdr::new(
+            KmtlOpcode::CommitCommandBuffer,
+            5,
+            q_h,
+            KMTL_COMMIT_WAIT_COMPLETED,
+            0,
+        ),
+        &stream,
+        64,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, _) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::Commit as u32);
+    vm.complete_metal_req(req_id, 0, 100, 200, &[]).unwrap();
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.status, 0);
+
+    // Acquire again + discard via standalone PresentDrawable(KMTL_PRESENT_FLAG_DISCARD)
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        6,
+        &KmtlReqHdr::new(KmtlOpcode::AcquireDrawable, 5, surf_h, 0, 0),
+        &[],
+        64,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, _, _) = decode_host_hdr(&pkt);
+    vm.complete_metal_req(req_id, 0, 0, 0, &[]).unwrap();
+    let d2_id = read_resp(&vm, r_gpa, r_tot).0.handle;
+
+    let preq = KmtlPresentReq {
+        drawable_id: d2_id,
+        flags: KMTL_PRESENT_FLAG_DISCARD,
+        target_time_ns: 0,
+        min_duration_ns: 0,
+    };
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        7,
+        &KmtlReqHdr::new(KmtlOpcode::PresentDrawable, 5, surf_h, 0, 0),
+        &preq.encode(),
+        64,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, _) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::PresentDrawable as u32);
+    vm.complete_metal_req(req_id, 0, 0, 0, &[]).unwrap();
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.status, 0);
+
+    // ClientClose sends 9th handle list containing surf_h!
+    let (r_gpa, r_tot) = submit_vq0(
+        &mut vm,
+        &mut avail,
+        8,
+        &KmtlReqHdr::new(KmtlOpcode::ClientClose, 5, 0, 0, 0),
+        &[],
+        0,
+    );
+    let pkt = vm.take_metal_req().unwrap();
+    let (req_id, op, _) = decode_host_hdr(&pkt);
+    assert_eq!(op, HostMetalOp::ClientClose as u32);
+    let mut pos = 24usize;
+    let mut lists = Vec::new();
+    for _ in 0..9 {
+        let count = u32::from_le_bytes(pkt[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(u64::from_le_bytes(pkt[pos..pos + 8].try_into().unwrap()));
+            pos += 8;
+        }
+        lists.push(items);
+    }
+    assert_eq!(lists[8], vec![surf_h]);
+    vm.complete_metal_req(req_id, 0, 0, 0, &[]).unwrap();
+    assert_eq!(read_resp(&vm, r_gpa, r_tot).0.status, 0);
+}

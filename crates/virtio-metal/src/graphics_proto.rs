@@ -56,7 +56,7 @@ fn read_f64_le(b: &[u8], off: usize) -> Option<f64> {
 }
 
 /// Payload for `KMTL_OP_CREATE_TEXTURE` (80 bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KmtlTextureDesc {
     pub texture_type: u32,
     pub pixel_format: u32,
@@ -660,7 +660,7 @@ impl KmtlScissorData {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct KmtlRpColorAttach {
     pub tex_handle: u64,
     pub resolve_tex_handle: u64,
@@ -960,4 +960,209 @@ pub fn validate_depth_stencil_desc(dsd: &KmtlDepthStencilDesc) -> Result<(), &'s
         return Err("invalid depth-stencil descriptor fields");
     }
     Ok(())
+}
+
+// --- Stage G2 Display Surface & Present Wire Structs (matching kmtl_proto.h) ---
+
+pub const KMTL_MAX_SURFACES_PER_CLIENT: usize = 16;
+pub const KMTL_MAX_SWAPCHAIN_DRAWABLES: usize = 4;
+pub const KMTL_SURFACE_DEFAULT_DRAWABLES: u32 = 3;
+pub const KMTL_SURFACE_MAX_DIM: u32 = 16384;
+
+pub const KMTL_SURFACE_FLAG_FRAMEBUFFER_ONLY: u32 = 1 << 0;
+pub const KMTL_SURFACE_FLAG_DISPLAY_SYNC: u32 = 1 << 1;
+pub const KMTL_SURFACE_FLAG_QUERY_ONLY: u32 = 1 << 2;
+pub const KMTL_SURFACE_FLAG_ALLOW_TIMEOUT: u32 = 1 << 3;
+
+pub const KMTL_SURFACE_STATE_CLOSED: u32 = 1 << 0;
+pub const KMTL_SURFACE_STATE_RESIZED: u32 = 1 << 1;
+pub const KMTL_SURFACE_STATE_HIDDEN: u32 = 1 << 2;
+
+pub const KMTL_PRESENT_FLAG_AT_TIME: u32 = 1 << 0;
+pub const KMTL_PRESENT_FLAG_AFTER_MIN_DUR: u32 = 1 << 1;
+pub const KMTL_PRESENT_FLAG_DISCARD: u32 = 1 << 2;
+
+/// Payload for `KMTL_OP_CREATE_SURFACE` and `KMTL_OP_CONFIGURE_SURFACE` (32 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KmtlSurfaceDesc {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: u32,
+    pub drawable_count: u32,
+    pub flags: u32,
+}
+
+impl KmtlSurfaceDesc {
+    pub const WIRE_LEN: usize = 32;
+
+    pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..4].copy_from_slice(&self.width.to_le_bytes());
+        out[4..8].copy_from_slice(&self.height.to_le_bytes());
+        out[8..12].copy_from_slice(&self.pixel_format.to_le_bytes());
+        out[12..16].copy_from_slice(&self.drawable_count.to_le_bytes());
+        out[16..20].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < Self::WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            width: read_u32_le(b, 0)?,
+            height: read_u32_le(b, 4)?,
+            pixel_format: read_u32_le(b, 8)?,
+            drawable_count: read_u32_le(b, 12)?,
+            flags: read_u32_le(b, 16)?,
+        })
+    }
+}
+
+/// Returned as extra payload for `KMTL_OP_CREATE_SURFACE` and `KMTL_OP_CONFIGURE_SURFACE` (32 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KmtlSurfaceInfo {
+    pub width: u32,
+    pub height: u32,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub scale_milli: u32,
+    pub pixel_format: u32,
+    pub drawable_count: u32,
+    pub state_flags: u32,
+}
+
+impl KmtlSurfaceInfo {
+    pub const WIRE_LEN: usize = 32;
+
+    pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..4].copy_from_slice(&self.width.to_le_bytes());
+        out[4..8].copy_from_slice(&self.height.to_le_bytes());
+        out[8..12].copy_from_slice(&self.window_width.to_le_bytes());
+        out[12..16].copy_from_slice(&self.window_height.to_le_bytes());
+        out[16..20].copy_from_slice(&self.scale_milli.to_le_bytes());
+        out[20..24].copy_from_slice(&self.pixel_format.to_le_bytes());
+        out[24..28].copy_from_slice(&self.drawable_count.to_le_bytes());
+        out[28..32].copy_from_slice(&self.state_flags.to_le_bytes());
+        out
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < Self::WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            width: read_u32_le(b, 0)?,
+            height: read_u32_le(b, 4)?,
+            window_width: read_u32_le(b, 8)?,
+            window_height: read_u32_le(b, 12)?,
+            scale_milli: read_u32_le(b, 16)?,
+            pixel_format: read_u32_le(b, 20)?,
+            drawable_count: read_u32_le(b, 24)?,
+            state_flags: read_u32_le(b, 28)?,
+        })
+    }
+}
+
+/// Returned as extra payload for `KMTL_OP_ACQUIRE_DRAWABLE` (32 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KmtlDrawableInfo {
+    pub drawable_id: u64,
+    pub texture_handle: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: u32,
+    pub state_flags: u32,
+}
+
+impl KmtlDrawableInfo {
+    pub const WIRE_LEN: usize = 32;
+
+    pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..8].copy_from_slice(&self.drawable_id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.texture_handle.to_le_bytes());
+        out[16..20].copy_from_slice(&self.width.to_le_bytes());
+        out[20..24].copy_from_slice(&self.height.to_le_bytes());
+        out[24..28].copy_from_slice(&self.pixel_format.to_le_bytes());
+        out[28..32].copy_from_slice(&self.state_flags.to_le_bytes());
+        out
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < Self::WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            drawable_id: read_u64_le(b, 0)?,
+            texture_handle: read_u64_le(b, 8)?,
+            width: read_u32_le(b, 16)?,
+            height: read_u32_le(b, 20)?,
+            pixel_format: read_u32_le(b, 24)?,
+            state_flags: read_u32_le(b, 28)?,
+        })
+    }
+}
+
+/// Payload for standalone `KMTL_OP_PRESENT_DRAWABLE` (32 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KmtlPresentReq {
+    pub drawable_id: u64,
+    pub flags: u32,
+    pub target_time_ns: u64,
+    pub min_duration_ns: u64,
+}
+
+impl KmtlPresentReq {
+    pub const WIRE_LEN: usize = 32;
+
+    pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..8].copy_from_slice(&self.drawable_id.to_le_bytes());
+        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        out[16..24].copy_from_slice(&self.target_time_ns.to_le_bytes());
+        out[24..32].copy_from_slice(&self.min_duration_ns.to_le_bytes());
+        out
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < Self::WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            drawable_id: read_u64_le(b, 0)?,
+            flags: read_u32_le(b, 8)?,
+            target_time_ns: read_u64_le(b, 16)?,
+            min_duration_ns: read_u64_le(b, 24)?,
+        })
+    }
+}
+
+/// Command payload for `KMTL_CMD_PRESENT_DRAWABLE = 80` (48-byte command record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KmtlCmdPresentDrawable {
+    pub surface_handle: u64,
+    pub drawable_id: u64,
+    pub flags: u32,
+    pub target_time_ns: u64,
+    pub min_duration_ns: u64,
+}
+
+/// Supported CAMetalLayer / display surface `MTLPixelFormat` raw values.
+pub fn is_valid_surface_pixel_format(pf: u32) -> bool {
+    matches!(pf, 70 | 71 | 80 | 81 | 90 | 94 | 115)
+}
+
+/// Clamp requested swapchain drawable count to `[2, KMTL_MAX_SWAPCHAIN_DRAWABLES]` (0 -> 3).
+pub fn clamp_surface_drawable_count(requested: u32) -> u32 {
+    if requested == 0 {
+        KMTL_SURFACE_DEFAULT_DRAWABLES
+    } else if requested < 2 {
+        2
+    } else if requested as usize > KMTL_MAX_SWAPCHAIN_DRAWABLES {
+        KMTL_MAX_SWAPCHAIN_DRAWABLES as u32
+    } else {
+        requested
+    }
 }

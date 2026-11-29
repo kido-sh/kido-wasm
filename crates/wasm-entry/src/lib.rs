@@ -23,8 +23,9 @@ use kido_snapshot::{
     decompress_gzip_bounded, restore_snapshot_with_metal, save_snapshot, SnapshotCompression,
 };
 use kido_virtio_metal::{
-    DeviceCaps, VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB, KMTL_FEAT_GRAPHICS,
-    KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL, KMTL_FN_TYPE_VERTEX, KMTL_MAX_OUT_PAYLOAD,
+    DeviceCaps, VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB, KMTL_FEAT_DISPLAY,
+    KMTL_FEAT_GRAPHICS, KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL, KMTL_FN_TYPE_VERTEX,
+    KMTL_MAX_OUT_PAYLOAD,
 };
 use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
 
@@ -302,7 +303,7 @@ pub unsafe extern "C" fn vm_configure_metal(
         st.last_error.clear();
         if enabled == 0 {
             let mut caps = DeviceCaps::default();
-            caps.flags &= !KMTL_FEAT_GRAPHICS;
+            caps.flags &= !(KMTL_FEAT_GRAPHICS | KMTL_FEAT_DISPLAY);
             st.metal_cfg = Some(MetalConfig {
                 enabled: false,
                 caps,
@@ -316,6 +317,8 @@ pub unsafe extern "C" fn vm_configure_metal(
         };
         let mut caps = DeviceCaps::default();
         caps.flags |= KMTL_FEAT_GRAPHICS;
+        // Display presentation is opted in via vm_configure_metal_display once OffscreenCanvas is attached.
+        caps.flags &= !KMTL_FEAT_DISPLAY;
         if !name_bytes.is_empty() {
             let Ok(name_str) = std::str::from_utf8(name_bytes) else {
                 return st.set_error("metal device name is not valid UTF-8".to_string());
@@ -368,6 +371,24 @@ pub unsafe extern "C" fn vm_configure_metal(
             caps,
             shm_bytes,
         });
+        0
+    })
+}
+
+/// Enable or disable `KMTL_FEAT_DISPLAY` (Stage G2 live `OffscreenCanvas` presentation)
+/// after `vm_configure_metal` and before VM boot/restore.
+#[no_mangle]
+pub extern "C" fn vm_configure_metal_display(enabled: u32) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        let Some(ref mut cfg) = st.metal_cfg else {
+            return st.set_error("vm_configure_metal must be called first".to_string());
+        };
+        if enabled != 0 && cfg.enabled {
+            cfg.caps.flags |= KMTL_FEAT_DISPLAY;
+        } else {
+            cfg.caps.flags &= !KMTL_FEAT_DISPLAY;
+        }
         0
     })
 }
