@@ -8,6 +8,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  KMTL_GFX_CMD,
+  MTL_FUNCTION_TYPE,
+  SAMPLER_BINDING_BASE,
+  TEXTURE_BINDING_BASE,
+  WebGpuGraphicsEngine,
+  decodeGraphicsCmd,
+  filterBindingsForEntryPoint,
+  reflectWgslModule,
+} from "./webgpu-graphics.js";
+
+export { KMTL_GFX_CMD, MTL_FUNCTION_TYPE, WebGpuGraphicsEngine };
+
 export const KMTL_CMD = Object.freeze({
   BEGIN_COMPUTE: 1,
   END_ENCODER: 2,
@@ -23,6 +36,7 @@ export const KMTL_CMD = Object.freeze({
   BEGIN_BLIT: 20,
   BLIT_COPY_BUFFER: 21,
   BLIT_FILL_BUFFER: 22,
+  ...KMTL_GFX_CMD,
 });
 
 export const KMTL_STATUS = Object.freeze({
@@ -340,9 +354,17 @@ export function decodeKmtlCmdStream(bytes) {
       throw new RangeError("truncated command header");
     }
     const op = view.getUint16(pos, true);
+    const flags = view.getUint16(pos + 2, true);
     const size = view.getUint32(pos + 4, true);
     if (size < 8 || (size & 7) !== 0 || size > bytes.byteLength - pos) {
       throw new RangeError("invalid or misaligned command size");
+    }
+    const flagsAllowed =
+      flags === 0 ||
+      (op === KMTL_CMD.BEGIN_COMPUTE && flags === 1) ||
+      (op === KMTL_GFX_CMD.SET_STENCIL_REF && flags === 1);
+    if (!flagsAllowed) {
+      throw new RangeError(`invalid command flags ${flags} for opcode ${op}`);
     }
     switch (op) {
       case KMTL_CMD.BEGIN_COMPUTE:
@@ -439,8 +461,14 @@ export function decodeKmtlCmdStream(bytes) {
           value: bytes[pos + 32],
         });
         break;
-      default:
+      default: {
+        const gfxCmd = decodeGraphicsCmd(op, flags, size, view, bytes, pos);
+        if (gfxCmd) {
+          cmds.push(gfxCmd);
+          break;
+        }
         throw new Error(`unsupported kmtl_cmd opcode ${op}`);
+      }
     }
     pos += size;
   }
@@ -488,6 +516,10 @@ export class WebGpuMetalBridge {
       typeof options.compileLibraryKernelFn === "function"
         ? options.compileLibraryKernelFn
         : null;
+    this._compileLibraryShader =
+      typeof options.compileLibraryShaderFn === "function"
+        ? options.compileLibraryShaderFn
+        : null;
     this._onKernelCompiled =
       typeof options.onKernelCompiled === "function" ? options.onKernelCompiled : null;
 
@@ -505,6 +537,9 @@ export class WebGpuMetalBridge {
     this.libraries = new Map();
     this.functions = new Map();
     this.pipelines = new Map();
+    this.graphics = new WebGpuGraphicsEngine(this, {
+      onFramePresented: options.onFramePresented,
+    });
 
     if (device.lost && typeof device.lost.then === "function") {
       device.lost.then((info) => {
@@ -647,7 +682,11 @@ export class WebGpuMetalBridge {
         usage:
           GPUBufferUsage.STORAGE |
           GPUBufferUsage.COPY_DST |
-          GPUBufferUsage.COPY_SRC,
+          GPUBufferUsage.COPY_SRC |
+          (GPUBufferUsage.VERTEX || 0) |
+          (GPUBufferUsage.INDEX || 0) |
+          (GPUBufferUsage.UNIFORM || 0) |
+          (GPUBufferUsage.INDIRECT || 0),
       });
       scopePopped = true;
       const oomErr = await this.device.popErrorScope();
@@ -730,6 +769,37 @@ export class WebGpuMetalBridge {
     return nulSeparatedNames;
   }
 
+  createLibrarySource(handle, sourceOrBytes) {
+    this._assertAlive();
+    const source =
+      typeof sourceOrBytes === "string"
+        ? sourceOrBytes
+        : new TextDecoder().decode(
+            sourceOrBytes instanceof Uint8Array
+              ? sourceOrBytes
+              : new Uint8Array(sourceOrBytes),
+          );
+    const reflected = reflectWgslModule(source);
+    if (reflected.entryPoints.size === 0) {
+      const err = new Error(
+        "CreateLibrarySource requires WGSL entry points (@vertex/@fragment/@compute) on browser WebGPU",
+      );
+      err.kmtlStatus = KMTL_STATUS.ERR_COMPILE;
+      throw err;
+    }
+    this.libraries.set(handle, {
+      handle,
+      kind: "wgsl",
+      cachedInWasm: false,
+      source,
+      reflected,
+      bytes: null,
+      byteLength: source.length,
+    });
+    const names = Array.from(reflected.entryPoints.keys());
+    return new TextEncoder().encode(names.length > 0 ? `${names.join("\0")}\0` : "");
+  }
+
   destroyLibrary(handle) {
     const rec = this.libraries.get(handle);
     if (rec) {
@@ -755,17 +825,107 @@ export class WebGpuMetalBridge {
       dataType: c.dataType,
       bytes: new Uint8Array(c.bytes),
     }));
+    if (libRec.kind === "wgsl") {
+      const functionType = libRec.reflected?.entryPoints?.get(name);
+      if (!functionType) {
+        const err = new Error(`WGSL entry point '${name}' not found in library ${libHandle}`);
+        err.kmtlStatus = KMTL_STATUS.ERR_COMPILE;
+        throw err;
+      }
+      this.functions.set(handle, {
+        libRec,
+        name,
+        constants: copiedConsts,
+        functionType,
+      });
+      return functionType;
+    }
     // Probe air2-naga lowering immediately so missing or invalid kernels fail at CreateFunction.
-    this._compileKernelFromLib(libRec, name, [64, 1, 1], copiedConsts, 0);
+    let functionType = MTL_FUNCTION_TYPE.KERNEL;
+    try {
+      this._compileKernelFromLib(libRec, name, [64, 1, 1], copiedConsts, 0);
+    } catch (computeErr) {
+      if (this._compileLibraryShader && libRec.cachedInWasm) {
+        let matched = 0;
+        for (const stage of [MTL_FUNCTION_TYPE.VERTEX, MTL_FUNCTION_TYPE.FRAGMENT]) {
+          try {
+            this._compileLibraryShader(libRec.handle, name, stage, copiedConsts, this.tier);
+            matched = stage;
+            break;
+          } catch {
+            // Try next stage.
+          }
+        }
+        if (matched !== 0) {
+          functionType = matched;
+        } else {
+          throw computeErr;
+        }
+      } else {
+        throw computeErr;
+      }
+    }
     this.functions.set(handle, {
       libRec,
       name,
       constants: copiedConsts,
+      functionType,
     });
+    return functionType;
   }
 
   destroyFunction(handle) {
     this.functions.delete(handle);
+  }
+
+  // --- Stage G3 Graphics & Live Canvas Delegation ---
+
+  attachCanvas(canvas) {
+    return this.graphics.attachCanvas(canvas);
+  }
+
+  presentTexture(texHandle, width = 0, height = 0) {
+    return this.graphics.presentTexture(texHandle, width, height);
+  }
+
+  createTexture(handle, descBytes) {
+    return this.graphics.createTexture(handle, descBytes);
+  }
+
+  destroyTexture(handle) {
+    return this.graphics.destroyTexture(handle);
+  }
+
+  textureReplaceRegion(handle, payloadBytes) {
+    return this.graphics.textureReplaceRegion(handle, payloadBytes);
+  }
+
+  textureGetBytes(handle, reqBytes) {
+    return this.graphics.textureGetBytes(handle, reqBytes);
+  }
+
+  createSampler(handle, descBytes) {
+    return this.graphics.createSampler(handle, descBytes);
+  }
+
+  destroySampler(handle) {
+    return this.graphics.destroySampler(handle);
+  }
+
+  createDepthStencil(handle, descBytes) {
+    return this.graphics.createDepthStencil(handle, descBytes);
+  }
+
+  destroyDepthStencil(handle) {
+    return this.graphics.destroyDepthStencil(handle);
+  }
+
+  createRenderPipeline(handle, descBytes) {
+    return this.graphics.createRenderPipeline(handle, descBytes);
+  }
+
+  destroyRenderPipeline(handle) {
+    return this.graphics.destroyRenderPipeline(handle);
   }
 
   createComputePipeline(handle, fnHandle, requestedMaxThreads) {
@@ -794,7 +954,17 @@ export class WebGpuMetalBridge {
     this.pipelines.delete(handle);
   }
 
-  closeClient(pipelines, functions, libraries, buffers) {
+  closeClient(
+    pipelines,
+    functions,
+    libraries,
+    buffers,
+    renderPipelines = [],
+    depthStencils = [],
+    samplers = [],
+    textures = [],
+  ) {
+    this.graphics.closeClient(renderPipelines, depthStencils, samplers, textures);
     for (const h of pipelines) this.destroyPipeline(h);
     for (const h of functions) this.destroyFunction(h);
     for (const h of libraries) this.destroyLibrary(h);
@@ -803,6 +973,7 @@ export class WebGpuMetalBridge {
 
   reset() {
     this._resetGen++;
+    this.graphics.reset();
     for (const rec of this.buffers.values()) {
       rec.gpuBuffer.destroy();
     }
@@ -841,14 +1012,24 @@ export class WebGpuMetalBridge {
       return cached;
     }
     const tCompile0 = performance.now();
-    const compiled = this._compileKernelFromLib(
-      pso.libRec,
-      pso.name,
-      wgSize,
-      pso.constants,
-      dynamicTgBytes,
-      gridSize,
-    );
+    const compiled =
+      pso.libRec.kind === "wgsl"
+        ? {
+            entryPoint: pso.name,
+            wgsl: pso.libRec.source,
+            workgroupSize: wgSize,
+            bindings: filterBindingsForEntryPoint(pso.libRec.reflected, pso.name).filter(
+              (b) => b.group === 0,
+            ),
+          }
+        : this._compileKernelFromLib(
+            pso.libRec,
+            pso.name,
+            wgSize,
+            pso.constants,
+            dynamicTgBytes,
+            gridSize,
+          );
     this.device.pushErrorScope("validation");
     let scopePopped = false;
     let pipeline;
@@ -867,13 +1048,44 @@ export class WebGpuMetalBridge {
           typeof GPUShaderStage !== "undefined" ? GPUShaderStage.COMPUTE : 0x4;
         bindGroupLayout = this.device.createBindGroupLayout({
           label: `${pso.name}-bgl`,
-          entries: (compiled.bindings || []).map((b) => ({
-            binding: b.binding,
-            visibility: shaderStageCompute,
-            buffer: {
-              type: b.readOnly ? "read-only-storage" : "storage",
-            },
-          })),
+          entries: (compiled.bindings || []).map((b) => {
+            if (b.kind === "sampler") {
+              return {
+                binding: b.binding,
+                visibility: shaderStageCompute,
+                sampler: { type: b.samplerType || "filtering" },
+              };
+            }
+            if (b.kind === "storageTexture") {
+              return {
+                binding: b.binding,
+                visibility: shaderStageCompute,
+                storageTexture: {
+                  access: b.access || "write-only",
+                  format: b.format,
+                  viewDimension: b.viewDimension || "2d",
+                },
+              };
+            }
+            if (b.kind === "texture") {
+              return {
+                binding: b.binding,
+                visibility: shaderStageCompute,
+                texture: {
+                  sampleType: b.sampleType || "float",
+                  viewDimension: b.viewDimension || "2d",
+                  multisampled: Boolean(b.multisampled),
+                },
+              };
+            }
+            return {
+              binding: b.binding,
+              visibility: shaderStageCompute,
+              buffer: {
+                type: b.bufferType || (b.readOnly ? "read-only-storage" : "storage"),
+              },
+            };
+          }),
         });
         layout = this.device.createPipelineLayout({
           label: `${pso.name}-layout`,
@@ -963,12 +1175,56 @@ export class WebGpuMetalBridge {
     const maxTgMem = Math.max(16384, Math.min(32768, limits.maxComputeWorkgroupStorageSize ?? 16384));
 
     let encoder = null;
+    let activeRenderPass = null;
     const uploadedInBatch = new Set();
     const touchedWritable = new Map();
     const tempBuffers = [];
     const liveStaging = new Set();
+    const unalignedTexReadbacks = [];
+
+    const ensureEncoder = () => {
+      if (!encoder) {
+        encoder = this.device.createCommandEncoder({ label: "kmtl-commit" });
+      }
+      return encoder;
+    };
+
+    const ensureBufferUploaded = (handle) => {
+      if (uploadedInBatch.has(handle)) return;
+      const brec = this.buffers.get(handle);
+      if (!brec) {
+        throw new Error(`unknown buffer handle ${handle}`);
+      }
+      const shm = this._getShm();
+      if (brec.shmOffset + brec.size > shm.byteLength) {
+        throw new RangeError("buffer SHM slice out of bounds");
+      }
+      this.device.queue.writeBuffer(
+        brec.gpuBuffer,
+        0,
+        shm.subarray(brec.shmOffset, brec.shmOffset + brec.size),
+      );
+      uploadedInBatch.add(handle);
+    };
+
+    const markBufferWritable = (handle, gen) => {
+      touchedWritable.set(handle, gen);
+    };
+
+    const gfxCtx = {
+      ensureBufferUploaded,
+      markBufferWritable,
+      getShm: () => this._getShm(),
+      tempBuffers,
+      liveStaging,
+      unalignedTexReadbacks,
+    };
 
     const flushGpuBatch = async () => {
+      if (activeRenderPass) {
+        activeRenderPass.pass.end();
+        activeRenderPass = null;
+      }
       if (!encoder) {
         return;
       }
@@ -988,6 +1244,7 @@ export class WebGpuMetalBridge {
         encoder.copyBufferToBuffer(brec.gpuBuffer, 0, staging, 0, brec.size);
         readbacks.push({ handle, gen, shmOffset: brec.shmOffset, size: brec.size, staging });
       }
+      const texReadbacks = unalignedTexReadbacks.splice(0);
       this.device.queue.submit([encoder.finish()]);
       encoder = null;
       uploadedInBatch.clear();
@@ -1016,10 +1273,39 @@ export class WebGpuMetalBridge {
         rb.staging.destroy();
         liveStaging.delete(rb.staging);
       }
+
+      for (const rb of texReadbacks) {
+        await rb.staging.mapAsync(GPUMapMode.READ);
+        if (this._resetGen !== rg) {
+          rb.staging.unmap();
+          rb.staging.destroy();
+          liveStaging.delete(rb.staging);
+          throw new Error("WebGPU bridge reset during texture readback");
+        }
+        const mapped = new Uint8Array(rb.staging.getMappedRange());
+        const shm = this._getShm();
+        const live = this.buffers.get(rb.handle);
+        if (live && live.gen === rb.gen) {
+          for (let z = 0; z < rb.d; z++) {
+            for (let y = 0; y < rb.h; y++) {
+              const srcOff = z * rb.alignedBpi + y * rb.alignedBpr;
+              const dstOff = live.shmOffset + rb.bufOffset + z * rb.dstBpi + y * rb.dstBpr;
+              if (dstOff + rb.minRowBytes <= shm.byteLength) {
+                shm.set(mapped.subarray(srcOff, srcOff + rb.minRowBytes), dstOff);
+              }
+            }
+          }
+        }
+        rb.staging.unmap();
+        rb.staging.destroy();
+        liveStaging.delete(rb.staging);
+      }
     };
 
     let curPso = null;
     const slotBindings = new Map();
+    const computeTextures = new Map();
+    const computeSamplers = new Map();
     const tgMemLengths = new Map();
 
     this.device.pushErrorScope("validation");
@@ -1028,20 +1314,60 @@ export class WebGpuMetalBridge {
       for (const cmd of commands) {
         switch (cmd.op) {
           case KMTL_CMD.BEGIN_COMPUTE:
+            if (activeRenderPass) {
+              activeRenderPass.pass.end();
+              activeRenderPass = null;
+            }
             slotBindings.clear();
+            computeTextures.clear();
+            computeSamplers.clear();
             tgMemLengths.clear();
             curPso = null;
             break;
           case KMTL_CMD.BEGIN_BLIT:
+            if (activeRenderPass) {
+              activeRenderPass.pass.end();
+              activeRenderPass = null;
+            }
             await flushGpuBatch();
             slotBindings.clear();
+            computeTextures.clear();
+            computeSamplers.clear();
             tgMemLengths.clear();
             curPso = null;
             break;
+          case KMTL_CMD.BEGIN_RENDER_PASS:
+            if (activeRenderPass) {
+              activeRenderPass.pass.end();
+              activeRenderPass = null;
+            }
+            ensureEncoder();
+            activeRenderPass = this.graphics.beginRenderPass(encoder, cmd);
+            break;
           case KMTL_CMD.END_ENCODER:
+            if (activeRenderPass) {
+              activeRenderPass.pass.end();
+              activeRenderPass = null;
+            }
             slotBindings.clear();
+            computeTextures.clear();
+            computeSamplers.clear();
             tgMemLengths.clear();
             curPso = null;
+            break;
+          case KMTL_CMD.SET_COMPUTE_TEXTURE:
+            if (cmd.texHandle === 0n || cmd.texHandle === 0) {
+              computeTextures.delete(cmd.slot);
+            } else {
+              computeTextures.set(cmd.slot, cmd.texHandle);
+            }
+            break;
+          case KMTL_CMD.SET_COMPUTE_SAMPLER:
+            if (cmd.samplerHandle === 0n || cmd.samplerHandle === 0) {
+              computeSamplers.delete(cmd.slot);
+            } else {
+              computeSamplers.set(cmd.slot, cmd.samplerHandle);
+            }
             break;
           case KMTL_CMD.SET_PIPELINE:
             curPso = cmd.psoHandle;
@@ -1162,7 +1488,7 @@ export class WebGpuMetalBridge {
             // slices via GPU copyBufferToBuffer (4-byte aligned) or SHM staging (sub-4-byte).
             const writableInDispatch = new Set();
             for (const binfo of compiled.bindings) {
-              if (!binfo.readOnly) {
+              if ((!binfo.kind || binfo.kind === "buffer") && !binfo.readOnly) {
                 const bound = slotBindings.get(binfo.binding);
                 if (bound && bound.type === "buf") {
                   writableInDispatch.add(bound.handle);
@@ -1171,10 +1497,40 @@ export class WebGpuMetalBridge {
             }
 
             for (const binfo of compiled.bindings) {
+              if (binfo.kind === "texture" || binfo.kind === "storageTexture") {
+                const texSlot = binfo.binding - TEXTURE_BINDING_BASE;
+                const texHandle = computeTextures.get(texSlot);
+                const trec = texHandle ? this.graphics.textures.get(texHandle) : null;
+                if (!trec) {
+                  throw new Error(`missing compute texture at slot ${texSlot}`);
+                }
+                bgEntries.push({
+                  binding: binfo.binding,
+                  resource: trec.defaultView,
+                });
+                continue;
+              }
+              if (binfo.kind === "sampler") {
+                const sampSlot = binfo.binding - SAMPLER_BINDING_BASE;
+                const sampHandle = computeSamplers.get(sampSlot);
+                const srec = sampHandle ? this.graphics.samplers.get(sampHandle) : null;
+                if (!srec) {
+                  throw new Error(`missing compute sampler at slot ${sampSlot}`);
+                }
+                bgEntries.push({
+                  binding: binfo.binding,
+                  resource: srec.gpuSampler,
+                });
+                continue;
+              }
               const bound = slotBindings.get(binfo.binding);
               if (!bound) {
                 throw new Error(`missing binding at slot ${binfo.binding}`);
               }
+              const isUniform = binfo.bufferType === "uniform";
+              const effMaxBind = isUniform
+                ? limits.maxUniformBufferBindingSize ?? 65536
+                : maxBindingSize;
               if (bound.type === "buf") {
                 const brec = this.buffers.get(bound.handle);
                 if (!brec) {
@@ -1183,8 +1539,10 @@ export class WebGpuMetalBridge {
                 if (bound.offset >= brec.size) {
                   throw new RangeError("SetBuffer offset out of bounds");
                 }
-                const bindSize = brec.size - bound.offset;
-                if (bindSize === 0 || bindSize > maxBindingSize) {
+                const bindSize = isUniform
+                  ? Math.min(brec.size - bound.offset, effMaxBind)
+                  : brec.size - bound.offset;
+                if (bindSize === 0 || bindSize > effMaxBind) {
                   throw new RangeError("storage buffer binding size out of limits");
                 }
                 const sub4 = (bound.offset & 3) !== 0;
@@ -1300,7 +1658,9 @@ export class WebGpuMetalBridge {
                 padded.set(bound.data);
                 const tmp = this.device.createBuffer({
                   size: aligned,
-                  usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                  usage:
+                    (isUniform ? GPUBufferUsage.UNIFORM || 0x40 : GPUBufferUsage.STORAGE) |
+                    GPUBufferUsage.COPY_DST,
                 });
                 this.device.queue.writeBuffer(tmp, 0, padded);
                 tempBuffers.push(tmp);
@@ -1358,6 +1718,9 @@ export class WebGpuMetalBridge {
             break;
           }
           case KMTL_CMD.BLIT_COPY_BUFFER: {
+            if (encoder) {
+              await flushGpuBatch();
+            }
             const s = this.buffers.get(cmd.srcHandle);
             const d = this.buffers.get(cmd.dstHandle);
             if (!s || !d) {
@@ -1383,6 +1746,9 @@ export class WebGpuMetalBridge {
             break;
           }
           case KMTL_CMD.BLIT_FILL_BUFFER: {
+            if (encoder) {
+              await flushGpuBatch();
+            }
             const d = this.buffers.get(cmd.dstHandle);
             if (!d) {
               throw new Error("unknown buffer handle in BLIT_FILL_BUFFER");
@@ -1403,7 +1769,38 @@ export class WebGpuMetalBridge {
             );
             break;
           }
+          case KMTL_CMD.BLIT_COPY_BUFFER_TO_TEXTURE: {
+            const trec = this.graphics.textures.get(cmd.texHandle);
+            const minRowBytes = trec ? cmd.w * trec.fmtInfo.bpp : 0;
+            const srcBpr = cmd.bytesPerRow > 0 ? cmd.bytesPerRow : minRowBytes;
+            const needsShmRepack =
+              (cmd.bufOffset & 3) !== 0 || srcBpr < minRowBytes || srcBpr % 256 !== 0;
+            if (needsShmRepack && touchedWritable.has(cmd.bufHandle)) {
+              await flushGpuBatch();
+            }
+            ensureEncoder();
+            this.graphics.encodeCopyBufferToTexture(encoder, cmd, gfxCtx);
+            break;
+          }
+          case KMTL_CMD.BLIT_COPY_TEXTURE_TO_BUFFER: {
+            ensureEncoder();
+            this.graphics.encodeCopyTextureToBuffer(encoder, cmd, gfxCtx);
+            break;
+          }
+          case KMTL_CMD.BLIT_COPY_TEXTURE_TO_TEXTURE: {
+            ensureEncoder();
+            this.graphics.encodeCopyTextureToTexture(encoder, cmd);
+            break;
+          }
+          case KMTL_CMD.BLIT_GENERATE_MIPMAPS: {
+            ensureEncoder();
+            this.graphics.encodeGenerateMipmaps(encoder, cmd.texHandle);
+            break;
+          }
           default:
+            if (activeRenderPass) {
+              this.graphics.executeRenderCmd(activeRenderPass, cmd, gfxCtx);
+            }
             break;
         }
       }
@@ -1421,6 +1818,14 @@ export class WebGpuMetalBridge {
       };
       return this._lastTiming;
     } finally {
+      if (activeRenderPass) {
+        try {
+          activeRenderPass.pass.end();
+        } catch {
+          // Ignore pass cleanup errors after an exception.
+        }
+        activeRenderPass = null;
+      }
       if (!scopePopped) {
         await this.device.popErrorScope().catch(() => {});
       }

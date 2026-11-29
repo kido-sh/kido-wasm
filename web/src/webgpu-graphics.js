@@ -1,0 +1,2672 @@
+/**
+ * Modular WebGPU 3D graphics engine for `kido-wasm` Stage G3.
+ *
+ * Implements Stage G1 `kmtl_proto` graphics resources, render passes, texture blits,
+ * GPU mipmap generation, 256-byte row alignment repacking, and live `OffscreenCanvas`
+ * presentation using the shared Stage G3 binding ABI:
+ *   - Group 0 (Vertex / Compute): buffers 0..30, textures 32..47, samplers 48..63
+ *   - Group 1 (Fragment):         buffers 0..30, textures 32..47, samplers 48..63
+ *   - Vertex attributes:          [[attribute(i)]] -> @location(i)
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+export const KMTL_GFX_CMD = Object.freeze({
+  SET_COMPUTE_TEXTURE: 12,
+  SET_COMPUTE_SAMPLER: 13,
+  BLIT_COPY_BUFFER_TO_TEXTURE: 23,
+  BLIT_COPY_TEXTURE_TO_BUFFER: 24,
+  BLIT_COPY_TEXTURE_TO_TEXTURE: 25,
+  BLIT_GENERATE_MIPMAPS: 26,
+  BEGIN_RENDER_PASS: 40,
+  SET_RENDER_PIPELINE: 41,
+  SET_VIEWPORT: 42,
+  SET_VIEWPORTS: 43,
+  SET_SCISSOR_RECT: 44,
+  SET_SCISSOR_RECTS: 45,
+  SET_CULL_MODE: 46,
+  SET_FRONT_FACING_WINDING: 47,
+  SET_TRIANGLE_FILL_MODE: 48,
+  SET_DEPTH_STENCIL_STATE: 49,
+  SET_DEPTH_BIAS: 50,
+  SET_DEPTH_CLIP_MODE: 51,
+  SET_STENCIL_REF: 52,
+  SET_BLEND_COLOR: 53,
+  SET_VERTEX_BUFFER: 60,
+  SET_VERTEX_BUFFER_OFFSET: 61,
+  SET_VERTEX_BYTES: 62,
+  SET_VERTEX_TEXTURE: 63,
+  SET_VERTEX_SAMPLER: 64,
+  SET_FRAGMENT_BUFFER: 65,
+  SET_FRAGMENT_BUFFER_OFFSET: 66,
+  SET_FRAGMENT_BYTES: 67,
+  SET_FRAGMENT_TEXTURE: 68,
+  SET_FRAGMENT_SAMPLER: 69,
+  DRAW_PRIMITIVES: 70,
+  DRAW_INDEXED_PRIMITIVES: 71,
+  DRAW_PRIMITIVES_INDIRECT: 72,
+  DRAW_INDEXED_PRIMITIVES_INDIRECT: 73,
+});
+
+export const MTL_FUNCTION_TYPE = Object.freeze({
+  VERTEX: 1,
+  FRAGMENT: 2,
+  KERNEL: 3,
+});
+
+export const KMTL_TEX_DESC_FLAG_SWIZZLE = 1 << 0;
+export const KMTL_TEX_DESC_FLAG_VIEW = 1 << 1;
+
+export const KMTL_RPSO_FLAG_ALPHA_TO_COVERAGE = 1 << 0;
+export const KMTL_RPSO_FLAG_ALPHA_TO_ONE = 1 << 1;
+export const KMTL_RPSO_FLAG_RASTER_ENABLED = 1 << 2;
+
+export const TEXTURE_BINDING_BASE = 32;
+export const SAMPLER_BINDING_BASE = 48;
+
+const MAX_SET_BYTES = 4096;
+const MAX_RENDER_PSO_VARIANTS = 128;
+
+export function alignUp(val, align) {
+  if (align <= 1) return val;
+  return Math.ceil(val / align) * align;
+}
+
+export function alignUp256(val) {
+  return Math.max(256, alignUp(val, 256));
+}
+
+function alignUp4(val) {
+  return Math.max(4, alignUp(val, 4));
+}
+
+function toSafeNum(big, label) {
+  if (big < 0n || big > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new RangeError(`${label} out of safe integer range`);
+  }
+  return Number(big);
+}
+
+/**
+ * Exact Apple MTLPixelFormat -> WebGPU GPUTextureFormat + layout metadata.
+ */
+const MTL_PIXEL_FORMAT_TABLE = Object.freeze({
+  1: { format: "r8unorm", bpp: 1, renderable: true, filterable: true },
+  10: { format: "r8unorm", bpp: 1, renderable: true, filterable: true },
+  12: { format: "r8snorm", bpp: 1, renderable: false, filterable: true },
+  13: { format: "r8uint", bpp: 1, renderable: true, int: true },
+  14: { format: "r8sint", bpp: 1, renderable: true, int: true },
+  23: { format: "r16uint", bpp: 2, renderable: true, int: true },
+  24: { format: "r16sint", bpp: 2, renderable: true, int: true },
+  25: { format: "r16float", bpp: 2, renderable: true, filterable: true },
+  30: { format: "rg8unorm", bpp: 2, renderable: true, filterable: true },
+  32: { format: "rg8snorm", bpp: 2, renderable: false, filterable: true },
+  33: { format: "rg8uint", bpp: 2, renderable: true, int: true },
+  34: { format: "rg8sint", bpp: 2, renderable: true, int: true },
+  53: { format: "r32uint", bpp: 4, renderable: true, int: true, storage: true },
+  54: { format: "r32sint", bpp: 4, renderable: true, int: true, storage: true },
+  55: { format: "r32float", bpp: 4, renderable: true, filterable: false, storage: true },
+  63: { format: "rg16uint", bpp: 4, renderable: true, int: true },
+  64: { format: "rg16sint", bpp: 4, renderable: true, int: true },
+  65: { format: "rg16float", bpp: 4, renderable: true, filterable: true },
+  70: { format: "rgba8unorm", bpp: 4, renderable: true, filterable: true, storage: true },
+  71: { format: "rgba8unorm-srgb", bpp: 4, renderable: true, filterable: true },
+  72: { format: "rgba8snorm", bpp: 4, renderable: false, filterable: true, storage: true },
+  73: { format: "rgba8uint", bpp: 4, renderable: true, int: true, storage: true },
+  74: { format: "rgba8sint", bpp: 4, renderable: true, int: true, storage: true },
+  80: { format: "bgra8unorm", bpp: 4, renderable: true, filterable: true },
+  81: { format: "bgra8unorm-srgb", bpp: 4, renderable: true, filterable: true },
+  90: { format: "rgb10a2unorm", bpp: 4, renderable: true, filterable: true },
+  91: { format: "rgb10a2uint", bpp: 4, renderable: true, int: true },
+  92: { format: "rg11b10ufloat", bpp: 4, renderable: true, filterable: true },
+  93: { format: "rgb9e5ufloat", bpp: 4, renderable: false, filterable: true },
+  103: { format: "rg32uint", bpp: 8, renderable: true, int: true, storage: true },
+  104: { format: "rg32sint", bpp: 8, renderable: true, int: true, storage: true },
+  105: { format: "rg32float", bpp: 8, renderable: true, filterable: false, storage: true },
+  113: { format: "rgba16uint", bpp: 8, renderable: true, int: true, storage: true },
+  114: { format: "rgba16sint", bpp: 8, renderable: true, int: true, storage: true },
+  115: { format: "rgba16float", bpp: 8, renderable: true, filterable: true, storage: true },
+  123: { format: "rgba32uint", bpp: 16, renderable: true, int: true, storage: true },
+  124: { format: "rgba32sint", bpp: 16, renderable: true, int: true, storage: true },
+  125: { format: "rgba32float", bpp: 16, renderable: true, filterable: false, storage: true },
+  250: { format: "depth16unorm", bpp: 2, renderable: true, depth: true },
+  252: { format: "depth32float", bpp: 4, renderable: true, depth: true },
+  253: { format: "stencil8", bpp: 1, renderable: true, stencil: true },
+  255: { format: "depth24plus-stencil8", bpp: 4, renderable: true, depth: true, stencil: true },
+  260: {
+    format: "depth32float-stencil8",
+    bpp: 8,
+    renderable: true,
+    depth: true,
+    stencil: true,
+    optionalFeature: "depth32float-stencil8",
+    fallbackFormat: "depth24plus-stencil8",
+  },
+});
+
+export function mapMetalPixelFormat(mtlFmt, device = null) {
+  const entry = MTL_PIXEL_FORMAT_TABLE[mtlFmt];
+  if (!entry) {
+    throw new RangeError(`unsupported MTLPixelFormat ${mtlFmt}`);
+  }
+  if (entry.optionalFeature && device?.features && !device.features.has(entry.optionalFeature)) {
+    return {
+      ...entry,
+      format: entry.fallbackFormat,
+    };
+  }
+  return entry;
+}
+
+const MTL_VERTEX_FORMAT_TABLE = Object.freeze({
+  1: "uint8x2",
+  3: "uint8x4",
+  4: "sint8x2",
+  6: "sint8x4",
+  7: "unorm8x2",
+  9: "unorm8x4",
+  10: "snorm8x2",
+  12: "snorm8x4",
+  13: "uint16x2",
+  15: "uint16x4",
+  16: "sint16x2",
+  18: "sint16x4",
+  19: "unorm16x2",
+  21: "unorm16x4",
+  22: "snorm16x2",
+  24: "snorm16x4",
+  25: "float16x2",
+  27: "float16x4",
+  28: "float32",
+  29: "float32x2",
+  30: "float32x3",
+  31: "float32x4",
+  32: "sint32",
+  33: "sint32x2",
+  34: "sint32x3",
+  35: "sint32x4",
+  36: "uint32",
+  37: "uint32x2",
+  38: "uint32x3",
+  39: "uint32x4",
+  41: "unorm10-10-10-2",
+  42: "unorm8x4-bgra",
+});
+
+export function mapMetalVertexFormat(mtlFmt) {
+  const fmt = MTL_VERTEX_FORMAT_TABLE[mtlFmt];
+  if (!fmt) {
+    throw new RangeError(`unsupported MTLVertexFormat ${mtlFmt}`);
+  }
+  return fmt;
+}
+
+const MTL_COMPARE_FUNCS = [
+  "never",
+  "less",
+  "equal",
+  "less-equal",
+  "greater",
+  "not-equal",
+  "greater-equal",
+  "always",
+];
+
+export function mapMetalCompare(fn) {
+  return MTL_COMPARE_FUNCS[fn] || "always";
+}
+
+const MTL_STENCIL_OPS = [
+  "keep",
+  "zero",
+  "replace",
+  "increment-clamp",
+  "decrement-clamp",
+  "invert",
+  "increment-wrap",
+  "decrement-wrap",
+];
+
+export function mapMetalStencilOp(op) {
+  return MTL_STENCIL_OPS[op] || "keep";
+}
+
+const MTL_BLEND_OPS = ["add", "subtract", "reverse-subtract", "min", "max"];
+
+export function mapMetalBlendOp(op) {
+  return MTL_BLEND_OPS[op] || "add";
+}
+
+const MTL_BLEND_FACTORS = [
+  "zero",
+  "one",
+  "src",
+  "one-minus-src",
+  "src-alpha",
+  "one-minus-src-alpha",
+  "dst",
+  "one-minus-dst",
+  "dst-alpha",
+  "one-minus-dst-alpha",
+  "src-alpha-saturated",
+  "constant",
+  "one-minus-constant",
+  "constant",
+  "one-minus-constant",
+  "src1",
+  "one-minus-src1",
+  "src1-alpha",
+  "one-minus-src1-alpha",
+];
+
+export function mapMetalBlendFactor(f) {
+  return MTL_BLEND_FACTORS[f] || "one";
+}
+
+/**
+ * Convert Apple MTLColorWriteMask (R=8, G=4, B=2, A=1) to WebGPU GPUColorWrite (R=1, G=2, B=4, A=8).
+ */
+export function mapMetalColorWriteMask(mtlMask) {
+  const m = mtlMask & 0xf;
+  let out = 0;
+  if (m & 0x8) out |= 0x1;
+  if (m & 0x4) out |= 0x2;
+  if (m & 0x2) out |= 0x4;
+  if (m & 0x1) out |= 0x8;
+  return out;
+}
+
+export function mapMetalAddressMode(mode) {
+  switch (mode) {
+    case 0:
+      return "clamp-to-edge";
+    case 1:
+      return "mirror-repeat";
+    case 2:
+      return "repeat";
+    case 3:
+      return "mirror-repeat";
+    default:
+      return "clamp-to-edge";
+  }
+}
+
+export function mapMetalPrimitiveType(pt) {
+  switch (pt) {
+    case 0:
+      return "point-list";
+    case 1:
+      return "line-list";
+    case 2:
+      return "line-strip";
+    case 3:
+      return "triangle-list";
+    case 4:
+      return "triangle-strip";
+    default:
+      return "triangle-list";
+  }
+}
+
+export function mapMetalCullMode(mode) {
+  if (mode === 1) return "front";
+  if (mode === 2) return "back";
+  return "none";
+}
+
+export function mapMetalFrontFace(winding) {
+  return winding === 1 ? "ccw" : "cw";
+}
+
+export function mapMetalLoadAction(action) {
+  return action === 1 ? "load" : "clear";
+}
+
+export function mapMetalStoreAction(action) {
+  if (action === 0 || action === 2) return "discard";
+  return "store";
+}
+
+function mapTextureDimensions(texType, width, height, depth, arrayLength) {
+  switch (texType) {
+    case 0: // 1D
+      return { dimension: "1d", viewDimension: "1d", w: width, h: 1, d: 1, layers: 1 };
+    case 1: // 1DArray -> WebGPU 2d-array of height 1
+      return {
+        dimension: "2d",
+        viewDimension: "2d-array",
+        w: width,
+        h: 1,
+        d: Math.max(1, arrayLength),
+        layers: Math.max(1, arrayLength),
+      };
+    case 2: // 2D
+      return { dimension: "2d", viewDimension: "2d", w: width, h: height, d: 1, layers: 1 };
+    case 3: // 2DArray
+      return {
+        dimension: "2d",
+        viewDimension: "2d-array",
+        w: width,
+        h: height,
+        d: Math.max(1, arrayLength),
+        layers: Math.max(1, arrayLength),
+      };
+    case 4: // 2DMultisample
+      return {
+        dimension: "2d",
+        viewDimension: "2d",
+        w: width,
+        h: height,
+        d: 1,
+        layers: 1,
+        multisampled: true,
+      };
+    case 5: // Cube
+      return { dimension: "2d", viewDimension: "cube", w: width, h: height, d: 6, layers: 6 };
+    case 6: // CubeArray
+      return {
+        dimension: "2d",
+        viewDimension: "cube-array",
+        w: width,
+        h: height,
+        d: Math.max(1, arrayLength) * 6,
+        layers: Math.max(1, arrayLength) * 6,
+      };
+    case 7: // 3D
+      return { dimension: "3d", viewDimension: "3d", w: width, h: height, d: depth, layers: 1 };
+    case 8: // 2DMultisampleArray
+      return {
+        dimension: "2d",
+        viewDimension: "2d-array",
+        w: width,
+        h: height,
+        d: Math.max(1, arrayLength),
+        layers: Math.max(1, arrayLength),
+        multisampled: true,
+      };
+    default:
+      throw new RangeError(`unsupported MTLTextureType ${texType}`);
+  }
+}
+
+/**
+ * Decode Stage G1 `struct kmtl_texture_desc` (80 bytes).
+ */
+export function decodeTextureDesc(bytes) {
+  if (bytes.byteLength < 80) {
+    throw new RangeError("truncated kmtl_texture_desc");
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    textureType: v.getUint32(0, true),
+    pixelFormat: v.getUint32(4, true),
+    width: v.getUint32(8, true),
+    height: v.getUint32(12, true),
+    depth: v.getUint32(16, true),
+    mipmapLevelCount: v.getUint32(20, true),
+    sampleCount: v.getUint32(24, true),
+    arrayLength: v.getUint32(28, true),
+    resourceOptions: v.getUint32(32, true),
+    storageMode: v.getUint32(36, true),
+    usage: v.getUint32(40, true),
+    allowGpuOptimized: v.getUint32(44, true),
+    parentHandle: v.getBigUint64(48, true),
+    baseLevel: v.getUint32(56, true),
+    levelCount: v.getUint32(60, true),
+    baseSlice: v.getUint32(64, true),
+    sliceCount: v.getUint32(68, true),
+    swizzle: [bytes[72], bytes[73], bytes[74], bytes[75]],
+    flags: v.getUint32(76, true),
+  };
+}
+
+/**
+ * Decode Stage G1 `struct kmtl_tex_region_req` (64 bytes).
+ */
+export function decodeTexRegionReq(bytes) {
+  if (bytes.byteLength < 64) {
+    throw new RangeError("truncated kmtl_tex_region_req");
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    x: v.getUint32(0, true),
+    y: v.getUint32(4, true),
+    z: v.getUint32(8, true),
+    width: v.getUint32(12, true),
+    height: v.getUint32(16, true),
+    depth: v.getUint32(20, true),
+    mipmapLevel: v.getUint32(24, true),
+    slice: v.getUint32(28, true),
+    bytesPerRow: toSafeNum(v.getBigUint64(32, true), "bytesPerRow"),
+    bytesPerImage: toSafeNum(v.getBigUint64(40, true), "bytesPerImage"),
+    dataLen: toSafeNum(v.getBigUint64(48, true), "dataLen"),
+    flags: v.getUint32(56, true),
+  };
+}
+
+/**
+ * Decode Stage G1 `struct kmtl_sampler_desc` (64 bytes).
+ */
+export function decodeSamplerDesc(bytes) {
+  if (bytes.byteLength < 64) {
+    throw new RangeError("truncated kmtl_sampler_desc");
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    minFilter: v.getUint32(0, true),
+    magFilter: v.getUint32(4, true),
+    mipFilter: v.getUint32(8, true),
+    maxAnisotropy: v.getUint32(12, true),
+    sAddressMode: v.getUint32(16, true),
+    tAddressMode: v.getUint32(20, true),
+    rAddressMode: v.getUint32(24, true),
+    borderColor: v.getUint32(28, true),
+    normalizedCoordinates: v.getUint32(32, true) !== 0,
+    compareFunction: v.getUint32(36, true),
+    lodMinClamp: v.getFloat32(40, true),
+    lodMaxClamp: v.getFloat32(44, true),
+    lodAverage: v.getUint32(48, true) !== 0,
+    supportArgumentBuffers: v.getUint32(52, true) !== 0,
+  };
+}
+
+function decodeStencilDesc(v, off) {
+  return {
+    compare: v.getUint32(off, true),
+    failOp: v.getUint32(off + 4, true),
+    depthFailOp: v.getUint32(off + 8, true),
+    passOp: v.getUint32(off + 12, true),
+    readMask: v.getUint32(off + 16, true),
+    writeMask: v.getUint32(off + 20, true),
+  };
+}
+
+/**
+ * Decode Stage G1 `struct kmtl_depth_stencil_desc` (64 bytes).
+ */
+export function decodeDepthStencilDesc(bytes) {
+  if (bytes.byteLength < 64) {
+    throw new RangeError("truncated kmtl_depth_stencil_desc");
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    depthCompareFunction: v.getUint32(0, true),
+    depthWriteEnabled: v.getUint32(4, true) !== 0,
+    hasFrontStencil: v.getUint32(8, true) !== 0,
+    hasBackStencil: v.getUint32(12, true) !== 0,
+    frontStencil: decodeStencilDesc(v, 16),
+    backStencil: decodeStencilDesc(v, 40),
+  };
+}
+
+/**
+ * Decode Stage G1 `struct kmtl_render_pipeline_desc` (192B + attrs + layouts + label).
+ */
+export function decodeRenderPipelineDesc(bytes) {
+  if (bytes.byteLength < 192) {
+    throw new RangeError("truncated kmtl_render_pipeline_desc");
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const vertexFnHandle = v.getBigUint64(0, true);
+  const fragmentFnHandle = v.getBigUint64(8, true);
+  const rasterSampleCount = v.getUint32(16, true) || 1;
+  const depthPixelFormat = v.getUint32(20, true);
+  const stencilPixelFormat = v.getUint32(24, true);
+  const inputPrimitiveTopology = v.getUint32(28, true);
+  const flags = v.getUint32(32, true);
+  const numVertexAttrs = v.getUint32(36, true);
+  const numVertexLayouts = v.getUint32(40, true);
+  const labelLen = v.getUint32(44, true);
+
+  const colorAttachments = [];
+  for (let i = 0; i < 8; i++) {
+    const off = 64 + i * 16;
+    colorAttachments.push({
+      pixelFormat: v.getUint32(off, true),
+      writeMask: v.getUint32(off + 4, true),
+      blendingEnabled: bytes[off + 8] !== 0,
+      rgbBlendOp: bytes[off + 9],
+      alphaBlendOp: bytes[off + 10],
+      srcRgbBlend: bytes[off + 11],
+      dstRgbBlend: bytes[off + 12],
+      srcAlphaBlend: bytes[off + 13],
+      dstAlphaBlend: bytes[off + 14],
+    });
+  }
+
+  let pos = 192;
+  const need = pos + numVertexAttrs * 16 + numVertexLayouts * 16 + labelLen;
+  if (need > bytes.byteLength) {
+    throw new RangeError("truncated render pipeline trailing descriptors");
+  }
+  const vertexAttrs = [];
+  for (let i = 0; i < numVertexAttrs; i++) {
+    vertexAttrs.push({
+      attrIndex: v.getUint32(pos, true),
+      format: v.getUint32(pos + 4, true),
+      offset: v.getUint32(pos + 8, true),
+      bufferIndex: v.getUint32(pos + 12, true),
+    });
+    pos += 16;
+  }
+  const vertexLayouts = [];
+  for (let i = 0; i < numVertexLayouts; i++) {
+    vertexLayouts.push({
+      layoutIndex: v.getUint32(pos, true),
+      stride: v.getUint32(pos + 4, true),
+      stepFunction: v.getUint32(pos + 8, true),
+      stepRate: v.getUint32(pos + 12, true),
+    });
+    pos += 16;
+  }
+  const label =
+    labelLen > 0
+      ? new TextDecoder().decode(bytes.subarray(pos, pos + labelLen))
+      : "";
+  return {
+    vertexFnHandle,
+    fragmentFnHandle,
+    rasterSampleCount,
+    depthPixelFormat,
+    stencilPixelFormat,
+    inputPrimitiveTopology,
+    flags,
+    colorAttachments,
+    vertexAttrs,
+    vertexLayouts,
+    label,
+  };
+}
+
+/**
+ * Decode a single Stage G1 graphics / texture-blit command record from a command stream.
+ * Returns null if `op` is not a Stage G1 graphics command.
+ */
+export function decodeGraphicsCmd(op, flags, size, view, bytes, pos) {
+  switch (op) {
+    case KMTL_GFX_CMD.SET_COMPUTE_TEXTURE:
+    case KMTL_GFX_CMD.SET_VERTEX_TEXTURE:
+    case KMTL_GFX_CMD.SET_FRAGMENT_TEXTURE:
+      if (size < 24) throw new RangeError("truncated SET_TEXTURE");
+      return {
+        op,
+        slot: view.getUint32(pos + 8, true),
+        texHandle: view.getBigUint64(pos + 16, true),
+      };
+    case KMTL_GFX_CMD.SET_COMPUTE_SAMPLER:
+    case KMTL_GFX_CMD.SET_VERTEX_SAMPLER:
+    case KMTL_GFX_CMD.SET_FRAGMENT_SAMPLER:
+      if (size < 32) throw new RangeError("truncated SET_SAMPLER");
+      return {
+        op,
+        slot: view.getUint32(pos + 8, true),
+        flags: view.getUint32(pos + 12, true),
+        samplerHandle: view.getBigUint64(pos + 16, true),
+        lodMin: view.getFloat32(pos + 24, true),
+        lodMax: view.getFloat32(pos + 28, true),
+      };
+    case KMTL_GFX_CMD.BLIT_COPY_BUFFER_TO_TEXTURE:
+    case KMTL_GFX_CMD.BLIT_COPY_TEXTURE_TO_BUFFER:
+      if (size < 88) throw new RangeError("truncated BLIT_BUF_TEX");
+      return {
+        op,
+        bufHandle: view.getBigUint64(pos + 8, true),
+        bufOffset: toSafeNum(view.getBigUint64(pos + 16, true), "bufOffset"),
+        bytesPerRow: toSafeNum(view.getBigUint64(pos + 24, true), "bytesPerRow"),
+        bytesPerImage: toSafeNum(view.getBigUint64(pos + 32, true), "bytesPerImage"),
+        texHandle: view.getBigUint64(pos + 40, true),
+        slice: view.getUint32(pos + 48, true),
+        level: view.getUint32(pos + 52, true),
+        ox: view.getUint32(pos + 56, true),
+        oy: view.getUint32(pos + 60, true),
+        oz: view.getUint32(pos + 64, true),
+        w: view.getUint32(pos + 68, true),
+        h: view.getUint32(pos + 72, true),
+        d: view.getUint32(pos + 76, true),
+        options: view.getUint32(pos + 80, true),
+      };
+    case KMTL_GFX_CMD.BLIT_COPY_TEXTURE_TO_TEXTURE:
+      if (size < 80) throw new RangeError("truncated BLIT_TEX_TEX");
+      return {
+        op,
+        srcHandle: view.getBigUint64(pos + 8, true),
+        dstHandle: view.getBigUint64(pos + 16, true),
+        srcSlice: view.getUint32(pos + 24, true),
+        srcLevel: view.getUint32(pos + 28, true),
+        srcX: view.getUint32(pos + 32, true),
+        srcY: view.getUint32(pos + 36, true),
+        srcZ: view.getUint32(pos + 40, true),
+        w: view.getUint32(pos + 44, true),
+        h: view.getUint32(pos + 48, true),
+        d: view.getUint32(pos + 52, true),
+        dstSlice: view.getUint32(pos + 56, true),
+        dstLevel: view.getUint32(pos + 60, true),
+        dstX: view.getUint32(pos + 64, true),
+        dstY: view.getUint32(pos + 68, true),
+        dstZ: view.getUint32(pos + 72, true),
+      };
+    case KMTL_GFX_CMD.BLIT_GENERATE_MIPMAPS:
+      if (size < 16) throw new RangeError("truncated BLIT_GENERATE_MIPMAPS");
+      return { op, texHandle: view.getBigUint64(pos + 8, true) };
+    case KMTL_GFX_CMD.BEGIN_RENDER_PASS: {
+      if (size < 144) throw new RangeError("truncated BEGIN_RENDER_PASS");
+      const colorCount = view.getUint32(pos + 8, true);
+      if (colorCount > 8 || size < 144 + colorCount * 80) {
+        throw new RangeError("invalid BEGIN_RENDER_PASS color count");
+      }
+      const depthOff = pos + 32;
+      const depth = {
+        texHandle: view.getBigUint64(depthOff, true),
+        resolveTexHandle: view.getBigUint64(depthOff + 8, true),
+        level: view.getUint32(depthOff + 16, true),
+        slice: view.getUint32(depthOff + 20, true),
+        depthPlane: view.getUint32(depthOff + 24, true),
+        resolveLevel: view.getUint32(depthOff + 28, true),
+        resolveSlice: view.getUint32(depthOff + 32, true),
+        resolveDepthPlane: view.getUint32(depthOff + 36, true),
+        loadAction: view.getUint16(depthOff + 40, true),
+        storeAction: view.getUint16(depthOff + 42, true),
+        resolveFilter: view.getUint32(depthOff + 44, true),
+        clearDepth: view.getFloat64(depthOff + 48, true),
+      };
+      const stencilOff = pos + 88;
+      const stencil = {
+        texHandle: view.getBigUint64(stencilOff, true),
+        resolveTexHandle: view.getBigUint64(stencilOff + 8, true),
+        level: view.getUint32(stencilOff + 16, true),
+        slice: view.getUint32(stencilOff + 20, true),
+        depthPlane: view.getUint32(stencilOff + 24, true),
+        resolveLevel: view.getUint32(stencilOff + 28, true),
+        resolveSlice: view.getUint32(stencilOff + 32, true),
+        resolveDepthPlane: view.getUint32(stencilOff + 36, true),
+        loadAction: view.getUint16(stencilOff + 40, true),
+        storeAction: view.getUint16(stencilOff + 42, true),
+        resolveFilter: view.getUint32(stencilOff + 44, true),
+        clearStencil: view.getUint32(stencilOff + 48, true),
+      };
+      const colors = [];
+      for (let i = 0; i < colorCount; i++) {
+        const co = pos + 144 + i * 80;
+        colors.push({
+          texHandle: view.getBigUint64(co, true),
+          resolveTexHandle: view.getBigUint64(co + 8, true),
+          level: view.getUint32(co + 16, true),
+          slice: view.getUint32(co + 20, true),
+          depthPlane: view.getUint32(co + 24, true),
+          resolveLevel: view.getUint32(co + 28, true),
+          resolveSlice: view.getUint32(co + 32, true),
+          resolveDepthPlane: view.getUint32(co + 36, true),
+          loadAction: view.getUint16(co + 40, true),
+          storeAction: view.getUint16(co + 42, true),
+          storeActionOptions: view.getUint32(co + 44, true),
+          clearColor: {
+            r: view.getFloat64(co + 48, true),
+            g: view.getFloat64(co + 56, true),
+            b: view.getFloat64(co + 64, true),
+            a: view.getFloat64(co + 72, true),
+          },
+        });
+      }
+      return {
+        op,
+        rtWidth: view.getUint32(pos + 16, true),
+        rtHeight: view.getUint32(pos + 20, true),
+        rtArrayLength: view.getUint32(pos + 24, true),
+        defaultSampleCount: view.getUint32(pos + 28, true),
+        depth,
+        stencil,
+        colors,
+      };
+    }
+    case KMTL_GFX_CMD.SET_RENDER_PIPELINE:
+      if (size < 16) throw new RangeError("truncated SET_RENDER_PIPELINE");
+      return { op, psoHandle: view.getBigUint64(pos + 8, true) };
+    case KMTL_GFX_CMD.SET_VIEWPORT:
+      if (size < 56) throw new RangeError("truncated SET_VIEWPORT");
+      return {
+        op,
+        originX: view.getFloat64(pos + 8, true),
+        originY: view.getFloat64(pos + 16, true),
+        width: view.getFloat64(pos + 24, true),
+        height: view.getFloat64(pos + 32, true),
+        znear: view.getFloat64(pos + 40, true),
+        zfar: view.getFloat64(pos + 48, true),
+      };
+    case KMTL_GFX_CMD.SET_VIEWPORTS: {
+      if (size < 16) throw new RangeError("truncated SET_VIEWPORTS");
+      const count = view.getUint32(pos + 8, true);
+      if (count === 0 || size < 16 + count * 48) throw new RangeError("bad SET_VIEWPORTS");
+      return {
+        op,
+        originX: view.getFloat64(pos + 16, true),
+        originY: view.getFloat64(pos + 24, true),
+        width: view.getFloat64(pos + 32, true),
+        height: view.getFloat64(pos + 40, true),
+        znear: view.getFloat64(pos + 48, true),
+        zfar: view.getFloat64(pos + 56, true),
+      };
+    }
+    case KMTL_GFX_CMD.SET_SCISSOR_RECT:
+      if (size < 40) throw new RangeError("truncated SET_SCISSOR_RECT");
+      return {
+        op,
+        x: toSafeNum(view.getBigUint64(pos + 8, true), "scissor.x"),
+        y: toSafeNum(view.getBigUint64(pos + 16, true), "scissor.y"),
+        width: toSafeNum(view.getBigUint64(pos + 24, true), "scissor.width"),
+        height: toSafeNum(view.getBigUint64(pos + 32, true), "scissor.height"),
+      };
+    case KMTL_GFX_CMD.SET_SCISSOR_RECTS: {
+      if (size < 16) throw new RangeError("truncated SET_SCISSOR_RECTS");
+      const count = view.getUint32(pos + 8, true);
+      if (count === 0 || size < 16 + count * 32) throw new RangeError("bad SET_SCISSOR_RECTS");
+      return {
+        op,
+        x: toSafeNum(view.getBigUint64(pos + 16, true), "scissor.x"),
+        y: toSafeNum(view.getBigUint64(pos + 24, true), "scissor.y"),
+        width: toSafeNum(view.getBigUint64(pos + 32, true), "scissor.width"),
+        height: toSafeNum(view.getBigUint64(pos + 40, true), "scissor.height"),
+      };
+    }
+    case KMTL_GFX_CMD.SET_CULL_MODE:
+      if (size < 16) throw new RangeError("truncated SET_CULL_MODE");
+      return { op, mode: view.getUint32(pos + 8, true) };
+    case KMTL_GFX_CMD.SET_FRONT_FACING_WINDING:
+      if (size < 16) throw new RangeError("truncated SET_FRONT_FACING_WINDING");
+      return { op, winding: view.getUint32(pos + 8, true) };
+    case KMTL_GFX_CMD.SET_TRIANGLE_FILL_MODE:
+      if (size < 16) throw new RangeError("truncated SET_TRIANGLE_FILL_MODE");
+      return { op, mode: view.getUint32(pos + 8, true) };
+    case KMTL_GFX_CMD.SET_DEPTH_STENCIL_STATE:
+      if (size < 16) throw new RangeError("truncated SET_DEPTH_STENCIL_STATE");
+      return { op, stateHandle: view.getBigUint64(pos + 8, true) };
+    case KMTL_GFX_CMD.SET_DEPTH_BIAS:
+      if (size < 24) throw new RangeError("truncated SET_DEPTH_BIAS");
+      return {
+        op,
+        depthBias: view.getFloat32(pos + 8, true),
+        slopeScale: view.getFloat32(pos + 12, true),
+        clamp: view.getFloat32(pos + 16, true),
+      };
+    case KMTL_GFX_CMD.SET_DEPTH_CLIP_MODE:
+      if (size < 16) throw new RangeError("truncated SET_DEPTH_CLIP_MODE");
+      return { op, mode: view.getUint32(pos + 8, true) };
+    case KMTL_GFX_CMD.SET_STENCIL_REF:
+      if (size < 16) throw new RangeError("truncated SET_STENCIL_REF");
+      return {
+        op,
+        front: view.getUint32(pos + 8, true),
+        back: flags & 1 ? view.getUint32(pos + 12, true) : view.getUint32(pos + 8, true),
+      };
+    case KMTL_GFX_CMD.SET_BLEND_COLOR:
+      if (size < 24) throw new RangeError("truncated SET_BLEND_COLOR");
+      return {
+        op,
+        r: view.getFloat32(pos + 8, true),
+        g: view.getFloat32(pos + 12, true),
+        b: view.getFloat32(pos + 16, true),
+        a: view.getFloat32(pos + 20, true),
+      };
+    case KMTL_GFX_CMD.SET_VERTEX_BUFFER:
+    case KMTL_GFX_CMD.SET_FRAGMENT_BUFFER:
+      if (size < 32) throw new RangeError("truncated SET_STAGE_BUFFER");
+      return {
+        op,
+        slot: view.getUint32(pos + 8, true),
+        bufHandle: view.getBigUint64(pos + 16, true),
+        offset: toSafeNum(view.getBigUint64(pos + 24, true), "stage buffer offset"),
+      };
+    case KMTL_GFX_CMD.SET_VERTEX_BUFFER_OFFSET:
+    case KMTL_GFX_CMD.SET_FRAGMENT_BUFFER_OFFSET:
+      if (size < 24) throw new RangeError("truncated SET_STAGE_BUFFER_OFFSET");
+      return {
+        op,
+        slot: view.getUint32(pos + 8, true),
+        offset: toSafeNum(view.getBigUint64(pos + 16, true), "stage buffer offset"),
+      };
+    case KMTL_GFX_CMD.SET_VERTEX_BYTES:
+    case KMTL_GFX_CMD.SET_FRAGMENT_BYTES: {
+      if (size < 16) throw new RangeError("truncated SET_STAGE_BYTES");
+      const slot = view.getUint32(pos + 8, true);
+      const length = view.getUint32(pos + 12, true);
+      if (length === 0 || length > MAX_SET_BYTES || 16 + length > size) {
+        throw new RangeError("invalid SET_STAGE_BYTES length");
+      }
+      return {
+        op,
+        slot,
+        data: bytes.slice(pos + 16, pos + 16 + length),
+      };
+    }
+    case KMTL_GFX_CMD.DRAW_PRIMITIVES:
+      if (size < 48) throw new RangeError("truncated DRAW_PRIMITIVES");
+      return {
+        op,
+        primitiveType: view.getUint32(pos + 8, true),
+        vertexStart: toSafeNum(view.getBigUint64(pos + 16, true), "vertexStart"),
+        vertexCount: toSafeNum(view.getBigUint64(pos + 24, true), "vertexCount"),
+        instanceCount: toSafeNum(view.getBigUint64(pos + 32, true), "instanceCount"),
+        baseInstance: toSafeNum(view.getBigUint64(pos + 40, true), "baseInstance"),
+      };
+    case KMTL_GFX_CMD.DRAW_INDEXED_PRIMITIVES:
+      if (size < 64) throw new RangeError("truncated DRAW_INDEXED_PRIMITIVES");
+      return {
+        op,
+        primitiveType: view.getUint32(pos + 8, true),
+        indexType: view.getUint32(pos + 12, true),
+        indexCount: toSafeNum(view.getBigUint64(pos + 16, true), "indexCount"),
+        indexBufHandle: view.getBigUint64(pos + 24, true),
+        indexBufOffset: toSafeNum(view.getBigUint64(pos + 32, true), "indexBufOffset"),
+        instanceCount: toSafeNum(view.getBigUint64(pos + 40, true), "instanceCount"),
+        baseVertex: Number(view.getBigInt64(pos + 48, true)),
+        baseInstance: toSafeNum(view.getBigUint64(pos + 56, true), "baseInstance"),
+      };
+    case KMTL_GFX_CMD.DRAW_PRIMITIVES_INDIRECT:
+      if (size < 32) throw new RangeError("truncated DRAW_PRIMITIVES_INDIRECT");
+      return {
+        op,
+        primitiveType: view.getUint32(pos + 8, true),
+        bufHandle: view.getBigUint64(pos + 16, true),
+        bufOffset: toSafeNum(view.getBigUint64(pos + 24, true), "indirect offset"),
+      };
+    case KMTL_GFX_CMD.DRAW_INDEXED_PRIMITIVES_INDIRECT:
+      if (size < 48) throw new RangeError("truncated DRAW_INDEXED_PRIMITIVES_INDIRECT");
+      return {
+        op,
+        primitiveType: view.getUint32(pos + 8, true),
+        indexType: view.getUint32(pos + 12, true),
+        indexBufHandle: view.getBigUint64(pos + 16, true),
+        indexBufOffset: toSafeNum(view.getBigUint64(pos + 24, true), "index offset"),
+        indirectBufHandle: view.getBigUint64(pos + 32, true),
+        indirectBufOffset: toSafeNum(view.getBigUint64(pos + 40, true), "indirect offset"),
+      };
+    default:
+      return null;
+  }
+}
+
+function stripWgslComments(code) {
+  return code
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\/\/[^\n]*/g, " ");
+}
+
+/**
+ * Reflect entry points and `@group(G) @binding(B)` resource declarations from WGSL source.
+ * Used to construct explicit `GPUBindGroupLayout`s containing only referenced bindings.
+ */
+export function reflectWgslModule(rawCode) {
+  const code = stripWgslComments(String(rawCode || ""));
+  const entryPoints = new Map();
+
+  // Match @vertex / @fragment / @compute (with optional @workgroup_size(...) etc.) fn <name>
+  const entryRe =
+    /@(vertex|fragment|compute)\b(?:[^;{]*?)fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  let m;
+  while ((m = entryRe.exec(code)) !== null) {
+    const stageStr = m[1];
+    const fnName = m[2];
+    const stage =
+      stageStr === "vertex"
+        ? MTL_FUNCTION_TYPE.VERTEX
+        : stageStr === "fragment"
+          ? MTL_FUNCTION_TYPE.FRAGMENT
+          : MTL_FUNCTION_TYPE.KERNEL;
+    entryPoints.set(fnName, stage);
+  }
+
+  // Match @group(G) @binding(B) or @binding(B) @group(G) followed by var...
+  const bindings = [];
+  const bindRe =
+    /(?:@group\(\s*(\d+)\s*\)\s*@binding\(\s*(\d+)\s*\)|@binding\(\s*(\d+)\s*\)\s*@group\(\s*(\d+)\s*\))\s*var(?:\s*<\s*([^>]+)\s*>)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^;=]+);/g;
+  while ((m = bindRe.exec(code)) !== null) {
+    const group = Number(m[1] !== undefined ? m[1] : m[4]);
+    const binding = Number(m[2] !== undefined ? m[2] : m[3]);
+    const addrSpace = (m[5] || "").replace(/\s+/g, "");
+    const varName = m[6];
+    const ty = m[7].trim();
+
+    if (addrSpace.startsWith("uniform")) {
+      bindings.push({
+        group,
+        binding,
+        varName,
+        kind: "buffer",
+        bufferType: "uniform",
+        readOnly: true,
+      });
+    } else if (addrSpace.startsWith("storage")) {
+      const readWrite = addrSpace.includes("read_write");
+      bindings.push({
+        group,
+        binding,
+        varName,
+        kind: "buffer",
+        bufferType: readWrite ? "storage" : "read-only-storage",
+        readOnly: !readWrite,
+      });
+    } else if (ty === "sampler") {
+      bindings.push({
+        group,
+        binding,
+        varName,
+        kind: "sampler",
+        samplerType: "filtering",
+      });
+    } else if (ty === "sampler_comparison") {
+      bindings.push({
+        group,
+        binding,
+        varName,
+        kind: "sampler",
+        samplerType: "comparison",
+      });
+    } else if (ty.startsWith("texture_storage_")) {
+      const sm = /^texture_storage_(\w+)\s*<\s*([^,\s>]+)\s*,\s*([^>\s]+)\s*>/.exec(ty);
+      if (sm) {
+        const viewDimension = sm[1].replace(/_/g, "-");
+        const format = sm[2];
+        const access =
+          sm[3] === "read"
+            ? "read-only"
+            : sm[3] === "read_write"
+              ? "read-write"
+              : "write-only";
+        bindings.push({
+          group,
+          binding,
+          varName,
+          kind: "storageTexture",
+          viewDimension,
+          format,
+          access,
+        });
+      }
+    } else if (ty.startsWith("texture_depth_")) {
+      const multisampled = ty.includes("multisampled");
+      let viewDimension = "2d";
+      if (ty.includes("2d_array")) viewDimension = "2d-array";
+      else if (ty.includes("cube_array")) viewDimension = "cube-array";
+      else if (ty.includes("cube")) viewDimension = "cube";
+      bindings.push({
+        group,
+        binding,
+        varName,
+        kind: "texture",
+        sampleType: "depth",
+        viewDimension,
+        multisampled,
+      });
+    } else if (ty.startsWith("texture_multisampled_2d")) {
+      const inner = /<\s*(\w+)\s*>/.exec(ty)?.[1] || "f32";
+      bindings.push({
+        group,
+        binding,
+        varName,
+        kind: "texture",
+        sampleType: inner === "u32" ? "uint" : inner === "i32" ? "sint" : "unfilterable-float",
+        viewDimension: "2d",
+        multisampled: true,
+      });
+    } else if (ty.startsWith("texture_")) {
+      const tm = /^texture_(1d|2d_array|2d|cube_array|cube|3d)\s*<\s*(\w+)\s*>/.exec(ty);
+      if (tm) {
+        const viewDimension = tm[1].replace(/_/g, "-");
+        const inner = tm[2];
+        const sampleType = inner === "u32" ? "uint" : inner === "i32" ? "sint" : "float";
+        bindings.push({
+          group,
+          binding,
+          varName,
+          kind: "texture",
+          sampleType,
+          viewDimension,
+          multisampled: false,
+        });
+      }
+    }
+  }
+
+  const functionBodies = extractWgslFunctionBodies(code);
+  return { entryPoints, bindings, functionBodies };
+}
+
+function extractWgslFunctionBodies(code) {
+  const bodies = new Map();
+  const fnRe = /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+  let m;
+  while ((m = fnRe.exec(code)) !== null) {
+    const fnName = m[1];
+    let i = m.index + m[0].length;
+    let paren = 1;
+    while (i < code.length && paren > 0) {
+      const ch = code[i++];
+      if (ch === "(") paren++;
+      else if (ch === ")") paren--;
+    }
+    const braceStart = code.indexOf("{", i);
+    if (braceStart < 0) continue;
+    let depth = 0;
+    let j = braceStart;
+    while (j < code.length) {
+      const ch = code[j++];
+      if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) break;
+      }
+    }
+    bodies.set(fnName, code.slice(braceStart, j));
+  }
+  return bodies;
+}
+
+export function filterBindingsForEntryPoint(reflected, entryPointName) {
+  if (!reflected || !Array.isArray(reflected.bindings)) {
+    return [];
+  }
+  const bodies = reflected.functionBodies;
+  if (!bodies || !entryPointName || !bodies.has(entryPointName)) {
+    return reflected.bindings;
+  }
+  const visited = new Set();
+  const queue = [entryPointName];
+  let reachable = "";
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    const body = bodies.get(cur);
+    if (!body) continue;
+    reachable += "\n" + body;
+    for (const candidate of bodies.keys()) {
+      if (!visited.has(candidate) && new RegExp(`\\b${candidate}\\s*\\(`).test(body)) {
+        queue.push(candidate);
+      }
+    }
+  }
+  return reflected.bindings.filter(
+    (b) => !b.varName || new RegExp(`\\b${b.varName}\\b`).test(reachable),
+  );
+}
+
+function buildBglEntry(b, visibility) {
+  if (b.kind === "buffer") {
+    return {
+      binding: b.binding,
+      visibility,
+      buffer: { type: b.bufferType },
+    };
+  }
+  if (b.kind === "sampler") {
+    return {
+      binding: b.binding,
+      visibility,
+      sampler: { type: b.samplerType },
+    };
+  }
+  if (b.kind === "storageTexture") {
+    return {
+      binding: b.binding,
+      visibility,
+      storageTexture: {
+        access: b.access,
+        format: b.format,
+        viewDimension: b.viewDimension,
+      },
+    };
+  }
+  return {
+    binding: b.binding,
+    visibility,
+    texture: {
+      sampleType: b.sampleType,
+      viewDimension: b.viewDimension,
+      multisampled: Boolean(b.multisampled),
+    },
+  };
+}
+
+const FULLSCREEN_BLIT_WGSL = /* wgsl */ `
+struct BlitOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_blit(@builtin(vertex_index) vid: u32) -> BlitOut {
+  var p = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>(3.0, -1.0),
+    vec2<f32>(-1.0, 3.0)
+  );
+  var uv = array<vec2<f32>, 3>(
+    vec2<f32>(0.0, 1.0),
+    vec2<f32>(2.0, 1.0),
+    vec2<f32>(0.0, -1.0)
+  );
+  var out: BlitOut;
+  out.pos = vec4<f32>(p[vid], 0.0, 1.0);
+  out.uv = uv[vid];
+  return out;
+}
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+
+@fragment
+fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
+  return textureSample(src_tex, src_samp, in.uv);
+}
+`;
+
+export class WebGpuGraphicsEngine {
+  /**
+   * @param {import("./webgpu-metal-bridge.js").WebGpuMetalBridge} bridge
+   * @param {{ onFramePresented?: (info: { width: number, height: number, fps: number, frameCount: number }) => void }} [options]
+   */
+  constructor(bridge, options = {}) {
+    this.bridge = bridge;
+    this.device = bridge.device;
+    this._onFramePresented =
+      typeof options.onFramePresented === "function" ? options.onFramePresented : null;
+
+    this.textures = new Map();
+    this.samplers = new Map();
+    this.depthStencils = new Map();
+    this.renderPipelines = new Map();
+
+    // Internal mipmap / canvas blit helper caches.
+    this._blitModule = null;
+    this._blitSampler = null;
+    this._blitBgl = null;
+    this._blitPipelines = new Map();
+
+    // Live OffscreenCanvas presentation state.
+    this._canvas = null;
+    this._canvasCtx = null;
+    this._canvasFormat = "bgra8unorm";
+    this._frameCount = 0;
+    this._fpsWindowStart = 0;
+    this._fpsWindowFrames = 0;
+    this._lastFps = 0;
+  }
+
+  _shaderStageBits() {
+    const g = typeof GPUShaderStage !== "undefined" ? GPUShaderStage : null;
+    return {
+      VERTEX: g ? g.VERTEX : 0x1,
+      FRAGMENT: g ? g.FRAGMENT : 0x2,
+      COMPUTE: g ? g.COMPUTE : 0x4,
+    };
+  }
+
+  _textureUsageBits() {
+    const g = typeof GPUTextureUsage !== "undefined" ? GPUTextureUsage : null;
+    return {
+      COPY_SRC: g ? g.COPY_SRC : 0x01,
+      COPY_DST: g ? g.COPY_DST : 0x02,
+      TEXTURE_BINDING: g ? g.TEXTURE_BINDING : 0x04,
+      STORAGE_BINDING: g ? g.STORAGE_BINDING : 0x08,
+      RENDER_ATTACHMENT: g ? g.RENDER_ATTACHMENT : 0x10,
+    };
+  }
+
+  /**
+   * Attach a transferred OffscreenCanvas (or HTMLCanvasElement) for live GPU presentation.
+   */
+  attachCanvas(canvas) {
+    this._canvas = canvas || null;
+    this._canvasCtx = null;
+    if (!canvas) return false;
+    const ctx = canvas.getContext("webgpu");
+    if (!ctx) {
+      throw new Error("OffscreenCanvas.getContext('webgpu') returned null");
+    }
+    const gpuObj = typeof self !== "undefined" ? self.navigator?.gpu : null;
+    this._canvasFormat =
+      gpuObj && typeof gpuObj.getPreferredCanvasFormat === "function"
+        ? gpuObj.getPreferredCanvasFormat()
+        : "bgra8unorm";
+    ctx.configure({
+      device: this.device,
+      format: this._canvasFormat,
+      alphaMode: "opaque",
+    });
+    this._canvasCtx = ctx;
+    return true;
+  }
+
+  _ensureBlitPipeline(targetFormat) {
+    let pso = this._blitPipelines.get(targetFormat);
+    if (pso) {
+      return { pipeline: pso, bgl: this._blitBgl, sampler: this._blitSampler };
+    }
+    if (!this._blitModule) {
+      this._blitModule = this.device.createShaderModule({
+        label: "kmtl-internal-blit",
+        code: FULLSCREEN_BLIT_WGSL,
+      });
+    }
+    if (!this._blitSampler) {
+      this._blitSampler = this.device.createSampler({
+        label: "kmtl-internal-blit-sampler",
+        magFilter: "linear",
+        minFilter: "linear",
+        mipmapFilter: "linear",
+        addressModeU: "clamp-to-edge",
+        addressModeV: "clamp-to-edge",
+      });
+    }
+    if (!this._blitBgl) {
+      const stages = this._shaderStageBits();
+      this._blitBgl = this.device.createBindGroupLayout({
+        label: "kmtl-internal-blit-bgl",
+        entries: [
+          {
+            binding: 0,
+            visibility: stages.FRAGMENT,
+            texture: { sampleType: "float", viewDimension: "2d", multisampled: false },
+          },
+          {
+            binding: 1,
+            visibility: stages.FRAGMENT,
+            sampler: { type: "filtering" },
+          },
+        ],
+      });
+    }
+    const layout = this.device.createPipelineLayout({
+      label: `kmtl-internal-blit-layout-${targetFormat}`,
+      bindGroupLayouts: [this._blitBgl],
+    });
+    pso = this.device.createRenderPipeline({
+      label: `kmtl-internal-blit-${targetFormat}`,
+      layout,
+      vertex: { module: this._blitModule, entryPoint: "vs_blit" },
+      fragment: {
+        module: this._blitModule,
+        entryPoint: "fs_blit",
+        targets: [{ format: targetFormat }],
+      },
+      primitive: { topology: "triangle-list" },
+    });
+    this._blitPipelines.set(targetFormat, pso);
+    return { pipeline: pso, bgl: this._blitBgl, sampler: this._blitSampler };
+  }
+
+  /**
+   * Present a texture handle onto the attached OffscreenCanvas swapchain texture.
+   */
+  presentTexture(texHandle, width = 0, height = 0) {
+    const rec = this.textures.get(texHandle);
+    if (!rec) {
+      throw new Error(`unknown texture handle ${texHandle}`);
+    }
+    const targetW = width > 0 ? width : rec.width;
+    const targetH = height > 0 ? height : rec.height;
+    return this.presentGpuTexture(rec.gpuTexture, targetW, targetH, rec.baseLevel || 0, rec.baseSlice || 0);
+  }
+
+  /**
+   * Blit any 2D GPUTexture onto the attached OffscreenCanvas swapchain texture.
+   */
+  presentGpuTexture(gpuTexture, width, height, mipLevel = 0, arrayLayer = 0) {
+    if (!this._canvas || !this._canvasCtx) {
+      return null;
+    }
+    const w = Math.max(1, width | 0);
+    const h = Math.max(1, height | 0);
+    if (this._canvas.width !== w || this._canvas.height !== h) {
+      this._canvas.width = w;
+      this._canvas.height = h;
+      this._canvasCtx.configure({
+        device: this.device,
+        format: this._canvasFormat,
+        alphaMode: "opaque",
+      });
+    }
+    const swapTex = this._canvasCtx.getCurrentTexture();
+    const { pipeline, bgl, sampler } = this._ensureBlitPipeline(this._canvasFormat);
+    const srcView = gpuTexture.createView({
+      dimension: "2d",
+      baseMipLevel: mipLevel,
+      mipLevelCount: 1,
+      baseArrayLayer: arrayLayer,
+      arrayLayerCount: 1,
+    });
+    const bg = this.device.createBindGroup({
+      layout: bgl,
+      entries: [
+        { binding: 0, resource: srcView },
+        { binding: 1, resource: sampler },
+      ],
+    });
+    const enc = this.device.createCommandEncoder({ label: "kmtl-present" });
+    const pass = enc.beginRenderPass({
+      colorAttachments: [
+        {
+          view: swapTex.createView(),
+          loadOp: "clear",
+          storeOp: "store",
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+        },
+      ],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bg);
+    pass.draw(3, 1, 0, 0);
+    pass.end();
+    this.device.queue.submit([enc.finish()]);
+
+    this._frameCount++;
+    const now = performance.now();
+    if (this._fpsWindowStart === 0) {
+      this._fpsWindowStart = now;
+      this._fpsWindowFrames = 1;
+      this._lastFps = 60;
+    } else {
+      this._fpsWindowFrames++;
+      const dt = now - this._fpsWindowStart;
+      if (dt >= 500) {
+        this._lastFps = Math.round((this._fpsWindowFrames * 1000) / dt);
+        this._fpsWindowStart = now;
+        this._fpsWindowFrames = 0;
+      }
+    }
+    const info = {
+      width: w,
+      height: h,
+      fps: this._lastFps,
+      frameCount: this._frameCount,
+    };
+    if (this._onFramePresented) {
+      try {
+        this._onFramePresented(info);
+      } catch {
+        // UI callback must never fail rendering.
+      }
+    }
+    return info;
+  }
+
+  // --- Textures ---
+
+  createTexture(handle, descBytes) {
+    this.bridge._assertAlive();
+    const td = descBytes instanceof Uint8Array ? decodeTextureDesc(descBytes) : descBytes;
+    const fmtInfo = mapMetalPixelFormat(td.pixelFormat, this.device);
+
+    if (td.flags & KMTL_TEX_DESC_FLAG_VIEW) {
+      const parent = this.textures.get(td.parentHandle);
+      if (!parent) {
+        throw new Error(`unknown parent texture handle ${td.parentHandle}`);
+      }
+      const dims = mapTextureDimensions(
+        td.textureType,
+        parent.width,
+        parent.height,
+        parent.depth,
+        td.sliceCount,
+      );
+      const view = parent.gpuTexture.createView({
+        label: `kmtl-texview-${handle}`,
+        format: fmtInfo.format,
+        dimension: dims.viewDimension,
+        baseMipLevel: td.baseLevel,
+        mipLevelCount: td.levelCount,
+        baseArrayLayer: td.baseSlice,
+        arrayLayerCount: td.sliceCount,
+      });
+      this.destroyTexture(handle);
+      this.textures.set(handle, {
+        isView: true,
+        parentHandle: td.parentHandle,
+        gpuTexture: parent.gpuTexture,
+        defaultView: view,
+        format: fmtInfo.format,
+        fmtInfo,
+        mtlPixelFormat: td.pixelFormat,
+        textureType: td.textureType,
+        dimension: dims.dimension,
+        viewDimension: dims.viewDimension,
+        width: Math.max(1, parent.width >> td.baseLevel),
+        height: Math.max(1, parent.height >> td.baseLevel),
+        depth: parent.depth,
+        layers: td.sliceCount,
+        mipLevelCount: td.levelCount,
+        sampleCount: parent.sampleCount,
+        baseLevel: td.baseLevel,
+        baseSlice: td.baseSlice,
+        storageMode: parent.storageMode,
+        allocatedSize: 0,
+      });
+      return {
+        allocatedSize: 0n,
+        mipLevelCount: td.levelCount,
+        sampleCount: parent.sampleCount,
+      };
+    }
+
+    const dims = mapTextureDimensions(
+      td.textureType,
+      td.width,
+      td.height,
+      td.depth,
+      td.arrayLength,
+    );
+    const sampleCount = Math.max(1, td.sampleCount || 1);
+    const mipLevelCount = Math.max(1, td.mipmapLevelCount || 1);
+    const tu = this._textureUsageBits();
+
+    let usage = 0;
+    const mtlUsage = td.usage || 0;
+    if (sampleCount > 1) {
+      // WebGPU forbids COPY_SRC / COPY_DST / STORAGE_BINDING on multisampled textures.
+      usage = tu.RENDER_ATTACHMENT;
+      if ((mtlUsage & 0x01) !== 0 || mtlUsage === 0) {
+        usage |= tu.TEXTURE_BINDING;
+      }
+    } else {
+      usage = tu.COPY_DST;
+      if (!fmtInfo.stencil || fmtInfo.format === "stencil8") {
+        // Note: depth24plus-stencil8 forbids COPY_SRC on depth aspect, allow COPY_SRC on color & depth32float & stencil8.
+        if (fmtInfo.format !== "depth24plus-stencil8") {
+          usage |= tu.COPY_SRC;
+        }
+      }
+      if (mtlUsage === 0 || (mtlUsage & 0x01) !== 0) {
+        usage |= tu.TEXTURE_BINDING;
+      }
+      if ((mtlUsage & 0x04) !== 0 && fmtInfo.renderable) {
+        usage |= tu.RENDER_ATTACHMENT;
+      }
+      if ((mtlUsage & 0x02) !== 0 && fmtInfo.storage) {
+        usage |= tu.STORAGE_BINDING;
+      }
+      // Renderable 2D textures with mipmaps need RENDER_ATTACHMENT + TEXTURE_BINDING for GPU generateMipmaps.
+      if (
+        dims.dimension === "2d" &&
+        mipLevelCount > 1 &&
+        fmtInfo.renderable &&
+        !fmtInfo.depth &&
+        !fmtInfo.stencil
+      ) {
+        usage |= tu.RENDER_ATTACHMENT | tu.TEXTURE_BINDING;
+      }
+      if ((fmtInfo.depth || fmtInfo.stencil) && fmtInfo.renderable) {
+        usage |= tu.RENDER_ATTACHMENT;
+      }
+    }
+
+    this.destroyTexture(handle);
+    const gpuTexture = this.device.createTexture({
+      label: `kmtl-tex-${handle}`,
+      size: {
+        width: dims.w,
+        height: dims.h,
+        depthOrArrayLayers: dims.d,
+      },
+      mipLevelCount,
+      sampleCount,
+      dimension: dims.dimension,
+      format: fmtInfo.format,
+      usage,
+    });
+    const defaultView = gpuTexture.createView({
+      dimension: dims.viewDimension,
+    });
+    const allocatedSize =
+      BigInt(dims.w) *
+      BigInt(dims.h) *
+      BigInt(dims.d) *
+      BigInt(fmtInfo.bpp) *
+      BigInt(sampleCount);
+
+    this.textures.set(handle, {
+      isView: false,
+      gpuTexture,
+      defaultView,
+      format: fmtInfo.format,
+      fmtInfo,
+      mtlPixelFormat: td.pixelFormat,
+      textureType: td.textureType,
+      dimension: dims.dimension,
+      viewDimension: dims.viewDimension,
+      width: dims.w,
+      height: dims.h,
+      depth: dims.dimension === "3d" ? dims.d : 1,
+      layers: dims.layers,
+      mipLevelCount,
+      sampleCount,
+      baseLevel: 0,
+      baseSlice: 0,
+      storageMode: td.storageMode,
+      allocatedSize,
+    });
+    return {
+      allocatedSize,
+      mipLevelCount,
+      sampleCount,
+    };
+  }
+
+  destroyTexture(handle) {
+    const rec = this.textures.get(handle);
+    if (rec) {
+      if (!rec.isView && rec.gpuTexture && typeof rec.gpuTexture.destroy === "function") {
+        rec.gpuTexture.destroy();
+      }
+      this.textures.delete(handle);
+    }
+  }
+
+  textureReplaceRegion(handle, payloadBytes) {
+    this.bridge._assertAlive();
+    const rec = this.textures.get(handle);
+    if (!rec) {
+      throw new Error(`unknown texture handle ${handle}`);
+    }
+    const rr = decodeTexRegionReq(payloadBytes);
+    const pixelBytes = payloadBytes.subarray(64, 64 + rr.dataLen);
+    const minRowBytes = rr.width * rec.fmtInfo.bpp;
+    const bpr = rr.bytesPerRow > 0 ? rr.bytesPerRow : minRowBytes;
+    const rowsPerImage =
+      rr.bytesPerImage > 0 && bpr > 0 ? Math.floor(rr.bytesPerImage / bpr) : rr.height;
+    const originZ = rec.dimension === "3d" ? rr.z : rr.slice + (rec.baseSlice || 0);
+    // queue.writeTexture supports arbitrary bytesPerRow directly without 256-byte alignment!
+    this.device.queue.writeTexture(
+      {
+        texture: rec.gpuTexture,
+        mipLevel: rr.mipmapLevel + (rec.baseLevel || 0),
+        origin: { x: rr.x, y: rr.y, z: originZ },
+      },
+      pixelBytes,
+      {
+        offset: 0,
+        bytesPerRow: bpr,
+        rowsPerImage,
+      },
+      {
+        width: rr.width,
+        height: rr.height,
+        depthOrArrayLayers: rr.depth,
+      },
+    );
+  }
+
+  async textureGetBytes(handle, reqBytes) {
+    this.bridge._assertAlive();
+    const rec = this.textures.get(handle);
+    if (!rec) {
+      throw new Error(`unknown texture handle ${handle}`);
+    }
+    const rr = reqBytes instanceof Uint8Array ? decodeTexRegionReq(reqBytes) : reqBytes;
+    const minRowBytes = rr.width * rec.fmtInfo.bpp;
+    const guestBpr = rr.bytesPerRow > 0 ? rr.bytesPerRow : minRowBytes;
+    const guestBpi = rr.bytesPerImage > 0 ? rr.bytesPerImage : guestBpr * rr.height;
+    const alignedBpr = alignUp256(minRowBytes);
+    const alignedBpi = alignedBpr * rr.height;
+    const totalAligned = alignUp4(alignedBpi * rr.depth);
+    const originZ = rec.dimension === "3d" ? rr.z : rr.slice + (rec.baseSlice || 0);
+
+    // Ensure any pending queued commits complete before reading back.
+    await this.bridge.waitQueue();
+
+    const staging = this.device.createBuffer({
+      label: `kmtl-tex-getbytes-${handle}`,
+      size: totalAligned,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    try {
+      const enc = this.device.createCommandEncoder({ label: "kmtl-tex-getbytes" });
+      enc.copyTextureToBuffer(
+        {
+          texture: rec.gpuTexture,
+          mipLevel: rr.mipmapLevel + (rec.baseLevel || 0),
+          origin: { x: rr.x, y: rr.y, z: originZ },
+        },
+        {
+          buffer: staging,
+          offset: 0,
+          bytesPerRow: alignedBpr,
+          rowsPerImage: rr.height,
+        },
+        {
+          width: rr.width,
+          height: rr.height,
+          depthOrArrayLayers: rr.depth,
+        },
+      );
+      this.device.queue.submit([enc.finish()]);
+      await staging.mapAsync(GPUMapMode.READ);
+      const mapped = new Uint8Array(staging.getMappedRange());
+      const out = new Uint8Array(rr.dataLen);
+      for (let z = 0; z < rr.depth; z++) {
+        for (let y = 0; y < rr.height; y++) {
+          const srcOff = z * alignedBpi + y * alignedBpr;
+          const dstOff = z * guestBpi + y * guestBpr;
+          const copyLen = Math.min(minRowBytes, out.byteLength - dstOff);
+          if (copyLen > 0) {
+            out.set(mapped.subarray(srcOff, srcOff + copyLen), dstOff);
+          }
+        }
+      }
+      staging.unmap();
+      return out;
+    } finally {
+      staging.destroy();
+    }
+  }
+
+  // --- Samplers & Depth-Stencil States ---
+
+  createSampler(handle, descBytes) {
+    this.bridge._assertAlive();
+    const sd = descBytes instanceof Uint8Array ? decodeSamplerDesc(descBytes) : descBytes;
+    const minFilter = sd.minFilter === 1 ? "linear" : "nearest";
+    const magFilter = sd.magFilter === 1 ? "linear" : "nearest";
+    const mipmapFilter = sd.mipFilter === 2 ? "linear" : "nearest";
+    // WebGPU requires linear min/mag/mipmap filters when maxAnisotropy > 1.
+    const canAniso = minFilter === "linear" && magFilter === "linear" && mipmapFilter === "linear";
+    const maxAnisotropy = canAniso ? Math.max(1, Math.min(16, sd.maxAnisotropy || 1)) : 1;
+    const desc = {
+      label: `kmtl-sampler-${handle}`,
+      addressModeU: mapMetalAddressMode(sd.sAddressMode),
+      addressModeV: mapMetalAddressMode(sd.tAddressMode),
+      addressModeW: mapMetalAddressMode(sd.rAddressMode),
+      magFilter,
+      minFilter,
+      mipmapFilter,
+      lodMinClamp: Number.isFinite(sd.lodMinClamp) ? Math.max(0, sd.lodMinClamp) : 0,
+      lodMaxClamp:
+        Number.isFinite(sd.lodMaxClamp) && sd.lodMaxClamp < 1e6 ? Math.max(0, sd.lodMaxClamp) : 32,
+      maxAnisotropy,
+    };
+    // Metal uses compareFunction == 0 (Never) to mean a regular non-comparison sampler.
+    if (sd.compareFunction !== 0) {
+      desc.compare = mapMetalCompare(sd.compareFunction);
+    }
+    const gpuSampler = this.device.createSampler(desc);
+    this.samplers.set(handle, { gpuSampler, desc });
+  }
+
+  destroySampler(handle) {
+    this.samplers.delete(handle);
+  }
+
+  createDepthStencil(handle, descBytes) {
+    this.bridge._assertAlive();
+    const dsd = descBytes instanceof Uint8Array ? decodeDepthStencilDesc(descBytes) : descBytes;
+    this.depthStencils.set(handle, dsd);
+  }
+
+  destroyDepthStencil(handle) {
+    this.depthStencils.delete(handle);
+  }
+
+  // --- Render Pipelines & Dynamic State Variant Cache ---
+
+  _resolveShaderStage(fnRec, stage) {
+    if (fnRec.libRec.kind === "wgsl") {
+      const wgsl = fnRec.libRec.source;
+      const reflected = fnRec.libRec.reflected || reflectWgslModule(wgsl);
+      return {
+        entryPoint: fnRec.name,
+        wgsl,
+        bindings: filterBindingsForEntryPoint(reflected, fnRec.name),
+        stage,
+      };
+    }
+    if (typeof this.bridge._compileLibraryShader === "function") {
+      const compiled = this.bridge._compileLibraryShader(
+        fnRec.libRec.handle,
+        fnRec.name,
+        stage,
+        fnRec.constants,
+        this.bridge.tier,
+      );
+      const reflected = reflectWgslModule(compiled.wgsl);
+      const entryPoint = compiled.entryPoint || fnRec.name;
+      return {
+        entryPoint,
+        wgsl: compiled.wgsl,
+        bindings:
+          Array.isArray(compiled.bindings) && compiled.bindings.length > 0
+            ? compiled.bindings
+            : filterBindingsForEntryPoint(reflected, entryPoint),
+        stage,
+      };
+    }
+    throw new Error(
+      `metallib ${stage === MTL_FUNCTION_TYPE.VERTEX ? "vertex" : "fragment"} shader '${fnRec.name}' requires air2-naga Stage G3-A vertex/fragment lowering`,
+    );
+  }
+
+  createRenderPipeline(handle, descBytes) {
+    this.bridge._assertAlive();
+    const rpd = descBytes instanceof Uint8Array ? decodeRenderPipelineDesc(descBytes) : descBytes;
+    const vtxFn = this.bridge.functions.get(rpd.vertexFnHandle);
+    if (!vtxFn) {
+      throw new Error(`unknown vertex function handle ${rpd.vertexFnHandle}`);
+    }
+    const vtxResolved = this._resolveShaderStage(vtxFn, MTL_FUNCTION_TYPE.VERTEX);
+    const vtxModule = this.device.createShaderModule({
+      label: `${rpd.label || vtxResolved.entryPoint}-vs`,
+      code: vtxResolved.wgsl,
+    });
+
+    let fragResolved = null;
+    let fragModule = null;
+    if (rpd.fragmentFnHandle !== 0n && rpd.fragmentFnHandle !== 0) {
+      const fragFn = this.bridge.functions.get(rpd.fragmentFnHandle);
+      if (!fragFn) {
+        throw new Error(`unknown fragment function handle ${rpd.fragmentFnHandle}`);
+      }
+      fragResolved = this._resolveShaderStage(fragFn, MTL_FUNCTION_TYPE.FRAGMENT);
+      fragModule =
+        fragResolved.wgsl === vtxResolved.wgsl
+          ? vtxModule
+          : this.device.createShaderModule({
+              label: `${rpd.label || fragResolved.entryPoint}-fs`,
+              code: fragResolved.wgsl,
+            });
+    }
+
+    // Build explicit Group 0 (vertex) & Group 1 (fragment) BindGroupLayouts matching shared Stage G3 ABI.
+    const stages = this._shaderStageBits();
+    const group0Bindings = [];
+    const group1Bindings = [];
+    const seen0 = new Set();
+    const seen1 = new Set();
+
+    for (const b of vtxResolved.bindings) {
+      if (b.group === 0 && !seen0.has(b.binding)) {
+        seen0.add(b.binding);
+        group0Bindings.push(b);
+      }
+    }
+    if (fragResolved) {
+      for (const b of fragResolved.bindings) {
+        if (b.group === 1 && !seen1.has(b.binding)) {
+          seen1.add(b.binding);
+          group1Bindings.push(b);
+        } else if (b.group === 0 && !seen0.has(b.binding)) {
+          seen0.add(b.binding);
+          group0Bindings.push({ ...b, sharedWithFragment: true });
+        }
+      }
+    }
+
+    // Respect device maxStorageBuffersPerShaderStage cap cleanly.
+    const maxStorage = this.device.limits?.maxStorageBuffersPerShaderStage ?? 8;
+    const vtxStorageCount = group0Bindings.filter((b) => b.kind === "buffer" && b.bufferType !== "uniform").length;
+    const fragStorageCount = group1Bindings.filter((b) => b.kind === "buffer" && b.bufferType !== "uniform").length;
+    if (vtxStorageCount > maxStorage || fragStorageCount > maxStorage) {
+      throw new RangeError(
+        `shader storage buffer count exceeds WebGPU limit ${maxStorage} (vertex=${vtxStorageCount}, fragment=${fragStorageCount})`,
+      );
+    }
+
+    const bgl0 = this.device.createBindGroupLayout({
+      label: `${rpd.label || "rpso"}-bgl0`,
+      entries: group0Bindings.map((b) =>
+        buildBglEntry(b, b.sharedWithFragment ? stages.VERTEX | stages.FRAGMENT : stages.VERTEX),
+      ),
+    });
+    const bindGroupLayouts = [bgl0];
+    let bgl1 = null;
+    if (group1Bindings.length > 0) {
+      bgl1 = this.device.createBindGroupLayout({
+        label: `${rpd.label || "rpso"}-bgl1`,
+        entries: group1Bindings.map((b) => buildBglEntry(b, stages.FRAGMENT)),
+      });
+      bindGroupLayouts.push(bgl1);
+    }
+    const pipelineLayout = this.device.createPipelineLayout({
+      label: `${rpd.label || "rpso"}-layout`,
+      bindGroupLayouts,
+    });
+
+    // Map Metal vertex descriptor layouts (arbitrary bufferIndex 0..30) -> dense WebGPU vertex buffer slots 0..N-1.
+    const layoutMap = new Map();
+    for (const vl of rpd.vertexLayouts) {
+      layoutMap.set(vl.layoutIndex, vl);
+    }
+    const attrsByBuf = new Map();
+    for (const va of rpd.vertexAttrs) {
+      let arr = attrsByBuf.get(va.bufferIndex);
+      if (!arr) {
+        arr = [];
+        attrsByBuf.set(va.bufferIndex, arr);
+      }
+      arr.push({
+        format: mapMetalVertexFormat(va.format),
+        offset: va.offset,
+        shaderLocation: va.attrIndex,
+      });
+    }
+    const vertexBuffers = [];
+    const vertexBufferSlots = [];
+    const sortedBufIndices = Array.from(attrsByBuf.keys()).sort((a, b) => a - b);
+    for (const metalBufIdx of sortedBufIndices) {
+      const vl = layoutMap.get(metalBufIdx);
+      const webgpuSlot = vertexBuffers.length;
+      vertexBufferSlots.push({ webgpuSlot, metalBufferIndex: metalBufIdx });
+      vertexBuffers.push({
+        arrayStride: vl ? vl.stride : 0,
+        stepMode: vl && vl.stepFunction === 2 ? "instance" : "vertex",
+        attributes: attrsByBuf.get(metalBufIdx),
+      });
+    }
+
+    this.renderPipelines.set(handle, {
+      rpd,
+      vtxModule,
+      vtxEntryPoint: vtxResolved.entryPoint,
+      fragModule,
+      fragEntryPoint: fragResolved ? fragResolved.entryPoint : null,
+      pipelineLayout,
+      bgl0,
+      bgl1,
+      group0Bindings,
+      group1Bindings,
+      vertexBuffers,
+      vertexBufferSlots,
+      variants: new Map(),
+    });
+  }
+
+  destroyRenderPipeline(handle) {
+    this.renderPipelines.delete(handle);
+  }
+
+  _buildColorTargets(rpd, passColorFormats) {
+    const targets = [];
+    const maxSlots = Math.max(passColorFormats.length, 1);
+    for (let i = 0; i < maxSlots; i++) {
+      const ca = rpd.colorAttachments[i];
+      const fmt =
+        passColorFormats[i] ||
+        (ca && ca.pixelFormat ? mapMetalPixelFormat(ca.pixelFormat, this.device).format : null);
+      if (!fmt) {
+        if (i < passColorFormats.length) {
+          targets.push(null);
+        }
+        continue;
+      }
+      const target = {
+        format: fmt,
+        writeMask: ca ? mapMetalColorWriteMask(ca.writeMask) : 0xf,
+      };
+      if (ca && ca.blendingEnabled) {
+        target.blend = {
+          color: {
+            operation: mapMetalBlendOp(ca.rgbBlendOp),
+            srcFactor: mapMetalBlendFactor(ca.srcRgbBlend),
+            dstFactor: mapMetalBlendFactor(ca.dstRgbBlend),
+          },
+          alpha: {
+            operation: mapMetalBlendOp(ca.alphaBlendOp),
+            srcFactor: mapMetalBlendFactor(ca.srcAlphaBlend),
+            dstFactor: mapMetalBlendFactor(ca.dstAlphaBlend),
+          },
+        };
+      }
+      targets.push(target);
+    }
+    return targets;
+  }
+
+  _getOrCreateRenderPipelineVariant(psoHandle, state, passInfo, primitiveType, stripIndexFormat) {
+    const rec = this.renderPipelines.get(psoHandle);
+    if (!rec) {
+      throw new Error(`unknown render pipeline handle ${psoHandle}`);
+    }
+    const topology = mapMetalPrimitiveType(primitiveType);
+    const isStrip = topology === "line-strip" || topology === "triangle-strip";
+    const effStripFmt = isStrip ? stripIndexFormat || undefined : undefined;
+    const cullMode = mapMetalCullMode(state.cullMode);
+    const frontFace = mapMetalFrontFace(state.frontFace);
+    const dsHandle = state.depthStencilHandle;
+    const depthFormat =
+      passInfo.depthStencilFormat ||
+      (rec.rpd.depthPixelFormat
+        ? mapMetalPixelFormat(rec.rpd.depthPixelFormat, this.device).format
+        : rec.rpd.stencilPixelFormat
+          ? mapMetalPixelFormat(rec.rpd.stencilPixelFormat, this.device).format
+          : null);
+    const sampleCount = passInfo.sampleCount || rec.rpd.rasterSampleCount || 1;
+    const colorKey = passInfo.colorFormats.join(",");
+    const key = `${dsHandle}|${cullMode}|${frontFace}|${topology}|${effStripFmt || ""}|${colorKey}|${depthFormat || ""}|${sampleCount}|${state.depthBias}|${state.slopeScale}|${state.depthBiasClamp}`;
+
+    let gpuPso = rec.variants.get(key);
+    if (gpuPso) {
+      return { gpuPso, rec };
+    }
+
+    const primitive = {
+      topology,
+      cullMode,
+      frontFace,
+    };
+    if (effStripFmt) {
+      primitive.stripIndexFormat = effStripFmt;
+    }
+
+    const desc = {
+      label: rec.rpd.label || `kmtl-rpso-${psoHandle}`,
+      layout: rec.pipelineLayout,
+      vertex: {
+        module: rec.vtxModule,
+        entryPoint: rec.vtxEntryPoint,
+        buffers: rec.vertexBuffers,
+      },
+      primitive,
+      multisample: {
+        count: sampleCount,
+        alphaToCoverageEnabled: (rec.rpd.flags & KMTL_RPSO_FLAG_ALPHA_TO_COVERAGE) !== 0,
+      },
+    };
+
+    if (rec.fragModule && rec.fragEntryPoint) {
+      desc.fragment = {
+        module: rec.fragModule,
+        entryPoint: rec.fragEntryPoint,
+        targets: this._buildColorTargets(rec.rpd, passInfo.colorFormats),
+      };
+    }
+
+    if (depthFormat) {
+      const dsd = dsHandle !== 0n ? this.depthStencils.get(dsHandle) : null;
+      const dsBlock = {
+        format: depthFormat,
+        depthWriteEnabled: dsd ? Boolean(dsd.depthWriteEnabled) : false,
+        depthCompare: dsd ? mapMetalCompare(dsd.depthCompareFunction) : "always",
+        depthBias: Math.round(state.depthBias || 0),
+        depthBiasSlopeScale: state.slopeScale || 0,
+        depthBiasClamp: state.depthBiasClamp || 0,
+      };
+      if (dsd && (dsd.hasFrontStencil || dsd.hasBackStencil)) {
+        if (dsd.hasFrontStencil) {
+          dsBlock.stencilFront = {
+            compare: mapMetalCompare(dsd.frontStencil.compare),
+            failOp: mapMetalStencilOp(dsd.frontStencil.failOp),
+            depthFailOp: mapMetalStencilOp(dsd.frontStencil.depthFailOp),
+            passOp: mapMetalStencilOp(dsd.frontStencil.passOp),
+          };
+          dsBlock.stencilReadMask = dsd.frontStencil.readMask & 0xff;
+          dsBlock.stencilWriteMask = dsd.frontStencil.writeMask & 0xff;
+        }
+        if (dsd.hasBackStencil) {
+          dsBlock.stencilBack = {
+            compare: mapMetalCompare(dsd.backStencil.compare),
+            failOp: mapMetalStencilOp(dsd.backStencil.failOp),
+            depthFailOp: mapMetalStencilOp(dsd.backStencil.depthFailOp),
+            passOp: mapMetalStencilOp(dsd.backStencil.passOp),
+          };
+        }
+      }
+      desc.depthStencil = dsBlock;
+    }
+
+    gpuPso = this.device.createRenderPipeline(desc);
+    if (rec.variants.size >= MAX_RENDER_PSO_VARIANTS) {
+      const oldest = rec.variants.keys().next().value;
+      rec.variants.delete(oldest);
+    }
+    rec.variants.set(key, gpuPso);
+    return { gpuPso, rec };
+  }
+
+  // --- Blit & Render Pass Execution Helpers ---
+
+  /**
+   * Generate full mipmap chain for a 2D / 2D-array / Cube texture using a cached
+   * WGSL fullscreen triangle blit pipeline with linear filtering.
+   */
+  encodeGenerateMipmaps(encoder, texHandle) {
+    const rec = this.textures.get(texHandle);
+    if (!rec) {
+      throw new Error(`unknown texture handle ${texHandle}`);
+    }
+    if (rec.mipLevelCount <= 1 || rec.dimension !== "2d" || rec.sampleCount > 1) {
+      return;
+    }
+    const { pipeline, bgl, sampler } = this._ensureBlitPipeline(rec.format);
+    for (let layer = 0; layer < rec.layers; layer++) {
+      for (let mip = 1; mip < rec.mipLevelCount; mip++) {
+        const srcView = rec.gpuTexture.createView({
+          dimension: "2d",
+          baseMipLevel: mip - 1 + (rec.baseLevel || 0),
+          mipLevelCount: 1,
+          baseArrayLayer: layer + (rec.baseSlice || 0),
+          arrayLayerCount: 1,
+        });
+        const dstView = rec.gpuTexture.createView({
+          dimension: "2d",
+          baseMipLevel: mip + (rec.baseLevel || 0),
+          mipLevelCount: 1,
+          baseArrayLayer: layer + (rec.baseSlice || 0),
+          arrayLayerCount: 1,
+        });
+        const bg = this.device.createBindGroup({
+          layout: bgl,
+          entries: [
+            { binding: 0, resource: srcView },
+            { binding: 1, resource: sampler },
+          ],
+        });
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [
+            {
+              view: dstView,
+              loadOp: "clear",
+              storeOp: "store",
+              clearValue: { r: 0, g: 0, b: 0, a: 0 },
+            },
+          ],
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bg);
+        pass.draw(3, 1, 0, 0);
+        pass.end();
+      }
+    }
+  }
+
+  encodeCopyBufferToTexture(encoder, cmd, ctx) {
+    const brec = this.bridge.buffers.get(cmd.bufHandle);
+    const trec = this.textures.get(cmd.texHandle);
+    if (!brec || !trec) {
+      throw new Error("unknown buffer or texture handle in BLIT_COPY_BUFFER_TO_TEXTURE");
+    }
+    const minRowBytes = cmd.w * trec.fmtInfo.bpp;
+    const srcBpr = cmd.bytesPerRow > 0 ? cmd.bytesPerRow : minRowBytes;
+    const srcBpi = cmd.bytesPerImage > 0 ? cmd.bytesPerImage : srcBpr * cmd.h;
+    const originZ = trec.dimension === "3d" ? cmd.oz : cmd.slice + (trec.baseSlice || 0);
+
+    if ((cmd.bufOffset & 3) === 0 && srcBpr >= minRowBytes && srcBpr % 256 === 0) {
+      ctx.ensureBufferUploaded(cmd.bufHandle);
+      encoder.copyBufferToTexture(
+        {
+          buffer: brec.gpuBuffer,
+          offset: cmd.bufOffset,
+          bytesPerRow: srcBpr,
+          rowsPerImage: Math.floor(srcBpi / srcBpr) || cmd.h,
+        },
+        {
+          texture: trec.gpuTexture,
+          mipLevel: cmd.level + (trec.baseLevel || 0),
+          origin: { x: cmd.ox, y: cmd.oy, z: originZ },
+        },
+        { width: cmd.w, height: cmd.h, depthOrArrayLayers: cmd.d },
+      );
+      return;
+    }
+
+    // Repack unaligned guest bytesPerRow into a 256-byte-aligned staging buffer.
+    const alignedBpr = alignUp256(minRowBytes);
+    const alignedBpi = alignedBpr * cmd.h;
+    const totalAligned = alignUp4(alignedBpi * cmd.d);
+    const shm = ctx.getShm();
+    const repacked = new Uint8Array(totalAligned);
+    for (let z = 0; z < cmd.d; z++) {
+      for (let y = 0; y < cmd.h; y++) {
+        const srcOff = brec.shmOffset + cmd.bufOffset + z * srcBpi + y * srcBpr;
+        const dstOff = z * alignedBpi + y * alignedBpr;
+        if (srcOff + minRowBytes <= shm.byteLength) {
+          repacked.set(shm.subarray(srcOff, srcOff + minRowBytes), dstOff);
+        }
+      }
+    }
+    const staging = this.device.createBuffer({
+      label: "kmtl-b2t-aligned-staging",
+      size: totalAligned,
+      usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(staging, 0, repacked);
+    ctx.tempBuffers.push(staging);
+    encoder.copyBufferToTexture(
+      {
+        buffer: staging,
+        offset: 0,
+        bytesPerRow: alignedBpr,
+        rowsPerImage: cmd.h,
+      },
+      {
+        texture: trec.gpuTexture,
+        mipLevel: cmd.level + (trec.baseLevel || 0),
+        origin: { x: cmd.ox, y: cmd.oy, z: originZ },
+      },
+      { width: cmd.w, height: cmd.h, depthOrArrayLayers: cmd.d },
+    );
+  }
+
+  encodeCopyTextureToBuffer(encoder, cmd, ctx) {
+    const brec = this.bridge.buffers.get(cmd.bufHandle);
+    const trec = this.textures.get(cmd.texHandle);
+    if (!brec || !trec) {
+      throw new Error("unknown buffer or texture handle in BLIT_COPY_TEXTURE_TO_BUFFER");
+    }
+    const minRowBytes = cmd.w * trec.fmtInfo.bpp;
+    const dstBpr = cmd.bytesPerRow > 0 ? cmd.bytesPerRow : minRowBytes;
+    const dstBpi = cmd.bytesPerImage > 0 ? cmd.bytesPerImage : dstBpr * cmd.h;
+    const originZ = trec.dimension === "3d" ? cmd.oz : cmd.slice + (trec.baseSlice || 0);
+
+    if ((cmd.bufOffset & 3) === 0 && dstBpr >= minRowBytes && dstBpr % 256 === 0) {
+      ctx.ensureBufferUploaded(cmd.bufHandle);
+      encoder.copyTextureToBuffer(
+        {
+          texture: trec.gpuTexture,
+          mipLevel: cmd.level + (trec.baseLevel || 0),
+          origin: { x: cmd.ox, y: cmd.oy, z: originZ },
+        },
+        {
+          buffer: brec.gpuBuffer,
+          offset: cmd.bufOffset,
+          bytesPerRow: dstBpr,
+          rowsPerImage: Math.floor(dstBpi / dstBpr) || cmd.h,
+        },
+        { width: cmd.w, height: cmd.h, depthOrArrayLayers: cmd.d },
+      );
+      ctx.markBufferWritable(cmd.bufHandle, brec.gen);
+      return;
+    }
+
+    // Copy into 256-byte-aligned MAP_READ staging buffer, then unpad into SHM after submit.
+    const alignedBpr = alignUp256(minRowBytes);
+    const alignedBpi = alignedBpr * cmd.h;
+    const totalAligned = alignUp4(alignedBpi * cmd.d);
+    const staging = this.device.createBuffer({
+      label: "kmtl-t2b-aligned-staging",
+      size: totalAligned,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    ctx.liveStaging.add(staging);
+    encoder.copyTextureToBuffer(
+      {
+        texture: trec.gpuTexture,
+        mipLevel: cmd.level + (trec.baseLevel || 0),
+        origin: { x: cmd.ox, y: cmd.oy, z: originZ },
+      },
+      {
+        buffer: staging,
+        offset: 0,
+        bytesPerRow: alignedBpr,
+        rowsPerImage: cmd.h,
+      },
+      { width: cmd.w, height: cmd.h, depthOrArrayLayers: cmd.d },
+    );
+    ctx.unalignedTexReadbacks.push({
+      staging,
+      handle: cmd.bufHandle,
+      gen: brec.gen,
+      bufOffset: cmd.bufOffset,
+      minRowBytes,
+      dstBpr,
+      dstBpi,
+      alignedBpr,
+      alignedBpi,
+      h: cmd.h,
+      d: cmd.d,
+    });
+  }
+
+  encodeCopyTextureToTexture(encoder, cmd) {
+    const src = this.textures.get(cmd.srcHandle);
+    const dst = this.textures.get(cmd.dstHandle);
+    if (!src || !dst) {
+      throw new Error("unknown texture handle in BLIT_COPY_TEXTURE_TO_TEXTURE");
+    }
+    encoder.copyTextureToTexture(
+      {
+        texture: src.gpuTexture,
+        mipLevel: cmd.srcLevel + (src.baseLevel || 0),
+        origin: {
+          x: cmd.srcX,
+          y: cmd.srcY,
+          z: src.dimension === "3d" ? cmd.srcZ : cmd.srcSlice + (src.baseSlice || 0),
+        },
+      },
+      {
+        texture: dst.gpuTexture,
+        mipLevel: cmd.dstLevel + (dst.baseLevel || 0),
+        origin: {
+          x: cmd.dstX,
+          y: cmd.dstY,
+          z: dst.dimension === "3d" ? cmd.dstZ : cmd.dstSlice + (dst.baseSlice || 0),
+        },
+      },
+      { width: cmd.w, height: cmd.h, depthOrArrayLayers: cmd.d },
+    );
+  }
+
+  beginRenderPass(encoder, cmd) {
+    const colorAttachments = [];
+    const colorFormats = [];
+    let sampleCount = cmd.defaultSampleCount || 0;
+    let rtW = cmd.rtWidth || 0;
+    let rtH = cmd.rtHeight || 0;
+
+    for (const ca of cmd.colors) {
+      if (ca.texHandle === 0n || ca.texHandle === 0) {
+        colorAttachments.push(null);
+        colorFormats.push(null);
+        continue;
+      }
+      const trec = this.textures.get(ca.texHandle);
+      if (!trec) {
+        throw new Error(`unknown color attachment texture handle ${ca.texHandle}`);
+      }
+      if (sampleCount === 0) sampleCount = trec.sampleCount;
+      if (rtW === 0) rtW = Math.max(1, trec.width >> ca.level);
+      if (rtH === 0) rtH = Math.max(1, trec.height >> ca.level);
+      const view = trec.gpuTexture.createView({
+        dimension: "2d",
+        baseMipLevel: ca.level + (trec.baseLevel || 0),
+        mipLevelCount: 1,
+        baseArrayLayer: ca.slice + (trec.baseSlice || 0),
+        arrayLayerCount: 1,
+      });
+      const attach = {
+        view,
+        loadOp: mapMetalLoadAction(ca.loadAction),
+        storeOp: mapMetalStoreAction(ca.storeAction),
+        clearValue: ca.clearColor,
+      };
+      if (ca.resolveTexHandle !== 0n && ca.resolveTexHandle !== 0) {
+        const rrec = this.textures.get(ca.resolveTexHandle);
+        if (!rrec) {
+          throw new Error(`unknown resolve texture handle ${ca.resolveTexHandle}`);
+        }
+        attach.resolveTarget = rrec.gpuTexture.createView({
+          dimension: "2d",
+          baseMipLevel: ca.resolveLevel + (rrec.baseLevel || 0),
+          mipLevelCount: 1,
+          baseArrayLayer: ca.resolveSlice + (rrec.baseSlice || 0),
+          arrayLayerCount: 1,
+        });
+      }
+      colorAttachments.push(attach);
+      colorFormats.push(trec.format);
+    }
+
+    let depthStencilAttachment = undefined;
+    let depthStencilFormat = null;
+    const hasDepth = cmd.depth && cmd.depth.texHandle !== 0n && cmd.depth.texHandle !== 0;
+    const hasStencil = cmd.stencil && cmd.stencil.texHandle !== 0n && cmd.stencil.texHandle !== 0;
+    if (hasDepth || hasStencil) {
+      const refAttach = hasDepth ? cmd.depth : cmd.stencil;
+      const drec = this.textures.get(refAttach.texHandle);
+      if (!drec) {
+        throw new Error(`unknown depth/stencil attachment texture handle ${refAttach.texHandle}`);
+      }
+      if (sampleCount === 0) sampleCount = drec.sampleCount;
+      if (rtW === 0) rtW = Math.max(1, drec.width >> refAttach.level);
+      if (rtH === 0) rtH = Math.max(1, drec.height >> refAttach.level);
+      depthStencilFormat = drec.format;
+      const dsa = {
+        view: drec.gpuTexture.createView({
+          dimension: "2d",
+          baseMipLevel: refAttach.level + (drec.baseLevel || 0),
+          mipLevelCount: 1,
+          baseArrayLayer: refAttach.slice + (drec.baseSlice || 0),
+          arrayLayerCount: 1,
+        }),
+      };
+      if (drec.fmtInfo.depth) {
+        dsa.depthLoadOp = hasDepth ? mapMetalLoadAction(cmd.depth.loadAction) : "clear";
+        dsa.depthStoreOp = hasDepth ? mapMetalStoreAction(cmd.depth.storeAction) : "discard";
+        dsa.depthClearValue = hasDepth ? cmd.depth.clearDepth : 1.0;
+      }
+      if (drec.fmtInfo.stencil) {
+        dsa.stencilLoadOp = hasStencil ? mapMetalLoadAction(cmd.stencil.loadAction) : "clear";
+        dsa.stencilStoreOp = hasStencil ? mapMetalStoreAction(cmd.stencil.storeAction) : "discard";
+        dsa.stencilClearValue = hasStencil ? cmd.stencil.clearStencil : 0;
+      }
+      depthStencilAttachment = dsa;
+    }
+
+    const pass = encoder.beginRenderPass({
+      label: "kmtl-render-pass",
+      colorAttachments,
+      depthStencilAttachment,
+    });
+    return {
+      pass,
+      passInfo: {
+        colorFormats,
+        depthStencilFormat,
+        sampleCount: sampleCount || 1,
+        rtWidth: rtW || 1,
+        rtHeight: rtH || 1,
+      },
+      state: {
+        psoHandle: null,
+        depthStencilHandle: 0n,
+        cullMode: 0,
+        frontFace: 0, // Metal default is MTLWindingClockwise (0)
+        depthBias: 0,
+        slopeScale: 0,
+        depthBiasClamp: 0,
+        vtxBuffers: new Map(),
+        vtxTextures: new Map(),
+        vtxSamplers: new Map(),
+        fragBuffers: new Map(),
+        fragTextures: new Map(),
+        fragSamplers: new Map(),
+      },
+    };
+  }
+
+  _buildStageBindGroup(bgl, bindings, stageBuffers, stageTextures, stageSamplers, ctx) {
+    const entries = [];
+    for (const b of bindings) {
+      if (b.kind === "buffer") {
+        const bound = stageBuffers.get(b.binding);
+        if (!bound) {
+          throw new Error(`missing buffer binding at group=${b.group} binding=${b.binding}`);
+        }
+        if (bound.type === "buf") {
+          const brec = this.bridge.buffers.get(bound.handle);
+          if (!brec) {
+            throw new Error(`unknown buffer handle ${bound.handle}`);
+          }
+          ctx.ensureBufferUploaded(bound.handle);
+          if (!b.readOnly) {
+            ctx.markBufferWritable(bound.handle, brec.gen);
+          }
+          const minAlign =
+            b.bufferType === "uniform"
+              ? this.device.limits?.minUniformBufferOffsetAlignment ?? 256
+              : this.device.limits?.minStorageBufferOffsetAlignment ?? 256;
+          const maxBind =
+            b.bufferType === "uniform"
+              ? this.device.limits?.maxUniformBufferBindingSize ?? 65536
+              : this.device.limits?.maxStorageBufferBindingSize ?? 128 * 1024 * 1024;
+          const bindSize = Math.min(brec.size - bound.offset, maxBind);
+          if (bound.offset % minAlign === 0) {
+            entries.push({
+              binding: b.binding,
+              resource: { buffer: brec.gpuBuffer, offset: bound.offset, size: bindSize },
+            });
+          } else {
+            // Unaligned offset shadow buffer via SHM.
+            const alignedSize = alignUp4(bindSize);
+            const shm = ctx.getShm();
+            const padded = new Uint8Array(alignedSize);
+            padded.set(
+              shm.subarray(brec.shmOffset + bound.offset, brec.shmOffset + bound.offset + bindSize),
+            );
+            const tmp = this.device.createBuffer({
+              size: alignedSize,
+              usage:
+                (b.bufferType === "uniform" ? GPUBufferUsage.UNIFORM : GPUBufferUsage.STORAGE) |
+                GPUBufferUsage.COPY_DST,
+            });
+            this.device.queue.writeBuffer(tmp, 0, padded);
+            ctx.tempBuffers.push(tmp);
+            entries.push({ binding: b.binding, resource: { buffer: tmp } });
+          }
+        } else {
+          // Inline setVertexBytes / setFragmentBytes.
+          const alignedSize = alignUp4(bound.data.byteLength);
+          const padded = new Uint8Array(alignedSize);
+          padded.set(bound.data);
+          const tmp = this.device.createBuffer({
+            size: alignedSize,
+            usage:
+              (b.bufferType === "uniform" ? GPUBufferUsage.UNIFORM : GPUBufferUsage.STORAGE) |
+              GPUBufferUsage.COPY_DST,
+          });
+          this.device.queue.writeBuffer(tmp, 0, padded);
+          ctx.tempBuffers.push(tmp);
+          entries.push({ binding: b.binding, resource: { buffer: tmp } });
+        }
+      } else if (b.kind === "texture" || b.kind === "storageTexture") {
+        const texSlot = b.binding - TEXTURE_BINDING_BASE;
+        const texHandle = stageTextures.get(texSlot);
+        const trec = texHandle ? this.textures.get(texHandle) : null;
+        if (!trec) {
+          throw new Error(`missing texture at group=${b.group} slot=${texSlot} (binding=${b.binding})`);
+        }
+        entries.push({
+          binding: b.binding,
+          resource: trec.defaultView,
+        });
+      } else if (b.kind === "sampler") {
+        const sampSlot = b.binding - SAMPLER_BINDING_BASE;
+        const sampHandle = stageSamplers.get(sampSlot);
+        const srec = sampHandle ? this.samplers.get(sampHandle) : null;
+        if (!srec) {
+          throw new Error(`missing sampler at group=${b.group} slot=${sampSlot} (binding=${b.binding})`);
+        }
+        entries.push({
+          binding: b.binding,
+          resource: srec.gpuSampler,
+        });
+      }
+    }
+    return this.device.createBindGroup({ layout: bgl, entries });
+  }
+
+  _prepareDraw(rp, primitiveType, stripIndexFormat, ctx) {
+    const { pass, passInfo, state } = rp;
+    if (state.psoHandle === null) {
+      throw new Error("draw called without bound render pipeline");
+    }
+    const { gpuPso, rec } = this._getOrCreateRenderPipelineVariant(
+      state.psoHandle,
+      state,
+      passInfo,
+      primitiveType,
+      stripIndexFormat,
+    );
+    pass.setPipeline(gpuPso);
+
+    // Bind WebGPU vertex buffer slots mapped from Metal vertex descriptor layouts.
+    for (const { webgpuSlot, metalBufferIndex } of rec.vertexBufferSlots) {
+      const bound = state.vtxBuffers.get(metalBufferIndex);
+      if (!bound) {
+        throw new Error(`missing vertex buffer at Metal slot ${metalBufferIndex}`);
+      }
+      if (bound.type === "buf") {
+        const brec = this.bridge.buffers.get(bound.handle);
+        if (!brec) {
+          throw new Error(`unknown vertex buffer handle ${bound.handle}`);
+        }
+        ctx.ensureBufferUploaded(bound.handle);
+        pass.setVertexBuffer(webgpuSlot, brec.gpuBuffer, bound.offset);
+      } else {
+        const alignedSize = alignUp4(bound.data.byteLength);
+        const padded = new Uint8Array(alignedSize);
+        padded.set(bound.data);
+        const tmp = this.device.createBuffer({
+          size: alignedSize,
+          usage: (GPUBufferUsage.VERTEX || 0x20) | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(tmp, 0, padded);
+        ctx.tempBuffers.push(tmp);
+        pass.setVertexBuffer(webgpuSlot, tmp, 0);
+      }
+    }
+
+    // Bind Group 0 (Vertex resources).
+    const bg0 = this._buildStageBindGroup(
+      rec.bgl0,
+      rec.group0Bindings,
+      state.vtxBuffers,
+      state.vtxTextures,
+      state.vtxSamplers,
+      ctx,
+    );
+    pass.setBindGroup(0, bg0);
+
+    // Bind Group 1 (Fragment resources, if any).
+    if (rec.bgl1 && rec.group1Bindings.length > 0) {
+      const bg1 = this._buildStageBindGroup(
+        rec.bgl1,
+        rec.group1Bindings,
+        state.fragBuffers,
+        state.fragTextures,
+        state.fragSamplers,
+        ctx,
+      );
+      pass.setBindGroup(1, bg1);
+    }
+  }
+
+  executeRenderCmd(rp, cmd, ctx) {
+    const { pass, state } = rp;
+    switch (cmd.op) {
+      case KMTL_GFX_CMD.SET_RENDER_PIPELINE:
+        state.psoHandle = cmd.psoHandle;
+        return true;
+      case KMTL_GFX_CMD.SET_DEPTH_STENCIL_STATE:
+        state.depthStencilHandle = cmd.stateHandle;
+        return true;
+      case KMTL_GFX_CMD.SET_VIEWPORT:
+      case KMTL_GFX_CMD.SET_VIEWPORTS:
+        pass.setViewport(cmd.originX, cmd.originY, cmd.width, cmd.height, cmd.znear, cmd.zfar);
+        return true;
+      case KMTL_GFX_CMD.SET_SCISSOR_RECT:
+      case KMTL_GFX_CMD.SET_SCISSOR_RECTS:
+        pass.setScissorRect(cmd.x, cmd.y, cmd.width, cmd.height);
+        return true;
+      case KMTL_GFX_CMD.SET_CULL_MODE:
+        state.cullMode = cmd.mode;
+        return true;
+      case KMTL_GFX_CMD.SET_FRONT_FACING_WINDING:
+        state.frontFace = cmd.winding;
+        return true;
+      case KMTL_GFX_CMD.SET_TRIANGLE_FILL_MODE:
+        return true;
+      case KMTL_GFX_CMD.SET_DEPTH_BIAS:
+        state.depthBias = cmd.depthBias;
+        state.slopeScale = cmd.slopeScale;
+        state.depthBiasClamp = cmd.clamp;
+        return true;
+      case KMTL_GFX_CMD.SET_DEPTH_CLIP_MODE:
+        return true;
+      case KMTL_GFX_CMD.SET_STENCIL_REF:
+        pass.setStencilReference(cmd.front >>> 0);
+        return true;
+      case KMTL_GFX_CMD.SET_BLEND_COLOR:
+        pass.setBlendConstant({ r: cmd.r, g: cmd.g, b: cmd.b, a: cmd.a });
+        return true;
+      case KMTL_GFX_CMD.SET_VERTEX_BUFFER:
+        if (cmd.bufHandle === 0n || cmd.bufHandle === 0) {
+          state.vtxBuffers.delete(cmd.slot);
+        } else {
+          state.vtxBuffers.set(cmd.slot, { type: "buf", handle: cmd.bufHandle, offset: cmd.offset });
+        }
+        return true;
+      case KMTL_GFX_CMD.SET_VERTEX_BUFFER_OFFSET: {
+        const prev = state.vtxBuffers.get(cmd.slot);
+        if (prev && prev.type === "buf") prev.offset = cmd.offset;
+        return true;
+      }
+      case KMTL_GFX_CMD.SET_VERTEX_BYTES:
+        state.vtxBuffers.set(cmd.slot, { type: "bytes", data: new Uint8Array(cmd.data) });
+        return true;
+      case KMTL_GFX_CMD.SET_VERTEX_TEXTURE:
+        if (cmd.texHandle === 0n || cmd.texHandle === 0) state.vtxTextures.delete(cmd.slot);
+        else state.vtxTextures.set(cmd.slot, cmd.texHandle);
+        return true;
+      case KMTL_GFX_CMD.SET_VERTEX_SAMPLER:
+        if (cmd.samplerHandle === 0n || cmd.samplerHandle === 0) state.vtxSamplers.delete(cmd.slot);
+        else state.vtxSamplers.set(cmd.slot, cmd.samplerHandle);
+        return true;
+      case KMTL_GFX_CMD.SET_FRAGMENT_BUFFER:
+        if (cmd.bufHandle === 0n || cmd.bufHandle === 0) {
+          state.fragBuffers.delete(cmd.slot);
+        } else {
+          state.fragBuffers.set(cmd.slot, { type: "buf", handle: cmd.bufHandle, offset: cmd.offset });
+        }
+        return true;
+      case KMTL_GFX_CMD.SET_FRAGMENT_BUFFER_OFFSET: {
+        const prev = state.fragBuffers.get(cmd.slot);
+        if (prev && prev.type === "buf") prev.offset = cmd.offset;
+        return true;
+      }
+      case KMTL_GFX_CMD.SET_FRAGMENT_BYTES:
+        state.fragBuffers.set(cmd.slot, { type: "bytes", data: new Uint8Array(cmd.data) });
+        return true;
+      case KMTL_GFX_CMD.SET_FRAGMENT_TEXTURE:
+        if (cmd.texHandle === 0n || cmd.texHandle === 0) state.fragTextures.delete(cmd.slot);
+        else state.fragTextures.set(cmd.slot, cmd.texHandle);
+        return true;
+      case KMTL_GFX_CMD.SET_FRAGMENT_SAMPLER:
+        if (cmd.samplerHandle === 0n || cmd.samplerHandle === 0) state.fragSamplers.delete(cmd.slot);
+        else state.fragSamplers.set(cmd.slot, cmd.samplerHandle);
+        return true;
+      case KMTL_GFX_CMD.DRAW_PRIMITIVES:
+        this._prepareDraw(rp, cmd.primitiveType, null, ctx);
+        pass.draw(cmd.vertexCount, cmd.instanceCount, cmd.vertexStart, cmd.baseInstance);
+        return true;
+      case KMTL_GFX_CMD.DRAW_INDEXED_PRIMITIVES: {
+        const idxFmt = cmd.indexType === 0 ? "uint16" : "uint32";
+        const brec = this.bridge.buffers.get(cmd.indexBufHandle);
+        if (!brec) {
+          throw new Error(`unknown index buffer handle ${cmd.indexBufHandle}`);
+        }
+        ctx.ensureBufferUploaded(cmd.indexBufHandle);
+        this._prepareDraw(rp, cmd.primitiveType, idxFmt, ctx);
+        pass.setIndexBuffer(brec.gpuBuffer, idxFmt, cmd.indexBufOffset);
+        pass.drawIndexed(
+          cmd.indexCount,
+          cmd.instanceCount,
+          0,
+          cmd.baseVertex,
+          cmd.baseInstance,
+        );
+        return true;
+      }
+      case KMTL_GFX_CMD.DRAW_PRIMITIVES_INDIRECT: {
+        const brec = this.bridge.buffers.get(cmd.bufHandle);
+        if (!brec) {
+          throw new Error(`unknown indirect draw buffer handle ${cmd.bufHandle}`);
+        }
+        ctx.ensureBufferUploaded(cmd.bufHandle);
+        this._prepareDraw(rp, cmd.primitiveType, null, ctx);
+        pass.drawIndirect(brec.gpuBuffer, cmd.bufOffset);
+        return true;
+      }
+      case KMTL_GFX_CMD.DRAW_INDEXED_PRIMITIVES_INDIRECT: {
+        const idxFmt = cmd.indexType === 0 ? "uint16" : "uint32";
+        const idxRec = this.bridge.buffers.get(cmd.indexBufHandle);
+        const indRec = this.bridge.buffers.get(cmd.indirectBufHandle);
+        if (!idxRec || !indRec) {
+          throw new Error("unknown index or indirect draw buffer handle");
+        }
+        ctx.ensureBufferUploaded(cmd.indexBufHandle);
+        ctx.ensureBufferUploaded(cmd.indirectBufHandle);
+        this._prepareDraw(rp, cmd.primitiveType, idxFmt, ctx);
+        pass.setIndexBuffer(idxRec.gpuBuffer, idxFmt, cmd.indexBufOffset);
+        pass.drawIndexedIndirect(indRec.gpuBuffer, cmd.indirectBufOffset);
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  closeClient(renderPipelines = [], depthStencils = [], samplers = [], textures = []) {
+    for (const h of renderPipelines) this.destroyRenderPipeline(h);
+    for (const h of depthStencils) this.destroyDepthStencil(h);
+    for (const h of samplers) this.destroySampler(h);
+    for (const h of textures) this.destroyTexture(h);
+  }
+
+  reset() {
+    for (const rec of this.textures.values()) {
+      if (!rec.isView && rec.gpuTexture && typeof rec.gpuTexture.destroy === "function") {
+        rec.gpuTexture.destroy();
+      }
+    }
+    this.textures.clear();
+    this.samplers.clear();
+    this.depthStencils.clear();
+    this.renderPipelines.clear();
+  }
+}

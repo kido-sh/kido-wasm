@@ -98,6 +98,12 @@ const elGpuPopoverAdapter = document.getElementById("gpu-popover-adapter");
 const elGpuPopoverCopy = document.getElementById("gpu-popover-copy");
 const elGpuFlagCode = document.getElementById("gpu-flag-code");
 const btnCopyWebGpuFlag = document.getElementById("btn-copy-webgpu-flag");
+const elPaneGpuCanvas = document.getElementById("pane-gpu-canvas");
+const elGpuCanvasWrap = document.getElementById("gpu-canvas-wrap");
+const elGpuCanvasFps = document.getElementById("gpu-canvas-fps");
+const elGpuCanvasRes = document.getElementById("gpu-canvas-res");
+const btnHideGpuCanvas = document.getElementById("btn-hide-gpu-canvas");
+const btnShowGpuCanvas = document.getElementById("btn-show-gpu-canvas");
 const elWgslBar = document.getElementById("wgsl-bar");
 const elWgslCount = document.getElementById("wgsl-count");
 const elWgslFeed = document.getElementById("wgsl-feed");
@@ -149,6 +155,15 @@ let gpuCopyResetTimer = null;
 let wgslCompiledCount = 0;
 let wgslRecentKernels = [];
 const MAX_WGSL_FEED_ITEMS = 12;
+let gpuCanvasVisible = false;
+let gpuCanvasUserHidden = false;
+let gpuCanvasState = {
+  hasFrames: false,
+  width: 0,
+  height: 0,
+  fps: 0,
+  frameCount: 0,
+};
 const browserFamily = detectBrowserFamily(navigator.userAgent);
 
 let latestStats = {
@@ -297,6 +312,88 @@ function resetWgslFeed() {
   wgslCompiledCount = 0;
   wgslRecentKernels = [];
   renderWgslFeed();
+}
+
+function setGpuCanvasVisible(visible, { userAction = false } = {}) {
+  const next = Boolean(visible);
+  if (userAction) {
+    gpuCanvasUserHidden = !next;
+  }
+  gpuCanvasVisible = next;
+  if (elPaneGpuCanvas) {
+    elPaneGpuCanvas.hidden = !next;
+  }
+  if (btnShowGpuCanvas) {
+    btnShowGpuCanvas.hidden = !gpuCanvasState.hasFrames || next;
+  }
+  if (elStage) {
+    elStage.classList.toggle("has-gpu-canvas", next);
+  }
+  if (elApp) {
+    elApp.classList.toggle("has-gpu-canvas", next);
+  }
+  requestAnimationFrame(() => {
+    refitAllTerminals();
+  });
+}
+
+function resetGpuCanvasUi() {
+  gpuCanvasUserHidden = false;
+  gpuCanvasState = {
+    hasFrames: false,
+    width: 0,
+    height: 0,
+    fps: 0,
+    frameCount: 0,
+  };
+  if (elGpuCanvasFps) elGpuCanvasFps.textContent = "-- fps";
+  if (elGpuCanvasRes) elGpuCanvasRes.textContent = "0x0";
+  setGpuCanvasVisible(false);
+}
+
+function attachFreshOffscreenCanvas(targetWorker) {
+  if (!elGpuCanvasWrap || !targetWorker) return;
+  const fresh = document.createElement("canvas");
+  fresh.id = "gpu-canvas";
+  fresh.className = "gpu-canvas";
+  fresh.width = 512;
+  fresh.height = 512;
+  fresh.setAttribute("aria-label", "Live WebGPU 3D output");
+  elGpuCanvasWrap.replaceChildren(fresh);
+  if (typeof fresh.transferControlToOffscreen !== "function") {
+    return;
+  }
+  try {
+    const offscreen = fresh.transferControlToOffscreen();
+    targetWorker.postMessage({ type: "attach-canvas", canvas: offscreen }, [offscreen]);
+  } catch {
+    // Non-fatal fallback if OffscreenCanvas transfer is unavailable.
+  }
+}
+
+function handleGpuFramePresented(msg) {
+  const width = Number(msg.width || 0);
+  const height = Number(msg.height || 0);
+  const fps = Number(msg.fps || 0);
+  const frameCount = Number(msg.frameCount || gpuCanvasState.frameCount + 1);
+  gpuCanvasState = {
+    hasFrames: true,
+    width,
+    height,
+    fps,
+    frameCount,
+  };
+  if (elGpuCanvasFps) {
+    elGpuCanvasFps.textContent = `${Math.max(1, Math.round(fps))} fps`;
+  }
+  if (elGpuCanvasRes) {
+    elGpuCanvasRes.textContent = `${width}x${height}`;
+  }
+  if (!gpuCanvasUserHidden && !gpuCanvasVisible) {
+    setGpuCanvasVisible(true);
+  } else if (btnShowGpuCanvas) {
+    btnShowGpuCanvas.hidden = gpuCanvasVisible;
+  }
 }
 
 function recordWgslKernel(msg) {
@@ -1559,6 +1656,7 @@ async function spawnBoot(mode) {
   elPanePrimaryBadge.hidden = true;
   elPanePrimaryBadge.textContent = "";
   resetWgslFeed();
+  resetGpuCanvasUi();
   renderSavedSnapshotPill();
   updateActionButtons();
 
@@ -1618,6 +1716,10 @@ async function spawnBoot(mode) {
       }
       case "metal-kernel": {
         recordWgslKernel(msg);
+        break;
+      }
+      case "gpu-frame": {
+        handleGpuFramePresented(msg);
         break;
       }
       case "ready": {
@@ -1749,6 +1851,8 @@ async function spawnBoot(mode) {
     showError(err.message || "Web Worker crashed");
   };
 
+  attachFreshOffscreenCanvas(worker);
+
   worker.postMessage({
     type: mode === "instant" ? "boot-instant" : "boot-cold",
     assetsBase: resolveAssetsBase(),
@@ -1812,6 +1916,18 @@ async function bootUi() {
   btnCloseFork.addEventListener("click", () => {
     closeFork();
   });
+
+  if (btnHideGpuCanvas) {
+    btnHideGpuCanvas.addEventListener("click", () => {
+      setGpuCanvasVisible(false, { userAction: true });
+    });
+  }
+
+  if (btnShowGpuCanvas) {
+    btnShowGpuCanvas.addEventListener("click", () => {
+      setGpuCanvasVisible(true, { userAction: true });
+    });
+  }
 
   btnReset.addEventListener("click", () => {
     void spawnBoot("instant");
@@ -1914,6 +2030,7 @@ async function bootUi() {
       vmOpTargetVmId: vmOpInFlight ? vmOpInFlight.vmId : null,
     }),
     getForkStats: () => ({ ...forkStats }),
+    getGpuCanvasState: () => ({ ...gpuCanvasState, visible: gpuCanvasVisible }),
     setFocusedVm: (vmId) => setFocusedVm(vmId),
     setProfile: (profile) => handleProfileSwitch(profile),
     reset: () => spawnBoot("instant"),

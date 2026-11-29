@@ -1,0 +1,537 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+
+import {
+  KMTL_GFX_CMD,
+  MTL_FUNCTION_TYPE,
+  alignUp256,
+  mapMetalColorWriteMask,
+  mapMetalPixelFormat,
+  reflectWgslModule,
+} from "../src/webgpu-graphics.js";
+import {
+  KMTL_CMD,
+  WebGpuMetalBridge,
+  decodeKmtlCmdStream,
+} from "../src/webgpu-metal-bridge.js";
+
+if (typeof globalThis.GPUBufferUsage === "undefined") {
+  globalThis.GPUBufferUsage = {
+    MAP_READ: 0x0001,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+  };
+}
+if (typeof globalThis.GPUTextureUsage === "undefined") {
+  globalThis.GPUTextureUsage = {
+    COPY_SRC: 0x01,
+    COPY_DST: 0x02,
+    TEXTURE_BINDING: 0x04,
+    STORAGE_BINDING: 0x08,
+    RENDER_ATTACHMENT: 0x10,
+  };
+}
+if (typeof globalThis.GPUShaderStage === "undefined") {
+  globalThis.GPUShaderStage = { VERTEX: 0x1, FRAGMENT: 0x2, COMPUTE: 0x4 };
+}
+if (typeof globalThis.GPUMapMode === "undefined") {
+  globalThis.GPUMapMode = { READ: 0x0001 };
+}
+
+function concatBytes(parts) {
+  const total = parts.reduce((a, b) => a + b.byteLength, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+// 1. Format & color write mask mapping tests.
+assert.equal(mapMetalPixelFormat(70).format, "rgba8unorm");
+assert.equal(mapMetalPixelFormat(71).format, "rgba8unorm-srgb");
+assert.equal(mapMetalPixelFormat(80).format, "bgra8unorm");
+assert.equal(mapMetalPixelFormat(81).format, "bgra8unorm-srgb");
+assert.equal(mapMetalPixelFormat(115).format, "rgba16float");
+assert.equal(mapMetalPixelFormat(125).format, "rgba32float");
+assert.equal(mapMetalPixelFormat(252).format, "depth32float");
+assert.equal(mapMetalPixelFormat(255).format, "depth24plus-stencil8");
+assert.equal(mapMetalPixelFormat(260, { features: new Set() }).format, "depth24plus-stencil8");
+assert.equal(
+  mapMetalPixelFormat(260, { features: new Set(["depth32float-stencil8"]) }).format,
+  "depth32float-stencil8",
+);
+assert.equal(mapMetalPixelFormat(253).format, "stencil8");
+assert.equal(mapMetalPixelFormat(90).format, "rgb10a2unorm");
+assert.equal(mapMetalPixelFormat(92).format, "rg11b10ufloat");
+
+// Apple MTLColorWriteMask bits (Red=8, Green=4, Blue=2, Alpha=1) -> WebGPU (RED=1, GREEN=2, BLUE=4, ALPHA=8).
+assert.equal(mapMetalColorWriteMask(0x8), 0x1);
+assert.equal(mapMetalColorWriteMask(0x4), 0x2);
+assert.equal(mapMetalColorWriteMask(0x2), 0x4);
+assert.equal(mapMetalColorWriteMask(0x1), 0x8);
+assert.equal(mapMetalColorWriteMask(0xf), 0xf);
+assert.equal(mapMetalColorWriteMask(0x0), 0x0);
+assert.equal(alignUp256(12), 256);
+assert.equal(alignUp256(256), 256);
+assert.equal(alignUp256(257), 512);
+
+// 2. WGSL reflection covering shared Stage G3 @group(0)/@group(1) ABI.
+const sampleWgsl = `
+struct Uniforms { mvp: mat4x4<f32> };
+@group(0) @binding(0) var<uniform> u_vtx: Uniforms;
+@group(1) @binding(32) var u_tex: texture_2d<f32>;
+@group(1) @binding(48) var u_samp: sampler;
+@group(0) @binding(1) var<storage, read_write> u_buf: array<f32>;
+
+@vertex fn vs_main(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+  return u_vtx.mvp * vec4<f32>(pos, 1.0);
+}
+
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+  return textureSample(u_tex, u_samp, vec2<f32>(0.5, 0.5));
+}
+
+@compute @workgroup_size(1) fn cs_main() {
+  u_buf[0] = 1.0;
+}
+`;
+const refl = reflectWgslModule(sampleWgsl);
+assert.equal(refl.entryPoints.get("vs_main"), MTL_FUNCTION_TYPE.VERTEX);
+assert.equal(refl.entryPoints.get("fs_main"), MTL_FUNCTION_TYPE.FRAGMENT);
+assert.equal(refl.entryPoints.get("cs_main"), MTL_FUNCTION_TYPE.KERNEL);
+assert.equal(refl.bindings.length, 4);
+assert.deepEqual(
+  refl.bindings.map((b) => [b.group, b.binding, b.kind]),
+  [
+    [0, 0, "buffer"],
+    [1, 32, "texture"],
+    [1, 48, "sampler"],
+    [0, 1, "buffer"],
+  ],
+);
+
+// 3. Stage G1 descriptor encoders + mock WebGPU device exercising pipelines, variants, unaligned readback, cleanup.
+function encodeTextureDesc({
+  textureType = 2,
+  pixelFormat = 70,
+  width = 4,
+  height = 4,
+  depth = 1,
+  mipmapLevelCount = 1,
+  sampleCount = 1,
+  arrayLength = 1,
+  usage = 0x5,
+  storageMode = 0,
+}) {
+  const b = new Uint8Array(80);
+  const v = new DataView(b.buffer);
+  v.setUint32(0, textureType, true);
+  v.setUint32(4, pixelFormat, true);
+  v.setUint32(8, width, true);
+  v.setUint32(12, height, true);
+  v.setUint32(16, depth, true);
+  v.setUint32(20, mipmapLevelCount, true);
+  v.setUint32(24, sampleCount, true);
+  v.setUint32(28, arrayLength, true);
+  v.setUint32(32, 0, true); // resourceOptions
+  v.setUint32(36, storageMode, true);
+  v.setUint32(40, usage, true);
+  return b;
+}
+
+function encodeSamplerDesc({
+  minFilter = 1,
+  magFilter = 1,
+  mipFilter = 0,
+  maxAnisotropy = 8,
+  sAddressMode = 0,
+  tAddressMode = 0,
+  rAddressMode = 0,
+  compareFunction = 0,
+  lodMin = 0,
+  lodMax = 1000,
+}) {
+  const b = new Uint8Array(64);
+  const v = new DataView(b.buffer);
+  v.setUint32(0, minFilter, true);
+  v.setUint32(4, magFilter, true);
+  v.setUint32(8, mipFilter, true);
+  v.setUint32(12, maxAnisotropy, true);
+  v.setUint32(16, sAddressMode, true);
+  v.setUint32(20, tAddressMode, true);
+  v.setUint32(24, rAddressMode, true);
+  v.setUint32(32, 1, true); // normalizedCoordinates
+  v.setUint32(36, compareFunction, true);
+  v.setFloat32(40, lodMin, true);
+  v.setFloat32(44, lodMax, true);
+  return b;
+}
+
+function encodeDepthStencilDesc({ depthCompare = 1, depthWrite = 1 }) {
+  const b = new Uint8Array(64);
+  const v = new DataView(b.buffer);
+  v.setUint32(0, depthCompare, true);
+  v.setUint32(4, depthWrite, true);
+  return b;
+}
+
+function encodeRenderPipelineDesc({ vtxFn, fragFn, colorFormat = 70, depthFormat = 252 }) {
+  const b = new Uint8Array(192 + 16 + 16);
+  const v = new DataView(b.buffer);
+  v.setBigUint64(0, vtxFn, true);
+  v.setBigUint64(8, fragFn, true);
+  v.setUint32(16, 1, true); // rasterSampleCount
+  v.setUint32(20, depthFormat, true);
+  v.setUint32(24, 0, true); // stencilPixelFormat
+  v.setUint32(36, 1, true); // numVertexAttrs
+  v.setUint32(40, 1, true); // numVertexLayouts
+  // color[0] at offset 64: pixelFormat, writeMask, blendingEnabled
+  v.setUint32(64, colorFormat, true);
+  v.setUint32(68, 0x0f, true);
+  b[72] = 0;
+  // vertex attr at offset 192: attrIndex=0, format=30 (Float3), offset=0, bufferIndex=0
+  v.setUint32(192, 0, true);
+  v.setUint32(196, 30, true);
+  v.setUint32(200, 0, true);
+  v.setUint32(204, 0, true);
+  // vertex layout at offset 208: layoutIndex=0, stride=12, stepFunction=1 (PerVertex), stepRate=1
+  v.setUint32(208, 0, true);
+  v.setUint32(212, 12, true);
+  v.setUint32(216, 1, true);
+  v.setUint32(220, 1, true);
+  return b;
+}
+
+const mockStats = {
+  texturesDestroyed: 0,
+  renderPipelinesCreated: 0,
+  draws: [],
+  samplers: [],
+  copyTexToBufs: [],
+};
+
+const mockDevice = {
+  limits: {
+    maxBufferSize: 64 * 1024 * 1024,
+    maxStorageBufferBindingSize: 64 * 1024 * 1024,
+    maxUniformBufferBindingSize: 65536,
+    minStorageBufferOffsetAlignment: 256,
+    minUniformBufferOffsetAlignment: 256,
+    maxStorageBuffersPerShaderStage: 16,
+  },
+  features: new Set(),
+  pushErrorScope() {},
+  async popErrorScope() {
+    return null;
+  },
+  createBuffer({ size }) {
+    const data = new Uint8Array(size);
+    return {
+      size,
+      _data: data,
+      async mapAsync() {},
+      getMappedRange() {
+        return data.buffer;
+      },
+      unmap() {},
+      destroy() {},
+    };
+  },
+  createTexture(desc) {
+    return {
+      desc,
+      _pixels: new Uint8Array(desc.size.width * desc.size.height * 4),
+      createView(vdesc) {
+        return { tex: this, vdesc };
+      },
+      destroy() {
+        mockStats.texturesDestroyed++;
+      },
+    };
+  },
+  createSampler(desc) {
+    mockStats.samplers.push(desc);
+    return { desc };
+  },
+  createShaderModule({ code }) {
+    return { code };
+  },
+  createBindGroupLayout(desc) {
+    return { desc };
+  },
+  createPipelineLayout(desc) {
+    return { desc };
+  },
+  createBindGroup(desc) {
+    return { desc };
+  },
+  createRenderPipeline(desc) {
+    mockStats.renderPipelinesCreated++;
+    return { desc };
+  },
+  createCommandEncoder() {
+    return {
+      beginRenderPass(desc) {
+        return {
+          desc,
+          setPipeline() {},
+          setViewport() {},
+          setScissorRect() {},
+          setVertexBuffer() {},
+          setIndexBuffer() {},
+          setBindGroup() {},
+          setBlendConstant() {},
+          setStencilReference() {},
+          draw(vc, ic, fv, fi) {
+            mockStats.draws.push({ kind: "draw", vc, ic, fv, fi });
+          },
+          drawIndexed(ic, instc) {
+            mockStats.draws.push({ kind: "drawIndexed", ic, instc });
+          },
+          end() {},
+        };
+      },
+      copyTextureToBuffer(src, dst, size) {
+        mockStats.copyTexToBufs.push({ src, dst, size });
+        // Populate rows using 256-byte aligned bytesPerRow from synthetic texture pixels.
+        const bpr = dst.bytesPerRow;
+        assert.equal(bpr % 256, 0, "copyTextureToBuffer must always be 256-byte aligned");
+        const wBytes = size.width * 4;
+        for (let y = 0; y < size.height; y++) {
+          const row = src.texture._pixels.subarray(y * wBytes, (y + 1) * wBytes);
+          dst.buffer._data.set(row, dst.offset + y * bpr);
+        }
+      },
+      copyBufferToTexture() {},
+      copyTextureToTexture() {},
+      finish() {
+        return {};
+      },
+    };
+  },
+  queue: {
+    writeBuffer(buf, offset, data) {
+      buf._data.set(data, offset);
+    },
+    writeTexture(dst, data, layout, size) {
+      const wBytes = size.width * 4;
+      for (let y = 0; y < size.height; y++) {
+        dst.texture._pixels.set(
+          data.subarray(y * layout.bytesPerRow, y * layout.bytesPerRow + wBytes),
+          y * wBytes,
+        );
+      }
+    },
+    submit() {},
+  },
+};
+
+const shm = new Uint8Array(65536);
+const bridge = new WebGpuMetalBridge(
+  mockDevice,
+  "Mock Graphics WebGPU",
+  () => shm,
+  () => {
+    throw new Error("unused");
+  },
+  () => new Uint8Array(0),
+);
+
+await bridge.createBuffer(1n, 0, 4096); // vertex + uniform buffer
+await bridge.createBuffer(2n, 4096, 4096); // unaligned readback dest buffer
+const libNames = new TextDecoder().decode(bridge.createLibrarySource(10n, sampleWgsl));
+assert.ok(libNames.includes("vs_main\0") && libNames.includes("fs_main\0"));
+assert.equal(bridge.createFunction(11n, 10n, "vs_main"), MTL_FUNCTION_TYPE.VERTEX);
+assert.equal(bridge.createFunction(12n, 10n, "fs_main"), MTL_FUNCTION_TYPE.FRAGMENT);
+assert.equal(bridge.createFunction(13n, 10n, "cs_main"), MTL_FUNCTION_TYPE.KERNEL);
+
+// Create 3x2 RGBA8 color texture (unaligned row stride = 12 bytes!), depth texture, sampler, depth-stencil, render pipeline.
+bridge.createTexture(20n, encodeTextureDesc({ width: 3, height: 2, pixelFormat: 70, usage: 0x5 }));
+bridge.createTexture(21n, encodeTextureDesc({ width: 3, height: 2, pixelFormat: 252, usage: 0x4 }));
+
+// Upload 3x2 pixels with unaligned 12-byte rows.
+const uploadReq = new Uint8Array(64 + 24);
+const uv = new DataView(uploadReq.buffer);
+uv.setUint32(12, 3, true); // width
+uv.setUint32(16, 2, true); // height
+uv.setUint32(20, 1, true); // depth
+uv.setBigUint64(32, 12n, true); // bytesPerRow (unaligned!)
+uv.setBigUint64(40, 24n, true); // bytesPerImage
+uv.setBigUint64(48, 24n, true); // dataLen
+for (let i = 0; i < 24; i++) uploadReq[64 + i] = (i * 7 + 13) & 0xff;
+bridge.textureReplaceRegion(20n, uploadReq);
+
+// Sampler with compareFunction==0 and mipFilter==0 (nearest): must omit .compare and clamp maxAnisotropy=1.
+bridge.createSampler(30n, encodeSamplerDesc({ minFilter: 1, magFilter: 1, mipFilter: 0, maxAnisotropy: 8, compareFunction: 0 }));
+assert.equal(mockStats.samplers[0].compare, undefined);
+assert.equal(mockStats.samplers[0].maxAnisotropy, 1);
+
+bridge.createDepthStencil(40n, encodeDepthStencilDesc({ depthCompare: 1, depthWrite: 1 }));
+bridge.createRenderPipeline(
+  50n,
+  encodeRenderPipelineDesc({ vtxFn: 11n, fragFn: 12n, colorFormat: 70, depthFormat: 252 }),
+);
+
+// Build binary Stage G1 render + unaligned texture-to-buffer blit command stream.
+function makeBeginRenderPass(colorTex, depthTex) {
+  const b = new Uint8Array(144 + 80);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, KMTL_GFX_CMD.BEGIN_RENDER_PASS, true);
+  v.setUint32(4, b.byteLength, true);
+  v.setUint32(8, 1, true); // colorCount
+  // Depth attachment at 32 (56B)
+  v.setBigUint64(32, depthTex, true);
+  v.setUint16(32 + 40, 2, true); // clear
+  v.setUint16(32 + 42, 1, true); // store
+  v.setFloat64(32 + 48, 1.0, true);
+  // Color attachment[0] at 144 (80B)
+  v.setBigUint64(144, colorTex, true);
+  v.setUint16(144 + 40, 2, true); // clear
+  v.setUint16(144 + 42, 1, true); // store
+  return b;
+}
+
+function makeSimple(op) {
+  const b = new Uint8Array(8);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, op, true);
+  v.setUint32(4, 8, true);
+  return b;
+}
+
+function makeHandleCmd(op, handle) {
+  const b = new Uint8Array(16);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, op, true);
+  v.setUint32(4, 16, true);
+  v.setBigUint64(8, handle, true);
+  return b;
+}
+
+function makeU32Cmd(op, val) {
+  const b = new Uint8Array(16);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, op, true);
+  v.setUint32(4, 16, true);
+  v.setUint32(8, val, true);
+  return b;
+}
+
+function makeSetTexCmd(op, slot, handle) {
+  const b = new Uint8Array(24);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, op, true);
+  v.setUint32(4, 24, true);
+  v.setUint32(8, slot, true);
+  v.setBigUint64(16, handle, true);
+  return b;
+}
+
+function makeSetSamplerCmd(op, slot, handle) {
+  const b = new Uint8Array(32);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, op, true);
+  v.setUint32(4, 32, true);
+  v.setUint32(8, slot, true);
+  v.setBigUint64(16, handle, true);
+  return b;
+}
+
+function makeSetBufCmd(op, slot, handle, offset) {
+  const b = new Uint8Array(32);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, op, true);
+  v.setUint32(4, 32, true);
+  v.setUint32(8, slot, true);
+  v.setBigUint64(16, handle, true);
+  v.setBigUint64(24, BigInt(offset), true);
+  return b;
+}
+
+function makeDrawPrimitives(primType, vStart, vCount) {
+  const b = new Uint8Array(48);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, KMTL_GFX_CMD.DRAW_PRIMITIVES, true);
+  v.setUint32(4, 48, true);
+  v.setUint32(8, primType, true);
+  v.setBigUint64(16, BigInt(vStart), true);
+  v.setBigUint64(24, BigInt(vCount), true);
+  v.setBigUint64(32, 1n, true);
+  v.setBigUint64(40, 0n, true);
+  return b;
+}
+
+function makeCopyTexToBuf(texHandle, bufHandle, w, h, bpr) {
+  const b = new Uint8Array(88);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, KMTL_GFX_CMD.BLIT_COPY_TEXTURE_TO_BUFFER, true);
+  v.setUint32(4, 88, true);
+  v.setBigUint64(8, bufHandle, true);
+  v.setBigUint64(16, 0n, true);
+  v.setBigUint64(24, BigInt(bpr), true);
+  v.setBigUint64(32, BigInt(bpr * h), true);
+  v.setBigUint64(40, texHandle, true);
+  v.setUint32(68, w, true);
+  v.setUint32(72, h, true);
+  v.setUint32(76, 1, true);
+  return b;
+}
+
+const stream = concatBytes([
+  makeBeginRenderPass(20n, 21n),
+  makeHandleCmd(KMTL_GFX_CMD.SET_RENDER_PIPELINE, 50n),
+  makeHandleCmd(KMTL_GFX_CMD.SET_DEPTH_STENCIL_STATE, 40n),
+  makeSetBufCmd(KMTL_GFX_CMD.SET_VERTEX_BUFFER, 0, 1n, 0),
+  makeSetTexCmd(KMTL_GFX_CMD.SET_FRAGMENT_TEXTURE, 0, 20n),
+  makeSetSamplerCmd(KMTL_GFX_CMD.SET_FRAGMENT_SAMPLER, 0, 30n),
+  makeU32Cmd(KMTL_GFX_CMD.SET_CULL_MODE, 0),
+  makeDrawPrimitives(3, 0, 3), // variant #1 (cull=none)
+  makeU32Cmd(KMTL_GFX_CMD.SET_CULL_MODE, 2),
+  makeDrawPrimitives(3, 0, 3), // variant #2 (cull=back)
+  makeDrawPrimitives(3, 0, 3), // cache hit on variant #2
+  makeSimple(KMTL_CMD.END_ENCODER),
+  makeSimple(KMTL_CMD.BEGIN_BLIT),
+  makeCopyTexToBuf(20n, 2n, 3, 2, 12), // unaligned 12-byte stride!
+  makeSimple(KMTL_CMD.END_ENCODER),
+]);
+
+const decoded = decodeKmtlCmdStream(stream);
+await bridge.commit(decoded);
+
+assert.equal(mockStats.draws.length, 3);
+assert.equal(
+  mockStats.renderPipelinesCreated,
+  2,
+  "dynamic cullMode change must compile exactly 2 pipeline variants and reuse cached variant",
+);
+
+// Verify unaligned BLIT_COPY_TEXTURE_TO_BUFFER unpacked exact 24 bytes into SHM at buffer 2 offset (4096)!
+for (let i = 0; i < 24; i++) {
+  assert.equal(shm[4096 + i], (i * 7 + 13) & 0xff, `unaligned blit readback byte ${i}`);
+}
+
+// Verify unaligned TEXTURE_GET_BYTES unpacked exact 24 bytes too!
+const readReq = uploadReq.subarray(0, 64);
+const gotBytes = await bridge.textureGetBytes(20n, readReq);
+assert.equal(gotBytes.byteLength, 24);
+for (let i = 0; i < 24; i++) {
+  assert.equal(gotBytes[i], (i * 7 + 13) & 0xff, `unaligned getBytes byte ${i}`);
+}
+
+// Verify client cleanup destroys textures cleanly.
+bridge.closeClient([], [11n, 12n, 13n], [10n], [1n, 2n], [50n], [40n], [30n], [20n, 21n]);
+assert.equal(mockStats.texturesDestroyed, 2);
+assert.equal(bridge.graphics.textures.size, 0);
+assert.equal(bridge.graphics.renderPipelines.size, 0);
+
+console.log(
+  "web/test/webgpu-graphics.test.mjs: format mapping, writeMask, WGSL reflection, Stage G1 decode, pipeline variants, unaligned readback, and cleanup tests PASSED",
+);

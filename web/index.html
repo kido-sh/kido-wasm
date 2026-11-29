@@ -110,6 +110,7 @@
             <span class="pane-badge pane-badge-ok" id="pane-primary-badge" hidden></span>
           </div>
           <div class="term-bar-right">
+            <button type="button" class="gpu-tier-btn tier-1" id="btn-show-gpu-canvas" hidden title="Show live WebGPU display panel">GPU Display</button>
             <div class="gpu-tier-wrap" id="gpu-tier-wrap" hidden>
               <button type="button" class="gpu-tier-btn tier-2" id="btn-gpu-tier" aria-expanded="false" aria-controls="gpu-popover">WebGPU | Baseline T2</button>
               <div class="gpu-popover" id="gpu-popover" role="dialog" aria-label="WebGPU tier details" hidden>
@@ -185,6 +186,24 @@
               <div class="overlay-error" id="overlay-fork-error" hidden></div>
             </div>
           </div>
+        </div>
+      </section>
+      <section class="term-shell pane-gpu-canvas" id="pane-gpu-canvas" data-pane="gpu" aria-label="Live WebGPU 3D display" hidden>
+        <div class="term-bar">
+          <div class="term-bar-left">
+            <div class="term-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <span class="gpu-pane-title">GPU Display</span>
+            <span class="pane-badge pane-badge-ok" id="gpu-canvas-fps">-- fps</span>
+            <span class="pane-badge pane-badge-muted" id="gpu-canvas-res">0x0</span>
+          </div>
+          <div class="term-bar-right">
+            <button type="button" class="btn-pane-close" id="btn-hide-gpu-canvas" title="Hide GPU display panel" aria-label="Hide GPU display">Hide</button>
+          </div>
+        </div>
+        <div class="gpu-canvas-body" id="gpu-canvas-wrap">
+          <canvas id="gpu-canvas" class="gpu-canvas" width="512" height="512" aria-label="Live WebGPU 3D output"></canvas>
         </div>
       </section>
     </main>

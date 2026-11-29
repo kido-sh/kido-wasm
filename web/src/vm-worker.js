@@ -41,6 +41,17 @@ const HOST_METAL_OP = Object.freeze({
   COMMIT: 9,
   WAIT_QUEUE: 10,
   CLIENT_CLOSE: 11,
+  CREATE_TEXTURE: 12,
+  DESTROY_TEXTURE: 13,
+  TEXTURE_REPLACE_REGION: 14,
+  TEXTURE_GET_BYTES: 15,
+  CREATE_SAMPLER: 16,
+  DESTROY_SAMPLER: 17,
+  CREATE_DEPTH_STENCIL: 18,
+  DESTROY_DEPTH_STENCIL: 19,
+  CREATE_RENDER_PIPELINE: 20,
+  DESTROY_RENDER_PIPELINE: 21,
+  CREATE_LIBRARY_SOURCE: 22,
 });
 
 const COMPRESSION_ID = {
@@ -119,6 +130,7 @@ let metalIdleWaiters = [];
 let metalLastResetGen = 0n;
 let metalBootGen = 0;
 let pendingForkPrepare = null;
+let pendingOffscreenCanvas = null;
 
 const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
 
@@ -1009,14 +1021,54 @@ function compileLibraryKernelViaWasm(
   }
 }
 
+function compileLibraryShaderViaWasm(
+  libHandle,
+  fnName,
+  stage,
+  constants,
+  matrixTier = WEBGPU_MATRIX_TIER.BASELINE,
+) {
+  const nameBytes = textEncoder.encode(fnName);
+  const constBytes = encodeFunctionConstants(constants);
+  let namePtr = 0;
+  let constPtr = 0;
+  try {
+    namePtr = copyIntoWasm(nameBytes);
+    if (constBytes.byteLength > 0) {
+      constPtr = copyIntoWasm(constBytes);
+    }
+    const outLen = wasmExports.vm_metal_compile_library_shader(
+      BigInt(libHandle),
+      namePtr,
+      nameBytes.byteLength,
+      stage >>> 0,
+      constPtr,
+      constBytes.byteLength,
+      matrixTier >>> 0,
+    );
+    if (outLen < 0) {
+      throw new Error(readLastError());
+    }
+    const outPtr = wasmExports.vm_metal_compile_out_ptr() >>> 0;
+    const jsonBytes = new Uint8Array(outLen);
+    jsonBytes.set(new Uint8Array(wasmMemory.buffer, outPtr, outLen));
+    return JSON.parse(textDecoder.decode(jsonBytes));
+  } finally {
+    if (constPtr) wasmExports.wasm_dealloc(constPtr, constBytes.byteLength);
+    if (namePtr) wasmExports.wasm_dealloc(namePtr, nameBytes.byteLength);
+  }
+}
+
 function buildMetalBridgeOptions() {
   const hasCachedLibraryFfi =
     Boolean(wasmExports?.vm_metal_register_library) &&
     Boolean(wasmExports?.vm_metal_compile_library_kernel);
+  const hasShaderFfi = Boolean(wasmExports?.vm_metal_compile_library_shader);
   return {
     registerLibraryFn: hasCachedLibraryFfi ? registerMetallibViaWasm : null,
     unregisterLibraryFn: hasCachedLibraryFfi ? unregisterMetallibViaWasm : null,
     compileLibraryKernelFn: hasCachedLibraryFfi ? compileLibraryKernelViaWasm : null,
+    compileLibraryShaderFn: hasShaderFfi ? compileLibraryShaderViaWasm : null,
     onKernelCompiled: (info) => {
       self.postMessage({
         type: "metal-kernel",
@@ -1031,7 +1083,25 @@ function buildMetalBridgeOptions() {
         tierLabel: info.tierLabel,
       });
     },
+    onFramePresented: (info) => {
+      self.postMessage({
+        type: "gpu-frame",
+        width: info.width,
+        height: info.height,
+        fps: info.fps,
+        frameCount: info.frameCount,
+      });
+    },
   };
+}
+
+function attachPendingCanvasToBridge() {
+  if (!metalBridge || !pendingOffscreenCanvas) return;
+  try {
+    metalBridge.attachCanvas(pendingOffscreenCanvas);
+  } catch {
+    // Non-fatal: keep headless compute/offscreen rendering working if swapchain configure fails.
+  }
 }
 
 function getMetalCapabilitySnapshot() {
@@ -1085,6 +1155,7 @@ async function initWebGpuMetal() {
     emitMetalInfo();
     return null;
   }
+  attachPendingCanvasToBridge();
   const lim = metalBridge.getDeviceLimits();
   const nameBytes = textEncoder.encode(lim.name);
   const namePtr = nameBytes.byteLength > 0 ? copyIntoWasm(nameBytes) : 0;
@@ -1199,6 +1270,14 @@ async function executeOneHostMetalReq(reqBuf) {
           extra = metalBridge.createLibraryData(handle, data);
           break;
         }
+        case HOST_METAL_OP.CREATE_LIBRARY_SOURCE: {
+          assertReqBytes(reqBuf, 28, "CREATE_LIBRARY_SOURCE header");
+          const srcLen = view.getUint32(24, true);
+          assertReqBytes(reqBuf, 28 + srcLen, "CREATE_LIBRARY_SOURCE payload");
+          const srcBytes = reqBuf.subarray(28, 28 + srcLen);
+          extra = metalBridge.createLibrarySource(handle, srcBytes);
+          break;
+        }
         case HOST_METAL_OP.DESTROY_LIBRARY:
           metalBridge.destroyLibrary(handle);
           break;
@@ -1229,7 +1308,8 @@ async function executeOneHostMetalReq(reqBuf) {
             });
             pos += valLen;
           }
-          metalBridge.createFunction(handle, libHandle, name, constants);
+          const fnType = metalBridge.createFunction(handle, libHandle, name, constants);
+          arg0 = BigInt((fnType || 3) >>> 0);
           break;
         }
         case HOST_METAL_OP.DESTROY_FUNCTION:
@@ -1272,9 +1352,75 @@ async function executeOneHostMetalReq(reqBuf) {
           const ls = readU64List(view, pos);
           pos = ls.nextPos;
           const bs = readU64List(view, pos);
-          metalBridge.closeClient(ps.list, fs.list, ls.list, bs.list);
+          pos = bs.nextPos;
+          let rps = [];
+          let dss = [];
+          let samps = [];
+          let texs = [];
+          if (pos < view.byteLength) {
+            const rpRes = readU64List(view, pos);
+            pos = rpRes.nextPos;
+            rps = rpRes.list;
+            const dsRes = readU64List(view, pos);
+            pos = dsRes.nextPos;
+            dss = dsRes.list;
+            const sRes = readU64List(view, pos);
+            pos = sRes.nextPos;
+            samps = sRes.list;
+            const tRes = readU64List(view, pos);
+            texs = tRes.list;
+          }
+          metalBridge.closeClient(ps.list, fs.list, ls.list, bs.list, rps, dss, samps, texs);
           break;
         }
+        case HOST_METAL_OP.CREATE_TEXTURE: {
+          assertReqBytes(reqBuf, 24 + 80, "CREATE_TEXTURE");
+          const info = metalBridge.createTexture(handle, reqBuf.subarray(24, 104));
+          arg0 = info.allocatedSize;
+          arg1 = BigInt(info.mipLevelCount >>> 0) | (BigInt(info.sampleCount >>> 0) << 32n);
+          break;
+        }
+        case HOST_METAL_OP.DESTROY_TEXTURE:
+          metalBridge.destroyTexture(handle);
+          break;
+        case HOST_METAL_OP.TEXTURE_REPLACE_REGION: {
+          assertReqBytes(reqBuf, 28, "TEXTURE_REPLACE_REGION header");
+          const payloadLen = view.getUint32(24, true);
+          assertReqBytes(reqBuf, 28 + payloadLen, "TEXTURE_REPLACE_REGION payload");
+          metalBridge.textureReplaceRegion(handle, reqBuf.subarray(28, 28 + payloadLen));
+          break;
+        }
+        case HOST_METAL_OP.TEXTURE_GET_BYTES: {
+          assertReqBytes(reqBuf, 24 + 64, "TEXTURE_GET_BYTES");
+          extra = await metalBridge.textureGetBytes(handle, reqBuf.subarray(24, 88));
+          break;
+        }
+        case HOST_METAL_OP.CREATE_SAMPLER: {
+          assertReqBytes(reqBuf, 24 + 64, "CREATE_SAMPLER");
+          metalBridge.createSampler(handle, reqBuf.subarray(24, 88));
+          break;
+        }
+        case HOST_METAL_OP.DESTROY_SAMPLER:
+          metalBridge.destroySampler(handle);
+          break;
+        case HOST_METAL_OP.CREATE_DEPTH_STENCIL: {
+          assertReqBytes(reqBuf, 24 + 64, "CREATE_DEPTH_STENCIL");
+          metalBridge.createDepthStencil(handle, reqBuf.subarray(24, 88));
+          break;
+        }
+        case HOST_METAL_OP.DESTROY_DEPTH_STENCIL:
+          metalBridge.destroyDepthStencil(handle);
+          break;
+        case HOST_METAL_OP.CREATE_RENDER_PIPELINE: {
+          assertReqBytes(reqBuf, 28, "CREATE_RENDER_PIPELINE header");
+          const descLen = view.getUint32(24, true);
+          assertReqBytes(reqBuf, 28 + descLen, "CREATE_RENDER_PIPELINE payload");
+          metalBridge.createRenderPipeline(handle, reqBuf.subarray(28, 28 + descLen));
+          break;
+        }
+        case HOST_METAL_OP.DESTROY_RENDER_PIPELINE:
+          metalBridge.destroyRenderPipeline(handle);
+          break;
         default:
           status = KMTL_STATUS.ERR_UNSUPP;
           extra = textEncoder.encode(`unsupported host metal op ${op}`);
@@ -1287,8 +1433,10 @@ async function executeOneHostMetalReq(reqBuf) {
     } else {
       status =
         op === HOST_METAL_OP.CREATE_LIBRARY_DATA ||
+        op === HOST_METAL_OP.CREATE_LIBRARY_SOURCE ||
         op === HOST_METAL_OP.CREATE_FUNCTION ||
-        op === HOST_METAL_OP.CREATE_COMPUTE_PIPELINE
+        op === HOST_METAL_OP.CREATE_COMPUTE_PIPELINE ||
+        op === HOST_METAL_OP.CREATE_RENDER_PIPELINE
           ? KMTL_STATUS.ERR_COMPILE
           : KMTL_STATUS.ERR_GPU;
     }
@@ -1313,6 +1461,7 @@ async function syncMetalResetGen() {
           listMetallibKernelsViaWasm,
           buildMetalBridgeOptions(),
         );
+        attachPendingCanvasToBridge();
         emitMetalInfo();
       } catch {
         metalBridge = null;
@@ -2184,6 +2333,23 @@ async function restoreSnapshotInPlace(msg) {
 self.onmessage = async (event) => {
   const msg = event.data;
   if (!msg || typeof msg.type !== "string") return;
+
+  if (msg.type === "attach-canvas") {
+    pendingOffscreenCanvas = msg.canvas || null;
+    attachPendingCanvasToBridge();
+    return;
+  }
+
+  if (msg.type === "present-texture") {
+    if (metalBridge && msg.handle !== undefined) {
+      try {
+        metalBridge.presentTexture(BigInt(msg.handle), msg.width || 0, msg.height || 0);
+      } catch {
+        // Ignore presentation errors on stale texture handles.
+      }
+    }
+    return;
+  }
 
   if (msg.type === "input") {
     if (!running || !wasmExports || !msg.data) return;
