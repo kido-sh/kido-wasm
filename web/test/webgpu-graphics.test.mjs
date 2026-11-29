@@ -718,6 +718,104 @@ assert.equal(mockStats.texturesDestroyed, destroyedBeforeClose + 3);
 assert.equal(displayBridge.graphics.surfaces.size, 0);
 assert.equal(displayBridge.graphics.textures.size, 0);
 
+// 5. Stage G3-A binary .metallib vertex/fragment lowering + varyingLocations + constexpr sampler.
+const g3ShaderCalls = [];
+const g3Bridge = new WebGpuMetalBridge(
+  mockDevice,
+  "Mock G3-A Metallib WebGPU",
+  () => shm,
+  () => {
+    throw new Error("should use cached metallib shader hooks");
+  },
+  () => new Uint8Array(0),
+  {
+    registerLibraryFn: () => new TextEncoder().encode("cube_vertex\0cube_fragment\0"),
+    unregisterLibraryFn: () => {},
+    listLibraryFunctionsFn: () => [
+      { name: "cube_vertex", stage: MTL_FUNCTION_TYPE.VERTEX },
+      { name: "cube_fragment", stage: MTL_FUNCTION_TYPE.FRAGMENT },
+    ],
+    compileLibraryKernelFn: () => {
+      throw new Error("vertex/fragment shaders must not invoke compute kernel compile when stage is known");
+    },
+    compileLibraryShaderFn: (libHandle, fnName, stage, _consts, _tier, varyingLocations) => {
+      g3ShaderCalls.push({ libHandle, fnName, stage, varyingLocations });
+      if (fnName === "cube_vertex") {
+        return {
+          entryPoint: "cube_vertex",
+          stage: MTL_FUNCTION_TYPE.VERTEX,
+          bindings: [
+            {
+              kind: "buffer",
+              group: 0,
+              binding: 0,
+              readOnly: true,
+              atomic: false,
+              bufferType: "read-only-storage",
+            },
+          ],
+          graphics: {
+            bindGroup: 0,
+            varyingLocations: { locn0: 0, locn1: 1 },
+          },
+          wgsl: "@vertex fn cube_vertex() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
+        };
+      }
+      return {
+        entryPoint: "cube_fragment",
+        stage: MTL_FUNCTION_TYPE.FRAGMENT,
+        bindings: [
+          {
+            kind: "texture",
+            group: 1,
+            binding: 32,
+            viewDimension: "2d",
+            sampleType: "float",
+            multisampled: false,
+          },
+          {
+            kind: "sampler",
+            group: 1,
+            binding: 48,
+            samplerType: "filtering",
+            isConstexpr: true,
+          },
+        ],
+        graphics: { bindGroup: 1, varyingLocations: { locn0: 0, locn1: 1 } },
+        wgsl: "@fragment fn cube_fragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
+      };
+    },
+  },
+);
+
+await g3Bridge.createBuffer(300n, 0, 1024);
+g3Bridge.createTexture(301n, encodeTextureDesc({ width: 4, height: 4, pixelFormat: 70, usage: 0x5 }));
+g3Bridge.createLibraryData(310n, new Uint8Array([0x4d, 0x54, 0x4c, 0x42]));
+assert.equal(g3Bridge.createFunction(311n, 310n, "cube_vertex"), MTL_FUNCTION_TYPE.VERTEX);
+assert.equal(g3Bridge.createFunction(312n, 310n, "cube_fragment"), MTL_FUNCTION_TYPE.FRAGMENT);
+g3Bridge.createRenderPipeline(
+  320n,
+  encodeRenderPipelineDesc({ vtxFn: 311n, fragFn: 312n, colorFormat: 70, depthFormat: 0 }),
+);
+const fragCall = g3ShaderCalls.findLast((c) => c.fnName === "cube_fragment");
+assert.deepEqual(fragCall.varyingLocations, { locn0: 0, locn1: 1 });
+
+// Draw without manually binding fragment sampler slot 0: constexpr sampler fallback must succeed!
+const g3DrawsBefore = mockStats.draws.length;
+await g3Bridge.commit(
+  decodeKmtlCmdStream(
+    concatBytes([
+      makeBeginRenderPass(301n, 0n),
+      makeHandleCmd(KMTL_GFX_CMD.SET_RENDER_PIPELINE, 320n),
+      makeSetBufCmd(KMTL_GFX_CMD.SET_VERTEX_BUFFER, 0, 300n, 0),
+      makeSetTexCmd(KMTL_GFX_CMD.SET_FRAGMENT_TEXTURE, 0, 301n),
+      makeDrawPrimitives(3, 0, 3),
+      makeSimple(KMTL_CMD.END_ENCODER),
+    ]),
+  ),
+);
+assert.equal(mockStats.draws.length, g3DrawsBefore + 1);
+
 console.log(
-  "web/test/webgpu-graphics.test.mjs: format mapping, writeMask, WGSL reflection, Stage G1 decode, pipeline variants, unaligned readback, Stage G2 display swapchain, and cleanup tests PASSED",
+  "web/test/webgpu-graphics.test.mjs: format mapping, writeMask, WGSL reflection, Stage G1 decode, pipeline variants, unaligned readback, Stage G2 display swapchain, Stage G3-A metallib graphics lowering, and cleanup tests PASSED",
 );

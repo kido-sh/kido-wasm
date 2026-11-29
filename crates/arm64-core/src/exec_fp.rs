@@ -1452,10 +1452,7 @@ fn exec_advsimd_three_same(cpu: &mut Cpu, insn: u32) {
 
     // Vector FP ops (FADD, FSUB, FMUL, FMULX, FDIV, FMLA, FMLS, FMAX, FMIN, FMAXNM, FMINNM,
     // FADDP, FMAXP, FMINP, FMAXNMP, FMINNMP, FCMEQ, FCMGT, FCMGE, FACGE, FACGT, FABD, FRECPS, FRSQRTS)
-    if matches!(
-        opcode,
-        0b11000 | 0b11001 | 0b11010 | 0b11011 | 0b11100 | 0b11101 | 0b11110 | 0b11111
-    ) {
+    if matches!(opcode, 0b11000..=0b11111) {
         let sz_bit = (size & 1) != 0; // 0 = f32, 1 = f64
         let is_sub_variant = (size & 2) != 0;
         if sz_bit && !q {

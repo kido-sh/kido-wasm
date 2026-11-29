@@ -1294,6 +1294,7 @@ export class WebGpuGraphicsEngine {
     // Internal mipmap / canvas blit helper caches.
     this._blitModule = null;
     this._blitSampler = null;
+    this._constexprSamplers = new Map();
     this._blitBgl = null;
     this._blitPipelines = new Map();
 
@@ -2210,7 +2211,28 @@ export class WebGpuGraphicsEngine {
 
   // --- Render Pipelines & Dynamic State Variant Cache ---
 
-  _resolveShaderStage(fnRec, stage) {
+  _ensureConstexprSampler(samplerType = "filtering") {
+    const key = samplerType === "comparison" ? "comparison" : "filtering";
+    let samp = this._constexprSamplers.get(key);
+    if (samp) return samp;
+    const desc = {
+      label: `kmtl-constexpr-sampler-${key}`,
+      magFilter: "linear",
+      minFilter: "linear",
+      mipmapFilter: "linear",
+      addressModeU: "clamp-to-edge",
+      addressModeV: "clamp-to-edge",
+      addressModeW: "clamp-to-edge",
+    };
+    if (key === "comparison") {
+      desc.compare = "less-equal";
+    }
+    samp = this.device.createSampler(desc);
+    this._constexprSamplers.set(key, samp);
+    return samp;
+  }
+
+  _resolveShaderStage(fnRec, stage, varyingLocations = null) {
     if (fnRec.libRec.kind === "wgsl") {
       const wgsl = fnRec.libRec.source;
       const reflected = fnRec.libRec.reflected || reflectWgslModule(wgsl);
@@ -2218,6 +2240,7 @@ export class WebGpuGraphicsEngine {
         entryPoint: fnRec.name,
         wgsl,
         bindings: filterBindingsForEntryPoint(reflected, fnRec.name),
+        varyingLocations: null,
         stage,
       };
     }
@@ -2228,17 +2251,22 @@ export class WebGpuGraphicsEngine {
         stage,
         fnRec.constants,
         this.bridge.tier,
+        varyingLocations,
       );
       const reflected = reflectWgslModule(compiled.wgsl);
       const entryPoint = compiled.entryPoint || fnRec.name;
+      const hasTypedBindings =
+        Array.isArray(compiled.bindings) &&
+        compiled.bindings.length > 0 &&
+        compiled.bindings.every((b) => typeof b.kind === "string");
       return {
         entryPoint,
         wgsl: compiled.wgsl,
-        bindings:
-          Array.isArray(compiled.bindings) && compiled.bindings.length > 0
-            ? compiled.bindings
-            : filterBindingsForEntryPoint(reflected, entryPoint),
-        stage,
+        bindings: hasTypedBindings
+          ? compiled.bindings
+          : filterBindingsForEntryPoint(reflected, entryPoint),
+        varyingLocations: compiled.graphics?.varyingLocations || null,
+        stage: compiled.stage || stage,
       };
     }
     throw new Error(
@@ -2266,7 +2294,11 @@ export class WebGpuGraphicsEngine {
       if (!fragFn) {
         throw new Error(`unknown fragment function handle ${rpd.fragmentFnHandle}`);
       }
-      fragResolved = this._resolveShaderStage(fragFn, MTL_FUNCTION_TYPE.FRAGMENT);
+      fragResolved = this._resolveShaderStage(
+        fragFn,
+        MTL_FUNCTION_TYPE.FRAGMENT,
+        vtxResolved.varyingLocations,
+      );
       fragModule =
         fragResolved.wgsl === vtxResolved.wgsl
           ? vtxModule
@@ -2943,6 +2975,13 @@ export class WebGpuGraphicsEngine {
         const sampHandle = stageSamplers.get(sampSlot);
         const srec = sampHandle ? this.samplers.get(sampHandle) : null;
         if (!srec) {
+          if (b.isConstexpr) {
+            entries.push({
+              binding: b.binding,
+              resource: this._ensureConstexprSampler(b.samplerType),
+            });
+            continue;
+          }
           throw new Error(`missing sampler at group=${b.group} slot=${sampSlot} (binding=${b.binding})`);
         }
         entries.push({

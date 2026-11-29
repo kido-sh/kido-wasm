@@ -797,7 +797,7 @@ fn async_host_stage_g1_graphics_opcodes_and_cleanup() {
         .encode()
         .to_vec();
         p.extend_from_slice(name);
-        while p.len() % 8 != 0 {
+        while !p.len().is_multiple_of(8) {
             p.push(0);
         }
         p

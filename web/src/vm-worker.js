@@ -1027,31 +1027,85 @@ function compileLibraryKernelViaWasm(
   }
 }
 
+function encodeVaryingLocations(varyingLocations) {
+  if (!varyingLocations || typeof varyingLocations !== "object") {
+    return new Uint8Array(0);
+  }
+  const lines = [];
+  for (const [key, loc] of Object.entries(varyingLocations)) {
+    if (key && Number.isInteger(loc) && loc >= 0 && loc <= 64) {
+      lines.push(`${key}=${loc}`);
+    }
+  }
+  if (lines.length === 0) {
+    return new Uint8Array(0);
+  }
+  return textEncoder.encode(lines.join("\n"));
+}
+
+function listLibraryFunctionsViaWasm(libHandle) {
+  if (!wasmExports || !wasmExports.vm_metal_list_library_functions) {
+    return null;
+  }
+  const outLen = wasmExports.vm_metal_list_library_functions(BigInt(libHandle));
+  if (outLen < 0) {
+    throw new Error(readLastError());
+  }
+  if (outLen === 0) {
+    return [];
+  }
+  const outPtr = wasmExports.vm_metal_compile_out_ptr() >>> 0;
+  const jsonBytes = new Uint8Array(outLen);
+  jsonBytes.set(new Uint8Array(wasmMemory.buffer, outPtr, outLen));
+  return JSON.parse(textDecoder.decode(jsonBytes));
+}
+
 function compileLibraryShaderViaWasm(
   libHandle,
   fnName,
   stage,
   constants,
   matrixTier = WEBGPU_MATRIX_TIER.BASELINE,
+  varyingLocations = null,
 ) {
   const nameBytes = textEncoder.encode(fnName);
   const constBytes = encodeFunctionConstants(constants);
+  const varyingBytes = encodeVaryingLocations(varyingLocations);
   let namePtr = 0;
   let constPtr = 0;
+  let varyingPtr = 0;
   try {
     namePtr = copyIntoWasm(nameBytes);
     if (constBytes.byteLength > 0) {
       constPtr = copyIntoWasm(constBytes);
     }
-    const outLen = wasmExports.vm_metal_compile_library_shader(
-      BigInt(libHandle),
-      namePtr,
-      nameBytes.byteLength,
-      stage >>> 0,
-      constPtr,
-      constBytes.byteLength,
-      matrixTier >>> 0,
-    );
+    if (varyingBytes.byteLength > 0) {
+      varyingPtr = copyIntoWasm(varyingBytes);
+    }
+    const useVaryings =
+      varyingBytes.byteLength > 0 &&
+      Boolean(wasmExports.vm_metal_compile_library_shader_with_varyings);
+    const outLen = useVaryings
+      ? wasmExports.vm_metal_compile_library_shader_with_varyings(
+          BigInt(libHandle),
+          namePtr,
+          nameBytes.byteLength,
+          stage >>> 0,
+          constPtr,
+          constBytes.byteLength,
+          varyingPtr,
+          varyingBytes.byteLength,
+          matrixTier >>> 0,
+        )
+      : wasmExports.vm_metal_compile_library_shader(
+          BigInt(libHandle),
+          namePtr,
+          nameBytes.byteLength,
+          stage >>> 0,
+          constPtr,
+          constBytes.byteLength,
+          matrixTier >>> 0,
+        );
     if (outLen < 0) {
       throw new Error(readLastError());
     }
@@ -1060,6 +1114,7 @@ function compileLibraryShaderViaWasm(
     jsonBytes.set(new Uint8Array(wasmMemory.buffer, outPtr, outLen));
     return JSON.parse(textDecoder.decode(jsonBytes));
   } finally {
+    if (varyingPtr) wasmExports.wasm_dealloc(varyingPtr, varyingBytes.byteLength);
     if (constPtr) wasmExports.wasm_dealloc(constPtr, constBytes.byteLength);
     if (namePtr) wasmExports.wasm_dealloc(namePtr, nameBytes.byteLength);
   }
@@ -1070,9 +1125,11 @@ function buildMetalBridgeOptions() {
     Boolean(wasmExports?.vm_metal_register_library) &&
     Boolean(wasmExports?.vm_metal_compile_library_kernel);
   const hasShaderFfi = Boolean(wasmExports?.vm_metal_compile_library_shader);
+  const hasListFnsFfi = Boolean(wasmExports?.vm_metal_list_library_functions);
   return {
     registerLibraryFn: hasCachedLibraryFfi ? registerMetallibViaWasm : null,
     unregisterLibraryFn: hasCachedLibraryFfi ? unregisterMetallibViaWasm : null,
+    listLibraryFunctionsFn: hasListFnsFfi ? listLibraryFunctionsViaWasm : null,
     compileLibraryKernelFn: hasCachedLibraryFfi ? compileLibraryKernelViaWasm : null,
     compileLibraryShaderFn: hasShaderFfi ? compileLibraryShaderViaWasm : null,
     onKernelCompiled: (info) => {

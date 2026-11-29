@@ -1,6 +1,6 @@
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::slice;
 use std::sync::atomic::Ordering;
@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use air2_core::{TargetCaps, TargetProfile};
 use air2_naga::{
-    compile_metallib_kernel_to_wgsl, list_metallib_compute_kernels, CompileOptions,
-    FunctionConstantValue, SubgroupMatrixTier,
+    compile_metallib_shader_to_wgsl, CompileOptions, FunctionConstantValue, MetallibArchive,
+    ShaderStageKind, SubgroupMatrixTier, TextureAccess, TextureDim, TextureSampleKind,
+    METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX,
 };
 use kido_arm64_core::ExitReason;
 use kido_devices::memory::PLATFORM_MAX_RAM_SIZE;
@@ -965,27 +966,183 @@ fn parse_wasm_function_constants(
     Ok(map)
 }
 
+const MAX_VARYING_LOCS_FFI_BYTES: usize = 16 * 1024;
+
+fn is_binary_air_payload(data: &[u8]) -> bool {
+    if data.len() < 4 {
+        return false;
+    }
+    matches!(
+        &data[..4],
+        b"MTLB"
+            | [0xca, 0xfe, 0xba, 0xbe]
+            | [0xbe, 0xba, 0xfe, 0xca]
+            | [0xde, 0xc0, 0x17, 0x0b]
+            | [0x42, 0x43, 0xc0, 0xde]
+    ) || std::str::from_utf8(data).is_err()
+}
+
+fn stage_hint_from_kmtl(stage: u32) -> Result<Option<ShaderStageKind>, String> {
+    match stage {
+        0 => Ok(None),
+        KMTL_FN_TYPE_VERTEX => Ok(Some(ShaderStageKind::Vertex)),
+        KMTL_FN_TYPE_FRAGMENT => Ok(Some(ShaderStageKind::Fragment)),
+        KMTL_FN_TYPE_KERNEL => Ok(Some(ShaderStageKind::Compute)),
+        other => Err(format!("unsupported shader stage {other}")),
+    }
+}
+
+fn kmtl_fn_type_from_stage(stage: ShaderStageKind) -> u32 {
+    match stage {
+        ShaderStageKind::Vertex => KMTL_FN_TYPE_VERTEX,
+        ShaderStageKind::Fragment => KMTL_FN_TYPE_FRAGMENT,
+        ShaderStageKind::Compute => KMTL_FN_TYPE_KERNEL,
+    }
+}
+
+fn kmtl_fn_type_from_metallib(fn_type: u8) -> Option<u32> {
+    match fn_type {
+        METALLIB_FN_VERTEX => Some(KMTL_FN_TYPE_VERTEX),
+        METALLIB_FN_FRAGMENT => Some(KMTL_FN_TYPE_FRAGMENT),
+        METALLIB_FN_COMPUTE => Some(KMTL_FN_TYPE_KERNEL),
+        _ => None,
+    }
+}
+
+fn parse_wasm_varying_locations(raw: &[u8]) -> Result<BTreeMap<String, u32>, String> {
+    let mut map = BTreeMap::new();
+    if raw.is_empty() {
+        return Ok(map);
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| "varying_locations payload is not valid UTF-8".to_string())?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if map.len() >= 256 {
+            return Err("too many varying location overrides".to_string());
+        }
+        let Some((key, val)) = trimmed.rsplit_once('=') else {
+            return Err(format!("invalid varying location entry '{trimmed}'"));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("empty varying location key".to_string());
+        }
+        let loc: u32 = val
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid varying location value for '{key}'"))?;
+        if loc > 64 {
+            return Err(format!("varying location {loc} out of range"));
+        }
+        map.insert(key.to_string(), loc);
+    }
+    Ok(map)
+}
+
+fn texture_view_dimension(dim: TextureDim, is_storage: bool) -> &'static str {
+    match dim {
+        TextureDim::D1 => "1d",
+        TextureDim::D1Array => "2d-array",
+        TextureDim::D2 | TextureDim::D2Ms => "2d",
+        TextureDim::D2Array => "2d-array",
+        TextureDim::D3 => "3d",
+        TextureDim::Cube => {
+            if is_storage {
+                "2d-array"
+            } else {
+                "cube"
+            }
+        }
+        TextureDim::CubeArray => {
+            if is_storage {
+                "2d-array"
+            } else {
+                "cube-array"
+            }
+        }
+    }
+}
+
+fn texture_sample_type(sample_kind: TextureSampleKind, multisampled: bool) -> &'static str {
+    match sample_kind {
+        TextureSampleKind::Depth => "depth",
+        TextureSampleKind::Uint => "uint",
+        TextureSampleKind::Sint => "sint",
+        TextureSampleKind::Float | TextureSampleKind::Half => {
+            if multisampled {
+                "unfilterable-float"
+            } else {
+                "float"
+            }
+        }
+    }
+}
+
+fn storage_texture_access(access: TextureAccess) -> &'static str {
+    match access {
+        TextureAccess::Read => "read-only",
+        TextureAccess::ReadWrite => "read-write",
+        TextureAccess::Write | TextureAccess::Sample => "write-only",
+    }
+}
+
 fn list_metallib_names_nul(data: &[u8]) -> Result<Vec<u8>, String> {
-    let names = list_metallib_compute_kernels(data).map_err(|e| e.to_string())?;
+    let archive = MetallibArchive::parse(data).map_err(|e| e.to_string())?;
+    let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for name in names {
-        if name.is_empty() || out.len().saturating_add(name.len() + 1) > KMTL_MAX_OUT_PAYLOAD {
+    for f in archive.functions {
+        if kmtl_fn_type_from_metallib(f.fn_type).is_none() {
+            continue;
+        }
+        if f.name.is_empty() || !seen.insert(f.name) {
+            continue;
+        }
+        if out.len().saturating_add(f.name.len() + 1) > KMTL_MAX_OUT_PAYLOAD {
             break;
         }
-        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(f.name.as_bytes());
         out.push(0);
     }
     Ok(out)
+}
+
+fn list_metallib_functions_json(data: &[u8]) -> Result<Vec<u8>, String> {
+    let archive = MetallibArchive::parse(data).map_err(|e| e.to_string())?;
+    let mut json = String::from("[");
+    let mut first = true;
+    for f in archive.functions {
+        let Some(stage) = kmtl_fn_type_from_metallib(f.fn_type) else {
+            continue;
+        };
+        if f.name.is_empty() {
+            continue;
+        }
+        if !first {
+            json.push(',');
+        }
+        first = false;
+        json.push_str("{\"name\":");
+        push_json_escaped(&mut json, f.name);
+        let _ = write!(json, ",\"stage\":{stage}}}");
+    }
+    json.push(']');
+    Ok(json.into_bytes())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn compile_metallib_slice_to_json(
     data: &[u8],
     name: &str,
+    stage_hint: Option<ShaderStageKind>,
     wg_x: u32,
     wg_y: u32,
     wg_z: u32,
     consts_raw: &[u8],
+    varying_locs_raw: &[u8],
     dynamic_threadgroup_bytes: u32,
     matrix_tier: u32,
     grid_size: Option<[u32; 3]>,
@@ -1017,6 +1174,7 @@ fn compile_metallib_slice_to_json(
         dynamic_threadgroup_bytes.next_multiple_of(4)
     };
     let function_constants = parse_wasm_function_constants(consts_raw)?;
+    let varying_locations = parse_wasm_varying_locations(varying_locs_raw)?;
     let wgsl_matrix_tier = match matrix_tier {
         WEBGPU_MATRIX_TIER_SUBGROUP_MATRIX => SubgroupMatrixTier::SubgroupMatrix,
         WEBGPU_MATRIX_TIER_SUBGROUPS => SubgroupMatrixTier::Subgroups,
@@ -1026,35 +1184,107 @@ fn compile_metallib_slice_to_json(
     let opts = CompileOptions {
         workgroup_size: [wg_x, wg_y, wg_z],
         function_constants,
+        varying_locations,
         dynamic_threadgroup_bytes: normalized_tg_bytes,
         matrix_tier: wgsl_matrix_tier,
         grid_size,
         ..Default::default()
     };
-    let compiled = compile_metallib_kernel_to_wgsl(data, name, &opts).map_err(|e| e.to_string())?;
+    let compiled =
+        compile_metallib_shader_to_wgsl(data, name, stage_hint, &opts).map_err(|e| e.to_string())?;
+    let stage_u32 = kmtl_fn_type_from_stage(compiled.stage);
 
-    let mut json = String::with_capacity(compiled.wgsl.len() + 256);
+    let mut json = String::with_capacity(compiled.wgsl.len() + 512);
     json.push_str("{\"entryPoint\":");
     push_json_escaped(&mut json, &compiled.entry_point);
     let _ = write!(
         json,
-        ",\"matrixTier\":{},\"workgroupSize\":[{},{},{}],\"bindings\":[",
+        ",\"stage\":{},\"matrixTier\":{},\"workgroupSize\":[{},{},{}],\"bindings\":[",
+        stage_u32,
         matrix_tier,
         compiled.workgroup_size[0],
         compiled.workgroup_size[1],
         compiled.workgroup_size[2]
     );
-    for (i, b) in compiled.bindings.iter().enumerate() {
+    let mut binding_count = 0usize;
+    for b in &compiled.bindings {
+        if binding_count > 0 {
+            json.push(',');
+        }
+        binding_count += 1;
+        let buffer_type = if b.read_only {
+            "read-only-storage"
+        } else {
+            "storage"
+        };
+        let _ = write!(
+            json,
+            "{{\"kind\":\"buffer\",\"group\":{},\"binding\":{},\"readOnly\":{},\"atomic\":{},\"bufferType\":\"{}\"}}",
+            b.group, b.binding, b.read_only, b.atomic, buffer_type
+        );
+    }
+    for t in &compiled.graphics.textures {
+        if binding_count > 0 {
+            json.push(',');
+        }
+        binding_count += 1;
+        let view_dim = texture_view_dimension(t.dim, t.is_storage);
+        if t.is_storage {
+            let fmt = t
+                .storage_format
+                .map(|sf| format!("{sf:?}").to_ascii_lowercase())
+                .unwrap_or_else(|| "rgba32float".to_string());
+            let access = storage_texture_access(t.access);
+            let _ = write!(
+                json,
+                "{{\"kind\":\"storageTexture\",\"group\":{},\"binding\":{},\"viewDimension\":\"{}\",\"format\":\"{}\",\"access\":\"{}\"}}",
+                t.group, t.binding, view_dim, fmt, access
+            );
+        } else {
+            let multisampled = t.dim == TextureDim::D2Ms;
+            let sample_type = texture_sample_type(t.sample_kind, multisampled);
+            let _ = write!(
+                json,
+                "{{\"kind\":\"texture\",\"group\":{},\"binding\":{},\"viewDimension\":\"{}\",\"sampleType\":\"{}\",\"multisampled\":{}}}",
+                t.group, t.binding, view_dim, sample_type, multisampled
+            );
+        }
+    }
+    for s in &compiled.graphics.samplers {
+        if binding_count > 0 {
+            json.push(',');
+        }
+        binding_count += 1;
+        let sampler_type = if s.comparison {
+            "comparison"
+        } else {
+            "filtering"
+        };
+        let _ = write!(
+            json,
+            "{{\"kind\":\"sampler\",\"group\":{},\"binding\":{},\"samplerType\":\"{}\",\"isConstexpr\":{}}}",
+            s.group, s.binding, sampler_type, s.is_constexpr
+        );
+    }
+    let _ = write!(
+        json,
+        "],\"graphics\":{{\"bindGroup\":{},\"writesDepth\":{},\"earlyFragmentTests\":{},\"vertexInputMask\":{},\"colorOutputMask\":{},\"textureMask\":{},\"samplerMask\":{},\"varyingLocations\":{{",
+        compiled.graphics.bind_group,
+        compiled.graphics.writes_depth,
+        compiled.graphics.early_fragment_tests,
+        compiled.graphics.vertex_input_mask(),
+        compiled.graphics.color_output_mask(),
+        compiled.texture_mask(),
+        compiled.sampler_mask()
+    );
+    for (i, (k, loc)) in compiled.graphics.varying_location_map().iter().enumerate() {
         if i > 0 {
             json.push(',');
         }
-        let _ = write!(
-            json,
-            "{{\"group\":{},\"binding\":{},\"readOnly\":{},\"atomic\":{}}}",
-            b.group, b.binding, b.read_only, b.atomic
-        );
+        push_json_escaped(&mut json, k);
+        let _ = write!(json, ":{loc}");
     }
-    json.push_str("],\"wgsl\":");
+    json.push_str("}},\"wgsl\":");
     push_json_escaped(&mut json, &compiled.wgsl);
     json.push('}');
     Ok(json.into_bytes())
@@ -1116,6 +1346,28 @@ pub extern "C" fn vm_metal_unregister_library(handle: u64) {
     });
 }
 
+/// List all shader functions (`vertex=1`, `fragment=2`, `compute=3`) in a cached `.metallib`
+/// as JSON `[{"name":"...","stage":1|2|3},...]`, stored in `vm_metal_compile_out_ptr()`.
+#[no_mangle]
+pub extern "C" fn vm_metal_list_library_functions(lib_handle: u64) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        st.metal_compile_out.clear();
+        let Some(data) = st.metal_libraries.get(&lib_handle) else {
+            return st.set_error(format!("unknown cached metallib handle {lib_handle}"));
+        };
+        let out = match list_metallib_functions_json(data) {
+            Ok(v) => v,
+            Err(e) => return st.set_error(e),
+        };
+        let Ok(len_i32) = i32::try_from(out.len()) else {
+            return st.set_error("library function JSON exceeds i32".to_string());
+        };
+        st.metal_compile_out = out;
+        len_i32
+    })
+}
+
 /// Compile a compute kernel from a cached `.metallib` registered under `lib_handle`
 /// with explicit function constants and negotiated WebGPU `matrix_tier` (0=T0, 1=T1, 2=T2).
 /// Returns JSON byte length (`>= 0`) stored in `vm_metal_compile_out_ptr()`, or `-1` on error.
@@ -1160,10 +1412,12 @@ pub unsafe extern "C" fn vm_metal_compile_library_kernel(
         let bytes = match compile_metallib_slice_to_json(
             data,
             name,
+            Some(ShaderStageKind::Compute),
             wg_x,
             wg_y,
             wg_z,
             consts_raw,
+            &[],
             dynamic_threadgroup_bytes,
             matrix_tier,
             None,
@@ -1230,10 +1484,12 @@ pub unsafe extern "C" fn vm_metal_compile_library_kernel_grid(
         let bytes = match compile_metallib_slice_to_json(
             data,
             name,
+            Some(ShaderStageKind::Compute),
             wg_x,
             wg_y,
             wg_z,
             consts_raw,
+            &[],
             dynamic_threadgroup_bytes,
             matrix_tier,
             grid_size,
@@ -1249,16 +1505,69 @@ pub unsafe extern "C" fn vm_metal_compile_library_kernel_grid(
     })
 }
 
-/// Compile a vertex (`stage=1`), fragment (`stage=2`), or compute (`stage=3`) shader
-/// from a cached library registered under `lib_handle`.
+#[allow(clippy::too_many_arguments)]
+fn compile_cached_library_shader_impl(
+    st: &mut RuntimeState,
+    lib_handle: u64,
+    name: &str,
+    stage: u32,
+    consts_raw: &[u8],
+    varying_locs_raw: &[u8],
+    matrix_tier: u32,
+) -> i32 {
+    let stage_hint = match stage_hint_from_kmtl(stage) {
+        Ok(h) => h,
+        Err(e) => return st.set_error(e),
+    };
+    let Some(data) = st.metal_libraries.get(&lib_handle) else {
+        return st.set_error(format!("unknown cached library handle {lib_handle}"));
+    };
+    if is_binary_air_payload(data) || stage == KMTL_FN_TYPE_KERNEL {
+        let bytes = match compile_metallib_slice_to_json(
+            data,
+            name,
+            stage_hint,
+            64,
+            1,
+            1,
+            consts_raw,
+            varying_locs_raw,
+            0,
+            matrix_tier,
+            None,
+        ) {
+            Ok(b) => b,
+            Err(e) => return st.set_error(e),
+        };
+        let Ok(len_i32) = i32::try_from(bytes.len()) else {
+            return st.set_error("compiled JSON exceeds i32".to_string());
+        };
+        st.metal_compile_out = bytes;
+        return len_i32;
+    }
+    if let Ok(wgsl_src) = std::str::from_utf8(data) {
+        let mut json = String::with_capacity(wgsl_src.len() + 128);
+        json.push_str("{\"entryPoint\":");
+        push_json_escaped(&mut json, name);
+        let _ = write!(json, ",\"stage\":{stage},\"bindings\":[],\"wgsl\":");
+        push_json_escaped(&mut json, wgsl_src);
+        json.push('}');
+        let bytes = json.into_bytes();
+        let Ok(len_i32) = i32::try_from(bytes.len()) else {
+            return st.set_error("WGSL JSON exceeds i32".to_string());
+        };
+        st.metal_compile_out = bytes;
+        return len_i32;
+    }
+    st.set_error("unsupported binary graphics library payload".to_string())
+}
+
+/// Compile a vertex (`stage=1`), fragment (`stage=2`), compute (`stage=3`), or auto-detected
+/// (`stage=0`) shader from a cached library registered under `lib_handle`.
 ///
-/// Direct WGSL libraries pass through with metadata; `.metallib` compute kernels compile
-/// via `air2-naga`, and `.metallib` vertex/fragment lowering hooks into `air2-naga` once
-/// Stage G3-A graphics AIR support is pinned in `Cargo.toml`.
-///
-/// Extensible Display / Present note: once Stage G2 adds `KMTL_OP_CREATE_SURFACE` and
-/// `KMTL_CMD_PRESENT_DRAWABLE`, `VirtioMetal` forwards present requests to the worker's
-/// `OffscreenCanvas` presenter (`WebGpuGraphicsEngine.presentTexture`) with zero ABI break.
+/// Binary `.metallib` / AIR shaders compile via `air2-naga` Stage G3-A (`compile_metallib_shader_to_wgsl`)
+/// emitting complete buffer/texture/sampler bindings and `GraphicsReflection` metadata; direct WGSL
+/// libraries pass through with metadata.
 ///
 /// # Safety
 /// All non-zero-length pointer/length pairs must point to valid readable linear memory.
@@ -1271,6 +1580,40 @@ pub unsafe extern "C" fn vm_metal_compile_library_shader(
     stage: u32,
     consts_ptr: *const u8,
     consts_len: usize,
+    matrix_tier: u32,
+) -> i32 {
+    unsafe {
+        vm_metal_compile_library_shader_with_varyings(
+            lib_handle,
+            name_ptr,
+            name_len,
+            stage,
+            consts_ptr,
+            consts_len,
+            std::ptr::null(),
+            0,
+            matrix_tier,
+        )
+    }
+}
+
+/// Compile a vertex (`stage=1`), fragment (`stage=2`), compute (`stage=3`), or auto-detected
+/// (`stage=0`) shader from a cached library with optional newline-separated `key=loc` inter-stage
+/// varying location overrides (matching `CompileOptions::varying_locations`).
+///
+/// # Safety
+/// All non-zero-length pointer/length pairs must point to valid readable linear memory.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vm_metal_compile_library_shader_with_varyings(
+    lib_handle: u64,
+    name_ptr: *const u8,
+    name_len: usize,
+    stage: u32,
+    consts_ptr: *const u8,
+    consts_len: usize,
+    varying_locs_ptr: *const u8,
+    varying_locs_len: usize,
     matrix_tier: u32,
 ) -> i32 {
     try_with_state(-1, |st| {
@@ -1291,62 +1634,26 @@ pub unsafe extern "C" fn vm_metal_compile_library_shader(
                 Ok(s) => s,
                 Err(e) => return st.set_error(e.to_string()),
             };
-        let Some(data) = st.metal_libraries.get(&lib_handle) else {
-            return st.set_error(format!("unknown cached library handle {lib_handle}"));
+        let varying_locs_raw = match unsafe {
+            checked_slice(varying_locs_ptr, varying_locs_len, MAX_VARYING_LOCS_FFI_BYTES)
+        } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
         };
-        if stage == KMTL_FN_TYPE_KERNEL {
-            let bytes = match compile_metallib_slice_to_json(
-                data,
-                name,
-                64,
-                1,
-                1,
-                consts_raw,
-                0,
-                matrix_tier,
-                None,
-            ) {
-                Ok(b) => b,
-                Err(e) => return st.set_error(e),
-            };
-            let Ok(len_i32) = i32::try_from(bytes.len()) else {
-                return st.set_error("compiled JSON exceeds i32".to_string());
-            };
-            st.metal_compile_out = bytes;
-            return len_i32;
-        }
-        if stage == KMTL_FN_TYPE_VERTEX || stage == KMTL_FN_TYPE_FRAGMENT {
-            if data.len() >= 4 && &data[..4] == b"MTLB" {
-                let stage_label = if stage == KMTL_FN_TYPE_VERTEX {
-                    "vertex"
-                } else {
-                    "fragment"
-                };
-                return st.set_error(format!(
-                    "metallib {stage_label} shader '{name}' requires air2-naga Stage G3-A vertex/fragment lowering (pinned air2 supports compute only; direct WGSL source libraries are supported)"
-                ));
-            }
-            if let Ok(wgsl_src) = std::str::from_utf8(data) {
-                let mut json = String::with_capacity(wgsl_src.len() + 128);
-                json.push_str("{\"entryPoint\":");
-                push_json_escaped(&mut json, name);
-                let _ = write!(json, ",\"stage\":{stage},\"bindings\":[],\"wgsl\":");
-                push_json_escaped(&mut json, wgsl_src);
-                json.push('}');
-                let bytes = json.into_bytes();
-                let Ok(len_i32) = i32::try_from(bytes.len()) else {
-                    return st.set_error("WGSL JSON exceeds i32".to_string());
-                };
-                st.metal_compile_out = bytes;
-                return len_i32;
-            }
-            return st.set_error("unsupported binary graphics library payload".to_string());
-        }
-        st.set_error(format!("unsupported shader stage {stage}"))
+        compile_cached_library_shader_impl(
+            st,
+            lib_handle,
+            name,
+            stage,
+            consts_raw,
+            varying_locs_raw,
+            matrix_tier,
+        )
     })
 }
 
-/// List all compute kernel names inside an Apple `.metallib` as NUL-separated UTF-8 bytes.
+/// List all shader function names (`vertex`, `fragment`, `compute`) inside an Apple `.metallib`
+/// as NUL-separated UTF-8 bytes.
 /// Returns byte length (`>= 0`) stored in `vm_metal_compile_out_ptr()`, or `-1` on error.
 ///
 /// # Safety
@@ -1422,10 +1729,12 @@ pub unsafe extern "C" fn vm_metal_compile_metallib(
         let bytes = match compile_metallib_slice_to_json(
             data,
             name,
+            Some(ShaderStageKind::Compute),
             wg_x,
             wg_y,
             wg_z,
             consts_raw,
+            &[],
             dynamic_threadgroup_bytes,
             WEBGPU_MATRIX_TIER_BASELINE,
             None,
@@ -2222,6 +2531,207 @@ mod tests {
             )
         };
         assert_eq!(after_unreg, -1);
+        vm_destroy();
+    }
+
+    const GRAPHICS_FIXTURE_METALLIB: &[u8] =
+        include_bytes!("../../virtio-metal/tests/fixtures/real_graphics_shaders.metallib");
+
+    #[test]
+    fn wasm_entry_lists_and_compiles_graphics_metallib_vertex_fragment_and_compute() {
+        vm_destroy();
+        let lib_handle = 99u64;
+
+        // 1. Register graphics metallib and verify all 6 functions (vertex, fragment, compute) are listed.
+        let list_len = unsafe {
+            vm_metal_register_library(
+                lib_handle,
+                GRAPHICS_FIXTURE_METALLIB.as_ptr(),
+                GRAPHICS_FIXTURE_METALLIB.len(),
+            )
+        };
+        assert!(list_len > 0, "expected NUL-separated shader names");
+        let list_raw =
+            unsafe { slice::from_raw_parts(vm_metal_compile_out_ptr(), list_len as usize) };
+        let names: Vec<&str> = list_raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| std::str::from_utf8(s).unwrap())
+            .collect();
+        for expected in [
+            "cube_vertex",
+            "quad_vertex",
+            "cube_fragment",
+            "textured_quad_fragment",
+            "mrt_fragment",
+            "texture_invert_compute",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "missing '{expected}' in register_library list: {names:?}"
+            );
+        }
+
+        // 2. Verify vm_metal_list_library_functions reports exact KMTL_FN_TYPE stages (1/2/3).
+        let fn_json_len = vm_metal_list_library_functions(lib_handle);
+        assert!(fn_json_len > 0);
+        let fn_json = std::str::from_utf8(unsafe {
+            slice::from_raw_parts(vm_metal_compile_out_ptr(), fn_json_len as usize)
+        })
+        .unwrap();
+        assert!(fn_json.contains("{\"name\":\"cube_vertex\",\"stage\":1}"));
+        assert!(fn_json.contains("{\"name\":\"cube_fragment\",\"stage\":2}"));
+        assert!(fn_json.contains("{\"name\":\"textured_quad_fragment\",\"stage\":2}"));
+        assert!(fn_json.contains("{\"name\":\"texture_invert_compute\",\"stage\":3}"));
+
+        // 3. Strict compute entry point rejects vertex shader cleanly.
+        let vs_name = b"cube_vertex";
+        let compute_rc = unsafe {
+            vm_metal_compile_library_kernel(
+                lib_handle,
+                vs_name.as_ptr(),
+                vs_name.len(),
+                64,
+                1,
+                1,
+                std::ptr::null(),
+                0,
+                0,
+                WEBGPU_MATRIX_TIER_BASELINE,
+            )
+        };
+        assert_eq!(compute_rc, -1, "vertex shader must not compile as compute");
+
+        // 4. Compile cube_vertex via vm_metal_compile_library_shader (stage=VERTEX).
+        let vs_len = unsafe {
+            vm_metal_compile_library_shader(
+                lib_handle,
+                vs_name.as_ptr(),
+                vs_name.len(),
+                KMTL_FN_TYPE_VERTEX,
+                std::ptr::null(),
+                0,
+                WEBGPU_MATRIX_TIER_BASELINE,
+            )
+        };
+        assert!(vs_len > 0, "cube_vertex compile failed");
+        let vs_json = std::str::from_utf8(unsafe {
+            slice::from_raw_parts(vm_metal_compile_out_ptr(), vs_len as usize)
+        })
+        .unwrap()
+        .to_string();
+        assert!(vs_json.contains("\"stage\":1"), "vs json: {vs_json}");
+        assert!(vs_json.contains("\"kind\":\"buffer\""));
+        assert!(vs_json.contains("\"bufferType\":\"read-only-storage\""));
+        assert!(vs_json.contains("\"vertexInputMask\":7"));
+        assert!(vs_json.contains("\"varyingLocations\":{"));
+        assert!(vs_json.contains("@vertex"));
+        assert!(vs_json.contains("@group(0) @binding(0)"));
+
+        // 5. Compile paired cube_fragment with explicit varying_locations override.
+        let fs_name = b"cube_fragment";
+        let varyings = b"locn0=0\nlocn1=1\n";
+        let fs_len = unsafe {
+            vm_metal_compile_library_shader_with_varyings(
+                lib_handle,
+                fs_name.as_ptr(),
+                fs_name.len(),
+                KMTL_FN_TYPE_FRAGMENT,
+                std::ptr::null(),
+                0,
+                varyings.as_ptr(),
+                varyings.len(),
+                WEBGPU_MATRIX_TIER_BASELINE,
+            )
+        };
+        assert!(fs_len > 0, "cube_fragment compile failed");
+        let fs_json = std::str::from_utf8(unsafe {
+            slice::from_raw_parts(vm_metal_compile_out_ptr(), fs_len as usize)
+        })
+        .unwrap()
+        .to_string();
+        assert!(fs_json.contains("\"stage\":2"));
+        assert!(fs_json.contains("\"bindGroup\":1"));
+        assert!(fs_json.contains("\"colorOutputMask\":1"));
+        assert!(fs_json.contains("@fragment"));
+        assert!(fs_json.contains("@group(1) @binding(0)"));
+
+        // 6. Compile textured_quad_fragment and verify texture (binding 32) + sampler (binding 48).
+        let tex_fs = b"textured_quad_fragment";
+        let tex_fs_len = unsafe {
+            vm_metal_compile_library_shader(
+                lib_handle,
+                tex_fs.as_ptr(),
+                tex_fs.len(),
+                0, // auto-detect stage
+                std::ptr::null(),
+                0,
+                WEBGPU_MATRIX_TIER_BASELINE,
+            )
+        };
+        assert!(tex_fs_len > 0, "textured_quad_fragment compile failed");
+        let tex_fs_json = std::str::from_utf8(unsafe {
+            slice::from_raw_parts(vm_metal_compile_out_ptr(), tex_fs_len as usize)
+        })
+        .unwrap()
+        .to_string();
+        assert!(tex_fs_json.contains("\"stage\":2"));
+        assert!(tex_fs_json.contains("\"kind\":\"texture\""));
+        assert!(tex_fs_json.contains("\"binding\":32"));
+        assert!(tex_fs_json.contains("\"kind\":\"sampler\""));
+        assert!(tex_fs_json.contains("\"binding\":48"));
+        assert!(tex_fs_json.contains("\"textureMask\":1"));
+        assert!(tex_fs_json.contains("\"samplerMask\":1"));
+        assert!(tex_fs_json.contains("textureSample("));
+
+        // 7. Compile mrt_fragment and verify 2 color targets + frag_depth reflection.
+        let mrt_fs = b"mrt_fragment";
+        let mrt_len = unsafe {
+            vm_metal_compile_library_shader(
+                lib_handle,
+                mrt_fs.as_ptr(),
+                mrt_fs.len(),
+                KMTL_FN_TYPE_FRAGMENT,
+                std::ptr::null(),
+                0,
+                WEBGPU_MATRIX_TIER_BASELINE,
+            )
+        };
+        assert!(mrt_len > 0, "mrt_fragment compile failed");
+        let mrt_json = std::str::from_utf8(unsafe {
+            slice::from_raw_parts(vm_metal_compile_out_ptr(), mrt_len as usize)
+        })
+        .unwrap()
+        .to_string();
+        assert!(mrt_json.contains("\"writesDepth\":true"));
+        assert!(mrt_json.contains("\"colorOutputMask\":3"));
+
+        // 8. Compile texture_invert_compute and verify storage texture bindings on group 0.
+        let cs_name = b"texture_invert_compute";
+        let cs_len = unsafe {
+            vm_metal_compile_library_shader(
+                lib_handle,
+                cs_name.as_ptr(),
+                cs_name.len(),
+                KMTL_FN_TYPE_KERNEL,
+                std::ptr::null(),
+                0,
+                WEBGPU_MATRIX_TIER_BASELINE,
+            )
+        };
+        assert!(cs_len > 0, "texture_invert_compute compile failed");
+        let cs_json = std::str::from_utf8(unsafe {
+            slice::from_raw_parts(vm_metal_compile_out_ptr(), cs_len as usize)
+        })
+        .unwrap()
+        .to_string();
+        assert!(cs_json.contains("\"stage\":3"));
+        assert!(cs_json.contains("\"kind\":\"texture\""));
+        assert!(cs_json.contains("\"kind\":\"storageTexture\""));
+        assert!(cs_json.contains("\"textureMask\":3"));
+        assert!(cs_json.contains("@compute"));
+
+        vm_metal_unregister_library(lib_handle);
         vm_destroy();
     }
 }

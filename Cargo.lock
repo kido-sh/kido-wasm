@@ -11,12 +11,12 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "air2-core"
 version = "0.1.0"
-source = "git+https://github.com/kido-sh/air2?rev=495c962e33a30748aad704858ad5b0d88ac00074#495c962e33a30748aad704858ad5b0d88ac00074"
+source = "git+https://github.com/kido-sh/air2?rev=e1c0aaf7f2b14886203e8a66dc4bd32b4fce70c6#e1c0aaf7f2b14886203e8a66dc4bd32b4fce70c6"
 
 [[package]]
 name = "air2-naga"
 version = "0.1.0"
-source = "git+https://github.com/kido-sh/air2?rev=495c962e33a30748aad704858ad5b0d88ac00074#495c962e33a30748aad704858ad5b0d88ac00074"
+source = "git+https://github.com/kido-sh/air2?rev=e1c0aaf7f2b14886203e8a66dc4bd32b4fce70c6#e1c0aaf7f2b14886203e8a66dc4bd32b4fce70c6"
 dependencies = [
  "air2-core",
  "naga",

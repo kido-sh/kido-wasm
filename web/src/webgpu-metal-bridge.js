@@ -513,6 +513,10 @@ export class WebGpuMetalBridge {
       typeof options.registerLibraryFn === "function" ? options.registerLibraryFn : null;
     this._unregisterLibrary =
       typeof options.unregisterLibraryFn === "function" ? options.unregisterLibraryFn : null;
+    this._listLibraryFunctions =
+      typeof options.listLibraryFunctionsFn === "function"
+        ? options.listLibraryFunctionsFn
+        : null;
     this._compileLibraryKernel =
       typeof options.compileLibraryKernelFn === "function"
         ? options.compileLibraryKernelFn
@@ -751,9 +755,26 @@ export class WebGpuMetalBridge {
     this._assertAlive();
     if (this._registerLibrary && this._compileLibraryKernel) {
       const nulSeparatedNames = this._registerLibrary(handle, metallibBytes);
+      let functionStages = null;
+      if (this._listLibraryFunctions) {
+        try {
+          const entries = this._listLibraryFunctions(handle);
+          if (Array.isArray(entries)) {
+            functionStages = new Map();
+            for (const entry of entries) {
+              if (entry && typeof entry.name === "string" && typeof entry.stage === "number") {
+                functionStages.set(entry.name, entry.stage);
+              }
+            }
+          }
+        } catch {
+          functionStages = null;
+        }
+      }
       this.libraries.set(handle, {
         handle,
         cachedInWasm: true,
+        functionStages,
         bytes: null,
         byteLength: metallibBytes.byteLength,
       });
@@ -764,6 +785,7 @@ export class WebGpuMetalBridge {
     this.libraries.set(handle, {
       handle,
       cachedInWasm: false,
+      functionStages: null,
       bytes: copy,
       byteLength: copy.byteLength,
     });
@@ -841,29 +863,56 @@ export class WebGpuMetalBridge {
       });
       return functionType;
     }
-    // Probe air2-naga lowering immediately so missing or invalid kernels fail at CreateFunction.
+    // Probe air2-naga lowering immediately so missing or invalid shaders fail at CreateFunction.
     let functionType = MTL_FUNCTION_TYPE.KERNEL;
-    try {
-      this._compileKernelFromLib(libRec, name, [64, 1, 1], copiedConsts, 0);
-    } catch (computeErr) {
-      if (this._compileLibraryShader && libRec.cachedInWasm) {
-        let matched = 0;
-        for (const stage of [MTL_FUNCTION_TYPE.VERTEX, MTL_FUNCTION_TYPE.FRAGMENT]) {
-          try {
-            this._compileLibraryShader(libRec.handle, name, stage, copiedConsts, this.tier);
-            matched = stage;
-            break;
-          } catch {
-            // Try next stage.
-          }
+    const knownStage = libRec.functionStages?.get(name) || 0;
+    if (
+      (knownStage === MTL_FUNCTION_TYPE.VERTEX || knownStage === MTL_FUNCTION_TYPE.FRAGMENT) &&
+      this._compileLibraryShader &&
+      libRec.cachedInWasm
+    ) {
+      const compiled = this._compileLibraryShader(
+        libRec.handle,
+        name,
+        knownStage,
+        copiedConsts,
+        this.tier,
+        null,
+      );
+      functionType = compiled?.stage || knownStage;
+    } else {
+      try {
+        const compiled = this._compileKernelFromLib(libRec, name, [64, 1, 1], copiedConsts, 0);
+        if (typeof compiled?.stage === "number" && compiled.stage !== 0) {
+          functionType = compiled.stage;
         }
-        if (matched !== 0) {
-          functionType = matched;
+      } catch (computeErr) {
+        if (this._compileLibraryShader && libRec.cachedInWasm) {
+          let matched = 0;
+          for (const stage of [MTL_FUNCTION_TYPE.VERTEX, MTL_FUNCTION_TYPE.FRAGMENT]) {
+            try {
+              const compiled = this._compileLibraryShader(
+                libRec.handle,
+                name,
+                stage,
+                copiedConsts,
+                this.tier,
+                null,
+              );
+              matched = compiled?.stage || stage;
+              break;
+            } catch {
+              // Try next stage.
+            }
+          }
+          if (matched !== 0) {
+            functionType = matched;
+          } else {
+            throw computeErr;
+          }
         } else {
           throw computeErr;
         }
-      } else {
-        throw computeErr;
       }
     }
     this.functions.set(handle, {

@@ -11,8 +11,8 @@ members = [
 ]
 
 [workspace.dependencies]
-air2-core = { git = "https://github.com/kido-sh/air2", rev = "495c962e33a30748aad704858ad5b0d88ac00074" }
-air2-naga = { git = "https://github.com/kido-sh/air2", rev = "495c962e33a30748aad704858ad5b0d88ac00074" }
+air2-core = { git = "https://github.com/kido-sh/air2", rev = "e1c0aaf7f2b14886203e8a66dc4bd32b4fce70c6" }
+air2-naga = { git = "https://github.com/kido-sh/air2", rev = "e1c0aaf7f2b14886203e8a66dc4bd32b4fce70c6" }
 
 [workspace.package]
 version = "0.1.0"
