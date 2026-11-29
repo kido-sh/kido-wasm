@@ -193,6 +193,9 @@ function buildRequestedLimits(adapter) {
   if (typeof al.maxComputeWorkgroupStorageSize === "number" && al.maxComputeWorkgroupStorageSize > 16384) {
     req.maxComputeWorkgroupStorageSize = Math.min(32768, al.maxComputeWorkgroupStorageSize);
   }
+  if (typeof al.maxStorageBuffersPerShaderStage === "number" && al.maxStorageBuffersPerShaderStage > 8) {
+    req.maxStorageBuffersPerShaderStage = Math.min(31, al.maxStorageBuffersPerShaderStage);
+  }
   return Object.keys(req).length > 0 ? req : undefined;
 }
 

@@ -105,6 +105,10 @@ impl WgpuMetalBackend {
             .max_compute_workgroup_storage_size
             .min(MAX_DYNAMIC_TG_BYTES)
             .max(required_limits.max_compute_workgroup_storage_size);
+        required_limits.max_storage_buffers_per_shader_stage = adapter_limits
+            .max_storage_buffers_per_shader_stage
+            .min(31)
+            .max(required_limits.max_storage_buffers_per_shader_stage);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("kido-wasm-cli-wgpu"),
             required_features,
