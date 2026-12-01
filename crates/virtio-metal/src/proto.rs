@@ -92,7 +92,7 @@ pub enum KmtlOpcode {
     DestroyQueue = 31,
     CommitCommandBuffer = 40,
     WaitQueue = 41,
-    // Stage G1 graphics opcodes (gated by KMTL_FEAT_GRAPHICS).
+    // Graphics opcodes (gated by KMTL_FEAT_GRAPHICS).
     CreateTexture = 50,
     DestroyTexture = 51,
     TextureReplaceRegion = 52,
@@ -103,7 +103,7 @@ pub enum KmtlOpcode {
     DestroyDepthStencil = 57,
     CreateRenderPipeline = 58,
     DestroyRenderPipeline = 59,
-    // Stage G2 display presentation opcodes (gated by KMTL_FEAT_DISPLAY).
+    // Display presentation opcodes (gated by KMTL_FEAT_DISPLAY).
     CreateSurface = 60,
     DestroySurface = 61,
     ConfigureSurface = 62,
@@ -250,7 +250,7 @@ pub enum KmtlCmdOp {
     DrawPrimitivesIndirect = 72,
     DrawIndexedPrimitivesIndirect = 73,
 
-    // Stage G2 display presentation command (gated by KMTL_FEAT_DISPLAY).
+    // Display presentation command (gated by KMTL_FEAT_DISPLAY).
     PresentDrawable = 80,
 }
 

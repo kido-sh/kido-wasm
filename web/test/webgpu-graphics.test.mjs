@@ -88,7 +88,7 @@ assert.equal(alignUp256(12), 256);
 assert.equal(alignUp256(256), 256);
 assert.equal(alignUp256(257), 512);
 
-// 2. WGSL reflection covering shared Stage G3 @group(0)/@group(1) ABI.
+// 2. WGSL reflection covering shared graphics @group(0)/@group(1) ABI.
 const sampleWgsl = `
 struct Uniforms { mvp: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> u_vtx: Uniforms;
@@ -123,7 +123,7 @@ assert.deepEqual(
   ],
 );
 
-// 3. Stage G1 descriptor encoders + mock WebGPU device exercising pipelines, variants, unaligned readback, cleanup.
+// 3. Graphics descriptor encoders + mock WebGPU device exercising pipelines, variants, unaligned readback, cleanup.
 function encodeTextureDesc({
   textureType = 2,
   pixelFormat = 70,
@@ -385,7 +385,7 @@ bridge.createRenderPipeline(
   encodeRenderPipelineDesc({ vtxFn: 11n, fragFn: 12n, colorFormat: 70, depthFormat: 252 }),
 );
 
-// Build binary Stage G1 render + unaligned texture-to-buffer blit command stream.
+// Build binary graphics render + unaligned texture-to-buffer blit command stream.
 function makeBeginRenderPass(colorTex, depthTex) {
   const b = new Uint8Array(144 + 80);
   const v = new DataView(b.buffer);
@@ -537,7 +537,7 @@ assert.equal(mockStats.texturesDestroyed, 2);
 assert.equal(bridge.graphics.textures.size, 0);
 assert.equal(bridge.graphics.renderPipelines.size, 0);
 
-// 4. Stage G2 Display Surface, Swapchain Protection, Discard, Resize & KMTL_CMD_PRESENT_DRAWABLE (80).
+// 4. Display Surface, Swapchain Protection, Discard, Resize & KMTL_CMD_PRESENT_DRAWABLE (80).
 assert.equal(KMTL_GFX_CMD.PRESENT_DRAWABLE, 80);
 assert.equal(KMTL_CMD.PRESENT_DRAWABLE, 80);
 assert.equal(mapMetalPixelFormat(94).format, "rgb10a2unorm");
@@ -669,7 +669,7 @@ assert.equal(discardRes.discarded, true);
 assert.equal(discardRes.presentedTimeNs, 0n);
 assert.equal(presentedFrames.length, 0);
 
-// Present d1 via binary Stage G2 KMTL_CMD_PRESENT_DRAWABLE (80) in command stream!
+// Present d1 via binary KMTL_CMD_PRESENT_DRAWABLE (80) in command stream!
 const presentStream = decodeKmtlCmdStream(
   concatBytes([
     makeBeginRenderPass(d1.textureHandle, 0n),
@@ -718,12 +718,12 @@ assert.equal(mockStats.texturesDestroyed, destroyedBeforeClose + 3);
 assert.equal(displayBridge.graphics.surfaces.size, 0);
 assert.equal(displayBridge.graphics.textures.size, 0);
 
-// 5. Stage G3-A binary .metallib vertex/fragment lowering + varyingLocations + constexpr sampler.
-const g3ShaderCalls = [];
+// 5. Binary .metallib vertex/fragment lowering + varyingLocations + constexpr sampler.
+const metallibShaderCalls = [];
 const metallibCompiledTelemetry = [];
-const g3Bridge = new WebGpuMetalBridge(
+const metallibBridge = new WebGpuMetalBridge(
   mockDevice,
-  "Mock G3-A Metallib WebGPU",
+  "Mock Metallib Graphics WebGPU",
   () => shm,
   () => {
     throw new Error("should use cached metallib shader hooks");
@@ -741,7 +741,7 @@ const g3Bridge = new WebGpuMetalBridge(
       throw new Error("vertex/fragment shaders must not invoke compute kernel compile when stage is known");
     },
     compileLibraryShaderFn: (libHandle, fnName, stage, _consts, _tier, varyingLocations) => {
-      g3ShaderCalls.push({ libHandle, fnName, stage, varyingLocations });
+      metallibShaderCalls.push({ libHandle, fnName, stage, varyingLocations });
       if (fnName === "cube_vertex") {
         return {
           entryPoint: "cube_vertex",
@@ -790,26 +790,26 @@ const g3Bridge = new WebGpuMetalBridge(
   },
 );
 
-await g3Bridge.createBuffer(300n, 0, 1024);
-g3Bridge.createTexture(301n, encodeTextureDesc({ width: 4, height: 4, pixelFormat: 70, usage: 0x5 }));
-g3Bridge.createLibraryData(310n, new Uint8Array([0x4d, 0x54, 0x4c, 0x42]));
-assert.equal(g3Bridge.createFunction(311n, 310n, "cube_vertex"), MTL_FUNCTION_TYPE.VERTEX);
-assert.equal(g3Bridge.createFunction(312n, 310n, "cube_fragment"), MTL_FUNCTION_TYPE.FRAGMENT);
-g3Bridge.createRenderPipeline(
+await metallibBridge.createBuffer(300n, 0, 1024);
+metallibBridge.createTexture(301n, encodeTextureDesc({ width: 4, height: 4, pixelFormat: 70, usage: 0x5 }));
+metallibBridge.createLibraryData(310n, new Uint8Array([0x4d, 0x54, 0x4c, 0x42]));
+assert.equal(metallibBridge.createFunction(311n, 310n, "cube_vertex"), MTL_FUNCTION_TYPE.VERTEX);
+assert.equal(metallibBridge.createFunction(312n, 310n, "cube_fragment"), MTL_FUNCTION_TYPE.FRAGMENT);
+metallibBridge.createRenderPipeline(
   320n,
   encodeRenderPipelineDesc({ vtxFn: 311n, fragFn: 312n, colorFormat: 70, depthFormat: 0 }),
 );
-const fragCall = g3ShaderCalls.findLast((c) => c.fnName === "cube_fragment");
+const fragCall = metallibShaderCalls.findLast((c) => c.fnName === "cube_fragment");
 assert.deepEqual(fragCall.varyingLocations, { locn0: 0, locn1: 1 });
-assert.equal(g3Bridge.compiledKernelCount, 2);
+assert.equal(metallibBridge.compiledKernelCount, 2);
 assert.deepEqual(
   metallibCompiledTelemetry.map((e) => e.name),
   ["cube_vertex", "cube_fragment"],
 );
 
 // Draw without manually binding fragment sampler slot 0: constexpr sampler fallback must succeed!
-const g3DrawsBefore = mockStats.draws.length;
-await g3Bridge.commit(
+const metallibDrawsBefore = mockStats.draws.length;
+await metallibBridge.commit(
   decodeKmtlCmdStream(
     concatBytes([
       makeBeginRenderPass(301n, 0n),
@@ -821,7 +821,7 @@ await g3Bridge.commit(
     ]),
   ),
 );
-assert.equal(mockStats.draws.length, g3DrawsBefore + 1);
+assert.equal(mockStats.draws.length, metallibDrawsBefore + 1);
 
 // 6. 3D fastpath: fused single-submit PRESENT_DRAWABLE, inline uniform ring reuse, cached blit bind group, 0 hot error scopes.
 {

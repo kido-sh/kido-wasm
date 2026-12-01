@@ -596,7 +596,7 @@ fn async_host_audit_regressions_session_gen_pipelined_wait_and_bus_master() {
 }
 
 #[test]
-fn async_host_stage_g1_graphics_opcodes_and_cleanup() {
+fn async_host_graphics_opcodes_and_cleanup() {
     use kido_virtio_metal::{
         KmtlCompileOpts, KmtlDepthStencilDesc, KmtlRenderColorAttachDesc, KmtlRenderPipelineDesc,
         KmtlSamplerDesc, KmtlStencilDesc, KmtlTexRegionReq, KmtlTextureDesc, KMTL_FEAT_GRAPHICS,
@@ -898,7 +898,7 @@ fn async_host_stage_g1_graphics_opcodes_and_cleanup() {
 }
 
 #[test]
-fn async_host_stage_g2_display_surface_and_present() {
+fn async_host_display_surface_and_present() {
     use kido_virtio_metal::{
         KmtlBeginRenderPass, KmtlCmd, KmtlCmdPresentDrawable, KmtlDrawableInfo, KmtlPresentReq,
         KmtlRpColorAttach, KmtlRpDepthAttach, KmtlRpStencilAttach, KmtlStatus, KmtlSurfaceDesc,

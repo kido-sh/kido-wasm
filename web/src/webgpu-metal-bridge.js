@@ -1449,7 +1449,7 @@ export class WebGpuMetalBridge {
     }
   }
 
-  // --- Stage G3 Graphics & Stage G2 Live Canvas Display Delegation ---
+  // --- Graphics & Live Canvas Display Delegation ---
 
   attachCanvas(canvas, scaleMilli = 1000) {
     return this.graphics.attachCanvas(canvas, scaleMilli);

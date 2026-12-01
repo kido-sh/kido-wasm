@@ -593,7 +593,7 @@ fn virtio_metal_security_audit_regressions() {
 }
 
 #[test]
-fn virtio_metal_stage_g1_graphics_opcodes_and_command_stream() {
+fn virtio_metal_graphics_opcodes_and_command_stream() {
     use crate::graphics_proto::{
         KmtlBeginRenderPass, KmtlBlitBufTex, KmtlBlitTexTex, KmtlDepthStencilDesc,
         KmtlRenderColorAttachDesc, KmtlRenderPipelineDesc, KmtlRpColorAttach, KmtlRpDepthAttach,
@@ -838,7 +838,7 @@ fn virtio_metal_stage_g1_graphics_opcodes_and_command_stream() {
             step_function: 1,
             step_rate: 1,
         }],
-        label: "g3-test-rpso".to_string(),
+        label: "graphics-test-rpso".to_string(),
     };
     let (r_rpso, _) = dev.handle_rpc(
         &KmtlReqHdr::new(KmtlOpcode::CreateRenderPipeline, 9, 0, 0, 0),
@@ -1055,7 +1055,7 @@ fn virtio_metal_stage_g1_graphics_opcodes_and_command_stream() {
 }
 
 #[test]
-fn virtio_metal_stage_g2_display_surface_and_present_flow() {
+fn virtio_metal_display_surface_and_present_flow() {
     use crate::graphics_proto::{
         KmtlBeginRenderPass, KmtlCmdPresentDrawable, KmtlDrawableInfo, KmtlPresentReq,
         KmtlRpColorAttach, KmtlRpDepthAttach, KmtlRpStencilAttach, KmtlSurfaceDesc,

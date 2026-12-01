@@ -8,3 +8,4 @@
 /web/dist
 /web/public/kido_wasm_entry.wasm
 /web/public/vm
+/worker/.wrangler

@@ -262,7 +262,7 @@ const requestedDescs = [];
 const mockGpu = {
   async requestAdapter() {
     return {
-      info: { description: "Apple M5 Max" },
+      info: { description: "Kido Virtual GPU" },
       features: new Set([WEBGPU_FEATURE_SUBGROUP_MATRIX, WEBGPU_FEATURE_SUBGROUPS]),
       limits: {
         minSubgroupSize: 32,

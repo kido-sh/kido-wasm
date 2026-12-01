@@ -238,17 +238,17 @@ assert.equal(
   "safari",
 );
 
-const popT0 = buildWebGpuTierPopover({ available: true, tier: 0, adapterName: "Apple M5 Max" }, "chromium");
+const popT0 = buildWebGpuTierPopover({ available: true, tier: 0, adapterName: "Kido Virtual GPU" }, "chromium");
 assert.equal(popT0.pillText, "WebGPU | Matrix T0");
 assert.equal(popT0.copyText, null);
 assert.match(popT0.body, /Hardware matrix acceleration active/);
 
-const popT1Chrome = buildWebGpuTierPopover({ available: true, tier: 1, adapterName: "Apple M5 Max" }, "chromium");
+const popT1Chrome = buildWebGpuTierPopover({ available: true, tier: 1, adapterName: "Kido Virtual GPU" }, "chromium");
 assert.equal(popT1Chrome.pillText, "WebGPU | Subgroups T1");
 assert.equal(popT1Chrome.copyText, CHROME_WEBGPU_FLAG_URL);
 assert.match(popT1Chrome.body, /chrome:\/\/flags\/#enable-unsafe-webgpu/);
 
-const popT1Safari = buildWebGpuTierPopover({ available: true, tier: 1, adapterName: "Apple M5 Max" }, "safari");
+const popT1Safari = buildWebGpuTierPopover({ available: true, tier: 1, adapterName: "Kido Virtual GPU" }, "safari");
 assert.equal(popT1Safari.pillText, "WebGPU | Subgroups T1");
 assert.equal(popT1Safari.copyText, null);
 assert.match(popT1Safari.body, /Safari WebGPU Subgroups active/);

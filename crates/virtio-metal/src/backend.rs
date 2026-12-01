@@ -184,7 +184,7 @@ pub trait MetalBackend: Send {
         shm: &SharedMemoryRegion,
     ) -> Result<CommitTiming, BackendError>;
 
-    // Stage G1 graphics methods (default ErrUnsupp for compute-only backends).
+    // Graphics methods (default ErrUnsupp for compute-only backends).
     fn create_texture(
         &mut self,
         _handle: u64,
@@ -260,7 +260,7 @@ pub trait MetalBackend: Send {
 
     fn destroy_render_pipeline(&mut self, _handle: u64) {}
 
-    // Stage G2 display presentation methods (default ErrUnsupp for headless backends).
+    // Display presentation methods (default ErrUnsupp for headless backends).
     fn create_surface(
         &mut self,
         _handle: u64,

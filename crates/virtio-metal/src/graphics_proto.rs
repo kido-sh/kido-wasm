@@ -1,4 +1,4 @@
-//! Stage G1 graphics wire structs matching `kido/vmm/kmtl_proto.h` byte-for-byte.
+//! Graphics wire structs matching `kido/vmm/kmtl_proto.h` byte-for-byte.
 
 pub const KMTL_MAX_TEXTURE_SLOTS: u32 = 128;
 pub const KMTL_MAX_SAMPLER_SLOTS: u32 = 16;
@@ -962,7 +962,7 @@ pub fn validate_depth_stencil_desc(dsd: &KmtlDepthStencilDesc) -> Result<(), &'s
     Ok(())
 }
 
-// --- Stage G2 Display Surface & Present Wire Structs (matching kmtl_proto.h) ---
+// --- Display Surface & Present Wire Structs (matching kmtl_proto.h) ---
 
 pub const KMTL_MAX_SURFACES_PER_CLIENT: usize = 16;
 pub const KMTL_MAX_SWAPCHAIN_DRAWABLES: usize = 4;

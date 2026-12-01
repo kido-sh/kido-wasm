@@ -1,9 +1,9 @@
 /**
- * Modular WebGPU 3D graphics engine for `kido-wasm` Stage G3 + Stage G2 display.
+ * Modular WebGPU 3D graphics and live display engine for `kido-wasm`.
  *
- * Implements Stage G1 `kmtl_proto` graphics resources, render passes, texture blits,
- * GPU mipmap generation, 256-byte row alignment repacking, and Stage G2 live
- * `OffscreenCanvas` surface swapchain presentation using the shared Stage G3 binding ABI:
+ * Implements `kmtl_proto` graphics resources, render passes, texture blits,
+ * GPU mipmap generation, 256-byte row alignment repacking, and live
+ * `OffscreenCanvas` surface swapchain presentation using the shared graphics binding ABI:
  *   - Group 0 (Vertex / Compute): buffers 0..30, textures 32..47, samplers 48..63
  *   - Group 1 (Fragment):         buffers 0..30, textures 32..47, samplers 48..63
  *   - Vertex attributes:          [[attribute(i)]] -> @location(i)
@@ -442,7 +442,7 @@ function mapTextureDimensions(texType, width, height, depth, arrayLength) {
 }
 
 /**
- * Decode Stage G1 `struct kmtl_texture_desc` (80 bytes).
+ * Decode `struct kmtl_texture_desc` (80 bytes).
  */
 export function decodeTextureDesc(bytes) {
   if (bytes.byteLength < 80) {
@@ -473,7 +473,7 @@ export function decodeTextureDesc(bytes) {
 }
 
 /**
- * Decode Stage G1 `struct kmtl_tex_region_req` (64 bytes).
+ * Decode `struct kmtl_tex_region_req` (64 bytes).
  */
 export function decodeTexRegionReq(bytes) {
   if (bytes.byteLength < 64) {
@@ -497,7 +497,7 @@ export function decodeTexRegionReq(bytes) {
 }
 
 /**
- * Decode Stage G1 `struct kmtl_sampler_desc` (64 bytes).
+ * Decode `struct kmtl_sampler_desc` (64 bytes).
  */
 export function decodeSamplerDesc(bytes) {
   if (bytes.byteLength < 64) {
@@ -534,7 +534,7 @@ function decodeStencilDesc(v, off) {
 }
 
 /**
- * Decode Stage G1 `struct kmtl_depth_stencil_desc` (64 bytes).
+ * Decode `struct kmtl_depth_stencil_desc` (64 bytes).
  */
 export function decodeDepthStencilDesc(bytes) {
   if (bytes.byteLength < 64) {
@@ -552,7 +552,7 @@ export function decodeDepthStencilDesc(bytes) {
 }
 
 /**
- * Decode Stage G1 `struct kmtl_render_pipeline_desc` (192B + attrs + layouts + label).
+ * Decode `struct kmtl_render_pipeline_desc` (192B + attrs + layouts + label).
  */
 export function decodeRenderPipelineDesc(bytes) {
   if (bytes.byteLength < 192) {
@@ -631,7 +631,7 @@ export function decodeRenderPipelineDesc(bytes) {
 }
 
 /**
- * Decode Stage G2 `struct kmtl_surface_desc` (32 bytes).
+ * Decode `struct kmtl_surface_desc` (32 bytes).
  */
 export function decodeSurfaceDesc(bytes) {
   if (bytes.byteLength < 32) {
@@ -648,7 +648,7 @@ export function decodeSurfaceDesc(bytes) {
 }
 
 /**
- * Encode Stage G2 `struct kmtl_surface_info` (32 bytes).
+ * Encode `struct kmtl_surface_info` (32 bytes).
  */
 export function encodeSurfaceInfo(info) {
   const out = new Uint8Array(32);
@@ -665,7 +665,7 @@ export function encodeSurfaceInfo(info) {
 }
 
 /**
- * Encode Stage G2 `struct kmtl_drawable_info` (32 bytes).
+ * Encode `struct kmtl_drawable_info` (32 bytes).
  */
 export function encodeDrawableInfo(info) {
   const out = new Uint8Array(32);
@@ -680,7 +680,7 @@ export function encodeDrawableInfo(info) {
 }
 
 /**
- * Decode Stage G2 `struct kmtl_present_req` (32 bytes).
+ * Decode `struct kmtl_present_req` (32 bytes).
  */
 export function decodePresentReq(bytes) {
   if (bytes.byteLength < 32) {
@@ -696,7 +696,7 @@ export function decodePresentReq(bytes) {
 }
 
 /**
- * Decode a single Stage G1/G2 graphics, texture-blit, or display command record from a command stream.
+ * Decode a single graphics, texture-blit, or display command record from a command stream.
  * Returns null if `op` is not a graphics/display command.
  */
 export function decodeGraphicsCmd(op, flags, size, view, bytes, pos) {
@@ -1646,7 +1646,7 @@ export class WebGpuGraphicsEngine {
     return info;
   }
 
-  // --- Stage G2 Display Surfaces & Swapchain Drawables ---
+  // --- Display Surfaces & Swapchain Drawables ---
 
   _currentSurfaceStateFlags() {
     let flags = 0;
@@ -2430,7 +2430,7 @@ export class WebGpuGraphicsEngine {
       return resolved;
     }
     throw new Error(
-      `metallib ${stage === MTL_FUNCTION_TYPE.VERTEX ? "vertex" : "fragment"} shader '${fnRec.name}' requires air2-naga Stage G3-A vertex/fragment lowering`,
+      `metallib ${stage === MTL_FUNCTION_TYPE.VERTEX ? "vertex" : "fragment"} shader '${fnRec.name}' requires air2-naga vertex/fragment lowering`,
     );
   }
 
@@ -2471,7 +2471,7 @@ export class WebGpuGraphicsEngine {
             });
     }
 
-    // Build explicit Group 0 (vertex) & Group 1 (fragment) BindGroupLayouts matching shared Stage G3 ABI.
+    // Build explicit Group 0 (vertex) & Group 1 (fragment) BindGroupLayouts matching the graphics binding ABI.
     const stages = this._shaderStageBits();
     const group0Bindings = [];
     const group1Bindings = [];

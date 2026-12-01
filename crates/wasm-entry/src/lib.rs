@@ -437,7 +437,7 @@ pub unsafe extern "C" fn vm_configure_metal(
     })
 }
 
-/// Enable or disable `KMTL_FEAT_DISPLAY` (Stage G2 live `OffscreenCanvas` presentation)
+/// Enable or disable `KMTL_FEAT_DISPLAY` (live `OffscreenCanvas` display presentation)
 /// after `vm_configure_metal` and before VM boot/restore.
 #[no_mangle]
 pub extern "C" fn vm_configure_metal_display(enabled: u32) -> i32 {
@@ -1840,7 +1840,7 @@ fn compile_cached_library_shader_impl(
 /// Compile a vertex (`stage=1`), fragment (`stage=2`), compute (`stage=3`), or auto-detected
 /// (`stage=0`) shader from a cached library registered under `lib_handle`.
 ///
-/// Binary `.metallib` / AIR shaders compile via `air2-naga` Stage G3-A (`compile_metallib_shader_to_wgsl`)
+/// Binary `.metallib` / AIR shaders compile via `air2-naga` (`compile_metallib_shader_to_wgsl`)
 /// emitting complete buffer/texture/sampler bindings and `GraphicsReflection` metadata; direct WGSL
 /// libraries pass through with metadata.
 ///

@@ -67,7 +67,7 @@ pub enum HostMetalOp {
     Commit = 9,
     WaitQueue = 10,
     ClientClose = 11,
-    // Stage G1 graphics host operations.
+    // Graphics host operations.
     CreateTexture = 12,
     DestroyTexture = 13,
     TextureReplaceRegion = 14,
@@ -79,7 +79,7 @@ pub enum HostMetalOp {
     CreateRenderPipeline = 20,
     DestroyRenderPipeline = 21,
     CreateLibrarySource = 22,
-    // Stage G2 display presentation host operations.
+    // Display presentation host operations.
     CreateSurface = 23,
     DestroySurface = 24,
     ConfigureSurface = 25,
