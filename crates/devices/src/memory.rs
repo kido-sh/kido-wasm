@@ -1,4 +1,4 @@
-use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::fmt;
 use std::ptr::{self, NonNull};
 use std::slice;
@@ -18,6 +18,7 @@ const RAM_ALLOC_ALIGN: usize = 4096;
 pub enum MemError {
     OutOfBounds { gpa: u64, len: usize },
     Misaligned { gpa: u64, align: usize },
+    OutOfMemory { len: usize },
 }
 
 impl fmt::Display for MemError {
@@ -28,6 +29,9 @@ impl fmt::Display for MemError {
             }
             MemError::Misaligned { gpa, align } => {
                 write!(f, "guest memory misaligned: gpa={gpa:#x} align={align}")
+            }
+            MemError::OutOfMemory { len } => {
+                write!(f, "failed to allocate {len:#x} bytes for guest RAM")
             }
         }
     }
@@ -59,7 +63,7 @@ impl RamBacking {
         // SAFETY: `size > 0` and `RAM_ALLOC_ALIGN` is a non-zero power of two.
         let raw = unsafe { alloc_zeroed(layout) };
         let Some(ptr) = NonNull::new(raw) else {
-            handle_alloc_error(layout);
+            return Err(MemError::OutOfMemory { len: size });
         };
         Ok(Self {
             ptr,
@@ -127,6 +131,37 @@ impl GuestRam {
             base: self.base,
             backing: Arc::clone(&self.backing),
         }
+    }
+
+    /// Return `true` iff this `GuestRam` handle is the sole owner of its backing allocation,
+    /// establishing an `Acquire` synchronization edge with any prior `Arc::drop`.
+    #[inline]
+    pub fn is_unique(&self) -> bool {
+        if Arc::strong_count(&self.backing) == 1 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rebind this exclusively-owned `GuestRam` to a new page-aligned guest base address
+    /// without reallocating the backing buffer.
+    pub fn rebind_base(&mut self, base: u64) -> Result<(), MemError> {
+        if (base & 0xfff) != 0 {
+            return Err(MemError::Misaligned {
+                gpa: base,
+                align: 4096,
+            });
+        }
+        if base.checked_add(self.backing.len as u64).is_none() {
+            return Err(MemError::OutOfBounds {
+                gpa: base,
+                len: self.backing.len,
+            });
+        }
+        self.base = base;
+        Ok(())
     }
 
     /// Page-aligned raw base pointer to guest RAM.

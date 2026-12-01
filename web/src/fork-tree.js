@@ -348,6 +348,9 @@ export class ForkTreeStore {
       dirtyBlocks: 0,
       cowDeltaBytes: 0,
       hasGpu: false,
+      hasGpuSurfaces: false,
+      lastSavedInsnCount: null,
+      lastSavedGpuComputeDispatches: 0,
       dirty: false,
       screenText: "",
       transcript: "",
@@ -509,6 +512,104 @@ export class ForkTreeStore {
   }
 
   /**
+   * Observe live guest execution or mutation signals on a branch and mark it dirty
+   * when RAM, CPU, console output, GPU frames/compute, input, or CoW disk state advanced.
+   *
+   * @param {string} [branchId]
+   * @param {{
+   *   input?: boolean,
+   *   consoleOutput?: boolean,
+   *   gpuFrame?: boolean,
+   *   gpuCompute?: boolean,
+   *   dirtyBlocks?: number,
+   *   insnCount?: number,
+   *   gpuComputeDispatches?: number,
+   * }} [activity]
+   * @returns {boolean} True iff the branch transitioned from clean to dirty.
+   */
+  noteLiveActivity(branchId = this.activeBranchId, activity = {}) {
+    const node = this.nodes.get(branchId);
+    if (!node || node.dirty) return false;
+    const hasDiskDelta =
+      typeof activity.dirtyBlocks === "number" &&
+      Number.isFinite(activity.dirtyBlocks) &&
+      activity.dirtyBlocks > node.dirtyBlocks;
+    const hasComputeDelta =
+      typeof activity.gpuComputeDispatches === "number" &&
+      Number.isFinite(activity.gpuComputeDispatches) &&
+      activity.gpuComputeDispatches > node.lastSavedGpuComputeDispatches;
+    const hasCpuDelta =
+      typeof activity.insnCount === "number" &&
+      Number.isFinite(activity.insnCount) &&
+      node.lastSavedInsnCount !== null &&
+      activity.insnCount !== node.lastSavedInsnCount;
+    if (
+      activity.input === true ||
+      activity.consoleOutput === true ||
+      activity.gpuFrame === true ||
+      activity.gpuCompute === true ||
+      hasDiskDelta ||
+      hasComputeDelta ||
+      hasCpuDelta
+    ) {
+      node.dirty = true;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Decide whether the active branch must be checkpointed before switching away to
+   * preserve its independent live OS timeline (suspend/resume semantics).
+   *
+   * @param {string} [branchId]
+   * @param {{
+   *   vmResumed?: boolean,
+   *   insnCount?: number,
+   *   dirtyBlocks?: number,
+   *   gpuFrameCount?: number,
+   *   gpuComputeDispatches?: number,
+   * }} [liveState]
+   * @returns {boolean}
+   */
+  shouldCheckpointBeforeSwitch(branchId = this.activeBranchId, liveState = {}) {
+    const node = this.nodes.get(branchId);
+    if (!node) return false;
+    if (!node.storageKey || node.dirty || liveState.vmResumed === true) {
+      return true;
+    }
+    if (
+      typeof liveState.insnCount === "number" &&
+      Number.isFinite(liveState.insnCount) &&
+      (node.lastSavedInsnCount === null || liveState.insnCount !== node.lastSavedInsnCount)
+    ) {
+      return true;
+    }
+    if (
+      typeof liveState.dirtyBlocks === "number" &&
+      Number.isFinite(liveState.dirtyBlocks) &&
+      liveState.dirtyBlocks > node.dirtyBlocks
+    ) {
+      return true;
+    }
+    if (
+      typeof liveState.gpuFrameCount === "number" &&
+      Number.isFinite(liveState.gpuFrameCount) &&
+      liveState.gpuFrameCount > 0
+    ) {
+      return true;
+    }
+    if (
+      typeof liveState.gpuComputeDispatches === "number" &&
+      Number.isFinite(liveState.gpuComputeDispatches) &&
+      liveState.gpuComputeDispatches > node.lastSavedGpuComputeDispatches
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Persist a captured live snapshot onto an existing branch in place.
    */
   checkpointBranch(branchId, meta = {}) {
@@ -563,6 +664,18 @@ export class ForkTreeStore {
     if (typeof meta.hasGpu === "boolean") {
       node.hasGpu = meta.hasGpu;
     }
+    if (typeof meta.hasGpuSurfaces === "boolean") {
+      node.hasGpuSurfaces = meta.hasGpuSurfaces;
+    }
+    if (typeof meta.insnCount === "number" && Number.isFinite(meta.insnCount)) {
+      node.lastSavedInsnCount = meta.insnCount;
+    }
+    if (
+      typeof meta.gpuComputeDispatches === "number" &&
+      Number.isFinite(meta.gpuComputeDispatches)
+    ) {
+      node.lastSavedGpuComputeDispatches = Math.max(0, Math.floor(meta.gpuComputeDispatches));
+    }
     if (typeof meta.screenText === "string") {
       node.screenText = meta.screenText;
     }
@@ -612,9 +725,17 @@ export class ForkTreeStore {
         ? Math.max(0, Math.floor(opts.cowDeltaBytes))
         : dirtyBlocks * COW_PAGE_SIZE_BYTES;
 
+    const parentAdvanced =
+      typeof opts.insnCount === "number" &&
+      Number.isFinite(opts.insnCount) &&
+      parent.lastSavedInsnCount !== null &&
+      opts.insnCount !== parent.lastSavedInsnCount;
     const shouldUpdateParent =
       opts.captureParentIfMissingOrDirty !== false &&
-      (parent.storageKey === null || parent.dirty);
+      (parent.storageKey === null ||
+        parent.dirty ||
+        parentAdvanced ||
+        opts.forceUpdateParent === true);
 
     if (shouldUpdateParent) {
       const oldParentKey = parent.storageKey;
@@ -641,6 +762,18 @@ export class ForkTreeStore {
       parent.dirtyBlocks = dirtyBlocks;
       parent.cowDeltaBytes = cowDeltaBytes;
       parent.hasGpu = Boolean(opts.hasGpu);
+      if (typeof opts.hasGpuSurfaces === "boolean") {
+        parent.hasGpuSurfaces = opts.hasGpuSurfaces;
+      }
+      if (typeof opts.insnCount === "number" && Number.isFinite(opts.insnCount)) {
+        parent.lastSavedInsnCount = opts.insnCount;
+      }
+      if (
+        typeof opts.gpuComputeDispatches === "number" &&
+        Number.isFinite(opts.gpuComputeDispatches)
+      ) {
+        parent.lastSavedGpuComputeDispatches = Math.max(0, Math.floor(opts.gpuComputeDispatches));
+      }
       if (typeof opts.screenText === "string") parent.screenText = opts.screenText;
       if (typeof opts.transcript === "string") parent.transcript = opts.transcript;
       parent.dirty = false;
@@ -658,6 +791,16 @@ export class ForkTreeStore {
     child.dirtyBlocks = dirtyBlocks;
     child.cowDeltaBytes = cowDeltaBytes;
     child.hasGpu = Boolean(opts.hasGpu);
+    child.hasGpuSurfaces = Boolean(opts.hasGpuSurfaces);
+    if (typeof opts.insnCount === "number" && Number.isFinite(opts.insnCount)) {
+      child.lastSavedInsnCount = opts.insnCount;
+    }
+    if (
+      typeof opts.gpuComputeDispatches === "number" &&
+      Number.isFinite(opts.gpuComputeDispatches)
+    ) {
+      child.lastSavedGpuComputeDispatches = Math.max(0, Math.floor(opts.gpuComputeDispatches));
+    }
     child.screenText = typeof opts.screenText === "string" ? opts.screenText : "";
     child.transcript = typeof opts.transcript === "string" ? opts.transcript : "";
     child.marker = typeof opts.marker === "string" ? opts.marker : "";
@@ -690,6 +833,13 @@ export class ForkTreeStore {
       node.dirtyBlocks = Math.max(0, Math.floor(metrics.dirtyBlocks));
       node.cowDeltaBytes = node.dirtyBlocks * COW_PAGE_SIZE_BYTES;
     }
+    if (typeof metrics.hasGpuSurfaces === "boolean") {
+      node.hasGpuSurfaces = metrics.hasGpuSurfaces;
+    }
+    if (typeof metrics.insnCount === "number" && Number.isFinite(metrics.insnCount)) {
+      node.lastSavedInsnCount = metrics.insnCount;
+    }
+    node.lastSavedGpuComputeDispatches = 0;
     node.dirty = false;
     return node;
   }

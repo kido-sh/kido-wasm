@@ -910,6 +910,7 @@ pub unsafe extern "C" fn vm_smp_jit_register_vcpu_page(
     entries_len: u32,
     expected_hash: u64,
 ) -> i32 {
+    let _worker_guard = crate::smp::ActiveWorkerGuard::enter();
     let Some(smp) = get_smp_machine_for_gen(generation) else {
         return -1;
     };

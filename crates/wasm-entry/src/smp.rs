@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kido_arm64_core::{ExitReason, StepOutcome, MAX_VCPUS};
@@ -18,6 +18,31 @@ static SMP_GLOBAL: Mutex<SmpRegistry> = Mutex::new(SmpRegistry {
     generation: 0,
     active: None,
 });
+
+/// Count of secondary Web Workers currently executing inside Rust SMP exports.
+/// Primary worker waits for this counter to reach 0 before terminating workers or
+/// freeing their stacks/TLS so `Arc<SmpMachine>` and allocator locks never leak.
+static SMP_ACTIVE_WORKERS: AtomicU32 = AtomicU32::new(0);
+
+/// RAII guard that tracks secondary worker entry/exit across Rust SMP FFI calls.
+/// Declare this BEFORE cloning `Arc<SmpMachine>` so LIFO drop order guarantees the
+/// `Arc` drops before the active-worker counter decrements.
+pub(crate) struct ActiveWorkerGuard;
+
+impl ActiveWorkerGuard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        SMP_ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveWorkerGuard {
+    #[inline]
+    fn drop(&mut self) {
+        SMP_ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Register a newly booted or restored `SmpMachine` globally so secondary Web Workers
 /// (`smp-worker.js`) can attach to it in shared Wasm linear memory.
@@ -294,6 +319,7 @@ pub extern "C" fn vm_smp_worker_step(
     max_insns: u32,
     max_wait_ms: u32,
 ) -> i32 {
+    let _worker_guard = ActiveWorkerGuard::enter();
     let Some(smp) = get_smp_machine_for_gen(generation) else {
         return -1;
     };
@@ -349,6 +375,12 @@ pub extern "C" fn vm_smp_resume_secondaries() {
 #[no_mangle]
 pub extern "C" fn vm_smp_stop() {
     clear_smp_machine();
+}
+
+/// Return the number of secondary SMP Web Workers currently executing inside Rust exports.
+#[no_mangle]
+pub extern "C" fn vm_smp_active_workers() -> u32 {
+    SMP_ACTIVE_WORKERS.load(Ordering::Acquire)
 }
 
 /// Return pointer to vCPU 0's `AtomicU32` `wake_futex` in shared linear memory for JS `Atomics.waitAsync`,

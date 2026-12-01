@@ -462,6 +462,24 @@ impl Machine {
         self.bus.pci.check_metal_snapshot_idle()
     }
 
+    /// Consume this `Machine`, release all device state, and return the backing `GuestRam`
+    /// so a subsequent snapshot restore can reuse the allocation in place.
+    pub fn into_ram(self) -> GuestRam {
+        let Self { cpu, bus, .. } = self;
+        drop(cpu);
+        let MachineBus {
+            ram,
+            gic,
+            pl011,
+            pci,
+            ..
+        } = bus;
+        drop(pci);
+        drop(pl011);
+        drop(gic);
+        ram
+    }
+
     pub fn snapshot_state(&self) -> Result<MachineStateSnapshot, String> {
         Ok(MachineStateSnapshot {
             cpu: self.cpu.snapshot(),

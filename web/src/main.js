@@ -328,6 +328,7 @@ const DAG_LANE_COLORS = Object.freeze([
 ]);
 let forkTreeVisible = true;
 let branchOpfsMode = true;
+let branchLiveResumed = false;
 let divergentDemoReady = false;
 let benchCopyResetTimer = null;
 let hasMipsSample = false;
@@ -381,6 +382,7 @@ let latestStats = {
   perCpuMips: [],
   perCpuStates: [],
   ramMib: 0,
+  wasmMemoryBytes: 0,
 };
 
 let forkStats = {
@@ -546,6 +548,55 @@ function setGpuCanvasVisible(visible, { userAction = false } = {}) {
   });
 }
 
+function syncGpuCanvasAfterRestore(res) {
+  latestStats.gpuFrameCount = 0;
+  latestStats.gpuFps = 0;
+  latestStats.gpuDrawCalls = 0;
+  latestStats.gpuFrameDrawCalls = 0;
+  latestStats.gpuComputeDispatches = 0;
+
+  const hasGpuSurfaces = Boolean(res && res.hasGpuSurfaces);
+  if (hasGpuSurfaces) {
+    const w = Number(res.gpuRestoreSummary?.lastPresentedWidth || gpuCanvasState.width || 0);
+    const h = Number(res.gpuRestoreSummary?.lastPresentedHeight || gpuCanvasState.height || 0);
+    gpuCanvasState = {
+      ...gpuCanvasState,
+      hasFrames: true,
+      width: w,
+      height: h,
+      fps: 0,
+      frameCount: 0,
+      drawCalls: 0,
+      frameDrawCalls: 0,
+    };
+    if (elGpuCanvasFps) elGpuCanvasFps.textContent = "-- fps";
+    if (elGpuCanvasRes && w > 0 && h > 0) {
+      elGpuCanvasRes.textContent = `${w}x${h}`;
+    }
+    if (!gpuCanvasUserHidden && !gpuCanvasVisible) {
+      setGpuCanvasVisible(true);
+    }
+  } else {
+    gpuCanvasState = {
+      hasFrames: false,
+      width: 0,
+      height: 0,
+      fps: 0,
+      frameCount: 0,
+      drawCalls: 0,
+      frameDrawCalls: 0,
+    };
+    if (elGpuCanvasFps) elGpuCanvasFps.textContent = "-- fps";
+    if (elGpuCanvasRes) elGpuCanvasRes.textContent = "0x0";
+    if (gpuCanvasVisible) {
+      setGpuCanvasVisible(false);
+    } else if (btnShowGpuCanvas) {
+      btnShowGpuCanvas.hidden = true;
+    }
+  }
+  return hasGpuSurfaces;
+}
+
 function resetGpuCanvasUi() {
   gpuCanvasUserHidden = false;
   hasMetal3dDemo = false;
@@ -618,6 +669,7 @@ function handleGpuFramePresented(msg) {
     btnShowGpuCanvas.hidden = gpuCanvasVisible;
   }
   updateMetal3dChipVisibility();
+  noteActiveBranchLiveActivity({ gpuFrame: true });
   renderTelemetryStrip();
 }
 
@@ -1469,14 +1521,19 @@ function appendForkTranscript(str) {
   forkTranscriptRing.append(str);
 }
 
+function noteActiveBranchLiveActivity(activity) {
+  if (!vmReady) return;
+  const active = forkTree.getActiveBranch();
+  if (!active) return;
+  if (forkTree.noteLiveActivity(active.id, activity)) {
+    renderForkTree();
+  }
+}
+
 function sendPrimaryInput(str) {
   if (!worker || !vmReady || !str) return;
   workspaceDirty = true;
-  const active = forkTree.getActiveBranch();
-  if (active && !active.dirty) {
-    forkTree.markDirty(active.id);
-    renderForkTree();
-  }
+  noteActiveBranchLiveActivity({ input: true });
   const bytes = encoder.encode(str);
   worker.postMessage({ type: "input", data: bytes }, [bytes.buffer]);
 }
@@ -1852,12 +1909,20 @@ async function handleRestoreClick(explicitVmId = null) {
       setFocusedVm(2);
     } else {
       vmReady = true;
+      branchLiveResumed = true;
       decoder = new TextDecoder("utf-8", { fatal: false });
       latestStats.ready = true;
       latestStats.lastRestoreMs = res.restoreMs;
       latestStats.fetchedChunks = res.fetchedChunks || 0;
       latestStats.fetchedBytes = res.fetchedBytes || 0;
       latestStats.dirtyBlocks = res.dirtyBlocks || 0;
+      if (typeof res.insnCount === "number" && Number.isFinite(res.insnCount)) {
+        latestStats.insnCount = res.insnCount;
+      }
+      if (typeof res.wasmMemoryBytes === "number" && res.wasmMemoryBytes > 0) {
+        latestStats.wasmMemoryBytes = res.wasmMemoryBytes;
+      }
+      syncGpuCanvasAfterRestore(res);
 
       elPanePrimaryBadge.textContent = `Restored ${formatMs(res.restoreMs)}`;
       elPanePrimaryBadge.hidden = false;
@@ -2756,8 +2821,6 @@ function renderForkTree() {
 
 async function captureLiveBranchToStorage(storageKey, primaryGen) {
   if (primaryGen !== bootGeneration) return null;
-  const screenText = serializeTerminalScreen(term) || primaryTranscriptRing.toString();
-  const transcript = primaryTranscriptRing.toString();
   const res = await requestPrimaryWorker({
     type: "branch-capture",
     storageKey,
@@ -2770,6 +2833,17 @@ async function captureLiveBranchToStorage(storageKey, primaryGen) {
     return null;
   }
 
+  // Capture terminal text AFTER branch-capture resolves so any final guest output
+  // flushed by drainConsole() right before vm_save_snapshot is included.
+  const screenText = serializeTerminalScreen(term) || primaryTranscriptRing.toString();
+  const transcript = primaryTranscriptRing.toString();
+  if (typeof res.wasmMemoryBytes === "number" && res.wasmMemoryBytes > 0) {
+    latestStats.wasmMemoryBytes = res.wasmMemoryBytes;
+  }
+  if (typeof res.insnCount === "number" && Number.isFinite(res.insnCount)) {
+    latestStats.insnCount = res.insnCount;
+  }
+
   if (res.persisted === "ram") {
     branchOpfsMode = false;
     const rawBytes = res.data instanceof Uint8Array ? res.data : new Uint8Array(res.data || 0);
@@ -2780,6 +2854,7 @@ async function captureLiveBranchToStorage(storageKey, primaryGen) {
   } else if (res.persisted === "opfs") {
     branchOpfsMode = true;
   }
+  branchLiveResumed = true;
 
   return {
     res,
@@ -2834,24 +2909,21 @@ async function restoreBranchFromStorage(targetBranch, primaryGen) {
   latestStats.fetchedChunks = res.fetchedChunks || 0;
   latestStats.fetchedBytes = res.fetchedBytes || 0;
   latestStats.dirtyBlocks = res.dirtyBlocks || 0;
-  latestStats.gpuFrameCount = 0;
-  latestStats.gpuFps = 0;
-  latestStats.gpuDrawCalls = 0;
-  latestStats.gpuFrameDrawCalls = 0;
-  latestStats.gpuComputeDispatches = 0;
-  gpuCanvasState = {
-    ...gpuCanvasState,
-    fps: 0,
-    frameCount: 0,
-    drawCalls: 0,
-    frameDrawCalls: 0,
-  };
-  if (elGpuCanvasFps) elGpuCanvasFps.textContent = "-- fps";
+  if (typeof res.insnCount === "number" && Number.isFinite(res.insnCount)) {
+    latestStats.insnCount = res.insnCount;
+  }
+  if (typeof res.wasmMemoryBytes === "number" && res.wasmMemoryBytes > 0) {
+    latestStats.wasmMemoryBytes = res.wasmMemoryBytes;
+  }
+  const hasGpuSurfaces = syncGpuCanvasAfterRestore(res);
 
   forkTree.switchBranch(targetBranch.id, {
     restoreMs: res.totalMs || res.restoreMs,
     dirtyBlocks: res.dirtyBlocks || 0,
+    insnCount: res.insnCount,
+    hasGpuSurfaces,
   });
+  branchLiveResumed = true;
 
   const replayText =
     targetBranch.screenText && targetBranch.screenText.length > 0
@@ -2899,6 +2971,9 @@ async function handleTreeSnapshotClick() {
       dirtyBlocks: res.dirtyBlocks,
       cowDeltaBytes: res.cowDeltaBytes,
       hasGpu: Boolean(res.hasGpu),
+      hasGpuSurfaces: Boolean(res.hasGpuSurfaces),
+      insnCount: res.insnCount,
+      gpuComputeDispatches: latestStats.gpuComputeDispatches,
       screenText,
       transcript,
     });
@@ -2974,6 +3049,10 @@ async function handleTreeForkClick(explicitName = null) {
       dirtyBlocks: res.dirtyBlocks,
       cowDeltaBytes: res.cowDeltaBytes,
       hasGpu: Boolean(res.hasGpu),
+      hasGpuSurfaces: Boolean(res.hasGpuSurfaces),
+      insnCount: res.insnCount,
+      gpuComputeDispatches: latestStats.gpuComputeDispatches,
+      forceUpdateParent: branchLiveResumed,
       screenText,
       transcript,
     });
@@ -3036,8 +3115,15 @@ async function handleBranchSwitchClick(targetId) {
 
   let autoSaveKey = null;
   try {
-    // Preserve live mutations on the active branch before restoring the target branch.
-    if (!current.storageKey || current.dirty) {
+    // Preserve live execution on the active branch before restoring the target branch.
+    const shouldSaveCurrent = forkTree.shouldCheckpointBeforeSwitch(current.id, {
+      vmResumed: branchLiveResumed,
+      insnCount: latestStats.insnCount,
+      dirtyBlocks: latestStats.dirtyBlocks,
+      gpuFrameCount: latestStats.gpuFrameCount,
+      gpuComputeDispatches: latestStats.gpuComputeDispatches,
+    });
+    if (shouldSaveCurrent) {
       autoSaveKey = forkTree.allocateStorageKey();
       const cap = await captureLiveBranchToStorage(autoSaveKey, primaryGen);
       if (!cap || primaryGen !== bootGeneration) return null;
@@ -3051,6 +3137,9 @@ async function handleBranchSwitchClick(targetId) {
         dirtyBlocks: capRes.dirtyBlocks,
         cowDeltaBytes: capRes.cowDeltaBytes,
         hasGpu: Boolean(capRes.hasGpu),
+        hasGpuSurfaces: Boolean(capRes.hasGpuSurfaces),
+        insnCount: capRes.insnCount,
+        gpuComputeDispatches: latestStats.gpuComputeDispatches,
         screenText,
         transcript,
       });
@@ -3186,6 +3275,10 @@ async function handleDemoDivergentUniversesClick() {
       dirtyBlocks: capBase.res.dirtyBlocks,
       cowDeltaBytes: capBase.res.cowDeltaBytes,
       hasGpu: Boolean(capBase.res.hasGpu),
+      hasGpuSurfaces: Boolean(capBase.res.hasGpuSurfaces),
+      insnCount: capBase.res.insnCount,
+      gpuComputeDispatches: latestStats.gpuComputeDispatches,
+      forceUpdateParent: branchLiveResumed,
       screenText: capBase.screenText,
       transcript: capBase.transcript,
       marker: "UNIVERSE=A",
@@ -3231,6 +3324,9 @@ async function handleDemoDivergentUniversesClick() {
       dirtyBlocks: capA.res.dirtyBlocks,
       cowDeltaBytes: capA.res.cowDeltaBytes,
       hasGpu: Boolean(capA.res.hasGpu),
+      hasGpuSurfaces: Boolean(capA.res.hasGpuSurfaces),
+      insnCount: capA.res.insnCount,
+      gpuComputeDispatches: latestStats.gpuComputeDispatches,
       screenText: capA.screenText,
       transcript: capA.transcript,
     });
@@ -3262,6 +3358,8 @@ async function handleDemoDivergentUniversesClick() {
       dirtyBlocks: baseBranch.dirtyBlocks,
       cowDeltaBytes: baseBranch.cowDeltaBytes,
       hasGpu: Boolean(baseBranch.hasGpu),
+      hasGpuSurfaces: Boolean(baseBranch.hasGpuSurfaces),
+      insnCount: baseBranch.lastSavedInsnCount,
       screenText: baseBranch.screenText,
       transcript: baseBranch.transcript,
       marker: "UNIVERSE=B",
@@ -3304,6 +3402,9 @@ async function handleDemoDivergentUniversesClick() {
       dirtyBlocks: capB.res.dirtyBlocks,
       cowDeltaBytes: capB.res.cowDeltaBytes,
       hasGpu: Boolean(capB.res.hasGpu),
+      hasGpuSurfaces: Boolean(capB.res.hasGpuSurfaces),
+      insnCount: capB.res.insnCount,
+      gpuComputeDispatches: latestStats.gpuComputeDispatches,
       screenText: capB.screenText,
       transcript: capB.transcript,
     });
@@ -3375,6 +3476,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
   workspaceResumeMs = 0;
   lastSavedDirtyBlocks = 0;
   divergentDemoReady = false;
+  branchLiveResumed = false;
   hasMipsSample = false;
   forkTree.reset();
   branchRamSnapshots.clear();
@@ -3430,6 +3532,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     perCpuStates: [],
     jitBlocks: 0,
     ramMib: 0,
+    wasmMemoryBytes: 0,
   };
   mipsHud?.resetTelemetry(latestStats.numVcpus, latestStats.smpMode);
   renderForkTree();
@@ -3536,6 +3639,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
       }
       case "metal-kernel": {
         recordWgslKernel(msg);
+        noteActiveBranchLiveActivity({ gpuCompute: true });
         renderTelemetryStrip();
         break;
       }
@@ -3545,9 +3649,20 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
       }
       case "ready": {
         vmReady = true;
+        branchLiveResumed = true;
         setProgress(100);
         hideOverlay();
         latestStats.ready = true;
+        if (typeof msg.insnCount === "number" && Number.isFinite(msg.insnCount)) {
+          latestStats.insnCount = msg.insnCount;
+          const rootBranch = forkTree.getActiveBranch();
+          if (rootBranch) {
+            rootBranch.lastSavedInsnCount = msg.insnCount;
+          }
+        }
+        if (typeof msg.wasmMemoryBytes === "number" && msg.wasmMemoryBytes > 0) {
+          latestStats.wasmMemoryBytes = msg.wasmMemoryBytes;
+        }
         latestStats.mode = msg.mode || mode;
         latestStats.restoreMs = msg.restoreMs;
         latestStats.downloadMs = msg.downloadMs;
@@ -3643,6 +3758,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         if (text) {
           term.write(text);
           appendPrimaryTranscript(text);
+          noteActiveBranchLiveActivity({ consoleOutput: true });
         }
         break;
       }
@@ -3687,17 +3803,15 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         if (Number(msg.ramMib) > 0) {
           latestStats.ramMib = Number(msg.ramMib);
         }
-
-        const activeBranch = forkTree.getActiveBranch();
-        if (
-          activeBranch &&
-          activeBranch.storageKey &&
-          !activeBranch.dirty &&
-          latestStats.dirtyBlocks > activeBranch.dirtyBlocks
-        ) {
-          forkTree.markDirty(activeBranch.id);
-          renderForkTree();
+        if (typeof msg.wasmMemoryBytes === "number" && msg.wasmMemoryBytes > 0) {
+          latestStats.wasmMemoryBytes = msg.wasmMemoryBytes;
         }
+
+        noteActiveBranchLiveActivity({
+          dirtyBlocks: latestStats.dirtyBlocks,
+          insnCount: latestStats.insnCount,
+          gpuComputeDispatches: latestStats.gpuComputeDispatches,
+        });
 
         const nextMipsText =
           mips > 0.05 ? `${mips.toFixed(1)} MIPS` : msg.idle ? "idle" : elStatMips.textContent;

@@ -19,7 +19,7 @@ use air2_naga::{
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use kido_arm64_core::MAX_VCPUS;
 use kido_arm64_core::ExitReason;
-use kido_devices::memory::PLATFORM_MAX_RAM_SIZE;
+use kido_devices::memory::{GuestRam, PLATFORM_MAX_RAM_SIZE};
 use kido_devices::pci::{NullShmBarBackend, SharedMemoryRegion, ShmBarConfig};
 use kido_devices::virtio::blk::{BlockBackend, BlockError};
 use kido_devices::{Machine, SmpMachine};
@@ -27,8 +27,9 @@ use kido_snapshot::disk_pack::{
     validate_chunked_disk_params, ChunkCompression, ChunkFetcher, ChunkedDisk, ChunkedDiskCounters,
 };
 use kido_snapshot::{
-    decompress_gzip_bounded, inspect_snapshot_header, restore_smp_snapshot_with_metal,
-    restore_snapshot_with_metal, ChunkedSnapshotBuf, SnapshotCompression, SNAPSHOT_VERSION_V2,
+    decompress_gzip_bounded, inspect_snapshot_header, restore_smp_snapshot_with_metal_reusing_ram,
+    restore_snapshot_with_metal_reusing_ram, ChunkedSnapshotBuf, SnapshotCompression,
+    SNAPSHOT_VERSION_V2,
 };
 use kido_virtio_metal::{
     DeviceCaps, VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB, KMTL_FEAT_DISPLAY,
@@ -134,6 +135,8 @@ pub(crate) struct RuntimeState {
     counters: Option<Arc<ChunkedDiskCounters>>,
     pub(crate) machine: Option<ActiveMachine>,
     metal_shm: Option<SharedMemoryRegion>,
+    reusable_ram: Option<GuestRam>,
+    reusable_metal_shm: Option<SharedMemoryRegion>,
     last_exit_code: u64,
     halted: bool,
     console_staging: Vec<u8>,
@@ -161,6 +164,8 @@ impl RuntimeState {
             counters: None,
             machine: None,
             metal_shm: None,
+            reusable_ram: None,
+            reusable_metal_shm: None,
             last_exit_code: 0,
             halted: false,
             console_staging: Vec::new(),
@@ -183,6 +188,47 @@ impl RuntimeState {
     pub(crate) fn set_error(&mut self, msg: String) -> i32 {
         self.last_error = msg;
         -1
+    }
+
+    /// Release the active VM while parking uniquely owned GuestRam and VirtIO-Metal SHM
+    /// buffers for zero-allocation in-place reuse in the immediately following restore.
+    fn release_for_restore(&mut self) {
+        clear_smp_machine();
+        if let Some(machine) = self.machine.take() {
+            match machine {
+                ActiveMachine::Single(m) => {
+                    let ram = m.into_ram();
+                    if ram.is_unique() {
+                        self.reusable_ram = Some(ram);
+                    }
+                }
+                ActiveMachine::Smp(arc) => {
+                    if let Ok(smp) = Arc::try_unwrap(arc) {
+                        let ram = smp.into_ram();
+                        if ram.is_unique() {
+                            self.reusable_ram = Some(ram);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(shm) = self.metal_shm.take() {
+            if shm.is_unique() {
+                self.reusable_metal_shm = Some(shm);
+            }
+        }
+        self.console_staging.clear();
+        self.wisp_tx_staging.clear();
+        self.metal_req_staging.clear();
+        self.metal_compile_out.clear();
+        self.metal_libraries.clear();
+        self.metal_host_checkpoint.clear();
+        self.metal_host_checkpoint.shrink_to_fit();
+        self.snapshot_staging.clear();
+        self.snapshot_flat_cache.clear();
+        self.snapshot_flat_cache.shrink_to_fit();
+        self.halted = false;
+        self.last_exit_code = 0;
     }
 
     fn build_disk_backend(&mut self) -> Result<Option<Box<dyn BlockBackend>>, String> {
@@ -455,6 +501,15 @@ pub extern "C" fn vm_configure_metal_display(enabled: u32) -> i32 {
     })
 }
 
+/// Release the active VM before copying a new snapshot buffer into Wasm linear memory,
+/// parking uniquely owned GuestRam and VirtIO-Metal SHM buffers for in-place reuse.
+#[no_mangle]
+pub extern "C" fn vm_release_for_restore() {
+    try_with_state((), |st| {
+        st.release_for_restore();
+    });
+}
+
 /// Restore a complete VM from a `KWSN` warm snapshot buffer in linear memory.
 ///
 /// # Safety
@@ -466,17 +521,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
 ) -> i32 {
     try_with_state(-1, |st| {
         st.last_error.clear();
-        clear_smp_machine();
-        st.machine = None;
-        st.metal_shm = None;
-        st.console_staging.clear();
-        st.wisp_tx_staging.clear();
-        st.metal_req_staging.clear();
-        st.metal_compile_out.clear();
-        st.metal_libraries.clear();
-        st.metal_host_checkpoint.clear();
-        st.halted = false;
-        st.last_exit_code = 0;
+        st.release_for_restore();
 
         if snapshot_len == 0 {
             return st.set_error("empty snapshot buffer".to_string());
@@ -506,13 +551,24 @@ pub unsafe extern "C" fn vm_restore_snapshot(
             .unwrap_or_default();
         let mut restored_shm: Option<SharedMemoryRegion> = None;
         let mut restored_host_cp: Vec<u8> = Vec::new();
+        let mut reusable_ram = st.reusable_ram.take();
+        let mut reusable_shm = st.reusable_metal_shm.take();
 
         let use_smp = hdr.version == SNAPSHOT_VERSION_V2 || st.configured_cpus > 1;
         let mut metal_factory = |metal_snap: &kido_devices::virtio::VirtioMetalSnapshot| {
             if metal_enabled {
                 let shm_len = usize::try_from(metal_snap.shm_size)
                     .map_err(|_| "snapshot Metal SHM size overflows usize".to_string())?;
-                let shm = SharedMemoryRegion::new(shm_len)?;
+                let shm = match reusable_shm.take() {
+                    Some(prev) if prev.size() == metal_snap.shm_size && prev.is_unique() => {
+                        prev.zero_all();
+                        prev
+                    }
+                    other => {
+                        drop(other);
+                        SharedMemoryRegion::new(shm_len)?
+                    }
+                };
                 let shm_cfg = ShmBarConfig::from_region(&shm)?;
                 let dev = VirtioMetal::from_snapshot_async(
                     shm.clone(),
@@ -525,6 +581,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                 restored_shm = Some(shm);
                 Ok((Box::new(dev) as Box<dyn kido_devices::virtio::VirtioDevice>, shm_cfg))
             } else {
+                reusable_shm = None;
                 if metal_snap.live.is_some() {
                     return Err(
                         "Cannot restore live GPU snapshot without WebGPU (navigator.gpu)"
@@ -542,11 +599,12 @@ pub unsafe extern "C" fn vm_restore_snapshot(
         };
 
         if use_smp {
-            match restore_smp_snapshot_with_metal(
+            match restore_smp_snapshot_with_metal_reusing_ram(
                 bytes,
                 st.configured_cpus,
                 backends,
                 &mut metal_factory,
+                &mut reusable_ram,
             ) {
                 Ok((smp_machine, _hdr)) => {
                     smp_machine.shared.clock.set_wall_clock_enabled(true);
@@ -557,17 +615,30 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                     st.metal_host_checkpoint = restored_host_cp;
                     0
                 }
-                Err(e) => st.set_error(e),
+                Err(e) => {
+                    st.reusable_ram = reusable_ram;
+                    st.reusable_metal_shm = reusable_shm;
+                    st.set_error(e)
+                }
             }
         } else {
-            match restore_snapshot_with_metal(bytes, backends, &mut metal_factory) {
+            match restore_snapshot_with_metal_reusing_ram(
+                bytes,
+                backends,
+                &mut metal_factory,
+                &mut reusable_ram,
+            ) {
                 Ok((machine, _hdr)) => {
                     st.machine = Some(ActiveMachine::Single(machine));
                     st.metal_shm = restored_shm;
                     st.metal_host_checkpoint = restored_host_cp;
                     0
                 }
-                Err(e) => st.set_error(e),
+                Err(e) => {
+                    st.reusable_ram = reusable_ram;
+                    st.reusable_metal_shm = reusable_shm;
+                    st.set_error(e)
+                }
             }
         }
     })
@@ -597,6 +668,8 @@ pub unsafe extern "C" fn vm_cold_boot(
         clear_smp_machine();
         st.machine = None;
         st.metal_shm = None;
+        st.reusable_ram = None;
+        st.reusable_metal_shm = None;
         st.console_staging.clear();
         st.wisp_tx_staging.clear();
         st.metal_req_staging.clear();
@@ -2149,6 +2222,8 @@ pub extern "C" fn vm_destroy() {
     try_with_state((), |st| {
         st.machine = None;
         st.metal_shm = None;
+        st.reusable_ram = None;
+        st.reusable_metal_shm = None;
         st.counters = None;
         st.console_staging.clear();
         st.wisp_tx_staging.clear();
@@ -3358,5 +3433,132 @@ mod tests {
 
         jit_bridge::clear_native_jit_fns();
         vm_destroy();
+    }
+
+    #[test]
+    fn wasm_entry_repeated_smp_metal_restore_reuses_ram_and_shm() {
+        use kido_devices::memory::RAM_BASE;
+        use kido_devices::pci::{SharedMemoryRegion, ShmBarConfig};
+        use kido_devices::virtio::VirtioDevice;
+        use kido_devices::SmpMachine;
+        use kido_snapshot::{save_smp_snapshot, SnapshotCompression};
+        use kido_virtio_metal::{DeviceCaps, VirtioMetal, DEFAULT_METAL_PCI_SLOT};
+
+        vm_destroy();
+        assert_eq!(smp::vm_smp_active_workers(), 0);
+        assert_eq!(vm_configure_cpus(4), 4);
+        assert_eq!(
+            unsafe {
+                vm_configure_metal(
+                    1,
+                    std::ptr::null(),
+                    0,
+                    16,
+                    16 * 1024 * 1024,
+                    256,
+                    256,
+                    64,
+                    32768,
+                    256,
+                    65535,
+                )
+            },
+            0
+        );
+
+        let ram_size = 4 * 1024 * 1024;
+        let shm_size = 16 * 1024 * 1024;
+        let build_branch_snap = |ram_page_off: u64, ram_fill: u8, shm_off: u64, shm_fill: u8, cp: &[u8]| {
+            let mut smp = SmpMachine::new(4, ram_size, 1_750_000_000).unwrap();
+            smp.ram
+                .write_slice(RAM_BASE + ram_page_off, &[ram_fill; 4096])
+                .unwrap();
+            let shm = SharedMemoryRegion::new(shm_size).unwrap();
+            shm.write_bytes(shm_off, &[shm_fill; 64]).unwrap();
+            let shm_cfg = ShmBarConfig::from_region(&shm).unwrap();
+            let mut dev = VirtioMetal::new_async(shm, DeviceCaps::default());
+            dev.set_metal_host_checkpoint(cp.to_vec());
+            smp.attach_virtio_device_at_with_shm(
+                DEFAULT_METAL_PCI_SLOT,
+                Box::new(dev),
+                Some(shm_cfg),
+            )
+            .unwrap();
+            let (bytes, _stats) = save_smp_snapshot(&smp, SnapshotCompression::Lz4).unwrap();
+            bytes
+        };
+
+        let snap_a = build_branch_snap(0x3000, 0xA5, 0x4000, 0x11, b"KMGP_BRANCH_A");
+        let snap_b = build_branch_snap(0x6000, 0x5A, 0x8000, 0x22, b"KMGP_BRANCH_B");
+
+        let rc0 = unsafe { vm_restore_snapshot(snap_a.as_ptr(), snap_a.len()) };
+        assert_eq!(rc0, 0, "initial restore failed");
+
+        let (initial_ram_ptr, initial_shm_ptr) = try_with_state((0usize, 0usize), |st| {
+            let ram_ptr = match st.machine.as_ref().unwrap() {
+                ActiveMachine::Smp(s) => s.ram.raw_ptr() as usize,
+                ActiveMachine::Single(m) => m.bus.ram.raw_ptr() as usize,
+            };
+            let shm_ptr = unsafe { st.metal_shm.as_ref().unwrap().raw_ptr() as usize };
+            (ram_ptr, shm_ptr)
+        });
+        assert_ne!(initial_ram_ptr, 0);
+        assert_ne!(initial_shm_ptr, 0);
+
+        // Simulate 16 rapid branch switches (save/release/restore alternating between A and B).
+        for round in 0..16 {
+            let use_b = (round % 2) == 0;
+            let snap = if use_b { &snap_b } else { &snap_a };
+
+            // Worker step with stale generation must exit cleanly and leave active workers at 0.
+            assert_eq!(smp::vm_smp_worker_step(1, 0, 16, 0), -1);
+            assert_eq!(smp::vm_smp_active_workers(), 0);
+
+            vm_release_for_restore();
+            let rc = unsafe { vm_restore_snapshot(snap.as_ptr(), snap.len()) };
+            assert_eq!(rc, 0, "restore round {round} failed");
+
+            let (ram_ptr, shm_ptr) = try_with_state((0usize, 0usize), |st| {
+                let ram_ptr = match st.machine.as_ref().unwrap() {
+                    ActiveMachine::Smp(s) => s.ram.raw_ptr() as usize,
+                    ActiveMachine::Single(m) => m.bus.ram.raw_ptr() as usize,
+                };
+                let shm = st.metal_shm.as_ref().unwrap();
+                let mut s_a = [0u8; 64];
+                let mut s_b = [0u8; 64];
+                shm.read_bytes(0x4000, &mut s_a).unwrap();
+                shm.read_bytes(0x8000, &mut s_b).unwrap();
+                if use_b {
+                    assert_eq!(s_a, [0u8; 64], "stale SHM from branch A must be zeroed");
+                    assert_eq!(s_b, [0x22u8; 64]);
+                } else {
+                    assert_eq!(s_a, [0x11u8; 64]);
+                    assert_eq!(s_b, [0u8; 64], "stale SHM from branch B must be zeroed");
+                }
+                let shm_ptr = unsafe { shm.raw_ptr() as usize };
+                (ram_ptr, shm_ptr)
+            });
+            assert_eq!(
+                ram_ptr, initial_ram_ptr,
+                "round {round} must reuse GuestRam in place"
+            );
+            assert_eq!(
+                shm_ptr, initial_shm_ptr,
+                "round {round} must reuse Metal SHM in place"
+            );
+
+            // Verify live save round-trip succeeds after every restore.
+            let cp = if use_b { b"KMGP_ROUND_B" } else { b"KMGP_ROUND_A" };
+            assert_eq!(
+                unsafe { vm_metal_set_host_checkpoint(cp.as_ptr(), cp.len()) },
+                0
+            );
+            assert_eq!(vm_save_snapshot(1), 0, "save round {round} failed");
+            assert!(vm_snapshot_len() > 0);
+            vm_snapshot_clear();
+        }
+
+        vm_destroy();
+        assert_eq!(smp::vm_smp_active_workers(), 0);
     }
 }

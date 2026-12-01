@@ -951,6 +951,49 @@ assert.equal(mockStats.draws.length, metallibDrawsBefore + 1);
     /maxTextureDimension2D \(8192\)/,
   );
 
+  // Verify checkpoint preserves lastPresentedTexH and repaints cleanly with countFrame=false,
+  // while destroying a presented texture or restoring without a presented frame calls clearDisplay().
+  const subBeforeClear = fastStats.submits;
+  const framesBeforeExport = fastFrames.length;
+  const exportedBins = [];
+  const exportedMeta = await fastBridge.graphics.exportCheckpoint((bytes) => {
+    const off = exportedBins.reduce((s, b) => s + b.byteLength, 0);
+    exportedBins.push(new Uint8Array(bytes));
+    return { off, len: bytes.byteLength };
+  });
+  assert.ok(exportedMeta.lastPresentedTexH, "exportCheckpoint must preserve lastPresentedTexH");
+  assert.equal(exportedMeta.lastPresentedW, 640);
+  assert.equal(exportedMeta.lastPresentedH, 480);
+
+  const combinedBin = concatBytes(exportedBins);
+  fastBridge.graphics.reset();
+  assert.equal(fastBridge.graphics._lastPresentedTexHandle, 0n);
+  const subBeforeImport = fastStats.submits;
+  fastBridge.graphics.importCheckpoint(exportedMeta, combinedBin);
+  assert.equal(fastStats.submits - subBeforeImport, 1, "importCheckpoint must repaint last presented frame");
+  assert.equal(fastBridge.getGraphicsStats().frameCount, 0, "checkpoint repaint must not fabricate frameCount");
+  assert.equal(fastFrames.length, framesBeforeExport, "checkpoint repaint must not fire onFramePresented");
+
+  // Restoring a checkpoint with live surfaces but no lastPresentedTexH must still clearDisplay().
+  const noPresentMeta = { ...exportedMeta, lastPresentedTexH: null };
+  fastBridge.graphics.reset();
+  const subBeforeFallbackClear = fastStats.submits;
+  fastBridge.graphics.importCheckpoint(noPresentMeta, combinedBin);
+  assert.equal(
+    fastStats.submits - subBeforeFallbackClear,
+    1,
+    "importCheckpoint without lastPresentedTexH must clearDisplay() to avoid stale pixels",
+  );
+
+  // Destroying the last presented texture must clear _lastPresentedTexHandle.
+  fastBridge.graphics.presentTexture(BigInt(exportedMeta.lastPresentedTexH), 640, 480, null, { countFrame: false });
+  assert.equal(fastBridge.graphics._lastPresentedTexHandle, BigInt(exportedMeta.lastPresentedTexH));
+  fastBridge.graphics.destroyTexture(BigInt(exportedMeta.lastPresentedTexH), { allowSwapchain: true });
+  assert.equal(fastBridge.graphics._lastPresentedTexHandle, 0n);
+
+  fastBridge.clearDisplay();
+  assert.ok(fastStats.submits > subBeforeClear);
+
   fastBridge.reset();
   assert.equal(fastBridge.getGraphicsStats().drawCalls, 0);
   assert.equal(fastBridge.getGraphicsStats().frameCount, 0);

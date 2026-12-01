@@ -25,6 +25,7 @@ let originMs = 0;
 let diskBaseUrl = null;
 let chunkPathTemplate = "chunks/{idx}.bin";
 let stopped = false;
+let reportedStopped = false;
 let pageHidden = false;
 
 const pumpChannel = typeof MessageChannel === "function" ? new MessageChannel() : null;
@@ -32,6 +33,30 @@ if (pumpChannel) {
   pumpChannel.port1.onmessage = () => {
     runSlice();
   };
+}
+
+function cleanupAndReportStopped() {
+  stopped = true;
+  if (wasmTable && installedSlots.size > 0) {
+    for (const slot of installedSlots.values()) {
+      try {
+        wasmTable.set(slot, null);
+      } catch {
+        // Ignore clear errors during teardown.
+      }
+    }
+    installedSlots.clear();
+  }
+  jitEntriesPtr = 0;
+  if (!reportedStopped) {
+    reportedStopped = true;
+    self.postMessage({ type: "stopped", vcpuId, generation });
+  }
+  try {
+    self.close();
+  } catch {
+    // Ignore close errors if worker is already terminating.
+  }
 }
 
 function safeJoinUrl(baseUrl, relPath) {
@@ -132,7 +157,7 @@ async function installKiritoPage(msg) {
       const compiled = await WebAssembly.instantiate(msg.wasmBytes, jitEnvImports);
       inst = compiled.instance;
     }
-    if (stopped || !wasmExports || (msg.generation >>> 0) !== generation || !inst) {
+    if (stopped || !wasmExports || !jitEntriesPtr || (msg.generation >>> 0) !== generation || !inst) {
       return;
     }
     const runFn = inst.exports.run;
@@ -201,8 +226,7 @@ function runSlice() {
       const rc = wasmExports.vm_smp_worker_step(vcpuId, generation, budget, waitMs);
       const dt = performance.now() - t0;
       if (rc < 0) {
-        stopped = true;
-        self.postMessage({ type: "stopped", vcpuId, generation });
+        cleanupAndReportStopped();
         return;
       }
       if (rc === 0) {
@@ -226,6 +250,7 @@ function runSlice() {
     scheduleNext();
   } catch (err) {
     stopped = true;
+    reportedStopped = true;
     self.postMessage({
       type: "error",
       vcpuId,
@@ -240,7 +265,7 @@ self.onmessage = async (event) => {
   if (!msg || typeof msg.type !== "string") return;
 
   if (msg.type === "stop") {
-    stopped = true;
+    cleanupAndReportStopped();
     return;
   }
 
@@ -261,6 +286,7 @@ self.onmessage = async (event) => {
 
   if (msg.type === "init") {
     stopped = false;
+    reportedStopped = false;
     pageHidden = Boolean(msg.hidden);
     vcpuId = msg.vcpuId >>> 0;
     generation = msg.generation >>> 0;
@@ -282,6 +308,10 @@ self.onmessage = async (event) => {
         },
       };
       const instance = await WebAssembly.instantiate(msg.wasmModule, imports);
+      if (stopped) {
+        cleanupAndReportStopped();
+        return;
+      }
       wasmExports = instance.exports;
 
       // Isolate this Worker's shadow stack and TLS block inside shared linear memory
@@ -300,13 +330,14 @@ self.onmessage = async (event) => {
           : null;
       const reqCap = msg.jitTableCapacity >>> 0;
       const reqBase = msg.jitTableBase >>> 0;
-      if (wasmTable && reqCap > 0 && reqBase > 0) {
+      const preallocJitEntriesPtr = msg.jitEntriesPtr >>> 0;
+      if (wasmTable && reqCap > 0 && reqBase > 0 && preallocJitEntriesPtr > 0) {
         try {
           const localBase = wasmTable.grow(reqCap);
           if (localBase === reqBase) {
             jitTableBase = localBase;
             jitTableCapacity = reqCap;
-            jitEntriesPtr = wasmExports.wasm_alloc(JIT_MAX_ENTRIES_PER_PAGE * 4) >>> 0;
+            jitEntriesPtr = preallocJitEntriesPtr;
             jitEnvImports = {
               env: {
                 memory: wasmMemory,
@@ -323,6 +354,7 @@ self.onmessage = async (event) => {
         } catch {
           jitTableBase = 0;
           jitTableCapacity = 0;
+          jitEntriesPtr = 0;
           jitEnvImports = null;
         }
       }
@@ -331,12 +363,18 @@ self.onmessage = async (event) => {
       scheduleNext();
     } catch (err) {
       stopped = true;
+      reportedStopped = true;
       self.postMessage({
         type: "error",
         vcpuId,
         generation,
         message: err instanceof Error ? err.message : String(err),
       });
+      try {
+        self.close();
+      } catch {
+        // Ignore close errors.
+      }
     }
   }
 };

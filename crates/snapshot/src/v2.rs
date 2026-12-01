@@ -120,6 +120,7 @@ fn read_v2_payload<R: Read>(
     ram_base: u64,
     ram_size: usize,
     flags: u32,
+    reusable_ram: &mut Option<GuestRam>,
 ) -> Result<(SmpMachineStateSnapshot, GuestRam), String> {
     let ecam = EcamLayout {
         base: r.read_u64()?,
@@ -251,7 +252,7 @@ fn read_v2_payload<R: Read>(
         });
     }
 
-    let (pl011, pl031, pci, ram) = read_devices_and_ram(r, ram_base, ram_size, flags)?;
+    let (pl011, pl031, pci, ram) = read_devices_and_ram(r, ram_base, ram_size, flags, reusable_ram)?;
 
     Ok((
         SmpMachineStateSnapshot {
@@ -276,25 +277,26 @@ pub(crate) fn decompress_v2_payload(
     hdr: &SnapshotHeader,
     compressed_payload: &[u8],
     ram_size: usize,
+    reusable_ram: &mut Option<GuestRam>,
 ) -> Result<(SmpMachineStateSnapshot, GuestRam), String> {
     match hdr.compression {
         SnapshotCompression::Raw => {
             let mut reader = BoundedCrcReader::new(compressed_payload, hdr.uncompressed_len);
-            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
+            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
             reader.finish_and_verify(hdr.uncompressed_crc32)?;
             Ok(res)
         }
         SnapshotCompression::Lz4 => {
             let dec = lz4_flex::frame::FrameDecoder::new(compressed_payload);
             let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
+            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
             reader.finish_and_verify(hdr.uncompressed_crc32)?;
             Ok(res)
         }
         SnapshotCompression::Deflate => {
             let dec = DeflateDecoder::new(compressed_payload);
             let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
+            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
             let dec = reader.finish_and_verify(hdr.uncompressed_crc32)?;
             if dec.total_in() != compressed_payload.len() as u64 {
                 return Err(format!(
@@ -440,6 +442,26 @@ pub fn restore_smp_snapshot_with_metal<FM>(
 where
     FM: FnMut(&VirtioMetalSnapshot) -> Result<(Box<dyn VirtioDevice>, ShmBarConfig), String>,
 {
+    let mut no_reuse = None;
+    restore_smp_snapshot_with_metal_reusing_ram(
+        bytes,
+        target_cpus,
+        block_backends,
+        metal_factory,
+        &mut no_reuse,
+    )
+}
+
+pub fn restore_smp_snapshot_with_metal_reusing_ram<FM>(
+    bytes: &[u8],
+    target_cpus: usize,
+    block_backends: Vec<Box<dyn BlockBackend>>,
+    metal_factory: FM,
+    reusable_ram: &mut Option<GuestRam>,
+) -> Result<(SmpMachine, SnapshotHeader), String>
+where
+    FM: FnMut(&VirtioMetalSnapshot) -> Result<(Box<dyn VirtioDevice>, ShmBarConfig), String>,
+{
     let hdr = inspect_snapshot_header(bytes)?;
     let compressed_payload = &bytes[HEADER_LEN..];
 
@@ -472,26 +494,26 @@ where
         usize::try_from(hdr.ram_size).map_err(|_| "snapshot ram_size overflows usize".to_string())?;
 
     let (smp_state, ram) = if hdr.version == SNAPSHOT_VERSION_V2 {
-        decompress_v2_payload(&hdr, compressed_payload, ram_size)?
+        decompress_v2_payload(&hdr, compressed_payload, ram_size, reusable_ram)?
     } else if hdr.version == SNAPSHOT_VERSION {
         let (v1_state, ram) = match hdr.compression {
             SnapshotCompression::Raw => {
                 let mut reader = BoundedCrcReader::new(compressed_payload, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
                 reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 res
             }
             SnapshotCompression::Lz4 => {
                 let dec = lz4_flex::frame::FrameDecoder::new(compressed_payload);
                 let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
                 reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 res
             }
             SnapshotCompression::Deflate => {
                 let dec = DeflateDecoder::new(compressed_payload);
                 let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
                 let dec = reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 if dec.total_in() != compressed_payload.len() as u64 {
                     return Err(format!(

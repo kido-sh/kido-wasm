@@ -33,8 +33,9 @@ use kido_devices::{Machine, MachineStateSnapshot};
 use kido_virtio_net::VirtioNet;
 
 pub use v2::{
-    restore_smp_snapshot, restore_smp_snapshot_with_metal, save_smp_snapshot,
-    save_smp_snapshot_chunked, SNAPSHOT_VERSION_V2,
+    restore_smp_snapshot, restore_smp_snapshot_with_metal,
+    restore_smp_snapshot_with_metal_reusing_ram, save_smp_snapshot, save_smp_snapshot_chunked,
+    SNAPSHOT_VERSION_V2,
 };
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"KWSN";
@@ -1261,6 +1262,7 @@ pub(crate) fn read_devices_and_ram<R: Read>(
     ram_base: u64,
     ram_size: usize,
     flags: u32,
+    reusable_ram: &mut Option<GuestRam>,
 ) -> Result<(Pl011Snapshot, Pl031Snapshot, PciBusSnapshot, GuestRam), String> {
     // Section 3: PL011 + PL031
     let rx_fifo = r.read_vec(MAX_PL011_RX)?;
@@ -1502,12 +1504,28 @@ pub(crate) fn read_devices_and_ram<R: Read>(
         ));
     }
 
-    let mut ram = GuestRam::allocate(ram_base, ram_size).map_err(|e| e.to_string())?;
+    if !ram_size.is_multiple_of(PAGE_SIZE) {
+        return Err(format!("snapshot ram_size {ram_size:#x} is not {PAGE_SIZE}-byte aligned"));
+    }
+    let mut reused = false;
+    let mut ram = match reusable_ram.take() {
+        Some(mut prev) if prev.len() == ram_size && prev.is_unique() => {
+            prev.rebind_base(ram_base).map_err(|e| e.to_string())?;
+            reused = true;
+            prev
+        }
+        other => {
+            drop(other);
+            GuestRam::allocate(ram_base, ram_size).map_err(|e| e.to_string())?
+        }
+    };
     let ram_slice = ram.as_mut_slice();
     for p in 0..total_pages {
+        let off = p * PAGE_SIZE;
         if (bitmap[p / 8] & (1u8 << (p % 8))) != 0 {
-            let off = p * PAGE_SIZE;
             r.read_exact_checked(&mut ram_slice[off..off + PAGE_SIZE])?;
+        } else if reused {
+            ram_slice[off..off + PAGE_SIZE].fill(0);
         }
     }
 
@@ -1519,6 +1537,7 @@ pub(crate) fn read_payload<R: Read>(
     ram_base: u64,
     ram_size: usize,
     flags: u32,
+    reusable_ram: &mut Option<GuestRam>,
 ) -> Result<(MachineStateSnapshot, GuestRam), String> {
     // Section 1: Machine metadata & CPU
     let ecam = EcamLayout {
@@ -1603,7 +1622,7 @@ pub(crate) fn read_payload<R: Read>(
         active_prios,
     };
 
-    let (pl011, pl031, pci, ram) = read_devices_and_ram(r, ram_base, ram_size, flags)?;
+    let (pl011, pl031, pci, ram) = read_devices_and_ram(r, ram_base, ram_size, flags, reusable_ram)?;
 
     let state = MachineStateSnapshot {
         cpu,
@@ -1817,6 +1836,19 @@ pub fn restore_snapshot_with_metal<FM>(
 where
     FM: FnMut(&VirtioMetalSnapshot) -> Result<(Box<dyn VirtioDevice>, ShmBarConfig), String>,
 {
+    let mut no_reuse = None;
+    restore_snapshot_with_metal_reusing_ram(bytes, block_backends, metal_factory, &mut no_reuse)
+}
+
+pub fn restore_snapshot_with_metal_reusing_ram<FM>(
+    bytes: &[u8],
+    block_backends: Vec<Box<dyn BlockBackend>>,
+    metal_factory: FM,
+    reusable_ram: &mut Option<GuestRam>,
+) -> Result<(Machine, SnapshotHeader), String>
+where
+    FM: FnMut(&VirtioMetalSnapshot) -> Result<(Box<dyn VirtioDevice>, ShmBarConfig), String>,
+{
     let hdr = inspect_snapshot_header(bytes)?;
     let compressed_payload = &bytes[HEADER_LEN..];
 
@@ -1849,28 +1881,29 @@ where
         usize::try_from(hdr.ram_size).map_err(|_| "snapshot ram_size overflows usize".to_string())?;
 
     let (state, ram) = if hdr.version == SNAPSHOT_VERSION_V2 {
-        let (smp_state, ram) = v2::decompress_v2_payload(&hdr, compressed_payload, ram_size)?;
+        let (smp_state, ram) =
+            v2::decompress_v2_payload(&hdr, compressed_payload, ram_size, reusable_ram)?;
         let v1_state = smp_state.to_v1()?;
         (v1_state, ram)
     } else {
         match hdr.compression {
             SnapshotCompression::Raw => {
                 let mut reader = BoundedCrcReader::new(compressed_payload, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
                 reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 res
             }
             SnapshotCompression::Lz4 => {
                 let dec = lz4_flex::frame::FrameDecoder::new(compressed_payload);
                 let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
                 reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 res
             }
             SnapshotCompression::Deflate => {
                 let dec = DeflateDecoder::new(compressed_payload);
                 let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
-                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags)?;
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
                 let dec = reader.finish_and_verify(hdr.uncompressed_crc32)?;
                 if dec.total_in() != compressed_payload.len() as u64 {
                     return Err(format!(

@@ -922,3 +922,58 @@ fn chunked_snapshot_buf_multi_slab_crc_and_flatten() {
     assert_eq!(&flat[..HEADER_LEN], &hdr);
     assert_eq!(&flat[HEADER_LEN..], &payload[..]);
 }
+
+#[test]
+fn smp_restore_reuses_guest_ram_in_place_and_zeroes_absent_pages() {
+    use kido_devices::SmpMachine;
+
+    let ram_size = 4 * 1024 * 1024;
+    let mut vm_a = SmpMachine::new(4, ram_size, 1_750_000_000).unwrap();
+    let page_a = RAM_BASE + 0x2000;
+    let page_b = RAM_BASE + 0x5000;
+    vm_a.ram.write_slice(page_a, &[0xAAu8; 4096]).unwrap();
+    let (snap_a, _) = save_smp_snapshot(&vm_a, SnapshotCompression::Lz4).unwrap();
+
+    let mut vm_b = SmpMachine::new(4, ram_size, 1_750_000_000).unwrap();
+    vm_b.ram.write_slice(page_b, &[0xBBu8; 4096]).unwrap();
+    let (snap_b, _) = save_smp_snapshot(&vm_b, SnapshotCompression::Lz4).unwrap();
+
+    let mut reusable_ram = Some(vm_a.into_ram());
+    let expected_ptr = reusable_ram.as_ref().unwrap().raw_ptr() as usize;
+    drop(vm_b);
+
+    for round in 0..20 {
+        let use_a = (round % 2) == 0;
+        let snap = if use_a { &snap_a } else { &snap_b };
+        let (restored, _hdr) = crate::restore_smp_snapshot_with_metal_reusing_ram(
+            snap,
+            4,
+            Vec::new(),
+            |_| Err("unexpected metal device".to_string()),
+            &mut reusable_ram,
+        )
+        .unwrap();
+        assert!(reusable_ram.is_none());
+        assert_eq!(
+            restored.ram.raw_ptr() as usize,
+            expected_ptr,
+            "round {round} must reuse the exact GuestRam backing pointer"
+        );
+
+        let mut buf_a = [0u8; 4096];
+        let mut buf_b = [0u8; 4096];
+        restored.ram.read_slice(page_a, &mut buf_a).unwrap();
+        restored.ram.read_slice(page_b, &mut buf_b).unwrap();
+        if use_a {
+            assert_eq!(buf_a, [0xAAu8; 4096]);
+            assert_eq!(buf_b, [0u8; 4096], "stale page from branch B must be zeroed");
+        } else {
+            assert_eq!(buf_a, [0u8; 4096], "stale page from branch A must be zeroed");
+            assert_eq!(buf_b, [0xBBu8; 4096]);
+        }
+
+        let recycled = restored.into_ram();
+        assert!(recycled.is_unique());
+        reusable_ram = Some(recycled);
+    }
+}

@@ -1479,6 +1479,10 @@ export class WebGpuMetalBridge {
     return this.graphics.presentTexture(texHandle, width, height);
   }
 
+  clearDisplay() {
+    this.graphics.clearDisplay();
+  }
+
   createSurface(handle, descBytes, texHandles = null) {
     return this.graphics.createSurface(handle, descBytes, texHandles);
   }
@@ -2216,6 +2220,8 @@ export class WebGpuMetalBridge {
       surfaces: this.graphics.surfaces.size,
       textures: this.graphics.textures.size,
       renderPipelines: this.graphics.renderPipelines.size,
+      lastPresentedWidth: this.graphics._lastPresentedWidth || 0,
+      lastPresentedHeight: this.graphics._lastPresentedHeight || 0,
       wgslCached,
     };
   }

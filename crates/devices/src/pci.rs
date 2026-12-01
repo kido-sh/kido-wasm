@@ -119,6 +119,24 @@ impl SharedMemoryRegion {
         self.size
     }
 
+    /// Return `true` iff this handle is the sole owner of the SHM backing allocation,
+    /// establishing an `Acquire` synchronization edge with any prior `Arc::drop`.
+    #[inline]
+    pub fn is_unique(&self) -> bool {
+        if Arc::strong_count(&self.data) == 1 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Zero the entire SHM backing buffer in place for safe reuse across VM restores.
+    pub fn zero_all(&self) {
+        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut_slice().fill(0);
+    }
+
     /// Return a stable raw pointer to the fixed-size backing allocation.
     ///
     /// # Safety

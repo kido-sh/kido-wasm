@@ -1150,18 +1150,23 @@ impl SmpMachine {
         let cb = &self.shared.vcpus[vcpu_id];
         if self.shared.pause_requested.load(Ordering::Acquire) != 0 {
             if vcpu_id > 0 {
-                let futex_seq = cb.wake_futex.load(Ordering::SeqCst);
-                self.shared
-                    .paused_ack_mask
-                    .fetch_or(1u32 << vcpu_id, Ordering::Release);
-                if self.shared.pause_requested.load(Ordering::Acquire) != 0
-                    && self.shared.halt_requested.load(Ordering::Acquire) == 0
-                {
-                    cb.wait_timeout_ns(futex_seq, max_wait_ms.min(25) * 1_000_000);
+                let bit = 1u32 << vcpu_id;
+                self.shared.paused_ack_mask.fetch_or(bit, Ordering::Release);
+                if max_wait_ms > 0 {
+                    let pause_wait_ns = max_wait_ms.min(25) * 1_000_000;
+                    while self.shared.pause_requested.load(Ordering::Acquire) != 0
+                        && self.shared.halt_requested.load(Ordering::Acquire) == 0
+                    {
+                        let futex_seq = cb.wake_futex.load(Ordering::SeqCst);
+                        if self.shared.pause_requested.load(Ordering::Acquire) == 0
+                            || self.shared.halt_requested.load(Ordering::Acquire) != 0
+                        {
+                            break;
+                        }
+                        cb.wait_timeout_ns(futex_seq, pause_wait_ns);
+                    }
                 }
-                self.shared
-                    .paused_ack_mask
-                    .fetch_and(!(1u32 << vcpu_id), Ordering::Release);
+                self.shared.paused_ack_mask.fetch_and(!bit, Ordering::Release);
             }
             return StepOutcome {
                 executed: 0,
@@ -1317,10 +1322,15 @@ impl SmpMachine {
     /// Pause all secondary workers at a clean barrier (call before taking a `.kwsn` v2 snapshot).
     pub fn pause_all_secondaries(&self, expected_secondary_mask: u32, max_spins: u32) -> bool {
         self.shared.pause_requested.store(1, Ordering::Release);
-        self.shared.wake_all();
         if expected_secondary_mask == 0 {
             return true;
         }
+        let initial_ack = self.shared.paused_ack_mask.load(Ordering::Acquire);
+        let missing = expected_secondary_mask & !initial_ack;
+        if missing == 0 {
+            return true;
+        }
+        self.shared.wake_mask(missing);
         for _ in 0..max_spins {
             let ack = self.shared.paused_ack_mask.load(Ordering::Acquire);
             if (ack & expected_secondary_mask) == expected_secondary_mask {
@@ -1337,6 +1347,24 @@ impl SmpMachine {
     pub fn resume_all(&self) {
         self.shared.pause_requested.store(0, Ordering::Release);
         self.shared.wake_all();
+    }
+
+    /// Consume this `SmpMachine`, release all vCPU and device references to guest RAM,
+    /// and return the backing `GuestRam` with unique ownership for in-place reuse.
+    pub fn into_ram(self) -> GuestRam {
+        let Self {
+            ram,
+            vcpus,
+            devices,
+            shared,
+            metal_yield_hint,
+            ..
+        } = self;
+        drop(vcpus);
+        drop(devices);
+        drop(shared);
+        drop(metal_yield_hint);
+        ram
     }
 
     /// Remaining nanoseconds until the next armed timer deadline relevant to vCPU 0's idle loop.

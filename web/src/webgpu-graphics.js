@@ -1333,6 +1333,9 @@ export class WebGpuGraphicsEngine {
     this._fpsWindowFrames = 0;
     this._lastFrameTime = 0;
     this._lastFps = 0;
+    this._lastPresentedTexHandle = 0n;
+    this._lastPresentedWidth = 0;
+    this._lastPresentedHeight = 0;
   }
 
   getStats() {
@@ -1522,15 +1525,56 @@ export class WebGpuGraphicsEngine {
   }
 
   /**
+   * Clear the attached OffscreenCanvas swapchain texture to opaque black so a branch
+   * without live GPU surfaces never shows stale pixels from another universe.
+   */
+  clearDisplay() {
+    this._lastPresentedTexHandle = 0n;
+    this._lastPresentedWidth = 0;
+    this._lastPresentedHeight = 0;
+    if (
+      !this._canvas ||
+      !this._canvasCtx ||
+      !this.device ||
+      this.bridge?.isLost?.() ||
+      (this._canvas.width | 0) <= 0 ||
+      (this._canvas.height | 0) <= 0
+    ) {
+      return;
+    }
+    try {
+      const swapTex = this._canvasCtx.getCurrentTexture();
+      const enc = this.device.createCommandEncoder({ label: "kmtl-clear-display" });
+      const pass = enc.beginRenderPass({
+        colorAttachments: [
+          {
+            view: swapTex.createView(),
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          },
+        ],
+      });
+      pass.end();
+      this.device.queue.submit([enc.finish()]);
+    } catch {
+      // Ignore clear errors if canvas context is unconfigured or lost.
+    }
+  }
+
+  /**
    * Present a texture handle onto the attached OffscreenCanvas swapchain texture.
    */
-  presentTexture(texHandle, width = 0, height = 0, existingEncoder = null) {
+  presentTexture(texHandle, width = 0, height = 0, existingEncoder = null, opts = null) {
     const rec = this.textures.get(texHandle);
     if (!rec) {
       throw new Error(`unknown texture handle ${texHandle}`);
     }
     const targetW = width > 0 ? width : rec.width;
     const targetH = height > 0 ? height : rec.height;
+    this._lastPresentedTexHandle = texHandle;
+    this._lastPresentedWidth = targetW;
+    this._lastPresentedHeight = targetH;
     return this.presentGpuTexture(
       rec.gpuTexture,
       targetW,
@@ -1539,6 +1583,7 @@ export class WebGpuGraphicsEngine {
       rec.baseSlice || 0,
       existingEncoder,
       rec,
+      opts,
     );
   }
 
@@ -1553,6 +1598,7 @@ export class WebGpuGraphicsEngine {
     arrayLayer = 0,
     existingEncoder = null,
     texRec = null,
+    opts = null,
   ) {
     if (!this._canvas || !this._canvasCtx) {
       return null;
@@ -1619,6 +1665,17 @@ export class WebGpuGraphicsEngine {
       if (this.bridge._perf) {
         this.bridge._perf.submits++;
       }
+    }
+
+    if (opts && opts.countFrame === false) {
+      return {
+        width: w,
+        height: h,
+        fps: this._lastFps,
+        frameCount: this._frameCount,
+        drawCalls: this._drawCallCount,
+        frameDrawCalls: this._lastFrameDrawCalls,
+      };
     }
 
     this._frameCount++;
@@ -2209,6 +2266,11 @@ export class WebGpuGraphicsEngine {
         rec.gpuTexture.destroy();
       }
       this.textures.delete(handle);
+      if (handle === this._lastPresentedTexHandle) {
+        this._lastPresentedTexHandle = 0n;
+        this._lastPresentedWidth = 0;
+        this._lastPresentedHeight = 0;
+      }
     }
   }
 
@@ -3439,6 +3501,9 @@ export class WebGpuGraphicsEngine {
     this._fpsWindowFrames = 0;
     this._lastFrameTime = 0;
     this._lastFps = 0;
+    this._lastPresentedTexHandle = 0n;
+    this._lastPresentedWidth = 0;
+    this._lastPresentedHeight = 0;
   }
 
   hasLiveResources() {
@@ -3734,6 +3799,11 @@ export class WebGpuGraphicsEngine {
       samplers,
       depthStencils,
       renderPipelines,
+      lastPresentedTexH: this._lastPresentedTexHandle
+        ? this._lastPresentedTexHandle.toString()
+        : null,
+      lastPresentedW: this._lastPresentedWidth || 0,
+      lastPresentedH: this._lastPresentedHeight || 0,
     };
   }
 
@@ -3854,5 +3924,34 @@ export class WebGpuGraphicsEngine {
           : null;
       this.createRenderPipeline(BigInt(rp.h), desc, fnOverrides);
     }
+
+    if (gfxMeta.lastPresentedTexH) {
+      try {
+        const lastH = BigInt(gfxMeta.lastPresentedTexH);
+        const rec = this.textures.get(lastH);
+        const tu = this._textureUsageBits();
+        const isSampleable2dColor =
+          rec &&
+          !rec.isView &&
+          rec.dimension === "2d" &&
+          (rec.sampleCount || 1) === 1 &&
+          !rec.fmtInfo?.depth &&
+          !rec.fmtInfo?.stencil &&
+          (rec.usage & tu.TEXTURE_BINDING) !== 0;
+        if (isSampleable2dColor) {
+          this.presentTexture(
+            lastH,
+            Number(gfxMeta.lastPresentedW || 0),
+            Number(gfxMeta.lastPresentedH || 0),
+            null,
+            { countFrame: false },
+          );
+          return;
+        }
+      } catch {
+        // Fall through to clearDisplay() so no stale pixels remain from another branch.
+      }
+    }
+    this.clearDisplay();
   }
 }

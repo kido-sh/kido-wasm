@@ -183,6 +183,7 @@ let jitCompileErrors = 0;
 let requestedVcpus = 1;
 let activeVcpus = 1;
 let secondaryWorkers = [];
+let secondaryTeardownChain = Promise.resolve();
 let prevPerCpuInsns = new BigUint64Array(16);
 let prevSmpStatsTimeMs = 0;
 let lastPerCpuMips = [0];
@@ -1624,9 +1625,9 @@ async function ensureWasm(wasmUrl, precompiledModule, wantSmp = false, smpWasmUr
   }
 }
 
-function teardownSecondaryWorkers(stopActiveVm = true) {
+function teardownSecondaryWorkersAsync(stopActiveVm = true, timeoutMs = 2000) {
   const existing = secondaryWorkers.splice(0);
-  if (stopActiveVm && existing.length > 0 && wasmExports && wasmExports.vm_smp_stop) {
+  if (stopActiveVm && wasmExports && wasmExports.vm_smp_stop) {
     try {
       wasmExports.vm_smp_stop();
     } catch {
@@ -1635,39 +1636,107 @@ function teardownSecondaryWorkers(stopActiveVm = true) {
   }
   for (const entry of existing) {
     try {
-      entry.worker.terminate();
+      entry.worker.postMessage({ type: "stop" });
     } catch {
-      // Ignore worker terminate errors.
+      // Ignore postMessage errors if worker already closed.
     }
   }
-  if (wasmExports && wasmExports.wasm_dealloc) {
+
+  const runTeardown = async () => {
+    if (existing.length > 0) {
+      let timerId = null;
+      const timeoutPromise = new Promise((resolve) => {
+        timerId = setTimeout(() => resolve("timeout"), timeoutMs);
+      });
+      await Promise.race([
+        Promise.all(existing.map((e) => e.stoppedPromise)),
+        timeoutPromise,
+      ]);
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+    }
+
+    // Confirm Rust's ActiveWorkerGuard has dropped every secondary Arc<SmpMachine>
+    // before terminating workers or reclaiming stack/TLS allocations.
+    if (wasmExports && typeof wasmExports.vm_smp_active_workers === "function") {
+      const deadline = performance.now() + Math.min(500, timeoutMs);
+      while ((wasmExports.vm_smp_active_workers() >>> 0) > 0 && performance.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 1));
+      }
+    }
+
+    const activeRemaining =
+      wasmExports && typeof wasmExports.vm_smp_active_workers === "function"
+        ? wasmExports.vm_smp_active_workers() >>> 0
+        : 0;
+
     for (const entry of existing) {
-      if (entry.stackPtr) {
-        try {
-          wasmExports.wasm_dealloc(entry.stackPtr, entry.stackSize);
-        } catch {
-          // Ignore dealloc errors during teardown.
-        }
+      if (!entry.isCleanStopped()) {
+        // Never force-terminate a worker that may still hold Rust locks or Arc<SmpMachine>;
+        // smp-worker.js calls self.close() as soon as its synchronous call unwinds.
+        continue;
       }
-      if (entry.tlsPtr && entry.tlsAllocSize > 0) {
-        try {
-          wasmExports.wasm_dealloc(entry.tlsPtr, entry.tlsAllocSize);
-        } catch {
-          // Ignore dealloc errors during teardown.
+      try {
+        entry.worker.terminate();
+      } catch {
+        // Ignore worker terminate errors.
+      }
+    }
+
+    if (activeRemaining === 0 && wasmExports && wasmExports.wasm_dealloc) {
+      for (const entry of existing) {
+        if (!entry.isCleanStopped()) {
+          continue;
+        }
+        if (entry.stackPtr) {
+          try {
+            wasmExports.wasm_dealloc(entry.stackPtr, entry.stackSize);
+          } catch {
+            // Ignore dealloc errors during teardown.
+          }
+        }
+        if (entry.tlsPtr && entry.tlsAllocSize > 0) {
+          try {
+            wasmExports.wasm_dealloc(entry.tlsPtr, entry.tlsAllocSize);
+          } catch {
+            // Ignore dealloc errors during teardown.
+          }
+        }
+        if (entry.jitEntriesPtr && entry.jitEntriesSize > 0) {
+          try {
+            wasmExports.wasm_dealloc(entry.jitEntriesPtr, entry.jitEntriesSize);
+          } catch {
+            // Ignore dealloc errors during teardown.
+          }
         }
       }
     }
-  }
+  };
+
+  secondaryTeardownChain = secondaryTeardownChain.then(runTeardown, runTeardown);
+  return secondaryTeardownChain;
 }
 
-function spawnSecondaryWorkers(numVcpus) {
-  teardownSecondaryWorkers(false);
-  if (!wasmIsSmp || !wasmModule || !wasmMemory || !wasmExports || numVcpus <= 1) {
+async function spawnSecondaryWorkers(numVcpus, expectedBootGen = metalBootGen) {
+  await teardownSecondaryWorkersAsync(false);
+  if (
+    expectedBootGen !== metalBootGen ||
+    !wasmIsSmp ||
+    !wasmModule ||
+    !wasmMemory ||
+    !wasmExports ||
+    numVcpus <= 1
+  ) {
     return;
   }
   const generation = wasmExports.vm_smp_generation ? (wasmExports.vm_smp_generation() >>> 0) : 0;
+  if (generation === 0) {
+    return;
+  }
   const tlsSize = Number(wasmExports.__tls_size?.value || 0);
   const tlsAlign = Math.max(16, Number(wasmExports.__tls_align?.value || 16));
+  const workerJitEntriesSize = JIT_MAX_ENTRIES_PER_PAGE * 4;
 
   for (let vcpuId = 1; vcpuId < numVcpus; vcpuId++) {
     const stackPtr = wasmExports.wasm_alloc(SMP_WORKER_STACK_BYTES) >>> 0;
@@ -1686,13 +1755,43 @@ function spawnSecondaryWorkers(numVcpus) {
       }
       alignedTlsPtr = ((tlsPtr + tlsAlign - 1) & ~(tlsAlign - 1)) >>> 0;
     }
+    let workerJitEntriesPtr = 0;
+    if (jitTableCapacity > 0 && jitTableBase > 0) {
+      workerJitEntriesPtr = wasmExports.wasm_alloc(workerJitEntriesSize) >>> 0;
+      if (!workerJitEntriesPtr) {
+        wasmExports.wasm_dealloc(stackPtr, SMP_WORKER_STACK_BYTES);
+        if (tlsPtr && tlsAllocSize > 0) {
+          wasmExports.wasm_dealloc(tlsPtr, tlsAllocSize);
+        }
+        throw new Error(`wasm_alloc failed for vCPU ${vcpuId} JIT entries buffer`);
+      }
+    }
+
+    let cleanStopped = false;
+    let resolveStopped = null;
+    const stoppedPromise = new Promise((resolve) => {
+      resolveStopped = resolve;
+    });
+    const markStopped = (clean) => {
+      if (clean) cleanStopped = true;
+      if (resolveStopped) {
+        const fn = resolveStopped;
+        resolveStopped = null;
+        fn(cleanStopped);
+      }
+    };
 
     const w = new Worker(new URL("./smp-worker.js", import.meta.url), {
       type: "module",
     });
     w.onmessage = (ev) => {
       const m = ev.data;
+      if (m && m.type === "stopped") {
+        markStopped(true);
+        return;
+      }
       if (m && m.type === "error") {
+        markStopped(false);
         self.postMessage({
           type: "error",
           message: `vCPU ${vcpuId} worker error: ${m.message}`,
@@ -1700,6 +1799,7 @@ function spawnSecondaryWorkers(numVcpus) {
       }
     };
     w.onerror = (err) => {
+      markStopped(false);
       self.postMessage({
         type: "error",
         message: `vCPU ${vcpuId} worker crashed: ${err.message || "unknown error"}`,
@@ -1713,6 +1813,7 @@ function spawnSecondaryWorkers(numVcpus) {
       memory: wasmMemory,
       stackTop,
       tlsPtr: alignedTlsPtr,
+      jitEntriesPtr: workerJitEntriesPtr,
       diskBaseUrl: diskBaseUrl ? diskBaseUrl.href : null,
       chunkPathTemplate,
       originMs: smpSharedOriginMs,
@@ -1727,6 +1828,10 @@ function spawnSecondaryWorkers(numVcpus) {
       stackSize: SMP_WORKER_STACK_BYTES,
       tlsPtr,
       tlsAllocSize,
+      jitEntriesPtr: workerJitEntriesPtr,
+      jitEntriesSize: workerJitEntriesPtr ? workerJitEntriesSize : 0,
+      stoppedPromise,
+      isCleanStopped: () => cleanStopped,
     });
   }
 
@@ -3240,7 +3345,7 @@ function stopLoop() {
   hasSampledStats = false;
   setJitCompilePaused(false);
   clearColdAutoCommand();
-  teardownSecondaryWorkers();
+  const teardownPromise = teardownSecondaryWorkersAsync(true);
   prevPerCpuInsns.fill(0n);
   prevSmpStatsTimeMs = 0;
   lastPerCpuMips = [0];
@@ -3262,6 +3367,7 @@ function stopLoop() {
   }
   cancelScheduledStep();
   stopStatsTimer();
+  return teardownPromise;
 }
 
 function wakeFromIdle() {
@@ -3504,6 +3610,7 @@ function emitStats(nowMs = performance.now(), force = false) {
     gpuDrawCalls,
     gpuFrameDrawCalls,
     gpuComputeDispatches,
+    wasmMemoryBytes: wasmMemory ? wasmMemory.buffer.byteLength : 0,
     ...st,
     ...jst,
   });
@@ -3585,8 +3692,10 @@ async function bootVm(
   resetWorkspace = false,
   branchSessionId = "",
 ) {
-  stopLoop();
+  const stopPromise = stopLoop();
   const myBootGen = metalBootGen;
+  await stopPromise;
+  if (myBootGen !== metalBootGen) return;
   bootMode = mode;
   currentProfile = normalizeWsProfile(rawProfile);
   requestedVcpus = Math.max(1, Math.min(16, Math.floor(Number(rawCpus) || 1)));
@@ -3732,7 +3841,7 @@ async function bootVm(
       });
       const tWsRestore0 = performance.now();
       try {
-        const gpuSummary = await restoreSnapshotBytesInternal(ws.bytes);
+        const gpuSummary = await restoreSnapshotBytesInternal(ws.bytes, myBootGen);
         if (myBootGen !== metalBootGen) return;
         const wsRestoreOnlyMs = performance.now() - tWsRestore0;
         resumedWorkspace = {
@@ -3793,7 +3902,7 @@ async function bootVm(
       });
 
       const tRestore0 = performance.now();
-      await restoreSnapshotBytesInternal(dl.bytes);
+      await restoreSnapshotBytesInternal(dl.bytes, myBootGen);
       if (myBootGen !== metalBootGen) return;
       restoreMs = performance.now() - tRestore0;
     }
@@ -3803,7 +3912,8 @@ async function bootVm(
     setJitCompilePaused(true);
     activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
     if (activeVcpus > 1) {
-      spawnSecondaryWorkers(activeVcpus);
+      await spawnSecondaryWorkers(activeVcpus, myBootGen);
+      if (myBootGen !== metalBootGen) return;
     }
     const st = readStats();
     const initSmp = activeVcpus > 1 ? readSmpTelemetry(performance.now()) : null;
@@ -3827,7 +3937,9 @@ async function bootVm(
       workspaceAvailable,
       snapshotBytes: snapBytesLen,
       ramMib: st.ramMib,
+      insnCount: st.insnCount,
       dirtyBlocks: st.dirtyBlocks,
+      wasmMemoryBytes: wasmMemory ? wasmMemory.buffer.byteLength : 0,
       numVcpus: activeVcpus,
       smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
       smpSnapshotCpus,
@@ -3948,7 +4060,8 @@ async function bootVm(
   metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
   activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
   if (activeVcpus > 1) {
-    spawnSecondaryWorkers(activeVcpus);
+    await spawnSecondaryWorkers(activeVcpus, myBootGen);
+    if (myBootGen !== metalBootGen) return;
   }
   const st = readStats();
   const initSmp = activeVcpus > 1 ? readSmpTelemetry(performance.now()) : null;
@@ -3964,6 +4077,8 @@ async function bootVm(
     totalMs,
     cached: initrdResult.cached,
     ramMib: st.ramMib,
+    insnCount: st.insnCount,
+    wasmMemoryBytes: wasmMemory ? wasmMemory.buffer.byteLength : 0,
     numVcpus: activeVcpus,
     smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
     smpSnapshotCpus,
@@ -3985,8 +4100,10 @@ async function bootVm(
 }
 
 async function prepareForkWorker(msg) {
-  stopLoop();
+  const stopPromise = stopLoop();
   const myBootGen = metalBootGen;
+  await stopPromise;
+  if (myBootGen !== metalBootGen) return null;
   bootMode = "fork";
 
   if (!msg.diskManifest || typeof msg.diskManifest !== "object") {
@@ -4099,7 +4216,20 @@ async function restoreMetalHostCheckpointIfPresent() {
   return await metalBridge.importCheckpoint(cpBytes);
 }
 
-async function restoreSnapshotBytesInternal(snapBytes) {
+async function restoreSnapshotBytesInternal(snapBytes, expectedBootGen = metalBootGen) {
+  await secondaryTeardownChain;
+  if (expectedBootGen !== metalBootGen || !wasmExports) {
+    return null;
+  }
+  if (
+    typeof wasmExports.vm_smp_active_workers === "function" &&
+    (wasmExports.vm_smp_active_workers() >>> 0) > 0
+  ) {
+    throw new Error("Secondary SMP workers failed to exit before snapshot restore");
+  }
+  if (wasmExports.vm_release_for_restore) {
+    wasmExports.vm_release_for_restore();
+  }
   let snapPtr = 0;
   try {
     snapPtr = copyIntoWasm(snapBytes);
@@ -4112,6 +4242,9 @@ async function restoreSnapshotBytesInternal(snapBytes) {
       wasmExports.wasm_dealloc(snapPtr, snapBytes.byteLength);
     }
   }
+  if (expectedBootGen !== metalBootGen || !wasmExports) {
+    return null;
+  }
   metalLastResetGen = wasmExports.vm_metal_reset_gen ? wasmExports.vm_metal_reset_gen() : 0n;
   return await restoreMetalHostCheckpointIfPresent();
 }
@@ -4119,21 +4252,36 @@ async function restoreSnapshotBytesInternal(snapBytes) {
 async function captureSnapshotBytesInternal(compId, myBootGen) {
   drainConsole();
   let pausedSecondaries = false;
-  if (activeVcpus > 1 && wasmExports.vm_smp_pause_secondaries) {
-    const expectedSecondaryMask = (((1 << activeVcpus) - 1) & ~1) >>> 0;
-    wasmExports.vm_smp_pause_secondaries(expectedSecondaryMask, 2000);
-    pausedSecondaries = true;
-  }
   let rc = -1;
   let hasGpu = false;
   let hostCpBytes = null;
   try {
+    if (activeVcpus > 1 && wasmExports.vm_smp_pause_secondaries) {
+      const expectedSecondaryMask = (((1 << activeVcpus) - 1) & ~1) >>> 0;
+      pausedSecondaries = true;
+      let settled = wasmExports.vm_smp_pause_secondaries(expectedSecondaryMask, 50_000) !== 0;
+      for (let attempt = 0; !settled && attempt < 125; attempt++) {
+        await new Promise((r) => setTimeout(r, 2));
+        if (!running || myBootGen !== metalBootGen || !wasmExports) {
+          throw new Error("VM stopped during snapshot");
+        }
+        settled = wasmExports.vm_smp_pause_secondaries(expectedSecondaryMask, 10_000) !== 0;
+      }
+      if (!settled) {
+        throw new Error("Timed out pausing secondary vCPUs for snapshot");
+      }
+      // Flush any console TX written by secondary vCPUs just before entering the pause barrier.
+      drainConsole();
+    }
     await quiesceMetalForSnapshot(myBootGen);
     if (!running || myBootGen !== metalBootGen || !wasmExports) {
       throw new Error("VM stopped during snapshot");
     }
     if (metalBridge && !metalBridge.isLost() && metalBridge.hasLiveResources()) {
       hostCpBytes = await metalBridge.exportCheckpoint();
+    }
+    if (!running || myBootGen !== metalBootGen || !wasmExports) {
+      throw new Error("VM stopped during snapshot");
     }
     if (
       hostCpBytes &&
@@ -4156,7 +4304,12 @@ async function captureSnapshotBytesInternal(compId, myBootGen) {
     }
     rc = wasmExports.vm_save_snapshot(compId >>> 0) | 0;
   } finally {
-    if (pausedSecondaries && wasmExports.vm_smp_resume_secondaries) {
+    if (
+      pausedSecondaries &&
+      myBootGen === metalBootGen &&
+      wasmExports &&
+      wasmExports.vm_smp_resume_secondaries
+    ) {
       wasmExports.vm_smp_resume_secondaries();
     }
   }
@@ -4227,13 +4380,15 @@ async function finishForkWithSnapshot(msg) {
   }
 
   const tRestore0 = performance.now();
-  const gpuSummary = await restoreSnapshotBytesInternal(snapBytes);
+  const gpuSummary = await restoreSnapshotBytesInternal(snapBytes, prep.myBootGen);
   if (prep.myBootGen !== metalBootGen) return;
+  const hasGpuSurfaces = Boolean(gpuSummary && gpuSummary.surfaces > 0);
   const restoreMs = performance.now() - tRestore0;
   resetJitPoolForNewVm();
   activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
   if (activeVcpus > 1) {
-    spawnSecondaryWorkers(activeVcpus);
+    await spawnSecondaryWorkers(activeVcpus, prep.myBootGen);
+    if (prep.myBootGen !== metalBootGen) return;
   }
   const st = readStats();
 
@@ -4248,9 +4403,12 @@ async function finishForkWithSnapshot(msg) {
     totalMs: restoreMs,
     cached: false,
     hasGpu: Boolean(gpuSummary),
+    hasGpuSurfaces,
     gpuRestoreSummary: gpuSummary,
     snapshotBytes: snapBytes.byteLength,
     ramMib: st.ramMib,
+    insnCount: st.insnCount,
+    wasmMemoryBytes: wasmMemory ? wasmMemory.buffer.byteLength : 0,
     numVcpus: activeVcpus,
     smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
     diskPresentChunks: prep.diskManifest.presentCount || 0,
@@ -4261,13 +4419,15 @@ async function finishForkWithSnapshot(msg) {
     klMirrorBase: prep.mirrorBaseUrl.href,
     metalInfo: getMetalCapabilitySnapshot(),
   });
-  startLoop(prep.effectiveWispUrl, prep.mirrorBaseUrl, true);
+  startLoop(prep.effectiveWispUrl, prep.mirrorBaseUrl, !Boolean(gpuSummary));
 }
 
 async function bootFromSnapshotBuffer(msg) {
   pendingForkPrepare = null;
-  stopLoop();
+  const stopPromise = stopLoop();
   const myBootGen = metalBootGen;
+  await stopPromise;
+  if (myBootGen !== metalBootGen) return;
   bootMode = "fork";
 
   const snapBytes =
@@ -4323,14 +4483,16 @@ async function bootFromSnapshotBuffer(msg) {
   });
 
   const tRestore0 = performance.now();
-  const gpuSummary = await restoreSnapshotBytesInternal(snapBytes);
+  const gpuSummary = await restoreSnapshotBytesInternal(snapBytes, myBootGen);
   if (myBootGen !== metalBootGen) return;
+  const hasGpuSurfaces = Boolean(gpuSummary && gpuSummary.surfaces > 0);
   const restoreMs = performance.now() - tRestore0;
   const totalMs = performance.now() - tTotal0;
   resetJitPoolForNewVm();
   activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
   if (activeVcpus > 1) {
-    spawnSecondaryWorkers(activeVcpus);
+    await spawnSecondaryWorkers(activeVcpus, myBootGen);
+    if (myBootGen !== metalBootGen) return;
   }
   const st = readStats();
 
@@ -4345,9 +4507,12 @@ async function bootFromSnapshotBuffer(msg) {
     totalMs: totalMs,
     cached: false,
     hasGpu: Boolean(gpuSummary),
+    hasGpuSurfaces,
     gpuRestoreSummary: gpuSummary,
     snapshotBytes: snapBytes.byteLength,
     ramMib: st.ramMib,
+    insnCount: st.insnCount,
+    wasmMemoryBytes: wasmMemory ? wasmMemory.buffer.byteLength : 0,
     numVcpus: activeVcpus,
     smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
     diskPresentChunks: msg.diskManifest.presentCount || 0,
@@ -4359,7 +4524,7 @@ async function bootFromSnapshotBuffer(msg) {
     metalInfo: getMetalCapabilitySnapshot(),
     hasMetal3dDemo,
   });
-  startLoop(effectiveWispUrl, mirrorBaseUrl, true);
+  startLoop(effectiveWispUrl, mirrorBaseUrl, !Boolean(gpuSummary));
 }
 
 async function captureLiveSnapshot(msg) {
@@ -4570,10 +4735,12 @@ async function restoreSnapshotInPlace(msg) {
     return;
   }
 
-  stopLoop();
+  const stopPromise = stopLoop();
   const myBootGen = metalBootGen;
 
   try {
+    await stopPromise;
+    if (myBootGen !== metalBootGen) return;
     if (metalBridge && !metalBridge.isLost()) {
       await metalBridge.waitQueue().catch(() => {});
       metalBridge.reset();
@@ -4583,13 +4750,18 @@ async function restoreSnapshotInPlace(msg) {
     if (myBootGen !== metalBootGen) return;
 
     const t0 = performance.now();
-    const gpuSummary = await restoreSnapshotBytesInternal(snapBytes);
+    const gpuSummary = await restoreSnapshotBytesInternal(snapBytes, myBootGen);
     if (myBootGen !== metalBootGen) return;
+    const hasGpuSurfaces = Boolean(gpuSummary && gpuSummary.surfaces > 0);
+    if (!hasGpuSurfaces && metalBridge && !metalBridge.isLost()) {
+      metalBridge.clearDisplay();
+    }
     const restoreMs = performance.now() - t0;
     resetJitPoolForNewVm();
     activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
     if (activeVcpus > 1) {
-      spawnSecondaryWorkers(activeVcpus);
+      await spawnSecondaryWorkers(activeVcpus, myBootGen);
+      if (myBootGen !== metalBootGen) return;
     }
     const st = readStats();
 
@@ -4599,8 +4771,11 @@ async function restoreSnapshotInPlace(msg) {
       restoreMs,
       snapshotBytes: snapBytes.byteLength,
       hasGpu: Boolean(gpuSummary),
+      hasGpuSurfaces,
       gpuRestoreSummary: gpuSummary,
       ramMib: st.ramMib,
+      insnCount: st.insnCount,
+      wasmMemoryBytes: wasmMemory ? wasmMemory.buffer.byteLength : 0,
       numVcpus: activeVcpus,
       smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
       fetchedChunks: st.fetchedChunks,
@@ -4611,7 +4786,7 @@ async function restoreSnapshotInPlace(msg) {
     startLoop(
       currentEffectiveWispUrl,
       currentMirrorBaseUrl ? new URL(currentMirrorBaseUrl) : null,
-      true,
+      !Boolean(gpuSummary),
     );
   } catch (err) {
     stopLoop();
@@ -4691,6 +4866,10 @@ async function captureBranchSnapshot(msg) {
     const captureMs = performance.now() - t0;
     const st = readStats();
     const cowDeltaBytes = Math.max(0, Number(st.dirtyBlocks || 0)) * COW_PAGE_BYTES;
+    const hasGpuSurfaces = Boolean(
+      metalBridge && !metalBridge.isLost() && metalBridge.graphics && metalBridge.graphics.surfaces.size > 0,
+    );
+    const wasmMemoryBytes = wasmMemory ? wasmMemory.buffer.byteLength : 0;
 
     let saved = { ok: false, available: false, writeMs: 0, bytes: 0, fileName: "" };
     if (currentWorkspaceTag) {
@@ -4722,7 +4901,10 @@ async function captureBranchSnapshot(msg) {
         dirtyBlocks: st.dirtyBlocks,
         cowDeltaBytes,
         ramMib: st.ramMib,
+        insnCount: st.insnCount,
+        wasmMemoryBytes,
         hasGpu,
+        hasGpuSurfaces,
         fileName: saved.fileName || "",
       });
     } else {
@@ -4742,7 +4924,10 @@ async function captureBranchSnapshot(msg) {
           dirtyBlocks: st.dirtyBlocks,
           cowDeltaBytes,
           ramMib: st.ramMib,
+          insnCount: st.insnCount,
+          wasmMemoryBytes,
           hasGpu,
+          hasGpuSurfaces,
           fileName: "",
         },
         [safeBytes.buffer],
@@ -4847,9 +5032,19 @@ async function restoreBranchSnapshot(msg) {
       throw new Error("Empty branch snapshot buffer");
     }
 
-    stopLoop();
+    const stopPromise = stopLoop();
     stoppedLiveVm = true;
     const myBootGen = metalBootGen;
+    await stopPromise;
+    if (myBootGen !== metalBootGen) {
+      self.postMessage({
+        type: "branch-restore-error",
+        requestId,
+        vmStopped: true,
+        message: "VM state changed during branch restore",
+      });
+      return;
+    }
 
     if (metalBridge && !metalBridge.isLost()) {
       await metalBridge.waitQueue().catch(() => {});
@@ -4868,7 +5063,7 @@ async function restoreBranchSnapshot(msg) {
     }
 
     const tRestore0 = performance.now();
-    const gpuSummary = await restoreSnapshotBytesInternal(snapBytes);
+    const gpuSummary = await restoreSnapshotBytesInternal(snapBytes, myBootGen);
     if (myBootGen !== metalBootGen) {
       self.postMessage({
         type: "branch-restore-error",
@@ -4878,12 +5073,25 @@ async function restoreBranchSnapshot(msg) {
       });
       return;
     }
+    const hasGpuSurfaces = Boolean(gpuSummary && gpuSummary.surfaces > 0);
+    if (!hasGpuSurfaces && metalBridge && !metalBridge.isLost()) {
+      metalBridge.clearDisplay();
+    }
     const restoreMs = performance.now() - tRestore0;
     const totalMs = performance.now() - tTotal0;
     resetJitPoolForNewVm();
     activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
     if (activeVcpus > 1) {
-      spawnSecondaryWorkers(activeVcpus);
+      await spawnSecondaryWorkers(activeVcpus, myBootGen);
+      if (myBootGen !== metalBootGen) {
+        self.postMessage({
+          type: "branch-restore-error",
+          requestId,
+          vmStopped: true,
+          message: "VM state changed during branch restore",
+        });
+        return;
+      }
     }
     const st = readStats();
     const cowDeltaBytes = Math.max(0, Number(st.dirtyBlocks || 0)) * COW_PAGE_BYTES;
@@ -4897,8 +5105,11 @@ async function restoreBranchSnapshot(msg) {
       totalMs,
       snapshotBytes: snapBytes.byteLength,
       hasGpu: Boolean(gpuSummary),
+      hasGpuSurfaces,
       gpuRestoreSummary: gpuSummary,
       ramMib: st.ramMib,
+      insnCount: st.insnCount,
+      wasmMemoryBytes: wasmMemory ? wasmMemory.buffer.byteLength : 0,
       numVcpus: activeVcpus,
       smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
       fetchedChunks: st.fetchedChunks,
@@ -4910,7 +5121,7 @@ async function restoreBranchSnapshot(msg) {
     startLoop(
       currentEffectiveWispUrl,
       currentMirrorBaseUrl ? new URL(currentMirrorBaseUrl) : null,
-      true,
+      !Boolean(gpuSummary),
     );
     restartedLiveVm = true;
   } catch (err) {

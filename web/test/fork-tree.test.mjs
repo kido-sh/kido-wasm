@@ -428,3 +428,118 @@ test("Telemetry strip and Markdown summary never fabricate metrics and use plain
   assert.match(md, /\| Fork Tree \| 3 branches \(active: universe-b\) \|/);
   assert.equal(/[\u2013\u2014\u00b7]/.test(md), false);
 });
+
+test("ForkTreeStore preserves live RAM and GPU execution timelines across nested forks and switches", () => {
+  const tree = new ForkTreeStore();
+
+  // 1. main runs GPU frames with zero disk dirty blocks and forks branch-1 at frame 30.
+  assert.equal(tree.noteLiveActivity("main", { gpuFrame: true }), true);
+  assert.equal(tree.getBranch("main").dirty, true);
+  const kFrame30 = tree.allocateStorageKey();
+  const f1 = tree.forkBranch({
+    parentId: "main",
+    name: "branch-1",
+    storageKey: kFrame30,
+    persisted: "opfs",
+    dirtyBlocks: 0,
+    hasGpu: true,
+    hasGpuSurfaces: true,
+    insnCount: 100_000,
+    screenText: "frame 30",
+  });
+  assert.equal(tree.getBranch("main").storageKey, kFrame30);
+  assert.equal(f1.branch.storageKey, kFrame30);
+  assert.equal(f1.branch.dirty, false);
+  assert.equal(tree.getSnapshotRefCount(kFrame30), 2);
+
+  // 2. branch-1 advances via GPU frames / CPU instructions only (no keyboard input, 0 dirtyBlocks)
+  //    and forks branch-1a at frame 90. branch-1 MUST advance to kFrame90 while main stays at kFrame30.
+  assert.equal(tree.noteLiveActivity(f1.branch.id, { insnCount: 100_000 }), false);
+  assert.equal(tree.noteLiveActivity(f1.branch.id, { insnCount: 250_000 }), true);
+  assert.equal(tree.getBranch(f1.branch.id).dirty, true);
+
+  const kFrame90 = tree.allocateStorageKey();
+  const f1a = tree.forkBranch({
+    parentId: f1.branch.id,
+    name: "branch-1a",
+    storageKey: kFrame90,
+    persisted: "opfs",
+    dirtyBlocks: 0,
+    hasGpu: true,
+    hasGpuSurfaces: true,
+    insnCount: 250_000,
+    screenText: "frame 90",
+  });
+  assert.deepEqual(f1a.freedStorageKeys, []);
+  assert.equal(tree.getBranch("main").storageKey, kFrame30);
+  assert.equal(tree.getBranch(f1.branch.id).storageKey, kFrame90);
+  assert.equal(tree.getBranch(f1a.branch.id).storageKey, kFrame90);
+  assert.equal(tree.getSnapshotRefCount(kFrame30), 1);
+  assert.equal(tree.getSnapshotRefCount(kFrame90), 2);
+
+  // 3. branch-1a finishes rendering via console output / GPU completion and lands at prompt "# ".
+  assert.equal(tree.noteLiveActivity(f1a.branch.id, { consoleOutput: true }), true);
+  assert.equal(
+    tree.shouldCheckpointBeforeSwitch(f1a.branch.id, { vmResumed: true, insnCount: 400_000 }),
+    true,
+  );
+
+  // Switching branch-1a -> main checkpoints branch-1a's finished state and preserves kFrame90 for branch-1.
+  const kFinished = tree.allocateStorageKey();
+  const cpFinished = tree.checkpointBranch(f1a.branch.id, {
+    storageKey: kFinished,
+    persisted: "opfs",
+    dirtyBlocks: 0,
+    hasGpu: false,
+    hasGpuSurfaces: false,
+    insnCount: 400_000,
+    screenText: "done\n# ",
+  });
+  assert.deepEqual(cpFinished.freedStorageKeys, []);
+  assert.equal(tree.getSnapshotRefCount(kFrame90), 1);
+  assert.equal(tree.getSnapshotRefCount(kFinished), 1);
+
+  tree.switchBranch("main", { restoreMs: 65, dirtyBlocks: 0, insnCount: 100_000, hasGpuSurfaces: true });
+  assert.equal(tree.activeBranchId, "main");
+  assert.equal(tree.getBranch("main").dirty, false);
+
+  // 4. Even before dirty flag flips, an active running branch with vmResumed=true must checkpoint on switch.
+  assert.equal(
+    tree.shouldCheckpointBeforeSwitch("main", { vmResumed: true, insnCount: 100_000 }),
+    true,
+  );
+  assert.equal(
+    tree.shouldCheckpointBeforeSwitch("main", { vmResumed: false, insnCount: 100_000 }),
+    false,
+  );
+  assert.equal(
+    tree.shouldCheckpointBeforeSwitch("main", { vmResumed: false, insnCount: 140_000 }),
+    true,
+  );
+  assert.equal(
+    tree.shouldCheckpointBeforeSwitch("main", { vmResumed: false, insnCount: 100_000, gpuFrameCount: 3 }),
+    true,
+  );
+
+  // 5. Switching back to branch-1a retains its finished prompt state (kFinished), NOT the fork point (kFrame90).
+  const kMainAdvanced = tree.allocateStorageKey();
+  const cpMain = tree.checkpointBranch("main", {
+    storageKey: kMainAdvanced,
+    persisted: "opfs",
+    dirtyBlocks: 0,
+    hasGpu: true,
+    hasGpuSurfaces: true,
+    insnCount: 175_000,
+    screenText: "frame 70",
+  });
+  assert.deepEqual(cpMain.freedStorageKeys, [kFrame30]);
+  tree.switchBranch(f1a.branch.id, {
+    restoreMs: 58,
+    dirtyBlocks: 0,
+    insnCount: 400_000,
+    hasGpuSurfaces: false,
+  });
+  assert.equal(tree.getActiveBranch().storageKey, kFinished);
+  assert.equal(tree.getActiveBranch().screenText, "done\n# ");
+  assert.equal(tree.getActiveBranch().hasGpuSurfaces, false);
+});
