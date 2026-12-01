@@ -918,6 +918,10 @@ assert.equal(mockStats.draws.length, metallibDrawsBefore + 1);
   assert.equal(fastStats.createBindGroups - bgBefore, 2, "swapchain blit bind group must be cached");
   assert.equal(fastFrames.length, 3);
   assert.equal(fastFrames[0].fps, 0, "initial presented frame must report 0 FPS instead of synthetic 60");
+  assert.equal(fastFrames[2].drawCalls, 3, "presented frame telemetry must report real guest draw call count");
+  assert.equal(fastFrames[2].frameDrawCalls, 1, "per-frame draw call counter must reset on present");
+  assert.equal(fastBridge.getGraphicsStats().drawCalls, 3);
+  assert.equal(fastBridge.getGraphicsStats().frameCount, 3);
   assert.equal(fastBridge.getPerfStats().presentFused, 3);
 
   // Device maxTextureDimension2D clamp: reject surfaces and 2D textures exceeding device limit.
@@ -948,6 +952,8 @@ assert.equal(mockStats.draws.length, metallibDrawsBefore + 1);
   );
 
   fastBridge.reset();
+  assert.equal(fastBridge.getGraphicsStats().drawCalls, 0);
+  assert.equal(fastBridge.getGraphicsStats().frameCount, 0);
 }
 
 console.log(

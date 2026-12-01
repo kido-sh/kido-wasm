@@ -1,5 +1,15 @@
 import { Ghostty, Terminal, init as initGhostty } from "ghostty-web";
 import {
+  ForkTreeStore,
+  ROOT_BRANCH_ID,
+  computeForkTreeLayout,
+  formatBenchmarkMarkdown,
+  formatByteSize,
+  formatLatencyMs,
+  formatTelemetryStrip,
+  sanitizeBranchName,
+} from "./fork-tree.js";
+import {
   MipsHudController,
   canInstantBootCpuSelection,
   canUseSharedMemory,
@@ -133,6 +143,33 @@ const btnColdBoot = document.getElementById("btn-cold-boot");
 const elMipsHud = document.getElementById("mips-hud");
 const btnToggleHud = document.getElementById("btn-toggle-hud");
 const btnHudCollapse = document.getElementById("btn-hud-collapse");
+
+const btnToggleForkTree = document.getElementById("btn-toggle-fork-tree");
+const elForkTreePanel = document.getElementById("fork-tree-panel");
+const btnTreeCollapse = document.getElementById("btn-tree-collapse");
+const elTreeBranchCount = document.getElementById("tree-branch-count");
+const elTreeStoreBadge = document.getElementById("tree-store-badge");
+const elInputBranchName = document.getElementById("input-branch-name");
+const btnTreeSnapshot = document.getElementById("btn-tree-snapshot");
+const btnTreeFork = document.getElementById("btn-tree-fork");
+const btnDemoDivergent = document.getElementById("btn-demo-divergent");
+const elTreeStatusBox = document.getElementById("tree-status-box");
+const elTreeStatusText = document.getElementById("tree-status-text");
+const btnTreeVerify = document.getElementById("btn-tree-verify");
+const elForkTreeCanvas = document.getElementById("fork-tree-canvas");
+const elForkTreeSvg = document.getElementById("fork-tree-svg");
+const elForkTreeRows = document.getElementById("fork-tree-rows");
+const elTreeFooterActive = document.getElementById("tree-footer-active");
+const elTreeFooterBytes = document.getElementById("tree-footer-bytes");
+
+const elTstripVcpus = document.getElementById("tstrip-vcpus");
+const elTstripMips = document.getElementById("tstrip-mips");
+const elTstripLatency = document.getElementById("tstrip-latency");
+const elTstripOpfs = document.getElementById("tstrip-opfs");
+const elTstripGpu = document.getElementById("tstrip-gpu");
+const elTstripSab = document.getElementById("tstrip-sab");
+const btnCopyBench = document.getElementById("btn-copy-bench");
+
 const cmdChips = Array.from(document.querySelectorAll(".chip"));
 
 let wasmModulePromise = null;
@@ -254,8 +291,48 @@ let gpuCanvasState = {
   height: 0,
   fps: 0,
   frameCount: 0,
+  drawCalls: 0,
+  frameDrawCalls: 0,
 };
 const browserFamily = detectBrowserFamily(navigator.userAgent);
+
+function makeBranchSessionId() {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      const buf = new Uint8Array(4);
+      crypto.getRandomValues(buf);
+      return (
+        "s" +
+        Array.from(buf)
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("")
+      );
+    }
+  } catch {
+    // Fall back to Math.random when crypto is unavailable.
+  }
+  return "s" + Math.random().toString(16).slice(2, 10);
+}
+
+const branchSessionId = makeBranchSessionId();
+const forkTree = new ForkTreeStore({ storagePrefix: branchSessionId });
+const branchRamSnapshots = new Map();
+const MAX_RAM_BRANCH_BYTES = 256 * 1024 * 1024;
+const SVG_NS = "http://www.w3.org/2000/svg";
+const DAG_LANE_COLORS = Object.freeze([
+  "#f8c446",
+  "#6ee09c",
+  "#7aa7ff",
+  "#d69bff",
+  "#6fd6d6",
+]);
+let forkTreeVisible = true;
+let branchOpfsMode = true;
+let divergentDemoReady = false;
+let benchCopyResetTimer = null;
+let hasMipsSample = false;
+const telemetryDomCache = Object.create(null);
+const primaryConsoleWaiters = new Set();
 
 let latestStats = {
   ready: false,
@@ -289,6 +366,13 @@ let latestStats = {
   lastForkMs: 0,
   lastForkCaptureMs: 0,
   lastForkBootMs: 0,
+  lastBranchForkMs: 0,
+  lastBranchSwitchMs: 0,
+  gpuFrameCount: 0,
+  gpuFps: 0,
+  gpuDrawCalls: 0,
+  gpuFrameDrawCalls: 0,
+  gpuComputeDispatches: 0,
   numVcpus: 1,
   smpMode: false,
   smpSnapshotCpus: 0,
@@ -471,11 +555,14 @@ function resetGpuCanvasUi() {
     height: 0,
     fps: 0,
     frameCount: 0,
+    drawCalls: 0,
+    frameDrawCalls: 0,
   };
   if (elGpuCanvasFps) elGpuCanvasFps.textContent = "-- fps";
   if (elGpuCanvasRes) elGpuCanvasRes.textContent = "0x0";
   setGpuCanvasVisible(false);
   updateMetal3dChipVisibility();
+  renderTelemetryStrip();
 }
 
 function attachFreshOffscreenCanvas(targetWorker) {
@@ -504,13 +591,21 @@ function handleGpuFramePresented(msg) {
   const height = Number(msg.height || 0);
   const fps = Number(msg.fps || 0);
   const frameCount = Number(msg.frameCount || gpuCanvasState.frameCount + 1);
+  const drawCalls = Number(msg.drawCalls || gpuCanvasState.drawCalls || 0);
+  const frameDrawCalls = Number(msg.frameDrawCalls || 0);
   gpuCanvasState = {
     hasFrames: true,
     width,
     height,
     fps,
     frameCount,
+    drawCalls,
+    frameDrawCalls,
   };
+  latestStats.gpuFps = fps;
+  latestStats.gpuFrameCount = frameCount;
+  latestStats.gpuDrawCalls = drawCalls;
+  latestStats.gpuFrameDrawCalls = frameDrawCalls;
   if (elGpuCanvasFps) {
     elGpuCanvasFps.textContent = `${Math.max(1, Math.round(fps))} fps`;
   }
@@ -523,6 +618,7 @@ function handleGpuFramePresented(msg) {
     btnShowGpuCanvas.hidden = gpuCanvasVisible;
   }
   updateMetal3dChipVisibility();
+  renderTelemetryStrip();
 }
 
 function recordWgslKernel(msg) {
@@ -1135,6 +1231,7 @@ function recreatePrimaryTerminal() {
   resizeObserver.observe(elTerminal);
 
   term.onData((data) => {
+    if (vmOpInFlight?.op === "demo-divergent") return;
     sendPrimaryInput(data);
   });
 }
@@ -1268,6 +1365,7 @@ function updateActionButtons() {
   }
 
   setChipsEnabled(ui.chipsEnabled);
+  syncForkTreeControls();
 }
 
 function renderSavedSnapshotPill() {
@@ -1360,6 +1458,11 @@ function showForkError(message) {
 
 function appendPrimaryTranscript(str) {
   primaryTranscriptRing.append(str);
+  if (primaryConsoleWaiters.size > 0 && str) {
+    for (const waiter of Array.from(primaryConsoleWaiters)) {
+      waiter.onChunk(str);
+    }
+  }
 }
 
 function appendForkTranscript(str) {
@@ -1369,6 +1472,11 @@ function appendForkTranscript(str) {
 function sendPrimaryInput(str) {
   if (!worker || !vmReady || !str) return;
   workspaceDirty = true;
+  const active = forkTree.getActiveBranch();
+  if (active && !active.dirty) {
+    forkTree.markDirty(active.id);
+    renderForkTree();
+  }
   const bytes = encoder.encode(str);
   worker.postMessage({ type: "input", data: bytes }, [bytes.buffer]);
 }
@@ -1532,6 +1640,7 @@ async function handleSaveWorkspaceClick({ auto = false } = {}) {
         false,
       );
     }
+    renderTelemetryStrip();
     return {
       ok: true,
       available: true,
@@ -1650,6 +1759,7 @@ async function handleSnapshotClick(explicitVmId = null) {
       latestStats.lastSnapshotMs = res.captureMs;
     }
     renderSavedSnapshotPill();
+    renderTelemetryStrip();
     return {
       vmId: targetVmId,
       captureMs: res.captureMs,
@@ -1758,6 +1868,9 @@ async function handleRestoreClick(explicitVmId = null) {
         term.write(replayText);
         appendPrimaryTranscript(replayText);
       }
+      forkTree.markDirty();
+      renderForkTree();
+      renderTelemetryStrip();
       setFocusedVm(1);
     }
     return {
@@ -1847,6 +1960,7 @@ async function handleForkClick() {
           latestStats.lastForkMs = totalForkMs;
           latestStats.lastForkCaptureMs = captureMs;
           latestStats.lastForkBootMs = bootRestoreMs;
+          renderTelemetryStrip();
 
           elForkLatency.textContent = `Forked in ${formatMs(totalForkMs)}`;
           elForkMeta.textContent = msg.ramMib ? `${msg.ramMib} MiB` : "";
@@ -2113,9 +2227,1145 @@ function handleDownloadSnapshotClick() {
   return filename;
 }
 
+function setTelemetryCell(key, el, text, { muted = false, accent = false } = {}) {
+  if (!el) return;
+  if (telemetryDomCache[key] !== text) {
+    telemetryDomCache[key] = text;
+    el.textContent = text;
+  }
+  const mKey = `${key}_m`;
+  if (telemetryDomCache[mKey] !== muted) {
+    telemetryDomCache[mKey] = muted;
+    el.classList.toggle("is-muted", muted);
+  }
+  const aKey = `${key}_a`;
+  if (telemetryDomCache[aKey] !== accent) {
+    telemetryDomCache[aKey] = accent;
+    el.classList.toggle("is-accent", accent);
+  }
+}
+
+function buildTelemetrySnapshot() {
+  const activeBranch = forkTree.getActiveBranch();
+  const lastFork =
+    latestStats.lastBranchForkMs > 0
+      ? latestStats.lastBranchForkMs
+      : latestStats.lastForkMs > 0
+        ? latestStats.lastForkMs
+        : null;
+  const lastRestore =
+    latestStats.lastBranchSwitchMs > 0
+      ? latestStats.lastBranchSwitchMs
+      : latestStats.lastRestoreMs > 0
+        ? latestStats.lastRestoreMs
+        : null;
+  const opfsTreeBytes = forkTree.getTotalOpfsBytes();
+  return {
+    ready: vmReady,
+    profile: activeProfile,
+    guestName: primaryBootInfo?.guestName || "Darwin arm64",
+    guestArch: primaryBootInfo?.guestArch || "arm64",
+    numVcpus: latestStats.numVcpus,
+    onlineMask: latestStats.onlineMask,
+    smpMode: latestStats.smpMode,
+    hasMipsSample,
+    mips: latestStats.mips,
+    peakMips: Math.max(latestStats.maxMips || 0, mipsHud?.peakTotalMips || 0),
+    idle: latestStats.idle,
+    jitBlocks: latestStats.jitBlocks,
+    ramMib: latestStats.ramMib,
+    lastSnapshotMs: latestStats.lastSnapshotMs > 0 ? latestStats.lastSnapshotMs : null,
+    lastForkMs: lastFork,
+    lastRestoreMs: lastRestore,
+    dirtyBlocks: latestStats.dirtyBlocks,
+    opfsAvailable: workspaceAvailable && branchOpfsMode,
+    opfsSnapshotBytes: opfsTreeBytes > 0 ? opfsTreeBytes : workspaceBytes,
+    gpuAvailable: Boolean(metalInfo?.available),
+    gpuTierCode: metalInfo?.tierCode || "OFF",
+    gpuAdapterName: metalInfo?.adapterName || null,
+    gpuFps: gpuCanvasState.fps || latestStats.gpuFps || 0,
+    gpuDrawCalls: Math.max(gpuCanvasState.drawCalls || 0, latestStats.gpuDrawCalls || 0),
+    gpuFrameCount: Math.max(gpuCanvasState.frameCount || 0, latestStats.gpuFrameCount || 0),
+    gpuComputeDispatches: latestStats.gpuComputeDispatches || 0,
+    wgslCompiledCount,
+    sabAvailable,
+    crossOriginIsolated: Boolean(window.crossOriginIsolated),
+    branchCount: forkTree.size(),
+    activeBranchName: activeBranch ? activeBranch.name : ROOT_BRANCH_ID,
+  };
+}
+
+function renderTelemetryStrip() {
+  const formatted = formatTelemetryStrip(buildTelemetrySnapshot());
+  setTelemetryCell("vcpus", elTstripVcpus, formatted.vcpus, { muted: formatted.vcpus === "n/a" });
+  setTelemetryCell("mips", elTstripMips, formatted.mips, {
+    muted: formatted.mips === "n/a",
+    accent: formatted.mips !== "n/a" && !formatted.mips.startsWith("idle"),
+  });
+  setTelemetryCell("latency", elTstripLatency, formatted.latency, {
+    muted: formatted.latency === "n/a",
+  });
+  setTelemetryCell("opfs", elTstripOpfs, formatted.opfsDelta, {
+    muted: formatted.opfsDelta === "n/a",
+  });
+  setTelemetryCell("gpu", elTstripGpu, formatted.webgpu, {
+    muted: formatted.webgpu === "n/a",
+  });
+  if (elTstripSab) {
+    if (telemetryDomCache.sabText !== formatted.sab.text) {
+      telemetryDomCache.sabText = formatted.sab.text;
+      elTstripSab.textContent = formatted.sab.text;
+    }
+    if (telemetryDomCache.sabOk !== formatted.sab.ok) {
+      telemetryDomCache.sabOk = formatted.sab.ok;
+      elTstripSab.classList.toggle("is-ok", formatted.sab.ok);
+      elTstripSab.classList.toggle("is-warn", !formatted.sab.ok);
+    }
+    if (telemetryDomCache.sabDetail !== formatted.sab.detail) {
+      telemetryDomCache.sabDetail = formatted.sab.detail;
+      elTstripSab.title = formatted.sab.detail;
+    }
+  }
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to offscreen textarea copy fallback.
+    }
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+async function handleCopyBenchmarkClick() {
+  const md = formatBenchmarkMarkdown(buildTelemetrySnapshot());
+  const ok = await copyTextToClipboard(md);
+  if (btnCopyBench) {
+    btnCopyBench.textContent = ok ? "Copied Markdown" : "Copy Failed";
+    btnCopyBench.classList.toggle("is-copied", ok);
+    if (benchCopyResetTimer !== null) {
+      clearTimeout(benchCopyResetTimer);
+    }
+    benchCopyResetTimer = setTimeout(() => {
+      benchCopyResetTimer = null;
+      btnCopyBench.textContent = "Copy Benchmark Summary";
+      btnCopyBench.classList.remove("is-copied");
+    }, 1800);
+  }
+  return md;
+}
+
+function setForkTreeVisible(visible) {
+  const next = Boolean(visible);
+  forkTreeVisible = next;
+  if (elForkTreePanel) {
+    elForkTreePanel.hidden = !next;
+  }
+  if (elStage) {
+    elStage.classList.toggle("has-fork-tree", next);
+  }
+  if (elApp) {
+    elApp.classList.toggle("has-fork-tree", next);
+  }
+  if (btnToggleForkTree) {
+    btnToggleForkTree.classList.toggle("is-active", next);
+    btnToggleForkTree.setAttribute("aria-expanded", String(next));
+  }
+  if (next) {
+    renderForkTree();
+  }
+  requestAnimationFrame(() => {
+    refitAllTerminals();
+  });
+}
+
+function setForkTreeStatus(message, tone = "neutral") {
+  if (elTreeStatusText) {
+    elTreeStatusText.textContent = message;
+  }
+  if (elTreeStatusBox) {
+    elTreeStatusBox.classList.toggle("is-ok", tone === "ok");
+    elTreeStatusBox.classList.toggle("is-error", tone === "error");
+  }
+}
+
+function cancelPrimaryConsoleWaiters(reason = "VM rebooted") {
+  for (const waiter of Array.from(primaryConsoleWaiters)) {
+    waiter.cancel(reason);
+  }
+  primaryConsoleWaiters.clear();
+}
+
+function createPrimaryConsoleWaiter(predicate, timeoutMs, primaryGen) {
+  const MAX_WAITER_CHARS = 262144;
+  let captured = "";
+  let settled = false;
+  let timer = null;
+  let resolveFn = null;
+  let rejectFn = null;
+
+  const finish = (fn, val) => {
+    if (settled) return;
+    settled = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    primaryConsoleWaiters.delete(waiter);
+    if (fn) fn(val);
+  };
+
+  const waiter = {
+    onChunk(chunk) {
+      if (primaryGen !== bootGeneration) {
+        finish(rejectFn, new Error("VM rebooted"));
+        return;
+      }
+      captured += chunk;
+      if (captured.length > MAX_WAITER_CHARS) {
+        captured = captured.slice(captured.length - MAX_WAITER_CHARS / 2);
+      }
+      if (predicate(captured)) {
+        finish(resolveFn, captured);
+      }
+    },
+    cancel(reason) {
+      finish(rejectFn, new Error(reason));
+    },
+  };
+
+  const promise = new Promise((resolve, reject) => {
+    resolveFn = resolve;
+    rejectFn = reject;
+    timer = setTimeout(() => {
+      finish(
+        rejectFn,
+        new Error("Timed out waiting for guest command output (ensure shell prompt is idle)"),
+      );
+    }, timeoutMs);
+    primaryConsoleWaiters.add(waiter);
+  });
+
+  return {
+    promise,
+    cancel: (reason = "Cancelled") => waiter.cancel(reason),
+  };
+}
+
+function getBranchRamTotalBytes() {
+  let total = 0;
+  for (const buf of branchRamSnapshots.values()) {
+    total += buf.byteLength;
+  }
+  return total;
+}
+
+function freeBranchStorageKeys(keys) {
+  if (!Array.isArray(keys) || keys.length === 0) return;
+  const opfsKeys = [];
+  for (const key of keys) {
+    if (!key) continue;
+    branchRamSnapshots.delete(key);
+    opfsKeys.push(key);
+  }
+  if (opfsKeys.length > 0 && worker) {
+    try {
+      worker.postMessage({ type: "branch-delete", requestId: 0, storageKeys: opfsKeys });
+    } catch {
+      // Ignore cleanup errors if worker is terminating.
+    }
+  }
+}
+
+function syncForkTreeControls() {
+  const busy = vmOpInFlight !== null;
+  const ready = Boolean(vmReady && worker);
+  const atBranchCap = forkTree.size() >= forkTree.maxBranches;
+
+  if (btnTreeSnapshot) {
+    btnTreeSnapshot.disabled = !ready || busy;
+    btnTreeSnapshot.textContent =
+      vmOpInFlight?.op === "branch-snapshot" ? "Saving..." : "Snapshot";
+  }
+  if (btnTreeFork) {
+    btnTreeFork.disabled = !ready || busy || atBranchCap;
+    btnTreeFork.textContent =
+      vmOpInFlight?.op === "branch-fork" ? "Forking..." : "Fork Branch";
+    btnTreeFork.title = atBranchCap
+      ? `Branch limit reached (${forkTree.maxBranches}); delete a branch first`
+      : "Snapshot live VM and fork a new child branch";
+  }
+  if (btnDemoDivergent) {
+    btnDemoDivergent.disabled = !ready || busy || forkTree.size() + 2 > forkTree.maxBranches;
+    btnDemoDivergent.textContent =
+      vmOpInFlight?.op === "demo-divergent"
+        ? "Running 2-Universe Demo..."
+        : "Demo: Fork 2 Divergent Universes";
+  }
+  if (btnTreeVerify) {
+    btnTreeVerify.hidden = !divergentDemoReady;
+    btnTreeVerify.disabled = !ready || busy;
+    btnTreeVerify.textContent =
+      activeProfile === PLAYGROUND_PROFILE.EMLX
+        ? 'Run: File.read!("/tmp/kido_universe.txt")'
+        : "Run: cat /tmp/kido_universe.txt";
+  }
+  if (elTreeBranchCount) {
+    elTreeBranchCount.textContent = String(forkTree.size());
+  }
+  if (btnToggleForkTree) {
+    btnToggleForkTree.textContent = `Branches ${forkTree.size()}`;
+  }
+  if (elTreeStoreBadge) {
+    const useOpfs = workspaceAvailable && branchOpfsMode;
+    elTreeStoreBadge.textContent = useOpfs ? "OPFS" : "RAM";
+    elTreeStoreBadge.classList.toggle("is-ram", !useOpfs);
+    elTreeStoreBadge.title = useOpfs
+      ? "Branch snapshots persisted in local browser OPFS"
+      : "OPFS unavailable; using bounded in-memory branch fallback";
+  }
+}
+
+function formatBranchMetaLine(branch) {
+  const parts = [];
+  if (branch.forkMs !== null) {
+    parts.push(`snap ${formatLatencyMs(branch.forkMs)}`);
+  }
+  if (branch.lastRestoreMs !== null) {
+    parts.push(`sw ${formatLatencyMs(branch.lastRestoreMs)}`);
+  }
+  if (branch.storageKey !== null) {
+    const deltaStr =
+      branch.cowDeltaBytes > 0
+        ? `${formatByteSize(branch.cowDeltaBytes)} CoW`
+        : branch.opfsBytes && branch.opfsBytes > 0
+          ? `${formatByteSize(branch.opfsBytes)} OPFS`
+          : branch.snapshotBytes && branch.snapshotBytes > 0
+            ? `${formatByteSize(branch.snapshotBytes)}`
+            : "0 B CoW";
+    parts.push(deltaStr);
+  }
+  if (parts.length === 0) {
+    return branch.id === ROOT_BRANCH_ID ? "live root | not snapshotted" : "live branch";
+  }
+  return parts.join(" | ");
+}
+
+function renderForkTree() {
+  syncForkTreeControls();
+  const activeBranch = forkTree.getActiveBranch();
+  if (elTreeFooterActive) {
+    elTreeFooterActive.textContent = `active: ${activeBranch ? activeBranch.name : ROOT_BRANCH_ID}`;
+  }
+  if (elTreeFooterBytes) {
+    const opfsBytes = forkTree.getTotalOpfsBytes();
+    const ramBytes = getBranchRamTotalBytes();
+    if (opfsBytes > 0) {
+      elTreeFooterBytes.textContent = `${formatByteSize(opfsBytes)} OPFS`;
+    } else if (ramBytes > 0) {
+      elTreeFooterBytes.textContent = `${formatByteSize(ramBytes)} RAM`;
+    } else {
+      elTreeFooterBytes.textContent = "n/a";
+    }
+  }
+
+  if (!elForkTreeSvg || !elForkTreeRows || !elForkTreeCanvas) return;
+
+  const layout = computeForkTreeLayout(forkTree);
+  const ROW_H = 56;
+  const ROW_GAP = 4;
+  const ROW_PITCH = ROW_H + ROW_GAP;
+  const LANE_W = 15;
+  const PAD_X = 11;
+  const gutterW = Math.max(26, PAD_X * 2 + layout.maxLane * LANE_W + 6);
+  const svgH = Math.max(ROW_H, layout.totalRows * ROW_PITCH - ROW_GAP);
+
+  elForkTreeSvg.setAttribute("width", String(gutterW));
+  elForkTreeSvg.setAttribute("height", String(svgH));
+  elForkTreeSvg.setAttribute("viewBox", `0 0 ${gutterW} ${svgH}`);
+  elForkTreeSvg.replaceChildren();
+
+  // Render DAG edges first (inactive edges below active lineage path).
+  const orderedEdges = [
+    ...layout.edges.filter((e) => !e.isActivePath),
+    ...layout.edges.filter((e) => e.isActivePath),
+  ];
+  for (const edge of orderedEdges) {
+    const x1 = PAD_X + edge.fromLane * LANE_W;
+    const y1 = edge.fromRow * ROW_PITCH + ROW_H / 2;
+    const x2 = PAD_X + edge.toLane * LANE_W;
+    const y2 = edge.toRow * ROW_PITCH + ROW_H / 2;
+
+    const path = document.createElementNS(SVG_NS, "path");
+    let d;
+    if (x1 === x2) {
+      d = `M ${x1} ${y1} L ${x2} ${y2}`;
+    } else if (edge.toRow === edge.fromRow + 1) {
+      d = `M ${x1} ${y1} C ${x1} ${y1 + 22}, ${x2} ${y2 - 22}, ${x2} ${y2}`;
+    } else {
+      const kneeY = y2 - 34;
+      d = `M ${x1} ${y1} L ${x1} ${kneeY} C ${x1} ${y2 - 12}, ${x2} ${y2 - 22}, ${x2} ${y2}`;
+    }
+    path.setAttribute("d", d);
+    path.setAttribute("fill", "none");
+    path.setAttribute(
+      "stroke",
+      edge.isActivePath ? "#f8c446" : DAG_LANE_COLORS[edge.colorIdx] || "#5c5852",
+    );
+    path.setAttribute("stroke-width", edge.isActivePath ? "2.4" : "1.7");
+    path.setAttribute("stroke-opacity", edge.isActivePath ? "0.95" : "0.52");
+    path.setAttribute("stroke-linecap", "round");
+    elForkTreeSvg.appendChild(path);
+  }
+
+  // Render SVG branch nodes.
+  for (const r of layout.rows) {
+    const cx = PAD_X + r.lane * LANE_W;
+    const cy = r.row * ROW_PITCH + ROW_H / 2;
+    const color = r.isActive ? "#f8c446" : DAG_LANE_COLORS[r.colorIdx] || "#a39f98";
+
+    if (r.isActive) {
+      const halo = document.createElementNS(SVG_NS, "circle");
+      halo.setAttribute("cx", String(cx));
+      halo.setAttribute("cy", String(cy));
+      halo.setAttribute("r", "7.5");
+      halo.setAttribute("fill", "rgba(248, 196, 70, 0.22)");
+      elForkTreeSvg.appendChild(halo);
+    }
+
+    const dot = document.createElementNS(SVG_NS, "circle");
+    dot.setAttribute("cx", String(cx));
+    dot.setAttribute("cy", String(cy));
+    dot.setAttribute("r", r.isActive ? "4.6" : "3.8");
+    dot.setAttribute("fill", color);
+    dot.setAttribute("stroke", "#0c0c0b");
+    dot.setAttribute("stroke-width", "1.8");
+    elForkTreeSvg.appendChild(dot);
+  }
+
+  // Render accessible interactive DOM cards aligned with each SVG node row.
+  elForkTreeRows.replaceChildren();
+  const busy = vmOpInFlight !== null || !vmReady;
+
+  for (const r of layout.rows) {
+    const rowEl = document.createElement("div");
+    rowEl.className = "tree-row-item";
+    rowEl.style.paddingLeft = `${gutterW}px`;
+    rowEl.setAttribute("role", "treeitem");
+    rowEl.setAttribute("aria-selected", String(r.isActive));
+
+    const card = document.createElement("div");
+    card.className = "tree-node-card";
+    if (r.isActive) card.classList.add("is-active");
+    if (busy) card.classList.add("is-disabled");
+    card.tabIndex = busy ? -1 : 0;
+    card.dataset.branchId = r.id;
+
+    const lineageHint = r.parentName ? `from ${r.parentName}` : "root";
+    const opfsHint =
+      r.branch.opfsBytes && r.branch.opfsBytes > 0
+        ? ` | ${formatByteSize(r.branch.opfsBytes)} OPFS`
+        : r.branch.snapshotBytes && r.branch.snapshotBytes > 0
+          ? ` | ${formatByteSize(r.branch.snapshotBytes)} RAM`
+          : "";
+    card.title = `${r.name} (${lineageHint}) | ${formatBranchMetaLine(r.branch)}${opfsHint}`;
+
+    const activateBranch = () => {
+      if (vmOpInFlight !== null || !vmReady) return;
+      if (r.id === forkTree.activeBranchId) return;
+      void handleBranchSwitchClick(r.id);
+    };
+    card.addEventListener("click", activateBranch);
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        activateBranch();
+      }
+    });
+
+    const mainCol = document.createElement("div");
+    mainCol.className = "tree-node-main";
+
+    const topRow = document.createElement("div");
+    topRow.className = "tree-node-top";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "tree-node-name";
+    nameEl.textContent = r.name;
+    topRow.appendChild(nameEl);
+
+    if (r.isActive) {
+      const badge = document.createElement("span");
+      badge.className = "tree-node-pill is-active";
+      badge.textContent = "active";
+      topRow.appendChild(badge);
+    }
+    if (r.branch.dirty) {
+      const dirtyPill = document.createElement("span");
+      dirtyPill.className = "tree-node-pill is-dirty";
+      dirtyPill.textContent = "mod";
+      dirtyPill.title = "Live guest state modified since last snapshot";
+      topRow.appendChild(dirtyPill);
+    }
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "tree-node-meta";
+    metaEl.textContent = formatBranchMetaLine(r.branch);
+
+    mainCol.appendChild(topRow);
+    mainCol.appendChild(metaEl);
+    card.appendChild(mainCol);
+
+    if (!r.isRoot) {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "tree-node-del";
+      delBtn.disabled = busy;
+      delBtn.textContent = "x";
+      delBtn.title = `Delete branch ${r.name} (reparents children)`;
+      delBtn.setAttribute("aria-label", `Delete branch ${r.name}`);
+      delBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (vmOpInFlight !== null || !vmReady) return;
+        void handleBranchDeleteClick(r.id);
+      });
+      card.appendChild(delBtn);
+    }
+
+    rowEl.appendChild(card);
+    elForkTreeRows.appendChild(rowEl);
+  }
+}
+
+async function captureLiveBranchToStorage(storageKey, primaryGen) {
+  if (primaryGen !== bootGeneration) return null;
+  const screenText = serializeTerminalScreen(term) || primaryTranscriptRing.toString();
+  const transcript = primaryTranscriptRing.toString();
+  const res = await requestPrimaryWorker({
+    type: "branch-capture",
+    storageKey,
+    compression: LIVE_SNAPSHOT_COMPRESSION,
+  });
+  if (primaryGen !== bootGeneration) {
+    if (res && res.persisted === "opfs") {
+      freeBranchStorageKeys([storageKey]);
+    }
+    return null;
+  }
+
+  if (res.persisted === "ram") {
+    branchOpfsMode = false;
+    const rawBytes = res.data instanceof Uint8Array ? res.data : new Uint8Array(res.data || 0);
+    if (getBranchRamTotalBytes() + rawBytes.byteLength > MAX_RAM_BRANCH_BYTES) {
+      throw new Error("RAM branch cap reached without OPFS; delete a branch first");
+    }
+    branchRamSnapshots.set(storageKey, rawBytes);
+  } else if (res.persisted === "opfs") {
+    branchOpfsMode = true;
+  }
+
+  return {
+    res,
+    screenText,
+    transcript,
+  };
+}
+
+async function restoreBranchFromStorage(targetBranch, primaryGen) {
+  if (primaryGen !== bootGeneration) return null;
+  if (!targetBranch || !targetBranch.storageKey) {
+    throw new Error("Target branch does not have a captured snapshot yet");
+  }
+  vmReady = false;
+  latestStats.ready = false;
+  updateActionButtons();
+
+  const ramBuf = branchRamSnapshots.get(targetBranch.storageKey) || null;
+  let res;
+  try {
+    if (ramBuf) {
+      const copy = ramBuf.slice();
+      res = await requestPrimaryWorker(
+        {
+          type: "branch-restore",
+          storageKey: targetBranch.storageKey,
+          snapshotBytes: copy,
+        },
+        [copy.buffer],
+      );
+    } else {
+      res = await requestPrimaryWorker({
+        type: "branch-restore",
+        storageKey: targetBranch.storageKey,
+      });
+    }
+  } catch (err) {
+    if (primaryGen === bootGeneration && err && err.vmStopped === false) {
+      vmReady = true;
+      latestStats.ready = true;
+      updateActionButtons();
+    }
+    throw err;
+  }
+  if (primaryGen !== bootGeneration) return null;
+
+  vmReady = true;
+  decoder = new TextDecoder("utf-8", { fatal: false });
+  latestStats.ready = true;
+  latestStats.lastRestoreMs = res.totalMs || res.restoreMs;
+  latestStats.lastBranchSwitchMs = res.totalMs || res.restoreMs;
+  latestStats.fetchedChunks = res.fetchedChunks || 0;
+  latestStats.fetchedBytes = res.fetchedBytes || 0;
+  latestStats.dirtyBlocks = res.dirtyBlocks || 0;
+  latestStats.gpuFrameCount = 0;
+  latestStats.gpuFps = 0;
+  latestStats.gpuDrawCalls = 0;
+  latestStats.gpuFrameDrawCalls = 0;
+  latestStats.gpuComputeDispatches = 0;
+  gpuCanvasState = {
+    ...gpuCanvasState,
+    fps: 0,
+    frameCount: 0,
+    drawCalls: 0,
+    frameDrawCalls: 0,
+  };
+  if (elGpuCanvasFps) elGpuCanvasFps.textContent = "-- fps";
+
+  forkTree.switchBranch(targetBranch.id, {
+    restoreMs: res.totalMs || res.restoreMs,
+    dirtyBlocks: res.dirtyBlocks || 0,
+  });
+
+  const replayText =
+    targetBranch.screenText && targetBranch.screenText.length > 0
+      ? targetBranch.screenText
+      : targetBranch.transcript && targetBranch.transcript.length > 0
+        ? targetBranch.transcript
+        : sanitizeTerminalText(res.prompt || primaryBootInfo?.prompt || "# ");
+
+  elPanePrimaryBadge.textContent = `Branch ${targetBranch.name} (${formatMs(res.totalMs || res.restoreMs)})`;
+  elPanePrimaryBadge.hidden = false;
+
+  recreatePrimaryTerminal();
+  primaryTranscriptRing.clear();
+  if (term && replayText) {
+    term.write(replayText);
+    appendPrimaryTranscript(replayText);
+  }
+  setFocusedVm(1);
+  return res;
+}
+
+async function handleTreeSnapshotClick() {
+  if (!vmReady || !worker || vmOpInFlight !== null) return null;
+  const primaryGen = bootGeneration;
+  const active = forkTree.getActiveBranch();
+  if (!active) return null;
+  const myOp = { op: "branch-snapshot", vmId: 1 };
+  vmOpInFlight = myOp;
+  setForkTreeStatus(`Snapshotting ${active.name}...`);
+  updateActionButtons();
+  renderForkTree();
+
+  const storageKey = forkTree.allocateStorageKey();
+  try {
+    const cap = await captureLiveBranchToStorage(storageKey, primaryGen);
+    if (!cap || primaryGen !== bootGeneration) return null;
+    const { res, screenText, transcript } = cap;
+
+    const { branch, freedStorageKeys } = forkTree.checkpointBranch(active.id, {
+      storageKey,
+      persisted: res.persisted,
+      forkMs: res.totalMs || res.captureMs,
+      snapshotBytes: res.snapshotBytes,
+      opfsBytes: res.opfsBytes || 0,
+      dirtyBlocks: res.dirtyBlocks,
+      cowDeltaBytes: res.cowDeltaBytes,
+      hasGpu: Boolean(res.hasGpu),
+      screenText,
+      transcript,
+    });
+    freeBranchStorageKeys(freedStorageKeys);
+    latestStats.lastSnapshotMs = res.totalMs || res.captureMs;
+    setForkTreeStatus(
+      `Checkpointed ${branch.name} in ${formatLatencyMs(res.totalMs || res.captureMs)} (${formatByteSize(res.cowDeltaBytes)} CoW)`,
+      "ok",
+    );
+    renderTelemetryStrip();
+    return {
+      branchId: branch.id,
+      name: branch.name,
+      captureMs: res.captureMs,
+      totalMs: res.totalMs,
+      snapshotBytes: res.snapshotBytes,
+      cowDeltaBytes: res.cowDeltaBytes,
+      persisted: res.persisted,
+    };
+  } catch (err) {
+    freeBranchStorageKeys([storageKey]);
+    if (primaryGen !== bootGeneration) return null;
+    const msg = err instanceof Error ? err.message : String(err);
+    setForkTreeStatus(`Snapshot failed: ${msg.slice(0, 80)}`, "error");
+    return null;
+  } finally {
+    if (vmOpInFlight === myOp) {
+      vmOpInFlight = null;
+    }
+    if (primaryGen === bootGeneration) {
+      updateActionButtons();
+      renderForkTree();
+      renderTelemetryStrip();
+      focusActiveTerminal();
+    }
+  }
+}
+
+async function handleTreeForkClick(explicitName = null) {
+  if (!vmReady || !worker || vmOpInFlight !== null) return null;
+  if (forkTree.size() >= forkTree.maxBranches) {
+    setForkTreeStatus(`Branch limit reached (${forkTree.maxBranches}); delete a branch first`, "error");
+    return null;
+  }
+  const primaryGen = bootGeneration;
+  const active = forkTree.getActiveBranch();
+  if (!active) return null;
+
+  const rawInputName =
+    typeof explicitName === "string" ? explicitName : elInputBranchName ? elInputBranchName.value : "";
+  const cleanName = sanitizeBranchName(rawInputName, "");
+
+  const myOp = { op: "branch-fork", vmId: 1 };
+  vmOpInFlight = myOp;
+  setForkTreeStatus(`Forking branch from ${active.name}...`);
+  updateActionButtons();
+  renderForkTree();
+
+  const storageKey = forkTree.allocateStorageKey();
+  try {
+    const cap = await captureLiveBranchToStorage(storageKey, primaryGen);
+    if (!cap || primaryGen !== bootGeneration) return null;
+    const { res, screenText, transcript } = cap;
+
+    const { branch, freedStorageKeys } = forkTree.forkBranch({
+      parentId: active.id,
+      name: cleanName,
+      storageKey,
+      persisted: res.persisted,
+      forkMs: res.totalMs || res.captureMs,
+      snapshotBytes: res.snapshotBytes,
+      opfsBytes: res.opfsBytes || 0,
+      dirtyBlocks: res.dirtyBlocks,
+      cowDeltaBytes: res.cowDeltaBytes,
+      hasGpu: Boolean(res.hasGpu),
+      screenText,
+      transcript,
+    });
+    freeBranchStorageKeys(freedStorageKeys);
+    if (elInputBranchName && explicitName === null) {
+      elInputBranchName.value = "";
+    }
+    latestStats.lastBranchForkMs = res.totalMs || res.captureMs;
+    latestStats.lastForkMs = res.totalMs || res.captureMs;
+    elPanePrimaryBadge.textContent = `Branch ${branch.name}`;
+    elPanePrimaryBadge.hidden = false;
+    setForkTreeStatus(
+      `Forked ${branch.name} from ${active.name} in ${formatLatencyMs(res.totalMs || res.captureMs)}`,
+      "ok",
+    );
+    return {
+      branchId: branch.id,
+      name: branch.name,
+      parentId: active.id,
+      forkMs: res.totalMs || res.captureMs,
+      snapshotBytes: res.snapshotBytes,
+      cowDeltaBytes: res.cowDeltaBytes,
+      persisted: res.persisted,
+    };
+  } catch (err) {
+    freeBranchStorageKeys([storageKey]);
+    if (primaryGen !== bootGeneration) return null;
+    const msg = err instanceof Error ? err.message : String(err);
+    setForkTreeStatus(`Fork failed: ${msg.slice(0, 80)}`, "error");
+    return null;
+  } finally {
+    if (vmOpInFlight === myOp) {
+      vmOpInFlight = null;
+    }
+    if (primaryGen === bootGeneration) {
+      updateActionButtons();
+      renderForkTree();
+      renderTelemetryStrip();
+      focusActiveTerminal();
+    }
+  }
+}
+
+async function handleBranchSwitchClick(targetId) {
+  if (!vmReady || !worker || vmOpInFlight !== null) return null;
+  const target = forkTree.getBranch(targetId);
+  const current = forkTree.getActiveBranch();
+  if (!target || !current || target.id === current.id) return null;
+  if (!target.storageKey) {
+    setForkTreeStatus(`Branch ${target.name} has no saved snapshot yet`, "error");
+    return null;
+  }
+
+  const primaryGen = bootGeneration;
+  const myOp = { op: "branch-switch", vmId: 1 };
+  vmOpInFlight = myOp;
+  setForkTreeStatus(`Switching to ${target.name}...`);
+  updateActionButtons();
+  renderForkTree();
+
+  let autoSaveKey = null;
+  try {
+    // Preserve live mutations on the active branch before restoring the target branch.
+    if (!current.storageKey || current.dirty) {
+      autoSaveKey = forkTree.allocateStorageKey();
+      const cap = await captureLiveBranchToStorage(autoSaveKey, primaryGen);
+      if (!cap || primaryGen !== bootGeneration) return null;
+      const { res: capRes, screenText, transcript } = cap;
+      const { freedStorageKeys } = forkTree.checkpointBranch(current.id, {
+        storageKey: autoSaveKey,
+        persisted: capRes.persisted,
+        forkMs: capRes.totalMs || capRes.captureMs,
+        snapshotBytes: capRes.snapshotBytes,
+        opfsBytes: capRes.opfsBytes || 0,
+        dirtyBlocks: capRes.dirtyBlocks,
+        cowDeltaBytes: capRes.cowDeltaBytes,
+        hasGpu: Boolean(capRes.hasGpu),
+        screenText,
+        transcript,
+      });
+      autoSaveKey = null;
+      freeBranchStorageKeys(freedStorageKeys);
+    }
+
+    const res = await restoreBranchFromStorage(target, primaryGen);
+    if (!res || primaryGen !== bootGeneration) return null;
+    setForkTreeStatus(
+      `Switched to ${target.name} in ${formatLatencyMs(res.totalMs || res.restoreMs)}`,
+      "ok",
+    );
+    return {
+      branchId: target.id,
+      name: target.name,
+      restoreMs: res.restoreMs,
+      totalMs: res.totalMs,
+    };
+  } catch (err) {
+    if (autoSaveKey) {
+      freeBranchStorageKeys([autoSaveKey]);
+    }
+    if (primaryGen !== bootGeneration) return null;
+    const msg = err instanceof Error ? err.message : String(err);
+    setForkTreeStatus(`Switch failed: ${msg.slice(0, 80)}`, "error");
+    if (err && err.vmStopped) {
+      showError(`Branch restore failed: ${msg}`);
+    }
+    return null;
+  } finally {
+    if (vmOpInFlight === myOp) {
+      vmOpInFlight = null;
+    }
+    if (primaryGen === bootGeneration) {
+      updateActionButtons();
+      renderForkTree();
+      renderTelemetryStrip();
+      focusActiveTerminal();
+    }
+  }
+}
+
+async function handleBranchDeleteClick(branchId) {
+  if (!vmReady || !worker || vmOpInFlight !== null) return null;
+  if (branchId === ROOT_BRANCH_ID) return null;
+  const target = forkTree.getBranch(branchId);
+  if (!target) return null;
+
+  const primaryGen = bootGeneration;
+  const deletingActive = target.id === forkTree.activeBranchId;
+  const parent = target.parentId ? forkTree.getBranch(target.parentId) : null;
+  const myOp = { op: "branch-delete", vmId: 1 };
+  vmOpInFlight = myOp;
+  updateActionButtons();
+  renderForkTree();
+
+  try {
+    if (deletingActive && parent && parent.storageKey) {
+      setForkTreeStatus(`Restoring parent ${parent.name} before deleting ${target.name}...`);
+      const res = await restoreBranchFromStorage(parent, primaryGen);
+      if (!res || primaryGen !== bootGeneration) return null;
+    }
+
+    const del = forkTree.deleteBranch(branchId, { mode: "reparent" });
+    if (!del.ok) {
+      setForkTreeStatus(del.reason || "Delete failed", "error");
+      return null;
+    }
+    freeBranchStorageKeys(del.freedStorageKeys);
+    const reparentNote =
+      del.reparentedChildIds.length > 0
+        ? ` (reparented ${del.reparentedChildIds.length})`
+        : "";
+    setForkTreeStatus(`Deleted ${target.name}${reparentNote}`, "ok");
+    return del;
+  } catch (err) {
+    if (primaryGen !== bootGeneration) return null;
+    const msg = err instanceof Error ? err.message : String(err);
+    setForkTreeStatus(`Delete failed: ${msg.slice(0, 80)}`, "error");
+    if (err && err.vmStopped) {
+      showError(`Branch restore failed: ${msg}`);
+    }
+    return null;
+  } finally {
+    if (vmOpInFlight === myOp) {
+      vmOpInFlight = null;
+    }
+    if (primaryGen === bootGeneration) {
+      updateActionButtons();
+      renderForkTree();
+      renderTelemetryStrip();
+      focusActiveTerminal();
+    }
+  }
+}
+
+async function handleDemoDivergentUniversesClick() {
+  if (!vmReady || !worker || vmOpInFlight !== null) return null;
+  if (forkTree.size() + 2 > forkTree.maxBranches) {
+    setForkTreeStatus("Delete 2 branches first to run the 2-universe demo", "error");
+    return null;
+  }
+
+  const primaryGen = bootGeneration;
+  const baseBranch = forkTree.getActiveBranch();
+  if (!baseBranch) return null;
+  const isEmlx = activeProfile === PLAYGROUND_PROFILE.EMLX;
+
+  const myOp = { op: "demo-divergent", vmId: 1 };
+  vmOpInFlight = myOp;
+  divergentDemoReady = false;
+  setForkTreeStatus(`Checkpointing ${baseBranch.name} and forking universe-a...`);
+  updateActionButtons();
+  renderForkTree();
+
+  const waitDelay = (ms) => new Promise((r) => setTimeout(r, ms));
+  let pendingKey = null;
+
+  try {
+    // 1. Capture base state and fork universe-a.
+    pendingKey = forkTree.allocateStorageKey();
+    const capBase = await captureLiveBranchToStorage(pendingKey, primaryGen);
+    if (!capBase || primaryGen !== bootGeneration) return null;
+    const forkARes = forkTree.forkBranch({
+      parentId: baseBranch.id,
+      name: "universe-a",
+      storageKey: pendingKey,
+      persisted: capBase.res.persisted,
+      forkMs: capBase.res.totalMs || capBase.res.captureMs,
+      snapshotBytes: capBase.res.snapshotBytes,
+      opfsBytes: capBase.res.opfsBytes || 0,
+      dirtyBlocks: capBase.res.dirtyBlocks,
+      cowDeltaBytes: capBase.res.cowDeltaBytes,
+      hasGpu: Boolean(capBase.res.hasGpu),
+      screenText: capBase.screenText,
+      transcript: capBase.transcript,
+      marker: "UNIVERSE=A",
+    });
+    pendingKey = null;
+    freeBranchStorageKeys(forkARes.freedStorageKeys);
+    const branchA = forkARes.branch;
+    const forkAMs = capBase.res.totalMs || capBase.res.captureMs;
+    latestStats.lastBranchForkMs = forkAMs;
+    latestStats.lastForkMs = forkAMs;
+    renderForkTree();
+    renderTelemetryStrip();
+
+    // 2. Write distinct real guest state inside universe-a and wait for console confirmation.
+    setForkTreeStatus(`Running live guest mutation inside ${branchA.name}...`);
+    const waiterA = createPrimaryConsoleWaiter(
+      (buf) => {
+        const idx = buf.indexOf("KIDO_DONE_A");
+        return idx >= 0 && buf.indexOf(`BRANCH=${branchA.name}`, idx) >= 0;
+      },
+      8000,
+      primaryGen,
+    );
+    const cmdA = isEmlx
+      ? `File.write!("/tmp/kido_universe.txt", "UNIVERSE=A\\nBRANCH=${branchA.name}\\n"); IO.puts("KIDO_DONE_" <> "A\\n" <> File.read!("/tmp/kido_universe.txt"))\r`
+      : `printf 'UNIVERSE=A\\nBRANCH=${branchA.name}\\n' > /tmp/kido_universe.txt && echo "KIDO_DONE_"A && cat /tmp/kido_universe.txt\r`;
+    sendPrimaryInput(cmdA);
+    await waiterA.promise;
+    await waitDelay(90);
+    if (primaryGen !== bootGeneration) return null;
+
+    // 3. Checkpoint universe-a live state to OPFS.
+    setForkTreeStatus(`Saving ${branchA.name} snapshot...`);
+    pendingKey = forkTree.allocateStorageKey();
+    const capA = await captureLiveBranchToStorage(pendingKey, primaryGen);
+    if (!capA || primaryGen !== bootGeneration) return null;
+    const saveA = forkTree.checkpointBranch(branchA.id, {
+      storageKey: pendingKey,
+      persisted: capA.res.persisted,
+      forkMs: capA.res.totalMs || capA.res.captureMs,
+      snapshotBytes: capA.res.snapshotBytes,
+      opfsBytes: capA.res.opfsBytes || 0,
+      dirtyBlocks: capA.res.dirtyBlocks,
+      cowDeltaBytes: capA.res.cowDeltaBytes,
+      hasGpu: Boolean(capA.res.hasGpu),
+      screenText: capA.screenText,
+      transcript: capA.transcript,
+    });
+    pendingKey = null;
+    freeBranchStorageKeys(saveA.freedStorageKeys);
+    latestStats.lastSnapshotMs = capA.res.totalMs || capA.res.captureMs;
+    renderForkTree();
+    renderTelemetryStrip();
+
+    // 4. Restore clean base branch (main) before creating sibling universe-b.
+    setForkTreeStatus(`Restoring ${baseBranch.name} to fork sibling universe-b...`);
+    const restBase = await restoreBranchFromStorage(baseBranch, primaryGen);
+    if (!restBase || primaryGen !== bootGeneration) return null;
+    const restoreBaseMs = restBase.totalMs || restBase.restoreMs;
+    renderForkTree();
+    renderTelemetryStrip();
+
+    // 5. Fork sibling universe-b directly off the restored clean base snapshot
+    // (reusing baseBranch.storageKey via refcounting without a redundant capture).
+    const forkBRes = forkTree.forkBranch({
+      parentId: baseBranch.id,
+      name: "universe-b",
+      storageKey: baseBranch.storageKey,
+      captureParentIfMissingOrDirty: false,
+      persisted: baseBranch.persisted,
+      forkMs: restoreBaseMs,
+      snapshotBytes: baseBranch.snapshotBytes,
+      opfsBytes: baseBranch.opfsBytes || 0,
+      dirtyBlocks: baseBranch.dirtyBlocks,
+      cowDeltaBytes: baseBranch.cowDeltaBytes,
+      hasGpu: Boolean(baseBranch.hasGpu),
+      screenText: baseBranch.screenText,
+      transcript: baseBranch.transcript,
+      marker: "UNIVERSE=B",
+    });
+    freeBranchStorageKeys(forkBRes.freedStorageKeys);
+    const branchB = forkBRes.branch;
+    renderForkTree();
+    renderTelemetryStrip();
+
+    // 6. Write distinct real guest state inside universe-b and wait for confirmation.
+    setForkTreeStatus(`Running live guest mutation inside ${branchB.name}...`);
+    const waiterB = createPrimaryConsoleWaiter(
+      (buf) => {
+        const idx = buf.indexOf("KIDO_DONE_B");
+        return idx >= 0 && buf.indexOf(`BRANCH=${branchB.name}`, idx) >= 0;
+      },
+      8000,
+      primaryGen,
+    );
+    const cmdB = isEmlx
+      ? `File.write!("/tmp/kido_universe.txt", "UNIVERSE=B\\nBRANCH=${branchB.name}\\n"); IO.puts("KIDO_DONE_" <> "B\\n" <> File.read!("/tmp/kido_universe.txt"))\r`
+      : `printf 'UNIVERSE=B\\nBRANCH=${branchB.name}\\n' > /tmp/kido_universe.txt && echo "KIDO_DONE_"B && cat /tmp/kido_universe.txt\r`;
+    sendPrimaryInput(cmdB);
+    await waiterB.promise;
+    await waitDelay(90);
+    if (primaryGen !== bootGeneration) return null;
+
+    // 7. Checkpoint universe-b live state to OPFS.
+    setForkTreeStatus(`Saving ${branchB.name} snapshot...`);
+    pendingKey = forkTree.allocateStorageKey();
+    const capB = await captureLiveBranchToStorage(pendingKey, primaryGen);
+    if (!capB || primaryGen !== bootGeneration) return null;
+    const forkBMs = capB.res.totalMs || capB.res.captureMs;
+    const saveB = forkTree.checkpointBranch(branchB.id, {
+      storageKey: pendingKey,
+      persisted: capB.res.persisted,
+      forkMs: forkBMs,
+      snapshotBytes: capB.res.snapshotBytes,
+      opfsBytes: capB.res.opfsBytes || 0,
+      dirtyBlocks: capB.res.dirtyBlocks,
+      cowDeltaBytes: capB.res.cowDeltaBytes,
+      hasGpu: Boolean(capB.res.hasGpu),
+      screenText: capB.screenText,
+      transcript: capB.transcript,
+    });
+    pendingKey = null;
+    freeBranchStorageKeys(saveB.freedStorageKeys);
+    latestStats.lastSnapshotMs = forkBMs;
+    latestStats.lastBranchForkMs = forkBMs;
+    latestStats.lastForkMs = forkBMs;
+
+    divergentDemoReady = true;
+    elPanePrimaryBadge.textContent = `Branch ${branchB.name}`;
+    elPanePrimaryBadge.hidden = false;
+    setForkTreeStatus(
+      `Ready: click ${branchA.name}, ${branchB.name}, or ${baseBranch.name} to toggle live OS state (fork ${formatLatencyMs(forkBMs)}, switch ${formatLatencyMs(restoreBaseMs)})`,
+      "ok",
+    );
+    return {
+      baseBranchId: baseBranch.id,
+      branchA: branchA.id,
+      branchB: branchB.id,
+      forkAMs,
+      restoreBaseMs,
+      forkBMs,
+    };
+  } catch (err) {
+    if (pendingKey) {
+      freeBranchStorageKeys([pendingKey]);
+    }
+    if (primaryGen !== bootGeneration) return null;
+    const msg = err instanceof Error ? err.message : String(err);
+    setForkTreeStatus(`Demo failed: ${msg.slice(0, 80)}`, "error");
+    if (err && err.vmStopped) {
+      showError(`Branch restore failed: ${msg}`);
+    }
+    return null;
+  } finally {
+    if (vmOpInFlight === myOp) {
+      vmOpInFlight = null;
+    }
+    if (primaryGen === bootGeneration) {
+      updateActionButtons();
+      renderForkTree();
+      renderTelemetryStrip();
+      focusActiveTerminal();
+    }
+  }
+}
+
+function handleTreeVerifyClick() {
+  if (!vmReady || !worker || vmOpInFlight !== null) return;
+  const cmd =
+    activeProfile === PLAYGROUND_PROFILE.EMLX
+      ? 'File.read!("/tmp/kido_universe.txt")\r'
+      : "cat /tmp/kido_universe.txt\r";
+  sendPrimaryInput(cmd);
+  if (term) term.focus();
+}
+
 async function spawnBoot(mode, { resetWorkspace = false } = {}) {
   const gen = ++bootGeneration;
   rejectPendingMap(pendingPrimaryRequests, "VM rebooted");
+  cancelPrimaryConsoleWaiters("VM rebooted");
   vmReady = false;
   vmOpInFlight = null;
   primaryBootInfo = null;
@@ -2124,6 +3374,11 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
   resumedFromWorkspace = false;
   workspaceResumeMs = 0;
   lastSavedDirtyBlocks = 0;
+  divergentDemoReady = false;
+  hasMipsSample = false;
+  forkTree.reset();
+  branchRamSnapshots.clear();
+  setForkTreeStatus("Booting live Darwin root branch...");
   if (resetWorkspace) {
     workspaceSavedAt = 0;
     workspaceBytes = 0;
@@ -2156,6 +3411,16 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     downloadMs: 0,
     totalMs: 0,
     cached: false,
+    lastSnapshotMs: 0,
+    lastRestoreMs: 0,
+    lastForkMs: 0,
+    lastBranchForkMs: 0,
+    lastBranchSwitchMs: 0,
+    gpuFrameCount: 0,
+    gpuFps: 0,
+    gpuDrawCalls: 0,
+    gpuFrameDrawCalls: 0,
+    gpuComputeDispatches: 0,
     numVcpus: expectedVcpus,
     smpMode: expectedSmp,
     smpSnapshotCpus: knownSmpSnapCpus,
@@ -2167,6 +3432,8 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     ramMib: 0,
   };
   mipsHud?.resetTelemetry(latestStats.numVcpus, latestStats.smpMode);
+  renderForkTree();
+  renderTelemetryStrip();
 
   if (forkOpen) {
     closeFork({ refitPrimary: false });
@@ -2264,10 +3531,12 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           narrowSubgroup: Boolean(msg.narrowSubgroup),
         };
         renderGpuTierBadge();
+        renderTelemetryStrip();
         break;
       }
       case "metal-kernel": {
         recordWgslKernel(msg);
+        renderTelemetryStrip();
         break;
       }
       case "gpu-frame": {
@@ -2332,6 +3601,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         elStatCache.hidden = !msg.cached;
         if (typeof msg.workspaceAvailable === "boolean") {
           workspaceAvailable = msg.workspaceAvailable;
+          branchOpfsMode = workspaceAvailable;
         }
         resumedFromWorkspace = Boolean(msg.resumedFromWorkspace);
         workspaceResumeMs = Number(msg.workspaceResumeMs || 0);
@@ -2360,7 +3630,10 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           term.write(initialText);
           appendPrimaryTranscript(initialText);
         }
+        setForkTreeStatus("Live Darwin running on main. Click Fork Branch or run the 2-universe demo.");
         updateActionButtons();
+        renderForkTree();
+        renderTelemetryStrip();
         setActivePane("primary");
         break;
       }
@@ -2374,6 +3647,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         break;
       }
       case "stats": {
+        hasMipsSample = true;
         const mips = Number(msg.totalMips ?? msg.mips ?? 0);
         latestStats.mips = mips;
         if (mips > latestStats.maxMips) {
@@ -2405,8 +3679,24 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           typeof msg.runningMask === "number" ? msg.runningMask >>> 0 : 0;
         latestStats.perCpuMips = Array.isArray(msg.perCpuMips) ? msg.perCpuMips : [mips];
         latestStats.perCpuStates = Array.isArray(msg.perCpuStates) ? msg.perCpuStates : [msg.idle ? 3 : 2];
+        latestStats.gpuFrameCount = Number(msg.gpuFrameCount || 0);
+        latestStats.gpuFps = Number(msg.gpuFps || 0);
+        latestStats.gpuDrawCalls = Number(msg.gpuDrawCalls || 0);
+        latestStats.gpuFrameDrawCalls = Number(msg.gpuFrameDrawCalls || 0);
+        latestStats.gpuComputeDispatches = Number(msg.gpuComputeDispatches || 0);
         if (Number(msg.ramMib) > 0) {
           latestStats.ramMib = Number(msg.ramMib);
+        }
+
+        const activeBranch = forkTree.getActiveBranch();
+        if (
+          activeBranch &&
+          activeBranch.storageKey &&
+          !activeBranch.dirty &&
+          latestStats.dirtyBlocks > activeBranch.dirtyBlocks
+        ) {
+          forkTree.markDirty(activeBranch.id);
+          renderForkTree();
         }
 
         const nextMipsText =
@@ -2423,6 +3713,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           elStatChunks.textContent = nextChunksText;
         }
         mipsHud?.update(msg);
+        renderTelemetryStrip();
         break;
       }
       case "jit-self-test-result": {
@@ -2498,10 +3789,58 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         }
         break;
       }
+      case "branch-captured": {
+        const pending = pendingPrimaryRequests.get(msg.requestId);
+        if (pending) {
+          pendingPrimaryRequests.delete(msg.requestId);
+          pending.resolve(msg);
+        }
+        break;
+      }
+      case "branch-capture-error": {
+        const pending = pendingPrimaryRequests.get(msg.requestId);
+        if (pending) {
+          pendingPrimaryRequests.delete(msg.requestId);
+          const err = new Error(msg.message || "Branch snapshot capture failed");
+          err.code = msg.code || "error";
+          pending.reject(err);
+        }
+        break;
+      }
+      case "branch-restored": {
+        const pending = pendingPrimaryRequests.get(msg.requestId);
+        if (pending) {
+          pendingPrimaryRequests.delete(msg.requestId);
+          pending.resolve(msg);
+        }
+        break;
+      }
+      case "branch-restore-error": {
+        const pending = pendingPrimaryRequests.get(msg.requestId);
+        if (pending) {
+          pendingPrimaryRequests.delete(msg.requestId);
+          const err = new Error(msg.message || "Branch restore failed");
+          err.vmStopped = Boolean(msg.vmStopped);
+          pending.reject(err);
+        }
+        break;
+      }
+      case "branch-deleted":
+      case "branch-cleared": {
+        const pending = pendingPrimaryRequests.get(msg.requestId);
+        if (pending) {
+          pendingPrimaryRequests.delete(msg.requestId);
+          pending.resolve(msg);
+        }
+        break;
+      }
       case "halted": {
         vmReady = false;
         rejectPendingMap(pendingPrimaryRequests, "VM halted");
+        cancelPrimaryConsoleWaiters("VM halted");
         updateActionButtons();
+        renderForkTree();
+        renderTelemetryStrip();
         const note = `\r\n\x1b[38;2;255;123;102m[kido-wasm] guest halted (reason=${msg.exitReason})\x1b[0m\r\n`;
         term.write(note);
         appendPrimaryTranscript(note);
@@ -2510,6 +3849,9 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
       case "error": {
         vmReady = false;
         rejectPendingMap(pendingPrimaryRequests, msg.message || "Worker error");
+        cancelPrimaryConsoleWaiters(msg.message || "Worker error");
+        renderForkTree();
+        renderTelemetryStrip();
         showError(msg.message || "Unknown worker error");
         break;
       }
@@ -2522,6 +3864,9 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     if (gen !== bootGeneration) return;
     vmReady = false;
     rejectPendingMap(pendingPrimaryRequests, err.message || "Web Worker crashed");
+    cancelPrimaryConsoleWaiters(err.message || "Web Worker crashed");
+    renderForkTree();
+    renderTelemetryStrip();
     showError(err.message || "Web Worker crashed");
   };
 
@@ -2541,6 +3886,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     cpuSelection: cpuPlan.selection,
     profile: activeProfile,
     resetWorkspace: Boolean(resetWorkspace),
+    branchSessionId,
   });
 }
 
@@ -2663,6 +4009,17 @@ async function bootUi() {
 
   window.addEventListener("pagehide", () => {
     maybeAutoSaveWorkspace("pagehide");
+    if (worker) {
+      try {
+        worker.postMessage({
+          type: "branch-clear",
+          requestId: 0,
+          sessionPrefix: branchSessionId,
+        });
+      } catch {
+        // Ignore teardown message error.
+      }
+    }
   });
 
   btnColdBoot.addEventListener("click", () => {
@@ -2750,6 +4107,53 @@ async function bootUi() {
   mipsHud.setCpuPlan(cpuPlan, cpuPlan.effectiveVcpus, cpuPlan.effectiveVcpus > 1 && sabAvailable);
   mipsHud.setVisible(window.innerWidth >= 960);
 
+  if (btnToggleForkTree) {
+    btnToggleForkTree.addEventListener("click", () => {
+      setForkTreeVisible(!forkTreeVisible);
+    });
+  }
+  if (btnTreeCollapse) {
+    btnTreeCollapse.addEventListener("click", () => {
+      setForkTreeVisible(false);
+    });
+  }
+  if (btnTreeSnapshot) {
+    btnTreeSnapshot.addEventListener("click", () => {
+      void handleTreeSnapshotClick();
+    });
+  }
+  if (btnTreeFork) {
+    btnTreeFork.addEventListener("click", () => {
+      void handleTreeForkClick();
+    });
+  }
+  if (elInputBranchName) {
+    elInputBranchName.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void handleTreeForkClick();
+      }
+    });
+  }
+  if (btnDemoDivergent) {
+    btnDemoDivergent.addEventListener("click", () => {
+      void handleDemoDivergentUniversesClick();
+    });
+  }
+  if (btnTreeVerify) {
+    btnTreeVerify.addEventListener("click", () => {
+      handleTreeVerifyClick();
+    });
+  }
+  if (btnCopyBench) {
+    btnCopyBench.addEventListener("click", () => {
+      void handleCopyBenchmarkClick();
+    });
+  }
+  setForkTreeVisible(window.innerWidth >= 1120);
+  renderForkTree();
+  renderTelemetryStrip();
+
   // Expose minimal read-only telemetry and input bridge for automated E2E verification.
   window.__kidoPlay = {
     sendInput: (text) => sendPrimaryInput(String(text)),
@@ -2764,6 +4168,10 @@ async function bootUi() {
       sabAvailable,
       hostCoreCount,
       hudVisible: Boolean(mipsHud?.visible),
+      forkTreeVisible,
+      branchCount: forkTree.size(),
+      activeBranchId: forkTree.activeBranchId,
+      activeBranchName: forkTree.getActiveBranch()?.name || ROOT_BRANCH_ID,
       gpuAvailable: Boolean(metalInfo?.available),
       gpuTier: metalInfo ? metalInfo.tier : null,
       gpuTierCode: metalInfo ? metalInfo.tierCode : "OFF",
@@ -2789,11 +4197,36 @@ async function bootUi() {
       workspaceDirty,
     }),
     getForkStats: () => ({ ...forkStats }),
+    getForkTree: () => {
+      const layout = computeForkTreeLayout(forkTree);
+      return {
+        activeBranchId: forkTree.activeBranchId,
+        totalOpfsBytes: forkTree.getTotalOpfsBytes(),
+        rows: layout.rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          parentId: r.parentId,
+          depth: r.depth,
+          row: r.row,
+          lane: r.lane,
+          isActive: r.isActive,
+          dirty: r.branch.dirty,
+          forkMs: r.branch.forkMs,
+          lastRestoreMs: r.branch.lastRestoreMs,
+          snapshotBytes: r.branch.snapshotBytes,
+          opfsBytes: r.branch.opfsBytes,
+          cowDeltaBytes: r.branch.cowDeltaBytes,
+          persisted: r.branch.persisted,
+        })),
+      };
+    },
+    getBenchmarkMarkdown: () => formatBenchmarkMarkdown(buildTelemetrySnapshot()),
     getGpuCanvasState: () => ({ ...gpuCanvasState, visible: gpuCanvasVisible }),
     setFocusedVm: (vmId) => setFocusedVm(vmId),
     setProfile: (profile) => handleProfileSwitch(profile),
     setCpus: (sel) => handleCpuSelectionChange(sel),
     setHudVisible: (visible) => mipsHud?.setVisible(visible),
+    setForkTreeVisible: (visible) => setForkTreeVisible(visible),
     reset: () => spawnBoot("instant", { resetWorkspace: true }),
     coldBoot: () => spawnBoot("cold"),
     instantBoot: () => spawnBoot("instant"),
@@ -2804,6 +4237,11 @@ async function bootUi() {
     downloadSnapshot: () => handleDownloadSnapshotClick(),
     fork: () => handleForkClick(),
     closeFork: () => closeFork(),
+    snapshotBranch: () => handleTreeSnapshotClick(),
+    forkBranch: (name) => handleTreeForkClick(name),
+    switchBranch: (id) => handleBranchSwitchClick(id),
+    deleteBranch: (id) => handleBranchDeleteClick(id),
+    runDivergentDemo: () => handleDemoDivergentUniversesClick(),
   };
 
   const initial = resolveInitialUrlConfig(window.location.search);

@@ -7,9 +7,13 @@ import {
   toUnsharedBytes,
 } from "./mips-hud.js";
 import {
+  clearOpfsBranches,
   clearOpfsWorkspace,
+  deleteOpfsBranchSnapshot,
+  loadOpfsBranchSnapshot,
   loadOpfsWorkspace,
   normalizeWsProfile,
+  saveOpfsBranchSnapshot,
   saveOpfsWorkspace,
 } from "./opfs-workspace.js";
 import { MTL_FUNCTION_TYPE } from "./webgpu-graphics.js";
@@ -2500,6 +2504,8 @@ function buildMetalBridgeOptions() {
         height: info.height,
         fps: info.fps,
         frameCount: info.frameCount,
+        drawCalls: info.drawCalls || 0,
+        frameDrawCalls: info.frameDrawCalls || 0,
       });
     },
   };
@@ -3455,8 +3461,15 @@ function emitStats(nowMs = performance.now(), force = false) {
   const displayTotalMips = allIdle ? 0 : totalMips;
   const displayPerCpuMips = allIdle ? new Array(numVcpus).fill(0) : perCpuMips;
 
+  const gpuStats = metalBridge?.getGraphicsStats ? metalBridge.getGraphicsStats() : null;
+  const gpuFrameCount = gpuStats ? gpuStats.frameCount : 0;
+  const gpuFps = gpuStats ? gpuStats.fps : 0;
+  const gpuDrawCalls = gpuStats ? gpuStats.drawCalls : 0;
+  const gpuFrameDrawCalls = gpuStats ? gpuStats.frameDrawCalls : 0;
+  const gpuComputeDispatches = gpuStats ? gpuStats.computeDispatches : 0;
+
   if (allIdle && !force && !hadFreshActive) {
-    const sig = `${numVcpus}|${onlineMask}|${runningMask}|${st.fetchedChunks}|${st.dirtyBlocks}|${jst.jitBlocks}|${st.ramMib}`;
+    const sig = `${numVcpus}|${onlineMask}|${runningMask}|${st.fetchedChunks}|${st.dirtyBlocks}|${jst.jitBlocks}|${st.ramMib}|${gpuFrameCount}|${gpuDrawCalls}|${gpuComputeDispatches}`;
     if (sig === lastIdleStatsSig && nowMs - lastStatsEmitMs < IDLE_STATS_MS) {
       return true;
     }
@@ -3486,6 +3499,11 @@ function emitStats(nowMs = performance.now(), force = false) {
     xhrAvgMissMs: opfsDiskMisses > 0 ? xhrMissTotalMs / opfsDiskMisses : 0,
     jitHotPages: jitHotPagesObserved,
     jitTableCapacity,
+    gpuFrameCount,
+    gpuFps,
+    gpuDrawCalls,
+    gpuFrameDrawCalls,
+    gpuComputeDispatches,
     ...st,
     ...jst,
   });
@@ -3565,6 +3583,7 @@ async function bootVm(
   rawCpuSelection = "auto",
   rawProfile = "minimal",
   resetWorkspace = false,
+  branchSessionId = "",
 ) {
   stopLoop();
   const myBootGen = metalBootGen;
@@ -3586,6 +3605,12 @@ async function bootVm(
 
   if (resetWorkspace) {
     await clearOpfsWorkspace({ profile: currentProfile });
+    if (myBootGen !== metalBootGen) return;
+    await clearOpfsBranches({ profile: currentProfile });
+    if (myBootGen !== metalBootGen) return;
+  } else if (branchSessionId) {
+    // Clean only this tab's previous branch files (across all profiles), never colliding with other open tabs.
+    await clearOpfsBranches({ sessionPrefix: branchSessionId });
     if (myBootGen !== metalBootGen) return;
   }
 
@@ -4382,6 +4407,13 @@ async function captureLiveSnapshot(msg) {
       await waitForMetalPumpIdle(METAL_IDLE_WAIT_MS);
     }
     if (!running || myBootGen !== metalBootGen || !wasmExports) {
+      self.postMessage({
+        type: "snapshot-error",
+        requestId,
+        purpose,
+        code: "error",
+        message: "VM stopped during snapshot capture",
+      });
       return;
     }
 
@@ -4459,6 +4491,12 @@ async function saveWorkspaceToOpfs(msg) {
       await waitForMetalPumpIdle(METAL_IDLE_WAIT_MS);
     }
     if (!running || myBootGen !== metalBootGen || !wasmExports) {
+      self.postMessage({
+        type: "workspace-error",
+        requestId,
+        code: "error",
+        message: "VM stopped during workspace save",
+      });
       return;
     }
     const t0 = performance.now();
@@ -4585,6 +4623,338 @@ async function restoreSnapshotInPlace(msg) {
   }
 }
 
+const COW_PAGE_BYTES = 4096;
+
+async function captureBranchSnapshot(msg) {
+  const requestId = msg.requestId;
+  const storageKey = typeof msg.storageKey === "string" ? msg.storageKey.trim() : "";
+  if (!storageKey) {
+    self.postMessage({
+      type: "branch-capture-error",
+      requestId,
+      code: "error",
+      message: "Missing branch storage key",
+    });
+    return;
+  }
+  if (!wasmExports || !wasmExports.vm_save_snapshot || !running) {
+    self.postMessage({
+      type: "branch-capture-error",
+      requestId,
+      code: "error",
+      message: "VM is not running",
+    });
+    return;
+  }
+  if (pausedForSnapshot) {
+    self.postMessage({
+      type: "branch-capture-error",
+      requestId,
+      code: "busy",
+      message: "Another snapshot operation is already in progress",
+    });
+    return;
+  }
+
+  const compName = msg.compression || "lz4";
+  const compId = COMPRESSION_ID[compName];
+  if (compId === undefined) {
+    self.postMessage({
+      type: "branch-capture-error",
+      requestId,
+      code: "error",
+      message: `Unsupported snapshot compression '${compName}'`,
+    });
+    return;
+  }
+
+  const myBootGen = metalBootGen;
+  pausedForSnapshot = true;
+  cancelScheduledStep();
+
+  try {
+    if (metalPumping) {
+      await waitForMetalPumpIdle(METAL_IDLE_WAIT_MS);
+    }
+    if (!running || myBootGen !== metalBootGen || !wasmExports) {
+      self.postMessage({
+        type: "branch-capture-error",
+        requestId,
+        code: "error",
+        message: "VM stopped during branch capture",
+      });
+      return;
+    }
+
+    const t0 = performance.now();
+    const { bytes, hasGpu } = await captureSnapshotBytesInternal(compId, myBootGen);
+    const captureMs = performance.now() - t0;
+    const st = readStats();
+    const cowDeltaBytes = Math.max(0, Number(st.dirtyBlocks || 0)) * COW_PAGE_BYTES;
+
+    let saved = { ok: false, available: false, writeMs: 0, bytes: 0, fileName: "" };
+    if (currentWorkspaceTag) {
+      try {
+        saved = await saveOpfsBranchSnapshot({
+          profile: currentProfile,
+          manifestTag: currentWorkspaceTag,
+          storageKey,
+          snapshotBytes: bytes,
+        });
+      } catch {
+        // Degrade cleanly to in-memory buffer fallback if OPFS write fails.
+        saved = { ok: false, available: false, writeMs: 0, bytes: 0, fileName: "" };
+      }
+    }
+
+    const totalMs = performance.now() - t0;
+    if (saved.ok && saved.available) {
+      self.postMessage({
+        type: "branch-captured",
+        requestId,
+        storageKey,
+        persisted: "opfs",
+        captureMs,
+        writeMs: saved.writeMs || 0,
+        totalMs,
+        snapshotBytes: bytes.byteLength,
+        opfsBytes: saved.bytes || bytes.byteLength,
+        dirtyBlocks: st.dirtyBlocks,
+        cowDeltaBytes,
+        ramMib: st.ramMib,
+        hasGpu,
+        fileName: saved.fileName || "",
+      });
+    } else {
+      const safeBytes = toUnsharedBytes(bytes);
+      self.postMessage(
+        {
+          type: "branch-captured",
+          requestId,
+          storageKey,
+          persisted: "ram",
+          data: safeBytes,
+          captureMs,
+          writeMs: 0,
+          totalMs,
+          snapshotBytes: safeBytes.byteLength,
+          opfsBytes: 0,
+          dirtyBlocks: st.dirtyBlocks,
+          cowDeltaBytes,
+          ramMib: st.ramMib,
+          hasGpu,
+          fileName: "",
+        },
+        [safeBytes.buffer],
+      );
+    }
+  } catch (err) {
+    self.postMessage({
+      type: "branch-capture-error",
+      requestId,
+      code: err?.code || "error",
+      message: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    if (myBootGen === metalBootGen) {
+      pausedForSnapshot = false;
+      if (running && !metalPumping) {
+        scheduleNextStep(false);
+      }
+    }
+  }
+}
+
+async function restoreBranchSnapshot(msg) {
+  const requestId = msg.requestId;
+  const storageKey = typeof msg.storageKey === "string" ? msg.storageKey.trim() : "";
+  if (!wasmExports || !currentDiskManifest || !currentAssetsBase) {
+    self.postMessage({
+      type: "branch-restore-error",
+      requestId,
+      vmStopped: !running,
+      message: "VM is not initialized for branch restore",
+    });
+    return;
+  }
+  if (pausedForSnapshot) {
+    self.postMessage({
+      type: "branch-restore-error",
+      requestId,
+      code: "busy",
+      vmStopped: !running,
+      message: "Another snapshot operation is already in progress",
+    });
+    return;
+  }
+
+  const preStopGen = metalBootGen;
+  pausedForSnapshot = true;
+  cancelScheduledStep();
+  let stoppedLiveVm = false;
+  let restartedLiveVm = false;
+
+  try {
+    const tTotal0 = performance.now();
+    let snapBytes = null;
+    let readMs = 0;
+
+    if (metalPumping) {
+      await waitForMetalPumpIdle(METAL_IDLE_WAIT_MS);
+    }
+    if (preStopGen !== metalBootGen) {
+      self.postMessage({
+        type: "branch-restore-error",
+        requestId,
+        vmStopped: !running,
+        message: "VM state changed before branch restore began",
+      });
+      return;
+    }
+
+    if (msg.snapshotBytes) {
+      snapBytes =
+        msg.snapshotBytes instanceof Uint8Array
+          ? msg.snapshotBytes
+          : new Uint8Array(msg.snapshotBytes);
+    } else if (storageKey && currentWorkspaceTag) {
+      const loaded = await loadOpfsBranchSnapshot({
+        profile: currentProfile,
+        manifestTag: currentWorkspaceTag,
+        storageKey,
+      });
+      readMs = loaded.readMs || 0;
+      if (!loaded.found || !loaded.bytes) {
+        throw new Error(
+          loaded.corrupted
+            ? `Branch snapshot corrupted: ${loaded.reason || "invalid header"}`
+            : "Branch snapshot is missing from OPFS storage",
+        );
+      }
+      snapBytes = loaded.bytes;
+    }
+
+    if (preStopGen !== metalBootGen) {
+      self.postMessage({
+        type: "branch-restore-error",
+        requestId,
+        vmStopped: !running,
+        message: "VM state changed before branch restore began",
+      });
+      return;
+    }
+    if (!snapBytes || snapBytes.byteLength === 0) {
+      throw new Error("Empty branch snapshot buffer");
+    }
+
+    stopLoop();
+    stoppedLiveVm = true;
+    const myBootGen = metalBootGen;
+
+    if (metalBridge && !metalBridge.isLost()) {
+      await metalBridge.waitQueue().catch(() => {});
+      metalBridge.reset();
+    } else if (metalBridge?.isLost()) {
+      await initWebGpuMetal();
+    }
+    if (myBootGen !== metalBootGen) {
+      self.postMessage({
+        type: "branch-restore-error",
+        requestId,
+        vmStopped: true,
+        message: "VM state changed during branch restore",
+      });
+      return;
+    }
+
+    const tRestore0 = performance.now();
+    const gpuSummary = await restoreSnapshotBytesInternal(snapBytes);
+    if (myBootGen !== metalBootGen) {
+      self.postMessage({
+        type: "branch-restore-error",
+        requestId,
+        vmStopped: true,
+        message: "VM state changed during branch restore",
+      });
+      return;
+    }
+    const restoreMs = performance.now() - tRestore0;
+    const totalMs = performance.now() - tTotal0;
+    resetJitPoolForNewVm();
+    activeVcpus = wasmExports.vm_smp_num_vcpus ? (wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
+    if (activeVcpus > 1) {
+      spawnSecondaryWorkers(activeVcpus);
+    }
+    const st = readStats();
+    const cowDeltaBytes = Math.max(0, Number(st.dirtyBlocks || 0)) * COW_PAGE_BYTES;
+
+    self.postMessage({
+      type: "branch-restored",
+      requestId,
+      storageKey,
+      readMs,
+      restoreMs,
+      totalMs,
+      snapshotBytes: snapBytes.byteLength,
+      hasGpu: Boolean(gpuSummary),
+      gpuRestoreSummary: gpuSummary,
+      ramMib: st.ramMib,
+      numVcpus: activeVcpus,
+      smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
+      fetchedChunks: st.fetchedChunks,
+      fetchedBytes: st.fetchedBytes,
+      dirtyBlocks: st.dirtyBlocks,
+      cowDeltaBytes,
+      prompt: currentPrompt,
+    });
+    startLoop(
+      currentEffectiveWispUrl,
+      currentMirrorBaseUrl ? new URL(currentMirrorBaseUrl) : null,
+      true,
+    );
+    restartedLiveVm = true;
+  } catch (err) {
+    if (stoppedLiveVm) {
+      stopLoop();
+    }
+    self.postMessage({
+      type: "branch-restore-error",
+      requestId,
+      vmStopped: stoppedLiveVm || !running,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    if (!stoppedLiveVm && preStopGen === metalBootGen) {
+      pausedForSnapshot = false;
+      if (!restartedLiveVm && running && !metalPumping) {
+        scheduleNextStep(false);
+      }
+    }
+  }
+}
+
+async function deleteBranchSnapshots(msg) {
+  const keys = Array.isArray(msg.storageKeys) ? msg.storageKeys : [];
+  let removed = 0;
+  if (currentWorkspaceTag) {
+    for (const rawKey of keys) {
+      if (typeof rawKey !== "string" || !rawKey) continue;
+      const res = await deleteOpfsBranchSnapshot({
+        profile: currentProfile,
+        manifestTag: currentWorkspaceTag,
+        storageKey: rawKey,
+      });
+      removed += res.removed || 0;
+    }
+  }
+  self.postMessage({
+    type: "branch-deleted",
+    requestId: msg.requestId,
+    ok: true,
+    removed,
+  });
+}
+
 self.onmessage = async (event) => {
   const msg = event.data;
   if (!msg || typeof msg.type !== "string") return;
@@ -4639,8 +5009,37 @@ self.onmessage = async (event) => {
 
   if (msg.type === "clear-workspace") {
     const res = await clearOpfsWorkspace({ profile: msg.profile || currentProfile });
+    await clearOpfsBranches({ profile: msg.profile || currentProfile });
     self.postMessage({
       type: "workspace-cleared",
+      requestId: msg.requestId,
+      ...res,
+    });
+    return;
+  }
+
+  if (msg.type === "branch-capture") {
+    await captureBranchSnapshot(msg);
+    return;
+  }
+
+  if (msg.type === "branch-restore") {
+    await restoreBranchSnapshot(msg);
+    return;
+  }
+
+  if (msg.type === "branch-delete") {
+    await deleteBranchSnapshots(msg);
+    return;
+  }
+
+  if (msg.type === "branch-clear") {
+    const res = await clearOpfsBranches({
+      profile: msg.profile || currentProfile,
+      sessionPrefix: typeof msg.sessionPrefix === "string" ? msg.sessionPrefix : "",
+    });
+    self.postMessage({
+      type: "branch-cleared",
       requestId: msg.requestId,
       ...res,
     });
@@ -4702,6 +5101,7 @@ self.onmessage = async (event) => {
         msg.cpuSelection,
         msg.profile,
         Boolean(msg.resetWorkspace),
+        typeof msg.branchSessionId === "string" ? msg.branchSessionId : "",
       );
     } catch (err) {
       stopLoop();

@@ -695,6 +695,7 @@ export class WebGpuMetalBridge {
       inlineRingHits: 0,
       stagingPoolHits: 0,
       stagingPoolAllocs: 0,
+      computeDispatches: 0,
     };
 
     this.buffers = new Map();
@@ -738,6 +739,17 @@ export class WebGpuMetalBridge {
       stagingPoolCount: this._stagingPool.length,
       stagingPoolBytes: this._stagingPoolBytes,
       debugValidation: this._debugValidation,
+    };
+  }
+
+  getGraphicsStats() {
+    const gfx = this.graphics?.getStats ? this.graphics.getStats() : null;
+    return {
+      frameCount: gfx ? gfx.frameCount : 0,
+      fps: gfx ? gfx.fps : 0,
+      drawCalls: gfx ? gfx.drawCalls : 0,
+      frameDrawCalls: gfx ? gfx.frameDrawCalls : 0,
+      computeDispatches: this._perf.computeDispatches || 0,
     };
   }
 
@@ -1616,6 +1628,7 @@ export class WebGpuMetalBridge {
     this.pipelines.clear();
     this.compiledKernelCount = 0;
     this.compiledKernelNames.length = 0;
+    this._perf.computeDispatches = 0;
   }
 
   async _getOrCompilePipeline(psoHandle, wgSize, dynamicTgBytes, expectedResetGen, gridSize = null) {
@@ -2806,6 +2819,7 @@ export class WebGpuMetalBridge {
             pass.setPipeline(compiled.pipeline);
             pass.setBindGroup(0, bg);
             pass.dispatchWorkgroups(groups[0], groups[1], groups[2]);
+            this._perf.computeDispatches++;
             pass.end();
             for (const cb of postCopybacks) {
               encoder.copyBufferToBuffer(cb.shadow, 0, cb.dstBuffer, cb.dstOffset, cb.size);

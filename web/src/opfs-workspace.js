@@ -148,44 +148,52 @@ async function writeHandleBytes(fh, safeBytes) {
 export async function atomicWriteOpfsFile(dir, finalName, tmpName, bytes) {
   const safeBytes = toUnsharedBytes(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
   const tmpFh = await dir.getFileHandle(tmpName, { create: true });
+  let moved = false;
 
-  if (typeof tmpFh.move === "function") {
-    await writeHandleBytes(tmpFh, safeBytes);
-    try {
-      await tmpFh.move(dir, finalName);
-      return;
-    } catch {
+  try {
+    if (typeof tmpFh.move === "function") {
+      await writeHandleBytes(tmpFh, safeBytes);
       try {
-        await tmpFh.move(finalName);
+        await tmpFh.move(dir, finalName);
+        moved = true;
         return;
       } catch {
-        // Fall through to direct writable/sync fallback below and clean up tmpName.
+        try {
+          await tmpFh.move(finalName);
+          moved = true;
+          return;
+        } catch {
+          // Fall through to direct writable/sync fallback below and clean up tmpName.
+        }
       }
     }
-  }
 
-  // Fallback for engines where FileSystemFileHandle.move() is absent or fails:
-  // FileSystemWritableFileStream itself stages to a swap file and replaces atomically on close.
-  const finalFh = await dir.getFileHandle(finalName, { create: true });
-  if (typeof finalFh.createWritable === "function") {
-    const w = await finalFh.createWritable();
-    let closed = false;
-    try {
-      await w.write(safeBytes);
-      await w.close();
-      closed = true;
-    } finally {
-      if (!closed && typeof w.abort === "function") {
-        await w.abort().catch(() => {});
+    // Fallback for engines where FileSystemFileHandle.move() is absent or fails:
+    // FileSystemWritableFileStream itself stages to a swap file and replaces atomically on close.
+    const finalFh = await dir.getFileHandle(finalName, { create: true });
+    if (typeof finalFh.createWritable === "function") {
+      const w = await finalFh.createWritable();
+      let closed = false;
+      try {
+        await w.write(safeBytes);
+        await w.close();
+        closed = true;
+      } finally {
+        if (!closed && typeof w.abort === "function") {
+          await w.abort().catch(() => {});
+        }
+      }
+    } else {
+      await writeHandleBytes(finalFh, safeBytes);
+    }
+  } finally {
+    if (!moved) {
+      try {
+        await dir.removeEntry(tmpName);
+      } catch {
+        // Best-effort cleanup of temp file on fallback or write failure.
       }
     }
-  } else {
-    await writeHandleBytes(finalFh, safeBytes);
-  }
-  try {
-    await dir.removeEntry(tmpName);
-  } catch {
-    // Best-effort cleanup of temp file.
   }
 }
 
@@ -380,6 +388,170 @@ export async function clearOpfsWorkspace({ profile, storage = null }) {
         if (name.startsWith(prefix)) {
           targets.push(name);
         }
+      }
+      for (const name of targets) {
+        try {
+          await dir.removeEntry(name);
+          removed++;
+        } catch {
+          // Ignore individual remove errors.
+        }
+      }
+    }
+  } catch {
+    return { ok: false, available: true, removed };
+  }
+  return { ok: true, available: true, removed };
+}
+
+export function buildBranchFileNames(profile, manifestTag, storageKey) {
+  const p = normalizeWsProfile(profile);
+  const t = sanitizeWsTag(manifestTag);
+  const k = sanitizeWsTag(storageKey);
+  const stem = `kido-br-${p}-${t}-${k}`;
+  return {
+    profile: p,
+    manifestTag: t,
+    storageKey: k,
+    prefix: `kido-br-${p}-`,
+    dataFile: `${stem}.kwsn`,
+    tmpFile: `${stem}.kwsn.tmp`,
+  };
+}
+
+/**
+ * Atomically persist a named branch `.kwsn` snapshot in OPFS.
+ */
+export async function saveOpfsBranchSnapshot({
+  profile,
+  manifestTag,
+  storageKey,
+  snapshotBytes,
+  storage = null,
+}) {
+  const bytes = snapshotBytes instanceof Uint8Array ? snapshotBytes : new Uint8Array(snapshotBytes);
+  const check = validateKwsnHeader(bytes);
+  if (!check.valid) {
+    throw new Error(`refusing to persist invalid branch snapshot: ${check.reason}`);
+  }
+  const dir = await openWorkspaceDir(storage);
+  if (!dir) {
+    return { ok: false, available: false, writeMs: 0, bytes: 0, fileName: "" };
+  }
+  const names = buildBranchFileNames(profile, manifestTag, storageKey);
+  const t0 = performance.now();
+  await atomicWriteOpfsFile(dir, names.dataFile, names.tmpFile, bytes);
+  const writeMs = performance.now() - t0;
+  return {
+    ok: true,
+    available: true,
+    writeMs,
+    bytes: bytes.byteLength,
+    fileName: names.dataFile,
+  };
+}
+
+/**
+ * Load and validate a persisted branch `.kwsn` snapshot from OPFS.
+ */
+export async function loadOpfsBranchSnapshot({
+  profile,
+  manifestTag,
+  storageKey,
+  storage = null,
+}) {
+  const dir = await openWorkspaceDir(storage);
+  if (!dir) {
+    return { found: false, available: false, corrupted: false, readMs: 0 };
+  }
+  const names = buildBranchFileNames(profile, manifestTag, storageKey);
+  const t0 = performance.now();
+  let bytes = null;
+  try {
+    bytes = await readOpfsFileFast(dir, names.dataFile);
+  } catch {
+    bytes = null;
+  }
+  if (!bytes) {
+    return { found: false, available: true, corrupted: false, readMs: performance.now() - t0 };
+  }
+  const check = validateKwsnHeader(bytes);
+  if (!check.valid) {
+    for (const bad of [names.dataFile, names.tmpFile]) {
+      try {
+        await dir.removeEntry(bad);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    return {
+      found: false,
+      available: true,
+      corrupted: true,
+      reason: check.reason,
+      readMs: performance.now() - t0,
+    };
+  }
+  return {
+    found: true,
+    available: true,
+    corrupted: false,
+    bytes,
+    readMs: performance.now() - t0,
+    fileName: names.dataFile,
+  };
+}
+
+/**
+ * Delete a single persisted branch `.kwsn` snapshot from OPFS.
+ */
+export async function deleteOpfsBranchSnapshot({
+  profile,
+  manifestTag,
+  storageKey,
+  storage = null,
+}) {
+  const dir = await openWorkspaceDir(storage);
+  if (!dir) {
+    return { ok: false, available: false, removed: 0 };
+  }
+  const names = buildBranchFileNames(profile, manifestTag, storageKey);
+  let removed = 0;
+  for (const fileName of [names.dataFile, names.tmpFile]) {
+    try {
+      await dir.removeEntry(fileName);
+      removed++;
+    } catch {
+      // Ignore missing entries.
+    }
+  }
+  return { ok: true, available: true, removed };
+}
+
+/**
+ * Delete persisted branch `.kwsn` files without touching saved workspace files.
+ * When `sessionPrefix` is provided, only deletes files belonging to that browser
+ * tab session (across all profiles), preventing cross-tab collisions.
+ */
+export async function clearOpfsBranches({ profile = null, sessionPrefix = "", storage = null } = {}) {
+  const dir = await openWorkspaceDir(storage);
+  if (!dir) {
+    return { ok: false, available: false, removed: 0 };
+  }
+  const cleanSession =
+    typeof sessionPrefix === "string" && sessionPrefix.trim().length > 0
+      ? sanitizeWsTag(sessionPrefix)
+      : "";
+  const profilePrefix = cleanSession ? "kido-br-" : `kido-br-${normalizeWsProfile(profile)}-`;
+  const sessionToken = cleanSession ? `-${cleanSession}-` : "";
+  let removed = 0;
+  try {
+    if (typeof dir.entries === "function") {
+      const targets = [];
+      for await (const [name] of dir.entries()) {
+        if (!name.startsWith(profilePrefix)) continue;
+        if (sessionToken && !name.includes(sessionToken)) continue;
+        targets.push(name);
       }
       for (const name of targets) {
         try {

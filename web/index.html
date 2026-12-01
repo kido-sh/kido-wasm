@@ -72,6 +72,7 @@
           <span class="cache-badge" id="stat-cache" hidden title="Warm snapshot loaded from local OPFS cache">OPFS</span>
         </div>
 
+        <button type="button" class="btn btn-subtle btn-tree-toggle is-active" id="btn-toggle-fork-tree" aria-expanded="true" aria-controls="fork-tree-panel" title="Toggle live multi-branch snapshot and fork tree explorer">Branches 1</button>
         <button type="button" class="btn btn-subtle btn-hud-toggle is-active" id="btn-toggle-hud" aria-expanded="true" aria-controls="mips-hud" title="Toggle live multi-core MIPS and CPU telemetry panel">CPU 1c</button>
 
         <div class="snap-status" id="snap-status" hidden>
@@ -101,7 +102,84 @@
       </div>
     </header>
 
+    <section class="telemetry-strip" id="telemetry-strip" aria-label="Live microVM engine telemetry">
+      <div class="tstrip-items">
+        <div class="tstrip-item" title="Online guest vCPUs and execution mode">
+          <span class="tstrip-k">vCPUs</span>
+          <span class="tstrip-v" id="tstrip-vcpus">n/a</span>
+        </div>
+        <span class="tstrip-sep" aria-hidden="true">|</span>
+        <div class="tstrip-item" title="Real measured AArch64 throughput and session peak">
+          <span class="tstrip-k">MIPS</span>
+          <span class="tstrip-v" id="tstrip-mips">n/a</span>
+        </div>
+        <span class="tstrip-sep" aria-hidden="true">|</span>
+        <div class="tstrip-item" title="Last measured live snapshot, fork, or branch switch latency">
+          <span class="tstrip-k">Snap/Fork</span>
+          <span class="tstrip-v" id="tstrip-latency">n/a</span>
+        </div>
+        <span class="tstrip-sep" aria-hidden="true">|</span>
+        <div class="tstrip-item" title="Guest 4 KiB CoW dirty page delta and OPFS snapshot footprint">
+          <span class="tstrip-k">OPFS CoW</span>
+          <span class="tstrip-v" id="tstrip-opfs">n/a</span>
+        </div>
+        <span class="tstrip-sep" aria-hidden="true">|</span>
+        <div class="tstrip-item" title="Live WebGPU/Metal FPS and rendered draw calls">
+          <span class="tstrip-k">WebGPU</span>
+          <span class="tstrip-v" id="tstrip-gpu">n/a</span>
+        </div>
+        <span class="tstrip-sep" aria-hidden="true">|</span>
+        <div class="tstrip-item" title="COOP/COEP cross-origin isolation and SharedArrayBuffer status">
+          <span class="tstrip-k">COOP/COEP</span>
+          <span class="tstrip-badge is-warn" id="tstrip-sab">SAB OFF</span>
+        </div>
+      </div>
+      <div class="tstrip-actions">
+        <button type="button" class="btn btn-subtle btn-copy-bench" id="btn-copy-bench" title="Copy live real-counter Markdown benchmark summary to clipboard">Copy Benchmark Summary</button>
+      </div>
+    </section>
+
     <main class="stage" id="stage">
+      <aside class="fork-tree-panel" id="fork-tree-panel" aria-label="Live MicroVM Fork Tree Explorer">
+        <div class="term-bar tree-bar">
+          <div class="term-bar-left">
+            <span class="hud-title">Fork Tree</span>
+            <span class="tree-count-badge" id="tree-branch-count">1</span>
+            <span class="tree-store-badge" id="tree-store-badge">OPFS</span>
+          </div>
+          <div class="term-bar-right">
+            <button type="button" class="btn-pane-close" id="btn-tree-collapse" title="Collapse fork tree panel" aria-label="Collapse fork tree panel">Hide</button>
+          </div>
+        </div>
+        <div class="tree-body">
+          <div class="tree-controls">
+            <input type="text" class="tree-name-input" id="input-branch-name" maxlength="32" placeholder="branch name (auto)" aria-label="Optional new branch name" autocomplete="off" spellcheck="false">
+            <div class="tree-btn-row">
+              <button type="button" class="btn btn-subtle tree-act-btn" id="btn-tree-snapshot" disabled title="Checkpoint the active live branch state into OPFS">Snapshot</button>
+              <button type="button" class="btn btn-primary tree-act-btn" id="btn-tree-fork" disabled title="Snapshot live VM and fork a new child branch">Fork Branch</button>
+            </div>
+            <button type="button" class="btn btn-demo-universes" id="btn-demo-divergent" disabled title="Snapshot main, fork 2 sibling branches with distinct live guest state, and switch between them">Demo: Fork 2 Divergent Universes</button>
+          </div>
+
+          <div class="tree-status-box" id="tree-status-box">
+            <div class="tree-status-text" id="tree-status-text" role="status" aria-live="polite">Booting live Darwin root branch...</div>
+            <button type="button" class="tree-verify-btn" id="btn-tree-verify" hidden title="Run verification command in the active branch terminal">Verify Active State</button>
+          </div>
+
+          <div class="tree-dag-scroll" id="fork-tree-dag-scroll">
+            <div class="tree-dag-canvas" id="fork-tree-canvas">
+              <svg class="tree-dag-svg" id="fork-tree-svg" aria-hidden="true"></svg>
+              <div class="tree-dag-rows" id="fork-tree-rows" role="tree" aria-label="Live microVM branch DAG"></div>
+            </div>
+          </div>
+
+          <div class="tree-footer" id="tree-footer">
+            <span class="tree-footer-active" id="tree-footer-active">active: main</span>
+            <span class="tree-footer-bytes" id="tree-footer-bytes">n/a</span>
+          </div>
+        </div>
+      </aside>
+
       <section class="term-shell is-active" id="pane-primary" data-pane="primary">
         <div class="term-bar">
           <div class="term-bar-left">

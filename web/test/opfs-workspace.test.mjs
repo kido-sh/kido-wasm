@@ -4,9 +4,14 @@ import test from "node:test";
 import {
   KWSN_HEADER_LEN,
   KWSN_MAGIC_U32,
+  buildBranchFileNames,
   buildWorkspaceFileNames,
+  clearOpfsBranches,
   clearOpfsWorkspace,
+  deleteOpfsBranchSnapshot,
+  loadOpfsBranchSnapshot,
   loadOpfsWorkspace,
+  saveOpfsBranchSnapshot,
   saveOpfsWorkspace,
   validateKwsnHeader,
 } from "../src/opfs-workspace.js";
@@ -372,4 +377,183 @@ test("gracefully degrades with zero errors when OPFS is unavailable or throws Se
   assert.deepEqual(clearRes, { ok: false, available: false, removed: 0 });
 
   assert.equal(validateKwsnHeader(new Uint8Array(10)).valid, false);
+});
+
+test("OPFS branch snapshots isolate from workspace files and support save, load, delete, and clear", async () => {
+  const storage = makeMockOpfsStorage({
+    supportMove: true,
+    moveMode: "two-arg-only",
+    supportSync: true,
+  });
+  const wsSnap = makeFakeKwsn(new Uint8Array([0x01, 0x02]), 2, 1);
+  const brSnapA = makeFakeKwsn(new Uint8Array([0xaa, 0xbb, 0xcc]), 2, 1);
+  const brSnapB = makeFakeKwsn(new Uint8Array([0xdd, 0xee]), 2, 0);
+
+  const names = buildBranchFileNames("minimal", "tag1", "snap/1..bad");
+  assert.equal(names.dataFile, "kido-br-minimal-tag1-snap_1__bad.kwsn");
+  assert.equal(names.tmpFile, "kido-br-minimal-tag1-snap_1__bad.kwsn.tmp");
+
+  await saveOpfsWorkspace({
+    profile: "minimal",
+    manifestTag: "tag1",
+    snapshotBytes: wsSnap,
+    storage,
+  });
+
+  const savedA = await saveOpfsBranchSnapshot({
+    profile: "minimal",
+    manifestTag: "tag1",
+    storageKey: "snap-1",
+    snapshotBytes: brSnapA,
+    storage,
+  });
+  assert.equal(savedA.ok, true);
+  assert.equal(savedA.available, true);
+  assert.equal(savedA.bytes, brSnapA.byteLength);
+
+  await saveOpfsBranchSnapshot({
+    profile: "minimal",
+    manifestTag: "tag1",
+    storageKey: "snap-2",
+    snapshotBytes: brSnapB,
+    storage,
+  });
+
+  // Saving a newer workspace manifest tag must NOT prune branch files.
+  await saveOpfsWorkspace({
+    profile: "minimal",
+    manifestTag: "tag2",
+    snapshotBytes: wsSnap,
+    storage,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const loadedA = await loadOpfsBranchSnapshot({
+    profile: "minimal",
+    manifestTag: "tag1",
+    storageKey: "snap-1",
+    storage,
+  });
+  assert.equal(loadedA.found, true);
+  assert.deepEqual(loadedA.bytes, brSnapA);
+
+  // Deleting snap-1 leaves snap-2 and workspace file untouched.
+  const delA = await deleteOpfsBranchSnapshot({
+    profile: "minimal",
+    manifestTag: "tag1",
+    storageKey: "snap-1",
+    storage,
+  });
+  assert.equal(delA.ok, true);
+  assert.equal(delA.removed, 1);
+  const afterDelA = await loadOpfsBranchSnapshot({
+    profile: "minimal",
+    manifestTag: "tag1",
+    storageKey: "snap-1",
+    storage,
+  });
+  assert.equal(afterDelA.found, false);
+
+  // Corrupt branch snapshot auto-purges cleanly.
+  const dir = storage._dirs.get("kido-workspace-v1");
+  dir.set("kido-br-minimal-tag1-snap-2.kwsn", new Uint8Array([0, 1, 2]));
+  const corrupt = await loadOpfsBranchSnapshot({
+    profile: "minimal",
+    manifestTag: "tag1",
+    storageKey: "snap-2",
+    storage,
+  });
+  assert.equal(corrupt.found, false);
+  assert.equal(corrupt.corrupted, true);
+  assert.equal(dir.has("kido-br-minimal-tag1-snap-2.kwsn"), false);
+
+  // clearOpfsBranches removes only branch files and leaves saved workspace intact.
+  await saveOpfsBranchSnapshot({
+    profile: "minimal",
+    manifestTag: "tag2",
+    storageKey: "snap-3",
+    snapshotBytes: brSnapB,
+    storage,
+  });
+  const clearedBr = await clearOpfsBranches({ profile: "minimal", storage });
+  assert.equal(clearedBr.ok, true);
+  assert.equal(clearedBr.removed, 1);
+  const wsStillHere = await loadOpfsWorkspace({ profile: "minimal", manifestTag: "tag2", storage });
+  assert.equal(wsStillHere.found, true);
+
+  // Per-tab sessionPrefix clearing removes only that session's branch files across profiles without touching other tabs.
+  await saveOpfsBranchSnapshot({
+    profile: "minimal",
+    manifestTag: "tag2",
+    storageKey: "tabA-snap-1",
+    snapshotBytes: brSnapA,
+    storage,
+  });
+  await saveOpfsBranchSnapshot({
+    profile: "emlx",
+    manifestTag: "tag2",
+    storageKey: "tabA-snap-2",
+    snapshotBytes: brSnapB,
+    storage,
+  });
+  await saveOpfsBranchSnapshot({
+    profile: "minimal",
+    manifestTag: "tag2",
+    storageKey: "tabB-snap-1",
+    snapshotBytes: brSnapA,
+    storage,
+  });
+  const clearedTabA = await clearOpfsBranches({ sessionPrefix: "tabA", storage });
+  assert.equal(clearedTabA.ok, true);
+  assert.equal(clearedTabA.removed, 2);
+  const tabBStillHere = await loadOpfsBranchSnapshot({
+    profile: "minimal",
+    manifestTag: "tag2",
+    storageKey: "tabB-snap-1",
+    storage,
+  });
+  assert.equal(tabBStillHere.found, true);
+});
+
+test("atomicWriteOpfsFile cleans up partial .tmp file on write error (QuotaExceededError)", async () => {
+  const storage = makeMockOpfsStorage({ supportMove: true, supportSync: true });
+  const dir = await (await storage.getDirectory()).getDirectoryHandle("kido-workspace-v1");
+  const origGetFileHandle = dir.getFileHandle.bind(dir);
+  dir.getFileHandle = async (name, opts) => {
+    const fh = await origGetFileHandle(name, opts);
+    fh.createSyncAccessHandle = async () => ({
+      truncate() {},
+      write() {
+        const err = new Error("QuotaExceededError: OPFS full");
+        err.name = "QuotaExceededError";
+        throw err;
+      },
+      flush() {},
+      close() {},
+    });
+    return fh;
+  };
+  const customStorage = {
+    async getDirectory() {
+      return {
+        async getDirectoryHandle() {
+          return dir;
+        },
+      };
+    },
+  };
+  const snap = makeFakeKwsn(new Uint8Array([1, 2, 3, 4]), 2, 1);
+  await assert.rejects(
+    () =>
+      saveOpfsBranchSnapshot({
+        profile: "minimal",
+        manifestTag: "q1",
+        storageKey: "quota-snap",
+        snapshotBytes: snap,
+        storage: customStorage,
+      }),
+    /QuotaExceededError/,
+  );
+  assert.equal(dir._files.has("kido-br-minimal-q1-quota-snap.kwsn.tmp"), false);
+  assert.equal(dir._files.has("kido-br-minimal-q1-quota-snap.kwsn"), false);
 });

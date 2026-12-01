@@ -1326,10 +1326,22 @@ export class WebGpuGraphicsEngine {
     this._displayHidden = false;
     this._nextLocalHandle = 0x1_0000_0000n;
     this._frameCount = 0;
+    this._drawCallCount = 0;
+    this._frameDrawCalls = 0;
+    this._lastFrameDrawCalls = 0;
     this._fpsWindowStart = 0;
     this._fpsWindowFrames = 0;
     this._lastFrameTime = 0;
     this._lastFps = 0;
+  }
+
+  getStats() {
+    return {
+      frameCount: this._frameCount,
+      fps: this._lastFps,
+      drawCalls: this._drawCallCount,
+      frameDrawCalls: this._lastFrameDrawCalls,
+    };
   }
 
   _shaderStageBits() {
@@ -1610,6 +1622,8 @@ export class WebGpuGraphicsEngine {
     }
 
     this._frameCount++;
+    this._lastFrameDrawCalls = this._frameDrawCalls;
+    this._frameDrawCalls = 0;
     const now = performance.now();
     if (
       this._fpsWindowStart === 0 ||
@@ -1635,6 +1649,8 @@ export class WebGpuGraphicsEngine {
       height: h,
       fps: this._lastFps,
       frameCount: this._frameCount,
+      drawCalls: this._drawCallCount,
+      frameDrawCalls: this._lastFrameDrawCalls,
     };
     if (this._onFramePresented) {
       try {
@@ -3328,6 +3344,8 @@ export class WebGpuGraphicsEngine {
       case KMTL_GFX_CMD.DRAW_PRIMITIVES:
         this._prepareDraw(rp, cmd.primitiveType, null, ctx);
         pass.draw(cmd.vertexCount, cmd.instanceCount, cmd.vertexStart, cmd.baseInstance);
+        this._drawCallCount++;
+        this._frameDrawCalls++;
         return true;
       case KMTL_GFX_CMD.DRAW_INDEXED_PRIMITIVES: {
         const idxFmt = cmd.indexType === 0 ? "uint16" : "uint32";
@@ -3345,6 +3363,8 @@ export class WebGpuGraphicsEngine {
           cmd.baseVertex,
           cmd.baseInstance,
         );
+        this._drawCallCount++;
+        this._frameDrawCalls++;
         return true;
       }
       case KMTL_GFX_CMD.DRAW_PRIMITIVES_INDIRECT: {
@@ -3355,6 +3375,8 @@ export class WebGpuGraphicsEngine {
         ctx.ensureBufferUploaded(cmd.bufHandle);
         this._prepareDraw(rp, cmd.primitiveType, null, ctx);
         pass.drawIndirect(brec.gpuBuffer, cmd.bufOffset);
+        this._drawCallCount++;
+        this._frameDrawCalls++;
         return true;
       }
       case KMTL_GFX_CMD.DRAW_INDEXED_PRIMITIVES_INDIRECT: {
@@ -3369,6 +3391,8 @@ export class WebGpuGraphicsEngine {
         this._prepareDraw(rp, cmd.primitiveType, idxFmt, ctx);
         pass.setIndexBuffer(idxRec.gpuBuffer, idxFmt, cmd.indexBufOffset);
         pass.drawIndexedIndirect(indRec.gpuBuffer, cmd.indirectBufOffset);
+        this._drawCallCount++;
+        this._frameDrawCalls++;
         return true;
       }
       default:
@@ -3408,6 +3432,9 @@ export class WebGpuGraphicsEngine {
     this.depthStencils.clear();
     this.renderPipelines.clear();
     this._frameCount = 0;
+    this._drawCallCount = 0;
+    this._frameDrawCalls = 0;
+    this._lastFrameDrawCalls = 0;
     this._fpsWindowStart = 0;
     this._fpsWindowFrames = 0;
     this._lastFrameTime = 0;
