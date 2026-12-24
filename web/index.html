@@ -378,14 +378,18 @@
     <footer class="cmdbar" aria-label="Quick commands">
       <span class="cmdbar-label" id="cmdbar-label">Try</span>
       <div class="cmd-chips" id="cmd-chips">
+        <button type="button" class="chip chip-metal3d" id="chip-metal-3d" data-cmd="/usr/local/bin/kido-metal-3d --frames 180" title="Render a live 3D Darwin QuartzCore (CAMetalLayer) + Metal scene on WebGPU" hidden>Metal 3D</button>
+        <button type="button" class="chip chip-cpu-demo" data-cmd="/usr/local/bin/kido-raytrace --frames 60" title="Multi-core ARM64 3D Monte Carlo path tracer (24-bit ANSI)">Raytrace</button>
+        <button type="button" class="chip chip-cpu-demo" data-cmd="/usr/local/bin/kido-mandelbrot --frames 90" title="Multi-core ARM64 NEON f64x2 Seahorse Valley Mandelbrot flythrough">Fractal</button>
+        <button type="button" class="chip chip-cpu-demo" data-cmd="/usr/local/bin/kido-fluid --frames 90" title="Multi-core ARM64 2D Navier-Stokes vortex fluid simulation">Fluid</button>
+        <button type="button" class="chip chip-cpu-demo" data-cmd="/usr/local/bin/kido-soft3d --frames 90" title="Multi-core ARM64 2xSSAA pure-CPU 3D software rasterizer">Soft3D</button>
+        <button type="button" class="chip chip-cpu-demo" data-cmd="/usr/local/bin/kido-llm-cpu --steps 128" title="Multi-core ARM64 NEON Q8_0 LLaMA-2 Stories-15M pure-CPU inference">CPU LLM</button>
+        <button type="button" class="chip chip-cpu-demo" data-cmd="/usr/local/bin/kido-bench" title="Multi-core ARM64 integer ALU and AdvSIMD throughput benchmark">CPU Bench</button>
+        <button type="button" class="chip" data-cmd="/usr/local/bin/metal-demo">metal-demo</button>
         <button type="button" class="chip" data-cmd="uname -a">uname -a</button>
         <button type="button" class="chip" data-cmd="sysctl hw">sysctl hw</button>
-        <button type="button" class="chip" data-cmd="/usr/local/bin/metal-demo">metal-demo</button>
-        <button type="button" class="chip chip-metal3d" id="chip-metal-3d" data-cmd="/usr/local/bin/kido-metal-3d --frames 180" title="Render a live 3D Darwin QuartzCore (CAMetalLayer) + Metal scene on WebGPU" hidden>Metal 3D</button>
         <button type="button" class="chip" data-cmd="kl update">kl update</button>
-        <button type="button" class="chip" data-cmd="kl add libffi">kl add libffi</button>
         <button type="button" class="chip" data-cmd="curl -sI https://github.com">curl github.com</button>
-        <button type="button" class="chip" data-cmd="cat /System/Library/CoreServices/SystemVersion.plist">SystemVersion.plist</button>
       </div>
       <div class="cmd-chips" id="cmd-chips-emlx" hidden>
         <button type="button" class="chip chip-emlx" data-cmd='PlayDemo.gpt("To be, or ")' title='Run PlayDemo.gpt("To be, or ") in live IEx'>MicroGPT</button>

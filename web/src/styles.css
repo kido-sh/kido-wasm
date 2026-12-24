@@ -911,6 +911,20 @@ button:focus-visible {
   color: var(--af);
 }
 
+.chip-cpu-demo {
+  border-color: var(--b1);
+  background: var(--s2);
+  color: var(--t1);
+  font-family: var(--sans);
+  font-weight: 600;
+}
+
+.chip-cpu-demo:hover:not(:disabled) {
+  border-color: var(--ab);
+  background: var(--as);
+  color: var(--a);
+}
+
 .cmdbar {
   display: flex;
   align-items: center;
