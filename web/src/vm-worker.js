@@ -3974,14 +3974,19 @@ async function bootVm(
     ramChunkTemplate = "ram-chunks/{hash}.bin";
   }
 
-  // Discover available RAM tiers in manifest (lazySnapshots + legacy default).
+  // Discover available RAM tiers in manifest (full ramSnapshots, optional lazySnapshots, default).
+  const fullRamMap =
+    manifest.ramSnapshots && typeof manifest.ramSnapshots === "object"
+      ? manifest.ramSnapshots
+      : null;
   const lazyMap =
     manifest.lazySnapshots && typeof manifest.lazySnapshots === "object"
       ? manifest.lazySnapshots
       : null;
   const availRamSet = new Set([Math.floor(Number(manifest.guest?.ramMib || 512))]);
-  if (lazyMap) {
-    for (const entry of Object.values(lazyMap)) {
+  for (const map of [fullRamMap, lazyMap]) {
+    if (!map) continue;
+    for (const entry of Object.values(map)) {
       const r = Math.floor(Number(entry?.ramMib || 0));
       if (r >= 512 && r <= maxGuestRamMib) availRamSet.add(r);
     }
@@ -3998,16 +4003,29 @@ async function bootVm(
     requestedVcpus: targetCpus,
     isAuto: rawCpuSelection === "auto" || rawCpuSelection == null,
   });
-  const lazyKey = `${effectiveRamMib}m-${targetCpus}c`;
-  const lazyEntry =
-    effectiveMode === "instant" && lazyMap && lazyMap[lazyKey] && typeof lazyMap[lazyKey].path === "string"
-      ? lazyMap[lazyKey]
+  const configKey = `${effectiveRamMib}m-${targetCpus}c`;
+  const fullRamEntry =
+    effectiveMode === "instant" &&
+    fullRamMap &&
+    fullRamMap[configKey] &&
+    typeof fullRamMap[configKey].path === "string"
+      ? fullRamMap[configKey]
       : null;
-  const selectedSnap = lazyEntry
-    ? lazyEntry
-    : effectiveMode === "instant" && snapshotKind === "smp" && matchedSmpSnap
-      ? matchedSmpSnap
-      : manifest.snapshot;
+  const lazyEntry =
+    !fullRamEntry &&
+    effectiveMode === "instant" &&
+    lazyMap &&
+    lazyMap[configKey] &&
+    typeof lazyMap[configKey].path === "string"
+      ? lazyMap[configKey]
+      : null;
+  const selectedSnap = fullRamEntry
+    ? fullRamEntry
+    : lazyEntry
+      ? lazyEntry
+      : effectiveMode === "instant" && snapshotKind === "smp" && matchedSmpSnap
+        ? matchedSmpSnap
+        : manifest.snapshot;
   const usingLazySnap = Boolean(lazyEntry);
   const smpSnapshotCpus = strategy.smpSnapshotCpus;
   const smpSnapshotCpusList = listSmpSnapshotCpus(
@@ -4114,7 +4132,7 @@ async function bootVm(
       restoreMs = resumedWorkspace.restoreMs;
       cached = true;
     } else if (usingLazySnap) {
-      const bootCacheKey = `${baseTag}-${lazyKey}-${verTag}`;
+      const bootCacheKey = `${baseTag}-${configKey}-${verTag}`;
       const tDl0 = performance.now();
       let bootBytes = await ramCasPool.readBootBundle(bootCacheKey);
       if (bootBytes) {
