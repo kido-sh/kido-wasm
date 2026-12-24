@@ -35,8 +35,10 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Add wasm32 target
-        run: rustup target add wasm32-unknown-unknown
+      - name: Add wasm32 target and nightly toolchain for SMP build
+        run: |
+          rustup target add wasm32-unknown-unknown
+          rustup toolchain install nightly --profile minimal --component rust-src --target wasm32-unknown-unknown
 
       - name: Verify Rust lint and workspace tests
         run: |
@@ -47,14 +49,14 @@ jobs:
         run: |
           node worker/test.mjs
           node web/test/kl-mirror.test.mjs
+          node web/test/mips-hud.test.mjs
           node web/test/webgpu-metal-bridge.test.mjs
 
-      - name: Build release Wasm and web bundle
+      - name: Build release Wasm (1c + SMP) and web bundle
         run: |
-          cargo build --target wasm32-unknown-unknown --release --locked -p kido-wasm-entry
-          cp target/wasm32-unknown-unknown/release/kido_wasm_entry.wasm web/public/kido_wasm_entry.wasm
+          bash scripts/build-wasm-smp.sh
           (cd web && npm ci && npm run build)
-          for f in index.html kido_wasm_entry.wasm og-image.png _headers; do
+          for f in index.html kido_wasm_entry.wasm kido_wasm_entry_smp.wasm og-image.png _headers; do
             test -s "web/dist/$f"
           done
 
@@ -78,9 +80,11 @@ jobs:
         run: |
           mkdir -p release-artifacts
           cp web/dist/kido_wasm_entry.wasm release-artifacts/kido_wasm_entry.wasm
-          (cd release-artifacts && sha256sum kido_wasm_entry.wasm > SHA256SUMS.txt)
+          cp web/dist/kido_wasm_entry_smp.wasm release-artifacts/kido_wasm_entry_smp.wasm
+          (cd release-artifacts && sha256sum kido_wasm_entry.wasm kido_wasm_entry_smp.wasm > SHA256SUMS.txt)
           gh release create "${GITHUB_REF_NAME}" \
             release-artifacts/kido_wasm_entry.wasm \
+            release-artifacts/kido_wasm_entry_smp.wasm \
             release-artifacts/SHA256SUMS.txt \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes

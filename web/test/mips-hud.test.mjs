@@ -18,14 +18,14 @@ import {
   vcpuStateToken,
 } from "../src/mips-hud.js";
 
-test("resolveAutoVcpus leaves 2 host cores, clamps 1..=16, and falls back to 1 without SAB", () => {
-  assert.equal(resolveAutoVcpus(16, true), 14);
-  assert.equal(resolveAutoVcpus(24, true), 16);
-  assert.equal(resolveAutoVcpus(8, true), 6);
-  assert.equal(resolveAutoVcpus(4, true), 2);
-  assert.equal(resolveAutoVcpus(2, true), 1);
+test("resolveAutoVcpus defaults up to 8 host cores and falls back to 1 without SAB", () => {
+  assert.equal(resolveAutoVcpus(16, true), 8);
+  assert.equal(resolveAutoVcpus(24, true), 8);
+  assert.equal(resolveAutoVcpus(8, true), 8);
+  assert.equal(resolveAutoVcpus(4, true), 4);
+  assert.equal(resolveAutoVcpus(2, true), 2);
   assert.equal(resolveAutoVcpus(1, true), 1);
-  assert.equal(resolveAutoVcpus(undefined, true), 2);
+  assert.equal(resolveAutoVcpus(undefined, true), 4);
   assert.equal(resolveAutoVcpus(16, false), 1);
   assert.equal(resolveAutoVcpus(8, false), 1);
 });
@@ -56,7 +56,7 @@ test("parseCpuParam parses auto/1/2/4/8/16 and handles graceful 1-vCPU SAB fallb
 
   const bogus = parseCpuParam("?cpus=banana", 12, true);
   assert.equal(bogus.selection, "auto");
-  assert.equal(bogus.effectiveVcpus, 10);
+  assert.equal(bogus.effectiveVcpus, 8);
 
   const explicit1 = resolveCpuSelection(1, 16, false);
   assert.equal(explicit1.effectiveVcpus, 1);
@@ -239,20 +239,20 @@ test("selectBootStrategy picks SMP v2 snapshot, 1c snapshot, or exact cold boot 
     },
   );
 
-  // Auto with no smpSnapshot in manifest -> 1-vCPU single snapshot (never 1/16 online!).
+  // Auto with no smpSnapshot in manifest -> cold boot requested multi-vCPU SMP.
   assert.deepEqual(
     selectBootStrategy({
       requestedMode: "instant",
       cpuSelection: "auto",
-      requestedVcpus: 16,
+      requestedVcpus: 8,
       sabAvailable: true,
       smpSnapshot: null,
     }),
     {
-      effectiveMode: "instant",
-      snapshotKind: "single",
-      wantSmpWasm: false,
-      configureCpus: 1,
+      effectiveMode: "cold",
+      snapshotKind: null,
+      wantSmpWasm: true,
+      configureCpus: 8,
       smpSnapshotCpus: 0,
     },
   );

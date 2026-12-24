@@ -73,6 +73,7 @@ const TERM_BLINK_MS = 530;
 const elApp = document.getElementById("app");
 const elStage = document.getElementById("stage");
 const elStatMips = document.getElementById("stat-mips");
+const elStatMipsDot = document.getElementById("stat-mips-dot");
 const elStatChunks = document.getElementById("stat-chunks");
 const elStatCache = document.getElementById("stat-cache");
 const elSnapStatus = document.getElementById("snap-status");
@@ -164,6 +165,7 @@ const elTreeFooterBytes = document.getElementById("tree-footer-bytes");
 
 const elTstripVcpus = document.getElementById("tstrip-vcpus");
 const elTstripMips = document.getElementById("tstrip-mips");
+const elTstripMipsDot = document.getElementById("tstrip-mips-dot");
 const elTstripLatency = document.getElementById("tstrip-latency");
 const elTstripOpfs = document.getElementById("tstrip-opfs");
 const elTstripGpu = document.getElementById("tstrip-gpu");
@@ -2364,9 +2366,13 @@ function renderTelemetryStrip() {
   const formatted = formatTelemetryStrip(buildTelemetrySnapshot());
   setTelemetryCell("vcpus", elTstripVcpus, formatted.vcpus, { muted: formatted.vcpus === "n/a" });
   setTelemetryCell("mips", elTstripMips, formatted.mips, {
-    muted: formatted.mips === "n/a",
-    accent: formatted.mips !== "n/a" && !formatted.mips.startsWith("idle"),
+    muted: formatted.mips === "n/a" || !formatted.mipsActive,
+    accent: Boolean(formatted.mipsActive),
   });
+  if (elTstripMipsDot) {
+    elTstripMipsDot.classList.toggle("is-active", Boolean(formatted.mipsActive));
+    elTstripMipsDot.classList.toggle("is-idle", !formatted.mipsActive);
+  }
   setTelemetryCell("latency", elTstripLatency, formatted.latency, {
     muted: formatted.latency === "n/a",
   });
@@ -3549,7 +3555,11 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     worker = null;
   }
 
-  elStatMips.textContent = "-- MIPS";
+  elStatMips.textContent = "0.0 MIPS";
+  if (elStatMipsDot) {
+    elStatMipsDot.classList.remove("is-active");
+    elStatMipsDot.classList.add("is-idle");
+  }
   elStatChunks.textContent = "0 chunks";
   elStatCache.hidden = true;
   elTermMeta.textContent = "";
@@ -3813,10 +3823,14 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           gpuComputeDispatches: latestStats.gpuComputeDispatches,
         });
 
-        const nextMipsText =
-          mips > 0.05 ? `${mips.toFixed(1)} MIPS` : msg.idle ? "idle" : elStatMips.textContent;
+        const isMipsActive = mips >= 0.05;
+        const nextMipsText = isMipsActive ? `${mips.toFixed(1)} MIPS` : "0.0 MIPS";
         if (elStatMips.textContent !== nextMipsText) {
           elStatMips.textContent = nextMipsText;
+        }
+        if (elStatMipsDot) {
+          elStatMipsDot.classList.toggle("is-active", isMipsActive);
+          elStatMipsDot.classList.toggle("is-idle", !isMipsActive);
         }
         const kb = Math.round((msg.fetchedBytes || 0) / 1024);
         const nextChunksText =
@@ -4219,7 +4233,7 @@ async function bootUi() {
     },
   });
   mipsHud.setCpuPlan(cpuPlan, cpuPlan.effectiveVcpus, cpuPlan.effectiveVcpus > 1 && sabAvailable);
-  mipsHud.setVisible(window.innerWidth >= 960);
+  mipsHud.setVisible(false);
 
   if (btnToggleForkTree) {
     btnToggleForkTree.addEventListener("click", () => {

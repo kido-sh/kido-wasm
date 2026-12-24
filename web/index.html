@@ -66,14 +66,15 @@
 
       <div class="topbar-right">
         <div class="stats" aria-label="Emulator telemetry">
-          <span class="stat-item" id="stat-mips" title="Active AArch64 aggregate throughput">-- MIPS</span>
+          <span class="mips-dot is-idle" id="stat-mips-dot" aria-hidden="true"></span>
+          <span class="stat-item stat-mips" id="stat-mips" title="Active AArch64 aggregate throughput">0.0 MIPS</span>
           <span class="stat-sep" aria-hidden="true">/</span>
           <span class="stat-item" id="stat-chunks" title="On-demand 256 KiB disk chunks fetched">0 chunks</span>
           <span class="cache-badge" id="stat-cache" hidden title="Warm snapshot loaded from local OPFS cache">OPFS</span>
         </div>
 
         <button type="button" class="btn btn-subtle btn-tree-toggle is-active" id="btn-toggle-fork-tree" aria-expanded="true" aria-controls="fork-tree-panel" title="Toggle live multi-branch snapshot and fork tree explorer">Branches 1</button>
-        <button type="button" class="btn btn-subtle btn-hud-toggle is-active" id="btn-toggle-hud" aria-expanded="true" aria-controls="mips-hud" title="Toggle live multi-core MIPS and CPU telemetry panel">CPU 1c</button>
+        <button type="button" class="btn btn-subtle btn-hud-toggle" id="btn-toggle-hud" aria-expanded="false" aria-controls="mips-hud" title="Toggle live multi-core MIPS and CPU telemetry panel">CPU 8c</button>
 
         <div class="snap-status" id="snap-status" hidden>
           <span class="snap-pill" id="snap-pill" role="status" aria-live="polite"></span>
@@ -111,7 +112,8 @@
         <span class="tstrip-sep" aria-hidden="true">|</span>
         <div class="tstrip-item" title="Real measured AArch64 throughput and session peak">
           <span class="tstrip-k">MIPS</span>
-          <span class="tstrip-v" id="tstrip-mips">n/a</span>
+          <span class="mips-dot is-idle" id="tstrip-mips-dot" aria-hidden="true"></span>
+          <span class="tstrip-v tstrip-mips" id="tstrip-mips">n/a</span>
         </div>
         <span class="tstrip-sep" aria-hidden="true">|</span>
         <div class="tstrip-item" title="Last measured live snapshot, fork, or branch switch latency">
@@ -288,7 +290,7 @@
         </div>
       </section>
 
-      <aside class="mips-hud" id="mips-hud" aria-label="Live Multi-Core MIPS and JIT Telemetry">
+      <aside class="mips-hud" id="mips-hud" hidden aria-label="Live Multi-Core MIPS and JIT Telemetry">
         <div class="term-bar hud-bar">
           <div class="term-bar-left">
             <span class="hud-title">Telemetry</span>

@@ -83,7 +83,7 @@ export function resolveAutoVcpus(hwConcurrency, sabAvailable) {
   if (!sabAvailable) return 1;
   const raw = Number(hwConcurrency);
   const hostCores = Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 4;
-  return Math.min(MAX_SMP_VCPUS, Math.max(1, hostCores - 2));
+  return Math.min(8, Math.max(1, hostCores));
 }
 
 /**
@@ -224,22 +224,12 @@ export function selectBootStrategy({
     };
   }
 
-  if (!isAuto) {
-    return {
-      effectiveMode: "cold",
-      snapshotKind: null,
-      wantSmpWasm: true,
-      configureCpus: clampedReq,
-      smpSnapshotCpus,
-    };
-  }
-
   return {
-    effectiveMode: "instant",
-    snapshotKind: "single",
-    wantSmpWasm: false,
-    configureCpus: 1,
-    smpSnapshotCpus: 0,
+    effectiveMode: "cold",
+    snapshotKind: null,
+    wantSmpWasm: true,
+    configureCpus: clampedReq,
+    smpSnapshotCpus,
   };
 }
 
@@ -499,8 +489,8 @@ export class MipsHudController {
     if (this.elEngine) {
       this.elEngine.textContent =
         this.smpMode && this.activeVcpus > 1
-          ? `Kirito JIT + Wasm SMP (${this.activeVcpus}w)`
-          : "Kirito JIT (1w)";
+          ? `Wasm JIT (${this.activeVcpus}c)`
+          : "Wasm JIT (1c)";
     }
 
     if (this.toggleBtn) {
@@ -726,38 +716,38 @@ export class MipsHudController {
           "jitBlocks",
           this.elJitBlocks,
           `${formatCompactCount(blocks)} (${hitPct}%)`,
-          `Kirito JIT: ${blocks} compiled blocks (${hitPct}% hit)`,
+          `Wasm JIT: ${blocks} compiled blocks (${hitPct}% hit)`,
         );
       } else if (blocks > 0) {
         this._setText(
           "jitBlocks",
           this.elJitBlocks,
-          `${formatCompactCount(blocks)} Kirito`,
-          `Kirito JIT: ${blocks} compiled blocks`,
+          `${formatCompactCount(blocks)} JIT`,
+          `Wasm JIT: ${blocks} compiled blocks`,
         );
       } else if (Number(stats.jitTableCapacity || 0) > 0) {
-        this._setText("jitBlocks", this.elJitBlocks, "0 (Kirito)", "Kirito JIT armed");
+        this._setText("jitBlocks", this.elJitBlocks, "0 (JIT)", "Wasm JIT armed");
       } else {
         this._setText("jitBlocks", this.elJitBlocks, "0 (interp)", "Interpreter mode");
       }
     }
     if (this.elEngine) {
-      const hasKirito = Number(stats.jitTableCapacity || 0) > 0 || Number(stats.jitBlocks || 0) > 0;
+      const hasJit = Number(stats.jitTableCapacity || 0) > 0 || Number(stats.jitBlocks || 0) > 0;
       if (this.smpMode && this.activeVcpus > 1) {
         this._setText(
           "engine",
           this.elEngine,
-          hasKirito ? `Kirito SMP ${this.activeVcpus}w` : `Wasm SMP ${this.activeVcpus}w`,
-          hasKirito
-            ? `Kirito JIT + Wasm SMP (${this.activeVcpus} workers)`
+          hasJit ? `Wasm JIT (${this.activeVcpus}c)` : `Wasm SMP (${this.activeVcpus}c)`,
+          hasJit
+            ? `Wasm JIT + SMP (${this.activeVcpus} workers)`
             : `Wasm SMP (${this.activeVcpus} workers)`,
         );
       } else {
         this._setText(
           "engine",
           this.elEngine,
-          hasKirito ? "Kirito JIT 1w" : "Wasm 1c",
-          hasKirito ? "Kirito JIT (1 worker)" : "Wasm interpreter (1 worker)",
+          hasJit ? "Wasm JIT (1c)" : "Wasm (1c)",
+          hasJit ? "Wasm JIT (1 worker)" : "Wasm interpreter (1 worker)",
         );
       }
     }

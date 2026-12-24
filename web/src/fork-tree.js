@@ -132,12 +132,11 @@ export function formatTelemetryStrip(input = {}) {
         : "";
     if (rawMips >= 0.05) {
       mips = `${formatMipsValue(rawMips)} MIPS${peakSuffix}`;
-    } else if (idle) {
-      mips = `idle${peakSuffix}`;
     } else {
       mips = `0.0 MIPS${peakSuffix}`;
     }
   }
+  const mipsActive = ready && hasMipsSample && Number.isFinite(rawMips) && rawMips >= 0.05;
 
   const snapMs =
     typeof input.lastSnapshotMs === "number" && Number.isFinite(input.lastSnapshotMs) && input.lastSnapshotMs > 0
@@ -227,6 +226,7 @@ export function formatTelemetryStrip(input = {}) {
   return {
     vcpus,
     mips,
+    mipsActive,
     latency,
     opfsDelta,
     webgpu,
