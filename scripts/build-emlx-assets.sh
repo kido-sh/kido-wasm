@@ -306,7 +306,7 @@ gzip -c -9 "$IMAGE_DIR/initrd.cpio" > "$OUT_DIR/initrd.cpio.gz"
   --packed-disk "$OUT_DIR" \
   --memory "$RAM_MIB" \
   --gpu \
-  --boot-args "serial=3 rd=disk0s2 -s" \
+  --boot-args "serial=3 rd=disk0s2 kido_rtc_delay=0 -s" \
   --max-steps 15000000000 \
   --stop-on-undef \
   --input-wait "# " \
@@ -327,7 +327,7 @@ if [[ "${SMP_CPUS}" -ge 2 ]]; then
     --packed-disk "$OUT_DIR" \
     --memory "$RAM_MIB" \
     --gpu \
-    --boot-args "serial=3 rd=disk0s2 -s" \
+    --boot-args "serial=3 rd=disk0s2 kido_rtc_delay=0 -s" \
     --max-steps 40000000000 \
     --stop-on-undef \
     --input-wait "# " \
@@ -383,7 +383,7 @@ manifest = {
         "initrdBytes": int(initrd_b),
         "initrdGzip": True,
         "ramMib": int(ram_mib),
-        "bootArgs": "serial=3 rd=disk0s2 -s",
+        "bootArgs": "serial=3 rd=disk0s2 kido_rtc_delay=0 -s",
         "autoCommand": "/usr/local/bin/emlx-iex",
     },
     "diskManifest": "disk.manifest.json",
