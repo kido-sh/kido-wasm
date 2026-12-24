@@ -647,6 +647,19 @@ pub fn refill_fast_tlb_nofault<B: SystemBus>(
         return 0;
     }
 
+    // Snapshot SMP TLBI shootdown epoch before walking Stage-1 page tables.
+    // If this vCPU is behind or a peer broadcasts a TLBI during the walk, bail cleanly
+    // to the outer loop so pending shootdowns are drained before filling fast_tlb.
+    let start_tlbi_epoch = bus.smp_shared().map(|s| {
+        s.tlb_global_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    });
+    if let Some(ep) = start_tlbi_epoch {
+        if ep != cpu.local_tlb_epoch {
+            return 0;
+        }
+    }
+
     // Stage-1 walk (pure read-only on error -> zero architectural side effects).
     cpu.tlb_misses += 1;
     if let Some(shared) = bus.smp_shared() {
@@ -657,6 +670,15 @@ pub fn refill_fast_tlb_nofault<B: SystemBus>(
     let Ok(res) = walk_stage1(cpu, bus, raw_va, el, access) else {
         return 0;
     };
+    if let Some(ep) = start_tlbi_epoch {
+        if bus.smp_shared().is_some_and(|s| {
+            s.tlb_global_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != ep
+        }) {
+            return 0;
+        }
+    }
     let pa_page = res.pa & !page_mask;
     let ram_off = bus.ram_offset(pa_page, page_size).unwrap_or(usize::MAX);
     if ram_off == usize::MAX {
@@ -681,6 +703,16 @@ pub fn refill_fast_tlb_nofault<B: SystemBus>(
         return 0;
     }
 
+    // On a load miss, install read-only permissions into FastTlbEntry and defer
+    // dirty-page marking until an actual write miss occurs (preserves COW and SMC
+    // write traps while avoiding false dirty marks on read-only pages).
+    let fast_perms = if is_write {
+        bus.mark_ram_dirty(ram_off, page_size);
+        res.perms
+    } else {
+        res.perms & !(PERM_EL0_W | PERM_EL1_W)
+    };
+
     cpu.tlb_aux[idx] = TlbAux {
         va_page,
         pa_page,
@@ -692,14 +724,11 @@ pub fn refill_fast_tlb_nofault<B: SystemBus>(
         is_block: res.block_shift > page_shift,
     };
     cpu.set_non_global_tlb_slot(idx, !res.global);
-    if is_write || (res.perms & (PERM_EL1_W | PERM_EL0_W)) != 0 {
-        bus.mark_ram_dirty(ram_off, page_size);
-    }
 
     let host_ram_ptr = (bus.ram_raw_ptr() as usize).wrapping_add(ram_off) as u32;
     let meta = tlb_gen_shifted
         | if has_jit { FAST_TLB_FLAG_HAS_JIT_CODE } else { 0 }
-        | encode_fast_tlb_perms(res.perms);
+        | encode_fast_tlb_perms(fast_perms);
     cpu.fast_tlb[idx] = FastTlbEntry {
         va_page: va_vpn,
         host_ram_ptr,

@@ -208,4 +208,9 @@ pub trait VirtioDevice: Send {
         0
     }
     fn set_metal_host_checkpoint(&mut self, _blob: Vec<u8>) {}
+    fn metal_push_input_events(&mut self, _raw_events: &[u8]) -> u32 {
+        0
+    }
+    fn metal_set_input_caps(&mut self, _tier: u32, _source_max_hz: u32, _cap_flags: u32) {}
+    fn metal_clear_input_queue(&mut self) {}
 }

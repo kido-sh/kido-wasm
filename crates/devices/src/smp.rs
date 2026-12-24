@@ -1584,6 +1584,21 @@ impl SmpMachine {
         dev.pci.set_metal_host_checkpoint(blob);
     }
 
+    pub fn metal_push_input_events(&self, raw_events: &[u8]) -> u32 {
+        let mut dev = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        dev.pci.metal_push_input_events(raw_events)
+    }
+
+    pub fn metal_set_input_caps(&self, tier: u32, source_max_hz: u32, cap_flags: u32) {
+        let mut dev = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        dev.pci.metal_set_input_caps(tier, source_max_hz, cap_flags);
+    }
+
+    pub fn metal_clear_input_queue(&self) {
+        let mut dev = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        dev.pci.metal_clear_input_queue();
+    }
+
     pub fn flush_metal_completions(&self) {
         let mut dev = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         let SharedDevices { pci, ram, .. } = &mut *dev;

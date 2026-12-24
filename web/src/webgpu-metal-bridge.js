@@ -858,8 +858,9 @@ export class WebGpuMetalBridge {
     }
   }
 
-  async createBuffer(handle, shmOffset, alignedLen) {
+  async createBuffer(handle, shmOffset, alignedLen, options = 0) {
     this._assertAlive();
+    const isPrivate = ((Number(options) >> 4) & 0xf) === 2;
     assertSafeNonNegInt(shmOffset, "shmOffset");
     assertSafeNonNegInt(alignedLen, "alignedLen");
     if (alignedLen === 0) {
@@ -916,6 +917,8 @@ export class WebGpuMetalBridge {
         size,
         gen,
         gpuBuffer,
+        isPrivate,
+        options: Number(options) >>> 0,
         numChunks,
         chunkHashes: new Uint32Array(numChunks * 2),
         chunkSynced: new Uint8Array(numChunks),
@@ -2210,7 +2213,7 @@ export class WebGpuMetalBridge {
 
     // 5. Restore GPU buffers backed by already-restored BAR4 SHM.
     for (const b of meta.buffers || []) {
-      await this.createBuffer(BigInt(b.h), b.shmOffset, b.size);
+      await this.createBuffer(BigInt(b.h), b.shmOffset, b.size, b.options || 0);
     }
 
     // 6. Restore graphics and display objects (surfaces, textures + pixels, samplers, DS, render PSOs).
@@ -2273,6 +2276,9 @@ export class WebGpuMetalBridge {
       if (!brec) {
         throw new Error(`unknown buffer handle ${handle}`);
       }
+      if (brec.isPrivate) {
+        return;
+      }
       const shm = this._getShm();
       const hi = maxByte === Infinity ? brec.size : Math.min(brec.size, maxByte);
       this._syncBufferRangeToGpu(brec, shm, commitSeq, minByte, hi);
@@ -2280,7 +2286,7 @@ export class WebGpuMetalBridge {
 
     const markBufferWritable = (handle, gen, minByte = 0, maxByte = Infinity) => {
       const brec = this.buffers.get(handle);
-      if (!brec || brec.gen !== gen) return;
+      if (!brec || brec.gen !== gen || brec.isPrivate) return;
       const lo = Math.max(0, minByte & ~3);
       const hi = Math.min(brec.size, maxByte === Infinity ? brec.size : alignUp4(maxByte));
       if (lo >= hi) return;

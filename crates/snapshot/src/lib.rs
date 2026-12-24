@@ -1953,3 +1953,90 @@ where
     )?;
     Ok((machine, hdr))
 }
+
+/// Pure, zero-VM-state transcoding of any valid v1 or v2 `KWSN` snapshot (raw, lz4, or deflate)
+/// into an uncompressed (`SnapshotCompression::Raw`) sparse `KWSN` buffer for fast OPFS reload.
+pub fn transcode_kwsn_to_raw(bytes: &[u8]) -> Result<ChunkedSnapshotBuf, String> {
+    let hdr = inspect_snapshot_header(bytes)?;
+    let compressed_payload = &bytes[HEADER_LEN..];
+
+    let mut comp_hasher = Crc32::new();
+    comp_hasher.update(compressed_payload);
+    let actual_comp_crc = comp_hasher.finalize();
+    if actual_comp_crc != hdr.compressed_crc32 {
+        return Err(format!(
+            "snapshot compressed CRC32 mismatch: expected {:#010x}, got {actual_comp_crc:#010x}",
+            hdr.compressed_crc32
+        ));
+    }
+
+    let mut out = ChunkedSnapshotBuf::new_with_header_placeholder()?;
+    if hdr.compression == SnapshotCompression::Raw {
+        if compressed_payload.len() as u64 != hdr.uncompressed_len {
+            return Err("raw snapshot payload length mismatch".to_string());
+        }
+        out.write_all(compressed_payload)
+            .map_err(|e| format!("raw copy error: {e}"))?;
+    } else {
+        let mut uncomp_crc = Crc32::new();
+        let mut total_written = 0u64;
+        let mut copy_from = |reader: &mut dyn Read| -> Result<(), String> {
+            let mut scratch = [0u8; 65_536];
+            loop {
+                let n = reader
+                    .read(&mut scratch)
+                    .map_err(|e| format!("snapshot transcode decompress error: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                total_written = total_written
+                    .checked_add(n as u64)
+                    .ok_or_else(|| "snapshot uncompressed length overflow".to_string())?;
+                if total_written > hdr.uncompressed_len {
+                    return Err("snapshot uncompressed stream exceeded declared length".to_string());
+                }
+                uncomp_crc.update(&scratch[..n]);
+                out.write_all(&scratch[..n])
+                    .map_err(|e| format!("snapshot transcode write error: {e}"))?;
+            }
+            Ok(())
+        };
+
+        match hdr.compression {
+            SnapshotCompression::Lz4 => {
+                let mut dec = lz4_flex::frame::FrameDecoder::new(compressed_payload);
+                copy_from(&mut dec)?;
+            }
+            SnapshotCompression::Deflate => {
+                let mut dec = DeflateDecoder::new(compressed_payload);
+                copy_from(&mut dec)?;
+                if dec.total_in() != compressed_payload.len() as u64 {
+                    return Err("snapshot deflate stream has trailing compressed bytes".to_string());
+                }
+            }
+            SnapshotCompression::Raw => unreachable!(),
+        }
+
+        if total_written != hdr.uncompressed_len {
+            return Err(format!(
+                "snapshot uncompressed size mismatch: got {total_written}, expected {}",
+                hdr.uncompressed_len
+            ));
+        }
+        let actual_crc = uncomp_crc.finalize();
+        if actual_crc != hdr.uncompressed_crc32 {
+            return Err(format!(
+                "snapshot uncompressed CRC32 mismatch: expected {:#010x}, got {actual_crc:#010x}",
+                hdr.uncompressed_crc32
+            ));
+        }
+    }
+
+    let mut raw_hdr = [0u8; HEADER_LEN];
+    raw_hdr.copy_from_slice(&bytes[..HEADER_LEN]);
+    raw_hdr[12] = SnapshotCompression::Raw as u8;
+    raw_hdr[40..48].copy_from_slice(&hdr.uncompressed_len.to_le_bytes());
+    raw_hdr[48..52].copy_from_slice(&hdr.uncompressed_crc32.to_le_bytes());
+    out.write_header(&raw_hdr);
+    Ok(out)
+}

@@ -603,6 +603,7 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
             enable_base_cache: true,
             enable_structured_loops: true,
             side_exit_slow_mem: true,
+            enable_tlb_refill: false,
             smp: is_smp,
             shared_memory_max_pages: if shared_memory_max_pages > 0 {
                 Some(shared_memory_max_pages)

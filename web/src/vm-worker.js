@@ -19,6 +19,11 @@ import {
   saveOpfsWorkspace,
 } from "./opfs-workspace.js";
 import { OpfsRamCasPool, decodeCasTable } from "./opfs-ram-pool.js";
+import { OpfsBootCache } from "./opfs-boot-cache.js";
+import {
+  KMTL_INPUT_EVENT_BYTES,
+  MetalInputRingReader,
+} from "./metal-input-ring.js";
 import { MTL_FUNCTION_TYPE } from "./webgpu-graphics.js";
 import {
   KMTL_STATUS,
@@ -180,6 +185,7 @@ let activeSmpMaxMemoryPages = 16384;
 let ramBaseUrl = null;
 let ramChunkTemplate = "ram-chunks/{hash}.bin";
 const ramCasPool = new OpfsRamCasPool();
+const opfsBootCache = new OpfsBootCache();
 let ramCasHashByChunk = new Map();
 let ramCasPairsForWorkers = [];
 let ramPrefetchGeneration = 0;
@@ -292,6 +298,10 @@ let metalPumping = false;
 let metalIdleWaiters = [];
 let metalLastResetGen = 0n;
 let metalBootGen = 0;
+let metalSurfaceGen = 0;
+const activeMetalSurfaces = new Set();
+let metalInputReader = null;
+const metalInputDrainBuf = new Uint8Array(64 * KMTL_INPUT_EVENT_BYTES);
 let pendingForkPrepare = null;
 let pendingOffscreenCanvas = null;
 let pendingCanvasWidth = 0;
@@ -2756,13 +2766,15 @@ function compileLibraryShaderViaWasm(
 
 function buildMetalBridgeOptions() {
   const hasCachedLibraryFfi =
-    Boolean(wasmExports?.vm_metal_register_library) &&
-    Boolean(wasmExports?.vm_metal_compile_library_kernel);
+    !wasmExports ||
+    (Boolean(wasmExports?.vm_metal_register_library) &&
+      Boolean(wasmExports?.vm_metal_compile_library_kernel));
   const hasGetLibraryFfi =
-    Boolean(wasmExports?.vm_metal_get_library_len) &&
-    Boolean(wasmExports?.vm_metal_get_library_ptr);
-  const hasShaderFfi = Boolean(wasmExports?.vm_metal_compile_library_shader);
-  const hasListFnsFfi = Boolean(wasmExports?.vm_metal_list_library_functions);
+    !wasmExports ||
+    (Boolean(wasmExports?.vm_metal_get_library_len) &&
+      Boolean(wasmExports?.vm_metal_get_library_ptr));
+  const hasShaderFfi = !wasmExports || Boolean(wasmExports?.vm_metal_compile_library_shader);
+  const hasListFnsFfi = !wasmExports || Boolean(wasmExports?.vm_metal_list_library_functions);
   return {
     registerLibraryFn: hasCachedLibraryFfi ? registerMetallibViaWasm : null,
     unregisterLibraryFn: hasCachedLibraryFfi ? unregisterMetallibViaWasm : null,
@@ -2836,6 +2848,65 @@ function syncMetalDisplayFeature() {
   }
 }
 
+function emitGpuSurfaceState(active, width = 0, height = 0, scaleMilli = pendingCanvasScaleMilli) {
+  self.postMessage({
+    type: "gpu-surface-state",
+    active: Boolean(active),
+    vmGen: metalBootGen,
+    surfaceGen: metalSurfaceGen,
+    width: width | 0,
+    height: height | 0,
+    scaleMilli: scaleMilli | 0,
+  });
+}
+
+function pushInputBytesToWasm(bytes) {
+  if (
+    !bytes ||
+    bytes.byteLength < KMTL_INPUT_EVENT_BYTES ||
+    !wasmExports?.vm_metal_push_input_events ||
+    !wasmExports?.wasm_alloc ||
+    !wasmExports?.wasm_dealloc
+  ) {
+    return 0;
+  }
+  const ptr = copyIntoWasm(bytes);
+  try {
+    return wasmExports.vm_metal_push_input_events(ptr, bytes.byteLength) | 0;
+  } finally {
+    wasmExports.wasm_dealloc(ptr, bytes.byteLength);
+  }
+}
+
+function syncMetalInputCapsToWasm() {
+  if (!metalInputReader || !wasmExports?.vm_metal_set_input_caps) return;
+  const caps = metalInputReader.readCaps();
+  try {
+    wasmExports.vm_metal_set_input_caps(
+      caps.tier >>> 0,
+      caps.sourceMaxHz >>> 0,
+      caps.capFlags >>> 0,
+    );
+  } catch {
+    // Non-fatal if VM is not yet initialized.
+  }
+}
+
+function drainMetalInputToWasm() {
+  if (!metalInputReader || activeMetalSurfaces.size === 0 || !wasmExports?.vm_metal_push_input_events) {
+    return;
+  }
+  const nBytes = metalInputReader.drainInto(
+    metalInputDrainBuf,
+    64,
+    metalBootGen,
+    metalSurfaceGen,
+  );
+  if (nBytes > 0) {
+    pushInputBytesToWasm(metalInputDrainBuf.subarray(0, nBytes));
+  }
+}
+
 function getMetalCapabilitySnapshot() {
   if (!metalBridge) {
     return {
@@ -2860,27 +2931,49 @@ function emitMetalInfo() {
   });
 }
 
+let pendingMetalCreatePromise = null;
+
+function prewarmWebGpuBridge() {
+  if (metalBridge && !metalBridge.isLost()) {
+    return Promise.resolve(metalBridge);
+  }
+  if (!pendingMetalCreatePromise) {
+    pendingMetalCreatePromise = WebGpuMetalBridge.create(
+      getMetalShmView,
+      compileMetallibViaWasm,
+      listMetallibKernelsViaWasm,
+      buildMetalBridgeOptions(),
+    )
+      .then((b) => {
+        metalBridge = b;
+        return b;
+      })
+      .catch(() => {
+        metalBridge = null;
+        return null;
+      })
+      .finally(() => {
+        pendingMetalCreatePromise = null;
+      });
+  }
+  return pendingMetalCreatePromise;
+}
+
 async function initWebGpuMetal() {
   if (!wasmExports || !wasmExports.vm_configure_metal) {
     metalBridge = null;
     emitMetalInfo();
     return null;
   }
+  if (pendingMetalCreatePromise) {
+    await pendingMetalCreatePromise;
+  }
   if (metalBridge && !metalBridge.isLost()) {
     await metalBridge.waitQueue().catch(() => {});
     metalBridge.reset();
   } else {
     metalBridge = null;
-    try {
-      metalBridge = await WebGpuMetalBridge.create(
-        getMetalShmView,
-        compileMetallibViaWasm,
-        listMetallibKernelsViaWasm,
-        buildMetalBridgeOptions(),
-      );
-    } catch {
-      metalBridge = null;
-    }
+    await prewarmWebGpuBridge();
   }
   if (!metalBridge) {
     wasmExports.vm_configure_metal(0, 0, 0, 64, 0n, 0, 0, 0, 0, 0, 0);
@@ -2991,7 +3084,11 @@ async function executeOneHostMetalReq(reqBuf) {
           assertReqBytes(reqBuf, REQ_BUF_LEN, "CREATE_BUFFER");
           const shmOff = Number(view.getBigUint64(HOST_HDR_LEN, true));
           const alignedLen = Number(view.getBigUint64(HOST_HDR_LEN + 8, true));
-          await metalBridge.createBuffer(handle, shmOff, alignedLen);
+          const bufOptions =
+            reqBuf.byteLength >= HOST_HDR_LEN + 32
+              ? Number(view.getBigUint64(HOST_HDR_LEN + 24, true) & 0xffffffffn)
+              : 0;
+          await metalBridge.createBuffer(handle, shmOff, alignedLen, bufOptions);
           break;
         }
         case HOST_METAL_OP.DESTROY_BUFFER:
@@ -3199,10 +3296,20 @@ async function executeOneHostMetalReq(reqBuf) {
           extra = info.infoBytes;
           arg0 = BigInt(info.width >>> 0) | (BigInt(info.height >>> 0) << 32n);
           arg1 = BigInt(info.scaleMilli >>> 0) | (BigInt(info.stateFlags >>> 0) << 32n);
+          activeMetalSurfaces.add(handle);
+          metalSurfaceGen++;
+          syncMetalInputCapsToWasm();
+          emitGpuSurfaceState(true, info.width, info.height, info.scaleMilli);
           break;
         }
         case HOST_METAL_OP.DESTROY_SURFACE:
           metalBridge.destroySurface(handle);
+          activeMetalSurfaces.delete(handle);
+          if (activeMetalSurfaces.size === 0) {
+            metalSurfaceGen++;
+            wasmExports?.vm_metal_clear_input_queue?.();
+            emitGpuSurfaceState(false);
+          }
           break;
         case HOST_METAL_OP.CONFIGURE_SURFACE: {
           assertReqBytes(reqBuf, HOST_HDR_LEN + REQ_SURF_DESC_LEN + 4, "CONFIGURE_SURFACE");
@@ -3320,6 +3427,7 @@ async function processPendingMetalRequests(gen) {
         if (!running || gen !== metalBootGen || !wasmExports) {
           return;
         }
+        drainMetalInputToWasm();
         if (res.reqId !== 0n) {
           completeMetalReqInWasm(res.reqId, res.status, res.arg0, res.arg1, res.extra);
         }
@@ -3549,6 +3657,11 @@ function stopLoop() {
   lastPerCpuStates = [0];
   lastIdleStatsSig = "";
   metalBootGen++;
+  if (activeMetalSurfaces.size > 0) {
+    activeMetalSurfaces.clear();
+    metalSurfaceGen++;
+    emitGpuSurfaceState(false);
+  }
   metalPumping = false;
   lastMetalRpcMs = 0;
   notifyMetalIdleWaiters();
@@ -3581,6 +3694,7 @@ function wakeFromIdle() {
 
 function pumpStep() {
   if (!running || pausedForSnapshot || !wasmExports || metalPumping) return;
+  drainMetalInputToWasm();
   const t0 = performance.now();
   const baseBudget =
     interactiveBurstRemaining > 0 ? BATCH_INSNS_INITIAL : currentBatchInsns;
@@ -3918,36 +4032,85 @@ async function bootVm(
     message: mode === "instant" ? "Fetching Darwin manifest..." : `Preparing ${requestedVcpus}-vCPU cold boot...`,
   });
 
-  if (resetWorkspace) {
-    await clearOpfsWorkspace({ profile: currentProfile });
+  const baseTag = sanitizeCacheTag(baseUrl.pathname);
+
+  // Overlap WebGPU adapter/device probe, Wasm instantiation, OPFS handles, and SWR manifest load at t=0!
+  const earlyWantSmp =
+    canUseSharedMemory() &&
+    (rawCpuSelection === "auto" ||
+      requestedVcpus > 1 ||
+      Boolean(rawSmpWasmUrl || precompiledSmpWasm));
+  const webGpuPrewarmPromise = prewarmWebGpuBridge();
+  const earlyWasmPromise = ensureWasm(
+    rawWasmUrl,
+    precompiledWasm,
+    earlyWantSmp,
+    rawSmpWasmUrl,
+    precompiledSmpWasm,
+  );
+  const bootCacheOpenPromise = opfsBootCache.open();
+  const ramCasOpenPromise = ramCasPool.open();
+
+  const cleanupPromise = resetWorkspace
+    ? Promise.all([
+        clearOpfsWorkspace({ profile: currentProfile }),
+        clearOpfsBranches({ profile: currentProfile }),
+      ])
+    : branchSessionId
+      ? clearOpfsBranches({ sessionPrefix: branchSessionId })
+      : Promise.resolve();
+
+  const fetchFreshManifests = async () => {
+    const [mRes, dRes] = await Promise.all([
+      fetch(safeJoinUrl(baseUrl, "manifest.json"), { cache: "no-cache" }),
+      fetch(safeJoinUrl(baseUrl, "disk.manifest.json"), { cache: "no-cache" }),
+    ]);
+    if (!mRes.ok) {
+      throw new Error(
+        `Missing ${safeJoinUrl(baseUrl, "manifest.json")} (HTTP ${mRes.status}). Generate demo assets with scripts/build-demo-assets.sh.`,
+      );
+    }
+    if (!dRes.ok) {
+      throw new Error(`Missing disk.manifest.json (HTTP ${dRes.status}).`);
+    }
+    const etag = dRes.headers.get("etag") || dRes.headers.get("last-modified") || "";
+    const [mf, dmf] = await Promise.all([mRes.json(), dRes.json()]);
+    return { manifest: mf, diskManifest: dmf, diskManifestEtag: etag };
+  };
+
+  let manifest = null;
+  let diskManifest = null;
+  let diskManifestEtag = "";
+  let usedSwrManifest = false;
+
+  await bootCacheOpenPromise;
+  if (myBootGen !== metalBootGen) return;
+
+  if (!resetWorkspace && mode === "instant") {
+    const swr = await opfsBootCache.readCachedManifests(baseTag);
     if (myBootGen !== metalBootGen) return;
-    await clearOpfsBranches({ profile: currentProfile });
-    if (myBootGen !== metalBootGen) return;
-  } else if (branchSessionId) {
-    // Clean only this tab's previous branch files (across all profiles), never colliding with other open tabs.
-    await clearOpfsBranches({ sessionPrefix: branchSessionId });
-    if (myBootGen !== metalBootGen) return;
+    if (swr && swr.manifest && swr.diskManifest) {
+      manifest = swr.manifest;
+      diskManifest = swr.diskManifest;
+      diskManifestEtag = swr.diskManifestEtag || "";
+      usedSwrManifest = true;
+      // Revalidate strictly in the background for the NEXT boot (SWR pinned to next boot only).
+      void fetchFreshManifests()
+        .then((fresh) => opfsBootCache.writeCachedManifests(baseTag, fresh))
+        .catch(() => {});
+    }
   }
 
-  const [manifestRes, diskRes] = await Promise.all([
-    fetch(safeJoinUrl(baseUrl, "manifest.json"), { cache: "no-cache" }),
-    fetch(safeJoinUrl(baseUrl, "disk.manifest.json"), { cache: "no-cache" }),
-  ]);
-  if (myBootGen !== metalBootGen) return;
-  if (!manifestRes.ok) {
-    throw new Error(
-      `Missing ${safeJoinUrl(baseUrl, "manifest.json")} (HTTP ${manifestRes.status}). Generate demo assets with scripts/build-demo-assets.sh.`,
-    );
+  if (!manifest || !diskManifest) {
+    const fresh = await fetchFreshManifests();
+    if (myBootGen !== metalBootGen) return;
+    manifest = fresh.manifest;
+    diskManifest = fresh.diskManifest;
+    diskManifestEtag = fresh.diskManifestEtag;
+    void opfsBootCache.writeCachedManifests(baseTag, fresh);
   }
-  if (!diskRes.ok) {
-    throw new Error(`Missing disk.manifest.json (HTTP ${diskRes.status}).`);
-  }
-  const diskManifestEtag =
-    diskRes.headers.get("etag") || diskRes.headers.get("last-modified") || "";
-  const [manifest, diskManifest] = await Promise.all([
-    manifestRes.json(),
-    diskRes.json(),
-  ]);
+
+  await cleanupPromise;
   if (myBootGen !== metalBootGen) return;
 
   const strategy = selectBootStrategy({
@@ -3963,14 +4126,18 @@ async function bootVm(
   let targetCpus = strategy.configureCpus;
   bootMode = effectiveMode;
 
-  await ensureWasm(
-    rawWasmUrl,
-    precompiledWasm,
-    strategy.wantSmpWasm,
-    rawSmpWasmUrl,
-    precompiledSmpWasm,
-  );
+  await earlyWasmPromise;
   if (myBootGen !== metalBootGen) return;
+  if (!wasmExports) {
+    await ensureWasm(
+      rawWasmUrl,
+      precompiledWasm,
+      strategy.wantSmpWasm,
+      rawSmpWasmUrl,
+      precompiledSmpWasm,
+    );
+    if (myBootGen !== metalBootGen) return;
+  }
   if (!wasmIsSmp) {
     if (snapshotKind === "smp") {
       snapshotKind = "single";
@@ -4062,18 +4229,17 @@ async function bootVm(
 
   const [, , preloadedWs] = await Promise.all([
     configureDiskFromManifest(diskManifest, baseUrl, diskManifestEtag),
-    initWebGpuMetal(),
+    webGpuPrewarmPromise.then(() => initWebGpuMetal()),
     effectiveMode === "instant"
       ? loadOpfsWorkspace({
           profile: currentProfile,
           manifestTag: currentWorkspaceTag,
         })
       : Promise.resolve(null),
-    ramCasPool.open(),
+    ramCasOpenPromise,
   ]);
   if (myBootGen !== metalBootGen) return;
   metalLastResetGen = 0n;
-  const baseTag = sanitizeCacheTag(baseUrl.pathname);
   let effectiveWispUrl = null;
   if (explicitWispUrl !== "off") {
     const manifestWisp = isLoopbackHost(self.location.hostname)
@@ -4142,6 +4308,7 @@ async function bootVm(
     let restoreMs = 0;
     let cached = false;
     let lazyMissingEntries = [];
+    let pendingRawCacheJob = null;
 
     if (resumedWorkspace) {
       snapBytesLen = resumedWorkspace.bytesLen;
@@ -4183,21 +4350,34 @@ async function bootVm(
       lazyMissingEntries = casTables.missingEntries;
       restoreMs = performance.now() - tRestore0;
     } else {
-      const progressLabel =
-        snapshotKind === "smp"
-          ? `Loading ${smpSnapshotCpus}-vCPU Darwin snapshot`
-          : "Loading Darwin snapshot";
+      const rawCacheKey = `${baseTag}-${kindTag}-${verTag}`;
       const tDl0 = performance.now();
-      const dl = await fetchBinaryWithProgress(
-        snapUrl,
-        cacheKey,
-        Number(snap.bytes || 0),
-        progressLabel,
-      );
+      const rawHit = await opfsBootCache.readRawSnapshot(rawCacheKey);
       if (myBootGen !== metalBootGen) return;
-      downloadMs = performance.now() - tDl0;
-      cached = dl.cached;
-      snapBytesLen = dl.bytes.byteLength;
+      let snapBytes = null;
+      if (rawHit && rawHit.bytes) {
+        snapBytes = rawHit.bytes;
+        downloadMs = rawHit.readMs;
+        cached = true;
+      } else {
+        const progressLabel =
+          snapshotKind === "smp"
+            ? `Loading ${smpSnapshotCpus}-vCPU Darwin snapshot`
+            : "Loading Darwin snapshot";
+        const dl = await fetchBinaryWithProgress(
+          snapUrl,
+          cacheKey,
+          Number(snap.bytes || 0),
+          progressLabel,
+        );
+        if (myBootGen !== metalBootGen) return;
+        downloadMs = performance.now() - tDl0;
+        cached = dl.cached;
+        snapBytes = dl.bytes;
+        // Schedule background transactional raw-sparse transcode strictly from immutable download bytes.
+        pendingRawCacheJob = { key: rawCacheKey, compressedBytes: dl.bytes };
+      }
+      snapBytesLen = snapBytes.byteLength;
 
       self.postMessage({
         type: "status",
@@ -4209,7 +4389,7 @@ async function bootVm(
       });
 
       const tRestore0 = performance.now();
-      await restoreSnapshotBytesInternal(dl.bytes, myBootGen);
+      await restoreSnapshotBytesInternal(snapBytes, myBootGen);
       if (myBootGen !== metalBootGen) return;
       restoreMs = performance.now() - tRestore0;
     }
@@ -4235,6 +4415,7 @@ async function bootVm(
       downloadMs,
       totalMs,
       cached,
+      swrManifest: usedSwrManifest,
       resumedFromWorkspace: Boolean(resumedWorkspace),
       workspaceResumeMs: resumedWorkspace ? resumedWorkspace.resumeMs : 0,
       workspaceSavedAt: resumedWorkspace ? resumedWorkspace.savedAt : 0,
@@ -4269,6 +4450,45 @@ async function bootVm(
       hasMetal3dDemo,
     });
     startLoop(effectiveWispUrl, mirrorBaseUrl, true);
+    if (pendingRawCacheJob && wasmExports?.vm_transcode_snapshot_raw) {
+      const job = pendingRawCacheJob;
+      setTimeout(() => {
+        if (!running || myBootGen !== metalBootGen || pausedForSnapshot || !wasmExports) return;
+        void (async () => {
+          let srcPtr = 0;
+          try {
+            srcPtr = copyIntoWasm(job.compressedBytes);
+            const rc = wasmExports.vm_transcode_snapshot_raw(
+              srcPtr,
+              job.compressedBytes.byteLength,
+            ) | 0;
+            if (rc !== 0) return;
+            const chunkCount = wasmExports.vm_snapshot_chunk_count() >>> 0;
+            const rawChunks = [];
+            for (let ci = 0; ci < chunkCount; ci++) {
+              const cPtr = wasmExports.vm_snapshot_chunk_ptr(ci) >>> 0;
+              const cLen = wasmExports.vm_snapshot_chunk_len(ci) >>> 0;
+              if (cPtr && cLen > 0) {
+                const copy = new Uint8Array(cLen);
+                copy.set(new Uint8Array(wasmMemory.buffer, cPtr, cLen));
+                rawChunks.push(copy);
+              }
+            }
+            wasmExports.vm_snapshot_clear?.();
+            if (rawChunks.length > 0 && myBootGen === metalBootGen) {
+              await opfsBootCache.writeRawSnapshotChunks(job.key, rawChunks);
+            }
+          } catch {
+            // Best-effort background OPFS cache population.
+          } finally {
+            if (srcPtr && wasmExports?.wasm_dealloc) {
+              wasmExports.wasm_dealloc(srcPtr, job.compressedBytes.byteLength);
+            }
+            wasmExports?.vm_snapshot_clear?.();
+          }
+        })();
+      }, 250);
+    }
     if (usingLazySnap && lazyMissingEntries.length > 0) {
       void startRamPrefetchLoop(lazyMissingEntries, baseUrl, myBootGen);
     }
@@ -5492,6 +5712,10 @@ self.onmessage = async (event) => {
 
   if (msg.type === "attach-canvas") {
     pendingOffscreenCanvas = msg.canvas || null;
+    if (msg.inputSab instanceof SharedArrayBuffer) {
+      metalInputReader = new MetalInputRingReader(msg.inputSab);
+      syncMetalInputCapsToWasm();
+    }
     if (typeof msg.width === "number" && msg.width > 0) {
       pendingCanvasWidth = Math.round(msg.width);
     }
@@ -5503,6 +5727,21 @@ self.onmessage = async (event) => {
     }
     attachPendingCanvasToBridge();
     syncMetalDisplayFeature();
+    return;
+  }
+
+  if (msg.type === "gpu-input-batch") {
+    if (
+      !running ||
+      activeMetalSurfaces.size === 0 ||
+      (msg.vmGen | 0) !== (metalBootGen | 0) ||
+      (msg.surfaceGen | 0) !== (metalSurfaceGen | 0) ||
+      !msg.bytes
+    ) {
+      return;
+    }
+    const bytes = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
+    pushInputBytesToWasm(bytes);
     return;
   }
 

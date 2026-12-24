@@ -1503,3 +1503,234 @@ fn virtio_metal_live_state_snapshot_and_restore_roundtrip() {
     assert_eq!(re_live.surfaces, live.surfaces);
     assert_eq!(re_live.shm_pages, live.shm_pages);
 }
+
+#[test]
+fn input_wire_abi_coalescing_edge_reserve_and_max_batch_boundary() {
+    use crate::proto::{
+        KmtlInputCaps, KmtlInputEvent, KmtlInputPollResp, KMTL_FEAT_INPUT,
+        KMTL_INPUT_CAP_ABS_PTR, KMTL_INPUT_CAP_REL_PTR, KMTL_INPUT_CAP_SCROLL,
+        KMTL_INPUT_FLAG_COALESCED, KMTL_INPUT_FLAG_PRECISE, KMTL_INPUT_FLAG_RAW,
+        KMTL_INPUT_FLAG_SYNTHETIC, KMTL_INPUT_TIER_WEB_COALESCED, KMTL_IN_EV_BTN_DOWN,
+        KMTL_IN_EV_FOCUS, KMTL_IN_EV_KEY_DOWN, KMTL_IN_EV_KEY_UP, KMTL_IN_EV_PTR_MOVE,
+        KMTL_IN_EV_SCROLL, KMTL_MAX_INPUT_BATCH,
+    };
+
+    // 1. Golden binary wire layout checks (32B event, 24B caps, 48B resp).
+    let ev = KmtlInputEvent {
+        timestamp_ns: 0x0102_0304_0506_0708,
+        ev_type: KMTL_IN_EV_PTR_MOVE,
+        code: 0x1234,
+        flags: KMTL_INPUT_FLAG_RAW | KMTL_INPUT_FLAG_PRECISE,
+        x_q16: 0x0010_8000,
+        y_q16: -0x0002_4000,
+        dx_q16: 0x0001_0000,
+        dy_q16: -0x0001_0000,
+    };
+    let mut raw = Vec::new();
+    ev.encode_into(&mut raw);
+    assert_eq!(raw.len(), 32);
+    assert_eq!(KmtlInputEvent::decode(&raw), Some(ev));
+
+    let caps = KmtlInputCaps {
+        tier: KMTL_INPUT_TIER_WEB_COALESCED,
+        source_max_hz: 120,
+        ring_capacity: 512,
+        cap_flags: KMTL_INPUT_CAP_REL_PTR | KMTL_INPUT_CAP_ABS_PTR | KMTL_INPUT_CAP_SCROLL,
+        reserved: [0, 0],
+    };
+    let mut raw_caps = Vec::new();
+    caps.encode_into(&mut raw_caps);
+    assert_eq!(raw_caps.len(), 24);
+    assert_eq!(KmtlInputCaps::decode(&raw_caps), Some(caps));
+
+    let resp_hdr = KmtlInputPollResp {
+        caps,
+        count: 3,
+        pending: 7,
+        coalesced_count: 11,
+        dropped_count: 2,
+    };
+    let mut raw_resp = Vec::new();
+    resp_hdr.encode_into(&mut raw_resp);
+    assert_eq!(raw_resp.len(), 48);
+    assert_eq!(KmtlInputPollResp::decode(&raw_resp), Some(resp_hdr));
+
+    // 2. Feature gating: without KMTL_FEAT_INPUT, PollInput returns ErrUnsupp.
+    let shm = SharedMemoryRegion::new(2 * 1024 * 1024).unwrap();
+    let mut no_input_caps = DeviceCaps::default();
+    no_input_caps.flags &= !KMTL_FEAT_INPUT;
+    let mut dev_off = VirtioMetal::new(shm.clone(), Box::new(MockMetalBackend::new(no_input_caps)));
+    let (h_open, _) = dev_off.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::ClientOpen, 1, 0, 0, 0), &[], 0);
+    assert_eq!(h_open.status, KmtlStatus::Ok as i32);
+    let (h_unsupp, _) = dev_off.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::PollInput, 1, 0, 16, 0), &[], 4096);
+    assert_eq!(h_unsupp.status, KmtlStatus::ErrUnsupp as i32);
+
+    // 3. Enabled input: coalescing with saturating i32 deltas, non-coalescing across flags/edges.
+    let mut in_caps = DeviceCaps::default();
+    in_caps.flags |= KMTL_FEAT_INPUT;
+    let mut dev = VirtioMetal::new(shm, Box::new(MockMetalBackend::new(in_caps)));
+    dev.set_input_caps(
+        KMTL_INPUT_TIER_WEB_COALESCED,
+        120,
+        KMTL_INPUT_CAP_REL_PTR | KMTL_INPUT_CAP_ABS_PTR | KMTL_INPUT_CAP_SCROLL,
+    );
+    let (h_open, _) = dev.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::ClientOpen, 7, 0, 0, 0), &[], 0);
+    assert_eq!(h_open.status, KmtlStatus::Ok as i32);
+
+    // Truncated out_cap (< 48B) must fail cleanly with ErrInval.
+    let (h_short, _) = dev.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::PollInput, 7, 0, 8, 0), &[], 32);
+    assert_eq!(h_short.status, KmtlStatus::ErrInval as i32);
+
+    // Adjacent PtrMove with identical flags coalesces & saturates i32::MAX without wrapping.
+    dev.push_input_event(KmtlInputEvent {
+        timestamp_ns: 100,
+        ev_type: KMTL_IN_EV_PTR_MOVE,
+        code: 0,
+        flags: KMTL_INPUT_FLAG_RAW,
+        x_q16: 10 << 16,
+        y_q16: 20 << 16,
+        dx_q16: i32::MAX - 10,
+        dy_q16: -5,
+    });
+    dev.push_input_event(KmtlInputEvent {
+        timestamp_ns: 200,
+        ev_type: KMTL_IN_EV_PTR_MOVE,
+        code: 0,
+        flags: KMTL_INPUT_FLAG_RAW,
+        x_q16: 30 << 16,
+        y_q16: 40 << 16,
+        dx_q16: 500,
+        dy_q16: -10,
+    });
+    // Different flags must NOT coalesce into the prior PtrMove.
+    dev.push_input_event(KmtlInputEvent {
+        timestamp_ns: 300,
+        ev_type: KMTL_IN_EV_PTR_MOVE,
+        code: 0,
+        flags: KMTL_INPUT_FLAG_RAW | KMTL_INPUT_FLAG_PRECISE,
+        x_q16: 31 << 16,
+        y_q16: 41 << 16,
+        dx_q16: 1 << 16,
+        dy_q16: 0,
+    });
+    // Adjacent Scroll coalesces cleanly.
+    dev.push_input_event(KmtlInputEvent {
+        timestamp_ns: 400,
+        ev_type: KMTL_IN_EV_SCROLL,
+        code: 0,
+        flags: KMTL_INPUT_FLAG_PRECISE,
+        x_q16: 0,
+        y_q16: 0,
+        dx_q16: 0,
+        dy_q16: 120 << 16,
+    });
+    dev.push_input_event(KmtlInputEvent {
+        timestamp_ns: 450,
+        ev_type: KMTL_IN_EV_SCROLL,
+        code: 0,
+        flags: KMTL_INPUT_FLAG_PRECISE,
+        x_q16: 0,
+        y_q16: 0,
+        dx_q16: 0,
+        dy_q16: 80 << 16,
+    });
+
+    let (h_poll, payload) = dev.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::PollInput, 7, 0, 16, 0), &[], 4096);
+    assert_eq!(h_poll.status, KmtlStatus::Ok as i32);
+    assert_eq!(h_poll.arg0, 3);
+    assert_eq!(h_poll.arg1, 0);
+    let pr = KmtlInputPollResp::decode(&payload[0..48]).unwrap();
+    assert_eq!(pr.count, 3);
+    assert_eq!(pr.pending, 0);
+    assert_eq!(pr.coalesced_count, 2);
+    assert_eq!(pr.dropped_count, 0);
+    let e0 = KmtlInputEvent::decode(&payload[48..80]).unwrap();
+    assert_eq!(e0.timestamp_ns, 200);
+    assert_eq!(e0.dx_q16, i32::MAX);
+    assert_eq!(e0.dy_q16, -15);
+    assert_ne!(e0.flags & KMTL_INPUT_FLAG_COALESCED, 0);
+    let e2 = KmtlInputEvent::decode(&payload[112..144]).unwrap();
+    assert_eq!(e2.ev_type, KMTL_IN_EV_SCROLL);
+    assert_eq!(e2.dy_q16, 200 << 16);
+
+    // 4. Full-batch 8,240-byte boundary (48 + 256 * 32) and edge reservation under motion flood.
+    for i in 0..300u32 {
+        // Alternate code so they don't coalesce, flooding > KMTL_MAX_INPUT_BATCH.
+        dev.push_input_event(KmtlInputEvent {
+            timestamp_ns: 1000 + i as u64,
+            ev_type: KMTL_IN_EV_PTR_MOVE,
+            code: (i & 1) as u16,
+            flags: 0,
+            x_q16: i as i32,
+            y_q16: 0,
+            dx_q16: 1,
+            dy_q16: 0,
+        });
+    }
+    // Now push discrete KeyDown/KeyUp/BtnDown edges; they must never be dropped by motion flood.
+    for k in 0..10u16 {
+        dev.push_input_event(KmtlInputEvent {
+            timestamp_ns: 5000 + k as u64,
+            ev_type: if k % 2 == 0 { KMTL_IN_EV_KEY_DOWN } else { KMTL_IN_EV_KEY_UP },
+            code: 4 + k,
+            flags: 0,
+            x_q16: 0,
+            y_q16: 0,
+            dx_q16: 0,
+            dy_q16: 0,
+        });
+    }
+    dev.push_input_event(KmtlInputEvent {
+        timestamp_ns: 6000,
+        ev_type: KMTL_IN_EV_BTN_DOWN,
+        code: 1,
+        flags: KMTL_INPUT_FLAG_SYNTHETIC,
+        x_q16: 0,
+        y_q16: 0,
+        dx_q16: 0,
+        dy_q16: 0,
+    });
+
+    let max_out_cap = 48 + (KMTL_MAX_INPUT_BATCH as usize) * 32;
+    assert_eq!(max_out_cap, 8240);
+    let (h_max, p_max) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::PollInput, 7, 0, KMTL_MAX_INPUT_BATCH as u64, 0),
+        &[],
+        max_out_cap,
+    );
+    assert_eq!(h_max.status, KmtlStatus::Ok as i32);
+    assert_eq!(h_max.arg0, KMTL_MAX_INPUT_BATCH as u64);
+    assert_eq!(p_max.len(), 8240);
+    let pr_max = KmtlInputPollResp::decode(&p_max[0..48]).unwrap();
+    assert_eq!(pr_max.count, 256);
+    assert_eq!(pr_max.pending, 55);
+
+    // Drain remaining 55 events and verify all 11 edge events arrived intact at the tail.
+    let (h_rest, p_rest) = dev.handle_rpc(
+        &KmtlReqHdr::new(KmtlOpcode::PollInput, 7, 0, KMTL_MAX_INPUT_BATCH as u64, 0),
+        &[],
+        max_out_cap,
+    );
+    assert_eq!(h_rest.status, KmtlStatus::Ok as i32);
+    assert_eq!(h_rest.arg0, 55);
+    assert_eq!(h_rest.arg1, 0);
+    let tail_ev = KmtlInputEvent::decode(&p_rest[p_rest.len() - 32..]).unwrap();
+    assert_eq!(tail_ev.ev_type, KMTL_IN_EV_BTN_DOWN);
+    assert_eq!(tail_ev.timestamp_ns, 6000);
+
+    // 5. Reset clears pending input queue.
+    dev.push_input_event(KmtlInputEvent {
+        timestamp_ns: 7000,
+        ev_type: KMTL_IN_EV_FOCUS,
+        code: 1,
+        flags: 0,
+        x_q16: 0,
+        y_q16: 0,
+        dx_q16: 0,
+        dy_q16: 0,
+    });
+    dev.clear_input_queue();
+    let (h_empty, _) = dev.handle_rpc(&KmtlReqHdr::new(KmtlOpcode::PollInput, 7, 0, 16, 0), &[], 4096);
+    assert_eq!(h_empty.status, KmtlStatus::Ok as i32);
+    assert_eq!(h_empty.arg0, 0);
+}

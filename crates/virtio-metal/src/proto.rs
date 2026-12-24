@@ -45,6 +45,49 @@ pub const KMTL_FEAT_MULTI_DEVICE: u32 = 1 << 5;
 pub const KMTL_FEAT_GRAPHICS: u32 = 1 << 6;
 pub const KMTL_FEAT_COMPLETION_PAGE: u32 = 1 << 7;
 pub const KMTL_FEAT_DISPLAY: u32 = 1 << 8;
+pub const KMTL_FEAT_INPUT: u32 = 1 << 10;
+
+pub const KMTL_MAX_INPUT_BATCH: u32 = 256;
+pub const KMTL_INPUT_EVENT_WIRE_LEN: usize = 32;
+pub const KMTL_INPUT_CAPS_WIRE_LEN: usize = 24;
+pub const KMTL_INPUT_POLL_RESP_WIRE_LEN: usize = 48;
+
+pub const KMTL_INPUT_TIER_RAW_HID: u32 = 0;
+pub const KMTL_INPUT_TIER_OS_SUBFRAME: u32 = 1;
+pub const KMTL_INPUT_TIER_WEB_COALESCED: u32 = 2;
+pub const KMTL_INPUT_TIER_FRAME_SYNC: u32 = 3;
+
+pub const KMTL_IN_EV_NONE: u16 = 0;
+pub const KMTL_IN_EV_KEY_DOWN: u16 = 1;
+pub const KMTL_IN_EV_KEY_UP: u16 = 2;
+pub const KMTL_IN_EV_MODIFIERS: u16 = 3;
+pub const KMTL_IN_EV_PTR_MOVE: u16 = 4;
+pub const KMTL_IN_EV_BTN_DOWN: u16 = 5;
+pub const KMTL_IN_EV_BTN_UP: u16 = 6;
+pub const KMTL_IN_EV_SCROLL: u16 = 7;
+pub const KMTL_IN_EV_MAGNIFY: u16 = 8;
+pub const KMTL_IN_EV_TOUCH_DOWN: u16 = 9;
+pub const KMTL_IN_EV_TOUCH_MOVE: u16 = 10;
+pub const KMTL_IN_EV_TOUCH_UP: u16 = 11;
+pub const KMTL_IN_EV_FOCUS: u16 = 12;
+
+pub const KMTL_INPUT_FLAG_RAW: u32 = 1 << 0;
+pub const KMTL_INPUT_FLAG_COALESCED: u32 = 1 << 1;
+pub const KMTL_INPUT_FLAG_SYNTHETIC: u32 = 1 << 2;
+pub const KMTL_INPUT_FLAG_REPEAT: u32 = 1 << 3;
+pub const KMTL_INPUT_FLAG_PRECISE: u32 = 1 << 4;
+
+pub const KMTL_INPUT_MOD_SHIFT: u32 = 1 << 16;
+pub const KMTL_INPUT_MOD_CTRL: u32 = 1 << 17;
+pub const KMTL_INPUT_MOD_ALT: u32 = 1 << 18;
+pub const KMTL_INPUT_MOD_META: u32 = 1 << 19;
+pub const KMTL_INPUT_MOD_CAPS: u32 = 1 << 20;
+
+pub const KMTL_INPUT_CAP_REL_PTR: u32 = 1 << 0;
+pub const KMTL_INPUT_CAP_ABS_PTR: u32 = 1 << 1;
+pub const KMTL_INPUT_CAP_SCROLL: u32 = 1 << 2;
+pub const KMTL_INPUT_CAP_GESTURE: u32 = 1 << 3;
+pub const KMTL_INPUT_CAP_TOUCH: u32 = 1 << 4;
 
 pub const KMTL_COMMIT_WAIT_COMPLETED: u64 = 1 << 0;
 pub const KMTL_COMMIT_WAIT_SCHEDULED: u64 = 1 << 1;
@@ -109,6 +152,8 @@ pub enum KmtlOpcode {
     ConfigureSurface = 62,
     AcquireDrawable = 63,
     PresentDrawable = 64,
+    // Host->guest event-driven input polling (gated by KMTL_FEAT_INPUT).
+    PollInput = 83,
 }
 
 impl KmtlOpcode {
@@ -145,6 +190,7 @@ impl KmtlOpcode {
             62 => Some(Self::ConfigureSurface),
             63 => Some(Self::AcquireDrawable),
             64 => Some(Self::PresentDrawable),
+            83 => Some(Self::PollInput),
             _ => None,
         }
     }
@@ -174,6 +220,10 @@ impl KmtlOpcode {
                 | Self::AcquireDrawable
                 | Self::PresentDrawable
         )
+    }
+
+    pub fn is_input(self) -> bool {
+        matches!(self, Self::PollInput)
     }
 }
 
@@ -1950,5 +2000,142 @@ impl KmtlCmd {
             cmds.push(cmd);
         }
         Ok(cmds)
+    }
+}
+
+/// Compact 32-byte input event matching `struct kmtl_input_event` in `kmtl_proto.h`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KmtlInputEvent {
+    pub timestamp_ns: u64,
+    pub ev_type: u16,
+    pub code: u16,
+    pub flags: u32,
+    pub x_q16: i32,
+    pub y_q16: i32,
+    pub dx_q16: i32,
+    pub dy_q16: i32,
+}
+
+impl KmtlInputEvent {
+    pub const WIRE_LEN: usize = KMTL_INPUT_EVENT_WIRE_LEN;
+
+    pub fn is_motion_like(&self) -> bool {
+        matches!(
+            self.ev_type,
+            KMTL_IN_EV_PTR_MOVE | KMTL_IN_EV_SCROLL | KMTL_IN_EV_TOUCH_MOVE
+        )
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.timestamp_ns.to_le_bytes());
+        out.extend_from_slice(&self.ev_type.to_le_bytes());
+        out.extend_from_slice(&self.code.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.x_q16.to_le_bytes());
+        out.extend_from_slice(&self.y_q16.to_le_bytes());
+        out.extend_from_slice(&self.dx_q16.to_le_bytes());
+        out.extend_from_slice(&self.dy_q16.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            timestamp_ns: u64::from_le_bytes(buf[0..8].try_into().ok()?),
+            ev_type: u16::from_le_bytes(buf[8..10].try_into().ok()?),
+            code: u16::from_le_bytes(buf[10..12].try_into().ok()?),
+            flags: u32::from_le_bytes(buf[12..16].try_into().ok()?),
+            x_q16: i32::from_le_bytes(buf[16..20].try_into().ok()?),
+            y_q16: i32::from_le_bytes(buf[20..24].try_into().ok()?),
+            dx_q16: i32::from_le_bytes(buf[24..28].try_into().ok()?),
+            dy_q16: i32::from_le_bytes(buf[28..32].try_into().ok()?),
+        })
+    }
+}
+
+/// 24-byte input source capability metadata matching `struct kmtl_input_caps`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KmtlInputCaps {
+    pub tier: u32,
+    pub source_max_hz: u32,
+    pub ring_capacity: u32,
+    pub cap_flags: u32,
+    pub reserved: [u32; 2],
+}
+
+impl Default for KmtlInputCaps {
+    fn default() -> Self {
+        Self {
+            tier: KMTL_INPUT_TIER_WEB_COALESCED,
+            source_max_hz: 0,
+            ring_capacity: 512,
+            cap_flags: KMTL_INPUT_CAP_REL_PTR | KMTL_INPUT_CAP_ABS_PTR | KMTL_INPUT_CAP_SCROLL,
+            reserved: [0; 2],
+        }
+    }
+}
+
+impl KmtlInputCaps {
+    pub const WIRE_LEN: usize = KMTL_INPUT_CAPS_WIRE_LEN;
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.tier.to_le_bytes());
+        out.extend_from_slice(&self.source_max_hz.to_le_bytes());
+        out.extend_from_slice(&self.ring_capacity.to_le_bytes());
+        out.extend_from_slice(&self.cap_flags.to_le_bytes());
+        out.extend_from_slice(&self.reserved[0].to_le_bytes());
+        out.extend_from_slice(&self.reserved[1].to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            tier: u32::from_le_bytes(buf[0..4].try_into().ok()?),
+            source_max_hz: u32::from_le_bytes(buf[4..8].try_into().ok()?),
+            ring_capacity: u32::from_le_bytes(buf[8..12].try_into().ok()?),
+            cap_flags: u32::from_le_bytes(buf[12..16].try_into().ok()?),
+            reserved: [
+                u32::from_le_bytes(buf[16..20].try_into().ok()?),
+                u32::from_le_bytes(buf[20..24].try_into().ok()?),
+            ],
+        })
+    }
+}
+
+/// 48-byte header returned by `KMTL_OP_POLL_INPUT` matching `struct kmtl_input_poll_resp`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KmtlInputPollResp {
+    pub caps: KmtlInputCaps,
+    pub count: u32,
+    pub pending: u32,
+    pub coalesced_count: u64,
+    pub dropped_count: u64,
+}
+
+impl KmtlInputPollResp {
+    pub const WIRE_LEN: usize = KMTL_INPUT_POLL_RESP_WIRE_LEN;
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        self.caps.encode_into(out);
+        out.extend_from_slice(&self.count.to_le_bytes());
+        out.extend_from_slice(&self.pending.to_le_bytes());
+        out.extend_from_slice(&self.coalesced_count.to_le_bytes());
+        out.extend_from_slice(&self.dropped_count.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < Self::WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            caps: KmtlInputCaps::decode(&buf[0..24])?,
+            count: u32::from_le_bytes(buf[24..28].try_into().ok()?),
+            pending: u32::from_le_bytes(buf[28..32].try_into().ok()?),
+            coalesced_count: u64::from_le_bytes(buf[32..40].try_into().ok()?),
+            dropped_count: u64::from_le_bytes(buf[40..48].try_into().ok()?),
+        })
     }
 }

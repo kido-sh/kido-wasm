@@ -2,20 +2,23 @@
  * Copyright (c) 2026 The kido authors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Interactive Darwin ARM64 QuartzCore (CAMetalLayer) + Metal.framework 3D demo.
+ * Interactive Darwin ARM64 QuartzCore (CAMetalLayer) + Metal.framework 3D & Compute demo.
  *
  * Loads a real Apple .metallib (embedded from demo3d.metallib or via --metallib),
- * acquires HiDPI swapchain drawables from CAMetalLayer, and renders interactive
- * depth-buffered Phong/rim-lit 3D scenes over a studio radial gradient background.
+ * runs GPU-resident Metal compute pipelines (particle field + 2-dispatch ping-pong
+ * wave heightfield/normal mesh generation, zero CPU readback), polls native
+ * KMTL_FEAT_INPUT events, and renders HiDPI 3D scenes over a studio gradient background.
  *
  * Controls (live mode, --frames 0):
- *   Mouse drag / WASD / Arrows : orbit camera
+ *   Mouse drag / WASD / Arrows : orbit camera (+ cursor attractor / ripple drops)
  *   Mouse wheel / + -          : zoom in / out
- *   1 / 2 / 3 / n              : switch 3D scene (Torus+Cube / Gyroscope / Trefoil Knot)
+ *   1..5 / n                   : switch scene (Torus+Cube / Particle Galaxy / Ripple Mesh / Gyroscope / Trefoil)
+ *   g                          : toggle GPU compute simulation On / Off
  *   c                          : cycle color palette
- *   Space                      : pause / resume auto-spin
- *   r                          : reset camera
- *   q / Ctrl-C                 : quit cleanly with summary stats
+ *   f                          : toggle 60 FPS cap / uncapped Max FPS
+ *   Space                      : pause / resume animation
+ *   r / double-click           : reset camera and re-seed GPU simulation
+ *   q / Esc / Ctrl-C           : quit cleanly with summary stats
  */
 
 #import <Foundation/Foundation.h>
@@ -34,6 +37,51 @@
 #include <unistd.h>
 
 #include "demo3d_metallib.h"
+
+/* Native VirtIO-Metal KMTL_FEAT_INPUT wire structs (exact match to kmtl_proto.h). */
+typedef struct {
+    uint64_t timestamp_ns;
+    uint16_t type;
+    uint16_t code;
+    uint32_t flags;
+    int32_t x_q16;
+    int32_t y_q16;
+    int32_t dx_q16;
+    int32_t dy_q16;
+} kido_input_event_t;
+
+typedef struct {
+    uint32_t tier;
+    uint32_t source_max_hz;
+    uint32_t ring_capacity;
+    uint32_t cap_flags;
+    uint32_t reserved[2];
+} kido_input_caps_t;
+
+typedef struct {
+    kido_input_caps_t caps;
+    uint32_t count;
+    uint32_t pending;
+    uint64_t coalesced_count;
+    uint64_t dropped_count;
+} kido_input_poll_resp_t;
+
+enum {
+    KIDO_IN_EV_KEY_DOWN = 1,
+    KIDO_IN_EV_KEY_UP   = 2,
+    KIDO_IN_EV_PTR_MOVE = 4,
+    KIDO_IN_EV_BTN_DOWN = 5,
+    KIDO_IN_EV_BTN_UP   = 6,
+    KIDO_IN_EV_SCROLL   = 7,
+    KIDO_IN_EV_FOCUS    = 12,
+};
+
+@interface NSObject (KidoMetalDeviceInputSPI)
+- (BOOL)kidoSupportsInput;
+- (BOOL)kidoPollInputEvents:(kido_input_event_t *)outEvents
+                   maxCount:(uint32_t)maxCount
+                    outResp:(kido_input_poll_resp_t *)outResp;
+@end
 
 @interface CAMetalLayer (KidoMetal3DDisplaySPI)
 - (BOOL)kidoWindowClosed;
@@ -71,6 +119,30 @@ typedef struct {
     float lightDir[4];
     float eyePos[4];
 } Uniforms3D;
+
+typedef struct {
+    float attractor[4];
+    float params[4];
+} ParticleSimParams;
+
+typedef struct {
+    float vp[16];
+    float camRight[4];
+    float camUp[4];
+} ParticleRenderUniforms;
+
+typedef struct {
+    uint32_t dims[4];
+    float drop[4];
+    float params[4];
+} RippleParams;
+
+enum {
+    kNumScenes = 5,
+    kParticleCount = 16384,
+    kRippleGridW = 64,
+    kRippleGridH = 64,
+};
 
 typedef struct {
     id<MTLBuffer> vb;
@@ -168,8 +240,10 @@ mat4RotateZ(float m[16], float a)
     m[5] = c;
 }
 
-static const char *kSceneNames[3] = {
+static const char *kSceneNames[kNumScenes] = {
     "Torus + Cube",
+    "Compute Particle Galaxy",
+    "Compute Ripple Mesh",
     "Gyroscope Rings",
     "Trefoil Knot",
 };
@@ -517,22 +591,33 @@ typedef struct {
     float velYaw;
     float velPitch;
     int paused;
+    int computeEnabled;
+    int uncappedFps;
     int sceneIdx;
     int paletteIdx;
     int paletteDirty;
     int sceneChanged;
+    int computeToggled;
+    int fpsToggled;
+    int simResetRequested;
     int quitRequested;
-    /* Incremental escape/OSC input parser */
-    int escState; /* 0=normal, 1=ESC, 2=CSI, 3=OSC */
-    char oscBuf[64];
-    int oscLen;
+    int dragging;
+    float ptrNormX;
+    float ptrNormY;
+    int ptrActive;
+    float burstPulse;
+    int dropPending;
+    float dropU;
+    float dropV;
+    /* Stdin escape fallback parser (headless terminals without KMTL_FEAT_INPUT) */
+    int escState; /* 0=normal, 1=ESC, 2=CSI */
 } InteractiveState;
 
 static void
 resetCamera(InteractiveState *st)
 {
     st->camYaw = 0.0f;
-    st->camPitch = 0.22f;
+    st->camPitch = 0.28f;
     st->camDist = 4.4f;
     st->velYaw = 0.0f;
     st->velPitch = 0.0f;
@@ -548,28 +633,188 @@ clampCamera(InteractiveState *st)
 }
 
 static void
-handleOscCommand(InteractiveState *st)
+applyHidKeyDown(InteractiveState *st, uint16_t hid)
 {
-    st->oscBuf[st->oscLen] = '\0';
-    /* Expected: "778;o,<dx>,<dy>" (orbit drag) or "778;z,<dz>" (wheel zoom) */
-    if (strncmp(st->oscBuf, "778;o,", 6) == 0) {
-        float dx = 0.0f, dy = 0.0f;
-        if (sscanf(st->oscBuf + 6, "%f,%f", &dx, &dy) == 2) {
-            if (isfinite(dx) && isfinite(dy)) {
-                float dYaw = dx * 0.010f;
-                float dPitch = dy * 0.010f;
+    switch (hid) {
+        case 0x14: /* Q */
+        case 0x29: /* Escape */
+            st->quitRequested = 1;
+            break;
+        case 0x2c: /* Space */
+            st->paused = !st->paused;
+            break;
+        case 0x1a: /* W */
+        case 0x52: /* ArrowUp */
+            st->camPitch -= 0.12f;
+            clampCamera(st);
+            break;
+        case 0x16: /* S */
+        case 0x51: /* ArrowDown */
+            st->camPitch += 0.12f;
+            clampCamera(st);
+            break;
+        case 0x04: /* A */
+        case 0x50: /* ArrowLeft */
+            st->camYaw -= 0.16f;
+            break;
+        case 0x07: /* D */
+        case 0x4f: /* ArrowRight */
+            st->camYaw += 0.16f;
+            break;
+        case 0x2e: /* Equal / Plus */
+        case 0x30: /* BracketRight */
+            st->camDist -= 0.30f;
+            clampCamera(st);
+            break;
+        case 0x2d: /* Minus */
+        case 0x2f: /* BracketLeft */
+            st->camDist += 0.30f;
+            clampCamera(st);
+            break;
+        case 0x1e: /* 1 */
+        case 0x1f: /* 2 */
+        case 0x20: /* 3 */
+        case 0x21: /* 4 */
+        case 0x22: /* 5 */
+            st->sceneIdx = (int)(hid - 0x1e);
+            st->sceneChanged = 1;
+            break;
+        case 0x11: /* N */
+            st->sceneIdx = (st->sceneIdx + 1) % kNumScenes;
+            st->sceneChanged = 1;
+            break;
+        case 0x0a: /* G: toggle GPU compute */
+            st->computeEnabled = !st->computeEnabled;
+            st->computeToggled = 1;
+            break;
+        case 0x09: /* F: toggle 60 FPS / Max FPS */
+            st->uncappedFps = !st->uncappedFps;
+            st->fpsToggled = 1;
+            break;
+        case 0x06: /* C */
+            st->paletteIdx = (st->paletteIdx + 1) & 3;
+            st->paletteDirty = 1;
+            break;
+        case 0x15: /* R */
+            resetCamera(st);
+            st->paused = 0;
+            st->simResetRequested = 1;
+            break;
+        default:
+            break;
+    }
+}
+
+static void
+applyNativeInputEvent(InteractiveState *st, const kido_input_event_t *e,
+                      float invW, float invH)
+{
+    float x = (float)e->x_q16 * (1.0f / 65536.0f);
+    float y = (float)e->y_q16 * (1.0f / 65536.0f);
+    float dx = (float)e->dx_q16 * (1.0f / 65536.0f);
+    float dy = (float)e->dy_q16 * (1.0f / 65536.0f);
+    float u = fminf(fmaxf(x * invW, 0.0f), 1.0f);
+    float v = fminf(fmaxf(y * invH, 0.0f), 1.0f);
+
+    switch (e->type) {
+        case KIDO_IN_EV_KEY_DOWN:
+            applyHidKeyDown(st, e->code);
+            break;
+        case KIDO_IN_EV_BTN_DOWN:
+            st->ptrNormX = u * 2.0f - 1.0f;
+            st->ptrNormY = 1.0f - v * 2.0f;
+            st->ptrActive = 1;
+            st->burstPulse = 3.2f;
+            st->dropPending = 1;
+            st->dropU = u;
+            st->dropV = v;
+            if (e->code == 0) {
+                st->dragging = 1;
+            }
+            break;
+        case KIDO_IN_EV_BTN_UP:
+            if (e->code == 0) {
+                st->dragging = 0;
+            }
+            break;
+        case KIDO_IN_EV_PTR_MOVE:
+            st->ptrNormX = u * 2.0f - 1.0f;
+            st->ptrNormY = 1.0f - v * 2.0f;
+            st->ptrActive = 1;
+            if (st->dragging && isfinite(dx) && isfinite(dy)) {
+                float scale = 0.0055f;
+                float dYaw = dx * scale;
+                float dPitch = dy * scale;
                 st->camYaw += dYaw;
                 st->camPitch += dPitch;
-                st->velYaw = dYaw * 12.0f;
-                st->velPitch = dPitch * 12.0f;
+                st->velYaw = dYaw * 10.0f;
+                st->velPitch = dPitch * 10.0f;
+                clampCamera(st);
+                st->dropPending = 1;
+                st->dropU = u;
+                st->dropV = v;
+            }
+            break;
+        case KIDO_IN_EV_SCROLL:
+            if (isfinite(dy)) {
+                st->camDist += dy * 0.004f;
                 clampCamera(st);
             }
+            break;
+        case KIDO_IN_EV_FOCUS:
+            if (e->code == 0) {
+                st->dragging = 0;
+                st->ptrActive = 0;
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+static void
+drainNativeMetalInput(id<MTLDevice> dev, BOOL hasNativeInput,
+                      void *shmRingPtr, InteractiveState *st,
+                      float surfW, float surfH)
+{
+    float invW = (surfW > 1.0f) ? (1.0f / surfW) : (1.0f / 512.0f);
+    float invH = (surfH > 1.0f) ? (1.0f / surfH) : (1.0f / 512.0f);
+
+    if (hasNativeInput) {
+        kido_input_event_t evs[64];
+        kido_input_poll_resp_t resp;
+        for (int pass = 0; pass < 4; pass++) {
+            memset(&resp, 0, sizeof(resp));
+            if (![(id)dev kidoPollInputEvents:evs maxCount:64 outResp:&resp]) {
+                break;
+            }
+            for (uint32_t i = 0; i < resp.count; i++) {
+                applyNativeInputEvent(st, &evs[i], invW, invH);
+            }
+            if (resp.pending == 0) break;
         }
-    } else if (strncmp(st->oscBuf, "778;z,", 6) == 0) {
-        float dz = 0.0f;
-        if (sscanf(st->oscBuf + 6, "%f", &dz) == 1 && isfinite(dz)) {
-            st->camDist += dz * 0.004f;
-            clampCamera(st);
+        return;
+    }
+
+    if (shmRingPtr) {
+        volatile uint32_t *hdr = (volatile uint32_t *)shmRingPtr;
+        if (hdr[0] != 0x504E494Bu) return;
+        uint32_t cap = hdr[1];
+        if (cap == 0 || (cap & (cap - 1u)) != 0) return;
+        uint32_t mask = cap - 1u;
+        uint32_t w = __atomic_load_n((uint32_t *)&hdr[2], __ATOMIC_ACQUIRE);
+        uint32_t r = hdr[3];
+        const uint8_t *slots = (const uint8_t *)shmRingPtr + 64u;
+        uint32_t drained = 0;
+        while (r != w && drained < cap) {
+            kido_input_event_t ev;
+            memcpy(&ev, slots + (size_t)(r & mask) * sizeof(kido_input_event_t), sizeof(ev));
+            applyNativeInputEvent(st, &ev, invW, invH);
+            r++;
+            drained++;
+        }
+        if (drained > 0) {
+            __atomic_store_n((uint32_t *)&hdr[3], r, __ATOMIC_RELEASE);
         }
     }
 }
@@ -582,110 +827,37 @@ processInputByte(InteractiveState *st, unsigned char ch)
             st->escState = 2;
             return;
         }
-        if (ch == ']') {
-            st->escState = 3;
-            st->oscLen = 0;
-            return;
-        }
         st->escState = 0;
     } else if (st->escState == 2) {
-        /* Arrow keys: ESC [ A/B/C/D */
         st->escState = 0;
         if (ch == 'A') { st->camPitch -= 0.12f; clampCamera(st); }
         else if (ch == 'B') { st->camPitch += 0.12f; clampCamera(st); }
         else if (ch == 'C') { st->camYaw += 0.16f; }
         else if (ch == 'D') { st->camYaw -= 0.16f; }
         return;
-    } else if (st->escState == 3) {
-        if (ch == 0x07) {
-            handleOscCommand(st);
-            st->escState = 0;
-            st->oscLen = 0;
-            return;
-        }
-        if (ch == 0x1b) {
-            handleOscCommand(st);
-            st->escState = 1;
-            st->oscLen = 0;
-            return;
-        }
-        if (st->oscLen < (int)sizeof(st->oscBuf) - 1) {
-            st->oscBuf[st->oscLen++] = (char)ch;
-        }
-        return;
     }
 
     switch (ch) {
-        case 0x1b:
-            st->escState = 1;
-            break;
-        case 0x03: /* Ctrl-C */
-        case 'q':
-        case 'Q':
-            st->quitRequested = 1;
-            break;
-        case ' ':
-            st->paused = !st->paused;
-            break;
-        case 'w':
-        case 'W':
-            st->camPitch -= 0.12f;
-            clampCamera(st);
-            break;
-        case 's':
-        case 'S':
-            st->camPitch += 0.12f;
-            clampCamera(st);
-            break;
-        case 'a':
-        case 'A':
-            st->camYaw -= 0.16f;
-            break;
-        case 'd':
-        case 'D':
-            st->camYaw += 0.16f;
-            break;
-        case '+':
-        case '=':
-        case ']':
-            st->camDist -= 0.30f;
-            clampCamera(st);
-            break;
-        case '-':
-        case '_':
-        case '[':
-            st->camDist += 0.30f;
-            clampCamera(st);
-            break;
-        case '1':
-            st->sceneIdx = 0;
-            st->sceneChanged = 1;
-            break;
-        case '2':
-            st->sceneIdx = 1;
-            st->sceneChanged = 1;
-            break;
-        case '3':
-            st->sceneIdx = 2;
-            st->sceneChanged = 1;
-            break;
-        case 'n':
-        case 'N':
-            st->sceneIdx = (st->sceneIdx + 1) % 3;
-            st->sceneChanged = 1;
-            break;
-        case 'c':
-        case 'C':
-            st->paletteIdx = (st->paletteIdx + 1) & 3;
-            st->paletteDirty = 1;
-            break;
-        case 'r':
-        case 'R':
-            resetCamera(st);
-            st->paused = 0;
-            break;
-        default:
-            break;
+        case 0x1b: st->escState = 1; break;
+        case 0x03: case 'q': case 'Q': st->quitRequested = 1; break;
+        case ' ': applyHidKeyDown(st, 0x2c); break;
+        case 'w': case 'W': applyHidKeyDown(st, 0x1a); break;
+        case 's': case 'S': applyHidKeyDown(st, 0x16); break;
+        case 'a': case 'A': applyHidKeyDown(st, 0x04); break;
+        case 'd': case 'D': applyHidKeyDown(st, 0x07); break;
+        case '+': case '=': case ']': applyHidKeyDown(st, 0x2e); break;
+        case '-': case '_': case '[': applyHidKeyDown(st, 0x2d); break;
+        case '1': applyHidKeyDown(st, 0x1e); break;
+        case '2': applyHidKeyDown(st, 0x1f); break;
+        case '3': applyHidKeyDown(st, 0x20); break;
+        case '4': applyHidKeyDown(st, 0x21); break;
+        case '5': applyHidKeyDown(st, 0x22); break;
+        case 'n': case 'N': applyHidKeyDown(st, 0x11); break;
+        case 'g': case 'G': applyHidKeyDown(st, 0x0a); break;
+        case 'f': case 'F': applyHidKeyDown(st, 0x09); break;
+        case 'c': case 'C': applyHidKeyDown(st, 0x06); break;
+        case 'r': case 'R': applyHidKeyDown(st, 0x15); break;
+        default: break;
     }
 }
 
@@ -745,11 +917,12 @@ cmpDouble(const void *a, const void *b)
 static void
 printUsage(const char *argv0)
 {
-    printf("usage: %s [--frames N] [--fps N] [--scene 1|2|3] [--palette 0..3] [--size WxH] [--vsync 0|1] [--metallib PATH]\n",
+    printf("usage: %s [--frames N] [--fps N] [--scene 1..5] [--compute 0|1] [--palette 0..3] [--size WxH] [--vsync 0|1] [--metallib PATH]\n",
            argv0);
     printf("  --frames N   Render N frames and exit with stats (default: 0 = interactive continuous)\n");
     printf("  --fps N      Frame rate cap in continuous mode (default: 60 when --frames 0, 0 = uncapped)\n");
-    printf("  --scene N    Initial 3D scene: 1=Torus+Cube, 2=Gyroscope, 3=Trefoil Knot\n");
+    printf("  --scene N    1=Torus+Cube, 2=Particle Galaxy, 3=Ripple Mesh, 4=Gyroscope, 5=Trefoil Knot\n");
+    printf("  --compute B  Enable (1) or disable (0) GPU compute simulation (default: 1)\n");
     printf("  --palette N  Initial color palette: 0=Iridescent, 1=Ember, 2=Ocean, 3=Cyber\n");
     printf("  --size WxH   Override CAMetalLayer drawable size (default: adopt host/canvas HiDPI size)\n");
     printf("  --vsync 0|1  Enable or disable displaySyncEnabled (default: 1)\n");
@@ -766,6 +939,7 @@ main(int argc, char **argv)
     int expectHeadless = 0;
     int reqW = 0, reqH = 0;
     int initScene = 0;
+    int initCompute = 1;
     int initPalette = 0;
     const char *metallibPath = NULL;
 
@@ -779,7 +953,9 @@ main(int argc, char **argv)
             if (targetFps > 240) targetFps = 240;
         } else if (strcmp(argv[i], "--scene") == 0 && i + 1 < argc) {
             int s = atoi(argv[++i]);
-            if (s >= 1 && s <= 3) initScene = s - 1;
+            if (s >= 1 && s <= kNumScenes) initScene = s - 1;
+        } else if (strcmp(argv[i], "--compute") == 0 && i + 1 < argc) {
+            initCompute = atoi(argv[++i]) != 0 ? 1 : 0;
         } else if (strcmp(argv[i], "--palette") == 0 && i + 1 < argc) {
             initPalette = atoi(argv[++i]) & 3;
         } else if (strcmp(argv[i], "--vsync") == 0 && i + 1 < argc) {
@@ -898,9 +1074,18 @@ main(int argc, char **argv)
     id<MTLFunction> bgFS = [lib newFunctionWithName:@"bg_fs"];
     id<MTLFunction> meshVS = [lib newFunctionWithName:@"mesh_vs"];
     id<MTLFunction> meshFS = [lib newFunctionWithName:@"mesh_fs"];
+    id<MTLFunction> pInitFn = [lib newFunctionWithName:@"particles_init"];
+    id<MTLFunction> pStepFn = [lib newFunctionWithName:@"particles_step"];
+    id<MTLFunction> pVS = [lib newFunctionWithName:@"particles_vs"];
+    id<MTLFunction> pFS = [lib newFunctionWithName:@"particles_fs"];
+    id<MTLFunction> rInitFn = [lib newFunctionWithName:@"ripple_init"];
+    id<MTLFunction> rStepFn = [lib newFunctionWithName:@"ripple_step"];
+    id<MTLFunction> rNormFn = [lib newFunctionWithName:@"ripple_normals"];
     if (!bgVS || !bgFS || !meshVS || !meshFS) {
         fprintf(stderr, "FAIL: missing required shader function in demo3d.metallib\n");
         [bgVS release]; [bgFS release]; [meshVS release]; [meshFS release];
+        [pInitFn release]; [pStepFn release]; [pVS release]; [pFS release];
+        [rInitFn release]; [rStepFn release]; [rNormFn release];
         [lib release]; [dev release]; [rootPool drain];
         return 1;
     }
@@ -961,6 +1146,83 @@ main(int argc, char **argv)
     id<MTLDepthStencilState> meshDSS = [dev newDepthStencilStateWithDescriptor:meshDsDesc];
     [meshDsDesc release];
 
+    MTLDepthStencilDescriptor *partDsDesc = [[MTLDepthStencilDescriptor alloc] init];
+    partDsDesc.depthCompareFunction = MTLCompareFunctionLess;
+    partDsDesc.depthWriteEnabled = NO;
+    id<MTLDepthStencilState> partDSS = [dev newDepthStencilStateWithDescriptor:partDsDesc];
+    [partDsDesc release];
+
+    /* GPU-resident compute pipelines + additive particle render pipeline. */
+    id<MTLComputePipelineState> pInitPSO = nil;
+    id<MTLComputePipelineState> pStepPSO = nil;
+    id<MTLRenderPipelineState> partPSO = nil;
+    id<MTLComputePipelineState> rInitPSO = nil;
+    id<MTLComputePipelineState> rStepPSO = nil;
+    id<MTLComputePipelineState> rNormPSO = nil;
+    id<MTLBuffer> particleBuf = nil;
+    id<MTLBuffer> rippleH[3] = { nil, nil, nil };
+    id<MTLBuffer> rippleVB = nil;
+    id<MTLBuffer> rippleIB = nil;
+    uint32_t rippleIdxCount = (uint32_t)((kRippleGridW - 1) * (kRippleGridH - 1) * 6);
+    int computeReady = 0;
+    int rippleReady = 0;
+
+    if (pInitFn && pStepFn && pVS && pFS) {
+        pInitPSO = [dev newComputePipelineStateWithFunction:pInitFn error:&err];
+        pStepPSO = [dev newComputePipelineStateWithFunction:pStepFn error:&err];
+        MTLRenderPipelineDescriptor *pDesc = [[MTLRenderPipelineDescriptor alloc] init];
+        pDesc.vertexFunction = pVS;
+        pDesc.fragmentFunction = pFS;
+        pDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        pDesc.colorAttachments[0].blendingEnabled = YES;
+        pDesc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+        pDesc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+        pDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        pDesc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+        pDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+        pDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        pDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        partPSO = [dev newRenderPipelineStateWithDescriptor:pDesc error:&err];
+        [pDesc release];
+        if (pInitPSO && pStepPSO && partPSO) {
+            particleBuf = [dev newBufferWithLength:(NSUInteger)kParticleCount * 32u
+                                           options:MTLResourceStorageModePrivate];
+            computeReady = (particleBuf != nil);
+        }
+    }
+
+    if (rInitFn && rStepFn && rNormFn) {
+        rInitPSO = [dev newComputePipelineStateWithFunction:rInitFn error:&err];
+        rStepPSO = [dev newComputePipelineStateWithFunction:rStepFn error:&err];
+        rNormPSO = [dev newComputePipelineStateWithFunction:rNormFn error:&err];
+        if (rInitPSO && rStepPSO && rNormPSO) {
+            NSUInteger gridBytes = (NSUInteger)kRippleGridW * (NSUInteger)kRippleGridH * sizeof(float);
+            for (int i = 0; i < 3; i++) {
+                rippleH[i] = [dev newBufferWithLength:gridBytes
+                                              options:MTLResourceStorageModePrivate];
+            }
+            rippleVB = [dev newBufferWithLength:(NSUInteger)kRippleGridW * (NSUInteger)kRippleGridH * sizeof(Vertex3D)
+                                        options:MTLResourceStorageModePrivate];
+            uint16_t *ridx = (uint16_t *)calloc(rippleIdxCount, sizeof(uint16_t));
+            uint32_t p = 0;
+            for (uint32_t y = 0; y < kRippleGridH - 1; y++) {
+                for (uint32_t x = 0; x < kRippleGridW - 1; x++) {
+                    uint16_t a = (uint16_t)(y * kRippleGridW + x);
+                    uint16_t b = (uint16_t)(a + 1u);
+                    uint16_t c = (uint16_t)(a + kRippleGridW);
+                    uint16_t d = (uint16_t)(c + 1u);
+                    ridx[p++] = a; ridx[p++] = c; ridx[p++] = b;
+                    ridx[p++] = b; ridx[p++] = c; ridx[p++] = d;
+                }
+            }
+            rippleIB = [dev newBufferWithBytes:ridx
+                                        length:rippleIdxCount * sizeof(uint16_t)
+                                       options:MTLResourceStorageModeShared];
+            free(ridx);
+            rippleReady = (rippleH[0] && rippleH[1] && rippleH[2] && rippleVB && rippleIB);
+        }
+    }
+
     /* Build all 3 interactive scenes upfront into shared Metal buffers. */
     MeshGPU torusMesh = {0}, cubeMesh = {0}, octaMesh = {0};
     MeshGPU ringOuter = {0}, ringMid = {0}, ringInner = {0}, knotMesh = {0};
@@ -985,7 +1247,30 @@ main(int argc, char **argv)
     memset(&ist, 0, sizeof(ist));
     resetCamera(&ist);
     ist.sceneIdx = initScene;
+    ist.computeEnabled = initCompute;
+    ist.uncappedFps = (targetFps == 0) ? 1 : 0;
     ist.paletteIdx = initPalette;
+    ist.simResetRequested = 1;
+
+    BOOL hasNativeInput =
+        [(id)dev respondsToSelector:@selector(kidoSupportsInput)] &&
+        [(id)dev respondsToSelector:@selector(kidoPollInputEvents:maxCount:outResp:)] &&
+        [(id)dev kidoSupportsInput];
+    id<MTLBuffer> shmInputBuf = nil;
+    void *shmRingPtr = NULL;
+    if (!hasNativeInput) {
+        shmInputBuf = [dev newBufferWithLength:16384u
+                                       options:(MTLResourceOptions)(MTLResourceStorageModeShared | (1ULL << 31))];
+        if (shmInputBuf) {
+            void *p = [shmInputBuf contents];
+            if (p && *(const uint32_t *)p == 0x504E494Bu) {
+                shmRingPtr = p;
+            } else {
+                [shmInputBuf release];
+                shmInputBuf = nil;
+            }
+        }
+    }
 
     int interactiveMode = (frames == 0 && isatty(STDIN_FILENO));
     if (interactiveMode) {
@@ -998,19 +1283,19 @@ main(int argc, char **argv)
                 gTermiosActive = 1;
             }
         }
-        /* Signal browser UI that interactive GPU canvas controls are active. */
-        printf("\x1b]777;kido3d=1\x07");
-        fflush(stdout);
     }
 
     BOOL hasClosedSelector = [layer respondsToSelector:@selector(kidoWindowClosed)];
     if (frames > 0) {
-        printf("kido-metal-3d: rendering %d frames (vsync=%d)...\n", frames, vsync);
+        printf("kido-metal-3d: rendering %d frames (scene=%s, compute=%s, vsync=%d)...\n",
+               frames, kSceneNames[ist.sceneIdx], ist.computeEnabled ? "ON" : "OFF", vsync);
     } else {
-        printf("kido-metal-3d: live interactive mode (scene=%s, palette=%s, %s)\n",
-               kSceneNames[ist.sceneIdx], kPaletteNames[ist.paletteIdx],
-               targetFps > 0 ? "60 fps cap" : "uncapped");
-        printf("  controls: drag/WASD/arrows=orbit  scroll/+-=zoom  1-3/n=scene  c=palette  space=pause  r=reset  q=quit\n");
+        printf("kido-metal-3d: live interactive mode (scene=%s, compute=%s, input=%s, %s)\n",
+               kSceneNames[ist.sceneIdx],
+               ist.computeEnabled ? "ON" : "OFF",
+               hasNativeInput ? "KMTL_FEAT_INPUT" : (shmRingPtr ? "KMTL_SHM_INPUT" : "tty"),
+               ist.uncappedFps ? "uncapped" : "60 fps cap");
+        printf("  controls: drag/WASD/arrows=orbit  scroll/+-=zoom  1-5/n=scene  g=compute  c=palette  f=fps  space=pause  r=reset  q=quit\n");
     }
     fflush(stdout);
 
@@ -1018,6 +1303,9 @@ main(int argc, char **argv)
     double tPrev = tRunStart;
     double tWindowStart = tRunStart;
     double animTime = 0.0;
+    double nextAutoDropTime = 0.4;
+    int rippleRing = 0;
+    uint32_t rippleStepIdx = 0;
     int windowFrames = 0;
     id<MTLCommandBuffer> lastCB = nil;
     int rendered = 0;
@@ -1032,10 +1320,13 @@ main(int argc, char **argv)
             break;
         }
 
+        drainNativeMetalInput(dev, hasNativeInput, shmRingPtr, &ist,
+                              (float)(depthW > 0 ? depthW : 512),
+                              (float)(depthH > 0 ? depthH : 512));
         if (interactiveMode) {
             drainStdinInput(&ist, 0);
-            if (gStopRequested || ist.quitRequested) break;
         }
+        if (gStopRequested || ist.quitRequested) break;
 
         if (ist.paletteDirty) {
             ist.paletteDirty = 0;
@@ -1051,7 +1342,19 @@ main(int argc, char **argv)
         }
         if (ist.sceneChanged) {
             ist.sceneChanged = 0;
-            printf("  scene -> %s\n", kSceneNames[ist.sceneIdx]);
+            printf("  scene -> %s (compute=%s)\n",
+                   kSceneNames[ist.sceneIdx], ist.computeEnabled ? "ON" : "OFF");
+            fflush(stdout);
+        }
+        if (ist.computeToggled) {
+            ist.computeToggled = 0;
+            printf("  GPU compute -> %s\n", ist.computeEnabled ? "ON" : "OFF");
+            fflush(stdout);
+        }
+        if (ist.fpsToggled) {
+            ist.fpsToggled = 0;
+            targetFrameSec = ist.uncappedFps ? 0.0 : (1.0 / 60.0);
+            printf("  FPS cap -> %s\n", ist.uncappedFps ? "Max (uncapped)" : "60 FPS");
             fflush(stdout);
         }
 
@@ -1142,6 +1445,132 @@ main(int argc, char **argv)
         rpd.depthAttachment.clearDepth = 1.0;
 
         id<MTLCommandBuffer> cb = [queue commandBuffer];
+
+        /* 0. GPU-resident Metal Compute Passes (zero CPU readback, private storage). */
+        float dtSim = (float)dtFrame;
+        if (dtSim < 0.001f) dtSim = 0.001f;
+        if (dtSim > 0.033f) dtSim = 0.033f;
+
+        if (ist.simResetRequested) {
+            ist.simResetRequested = 0;
+            rippleRing = 0;
+            rippleStepIdx = 0;
+            if (computeReady || rippleReady) {
+                id<MTLComputeCommandEncoder> cInit = [cb computeCommandEncoder];
+                if (computeReady) {
+                    ParticleSimParams psp;
+                    memset(&psp, 0, sizeof(psp));
+                    psp.params[3] = (float)kParticleCount;
+                    [cInit setComputePipelineState:pInitPSO];
+                    [cInit setBuffer:particleBuf offset:0 atIndex:0];
+                    [cInit setBytes:&psp length:sizeof(psp) atIndex:1];
+                    [cInit dispatchThreadgroups:MTLSizeMake((kParticleCount + 63u) / 64u, 1, 1)
+                          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+                if (rippleReady) {
+                    RippleParams rp;
+                    memset(&rp, 0, sizeof(rp));
+                    rp.dims[0] = kRippleGridW;
+                    rp.dims[1] = kRippleGridH;
+                    rp.dims[2] = (uint32_t)ist.paletteIdx;
+                    rp.params[3] = 3.2f;
+                    [cInit setComputePipelineState:rInitPSO];
+                    [cInit setBuffer:rippleH[0] offset:0 atIndex:0];
+                    [cInit setBuffer:rippleH[1] offset:0 atIndex:1];
+                    [cInit setBytes:&rp length:sizeof(rp) atIndex:2];
+                    [cInit dispatchThreadgroups:MTLSizeMake((kRippleGridW + 7u) / 8u, (kRippleGridH + 7u) / 8u, 1)
+                          threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                }
+                [cInit endEncoding];
+            }
+        }
+
+        int wantParticles = computeReady && (ist.computeEnabled || ist.sceneIdx == 1) && (ist.sceneIdx != 2);
+        int wantRipple = rippleReady && (ist.sceneIdx == 2);
+
+        if ((wantParticles || wantRipple) && (!ist.paused || wantRipple)) {
+            id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoder];
+            if (wantParticles && !ist.paused) {
+                /* Camera-plane 3D attractor derived from pointer coords + click burst pulse. */
+                float camR[3] = { cosf(ist.camYaw), 0.0f, sinf(ist.camYaw) };
+                float camU[3] = {
+                    -sinf(ist.camYaw) * sinf(ist.camPitch),
+                     cosf(ist.camPitch),
+                     cosf(ist.camYaw) * sinf(ist.camPitch),
+                };
+                ParticleSimParams psp;
+                psp.attractor[0] = (camR[0] * ist.ptrNormX + camU[0] * ist.ptrNormY) * 1.9f;
+                psp.attractor[1] = (camR[1] * ist.ptrNormX + camU[1] * ist.ptrNormY) * 1.9f;
+                psp.attractor[2] = (camR[2] * ist.ptrNormX + camU[2] * ist.ptrNormY) * 1.9f;
+                psp.attractor[3] = ist.burstPulse + (ist.ptrActive ? 0.65f : 0.0f);
+                psp.params[0] = dtSim;
+                psp.params[1] = (float)animTime;
+                psp.params[2] = (ist.sceneIdx == 1) ? 1.0f : 0.0f;
+                psp.params[3] = (float)kParticleCount;
+                ist.burstPulse *= expf(-6.0f * dtSim);
+                if (ist.burstPulse < 0.01f) ist.burstPulse = 0.0f;
+
+                [cenc setComputePipelineState:pStepPSO];
+                [cenc setBuffer:particleBuf offset:0 atIndex:0];
+                [cenc setBytes:&psp length:sizeof(psp) atIndex:1];
+                [cenc dispatchThreadgroups:MTLSizeMake((kParticleCount + 63u) / 64u, 1, 1)
+                      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+            if (wantRipple) {
+                /* 2-dispatch ping-pong: ripple_step(hPrev, hCur -> hNext) then ripple_normals(hNext -> rippleVB). */
+                int idxPrev = rippleRing % 3;
+                int idxCur = (rippleRing + 1) % 3;
+                int idxNext = (rippleRing + 2) % 3;
+
+                RippleParams rp;
+                rp.dims[0] = kRippleGridW;
+                rp.dims[1] = kRippleGridH;
+                rp.dims[2] = (uint32_t)ist.paletteIdx;
+                rp.dims[3] = rippleStepIdx;
+                rp.drop[0] = 0.5f;
+                rp.drop[1] = 0.5f;
+                rp.drop[2] = 0.0f;
+                rp.drop[3] = 0.065f;
+                rp.params[0] = 0.991f; /* damping */
+                rp.params[1] = 0.22f;  /* CFL-stable c^2 * dt^2 */
+                rp.params[2] = (float)animTime;
+                rp.params[3] = 3.2f;   /* world span */
+
+                if (ist.dropPending) {
+                    ist.dropPending = 0;
+                    rp.drop[0] = ist.dropU;
+                    rp.drop[1] = ist.dropV;
+                    rp.drop[2] = 0.28f;
+                } else if (!ist.paused && animTime >= nextAutoDropTime) {
+                    nextAutoDropTime = animTime + 0.55;
+                    rp.drop[0] = 0.25f + 0.50f * (0.5f + 0.5f * sinf((float)animTime * 1.7f));
+                    rp.drop[1] = 0.25f + 0.50f * (0.5f + 0.5f * cosf((float)animTime * 1.3f));
+                    rp.drop[2] = 0.22f;
+                }
+
+                if (!ist.paused && ist.computeEnabled) {
+                    [cenc setComputePipelineState:rStepPSO];
+                    [cenc setBuffer:rippleH[idxPrev] offset:0 atIndex:0];
+                    [cenc setBuffer:rippleH[idxCur] offset:0 atIndex:1];
+                    [cenc setBuffer:rippleH[idxNext] offset:0 atIndex:2];
+                    [cenc setBytes:&rp length:sizeof(rp) atIndex:3];
+                    [cenc dispatchThreadgroups:MTLSizeMake((kRippleGridW + 7u) / 8u, (kRippleGridH + 7u) / 8u, 1)
+                          threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    rippleRing = (rippleRing + 1) % 3;
+                    rippleStepIdx++;
+                    idxCur = idxNext;
+                }
+
+                [cenc setComputePipelineState:rNormPSO];
+                [cenc setBuffer:rippleH[idxCur] offset:0 atIndex:0];
+                [cenc setBuffer:rippleVB offset:0 atIndex:1];
+                [cenc setBytes:&rp length:sizeof(rp) atIndex:2];
+                [cenc dispatchThreadgroups:MTLSizeMake((kRippleGridW + 7u) / 8u, (kRippleGridH + 7u) / 8u, 1)
+                      threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            }
+            [cenc endEncoding];
+        }
+
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
         MTLViewport viewport = { 0.0, 0.0, (double)w, (double)h, 0.0, 1.0 };
         [enc setViewport:viewport];
@@ -1159,7 +1588,7 @@ main(int argc, char **argv)
         [enc setCullMode:MTLCullModeBack];
 
         if (ist.sceneIdx == 0) {
-            /* Scene 1: Iridescent torus + spinning faceted cube inside */
+            /* Scene 1: Iridescent torus + spinning faceted cube (+ optional GPU compute particles) */
             float rx[16], ry[16], rz[16], rot[16], tModel[16];
             mat4RotateX(rx, 0.52f + 0.30f * sinf(angle * 0.65f));
             mat4RotateY(ry, angle * 0.95f);
@@ -1174,7 +1603,34 @@ main(int argc, char **argv)
             mat4Mul(cModel, cry, crx);
             drawMesh(enc, &cubeMesh, vp, cModel, lightDir, eyePos);
         } else if (ist.sceneIdx == 1) {
-            /* Scene 2: 3 concentric gimbaled gyroscope rings + glowing octahedron core */
+            /* Scene 2: Pure GPU-resident Compute Particle Galaxy + central glowing core */
+            float rx[16], ry[16], mCore[16], sc[16], tmp[16];
+            mat4RotateY(ry, angle * 1.8f);
+            mat4RotateX(rx, -angle * 1.1f);
+            mat4Scale(sc, 0.55f, 0.55f, 0.55f);
+            mat4Mul(tmp, ry, rx);
+            mat4Mul(mCore, tmp, sc);
+            drawMesh(enc, &octaMesh, vp, mCore, lightDir, eyePos);
+        } else if (ist.sceneIdx == 2 && rippleReady) {
+            /* Scene 3: 2-Dispatch GPU Compute Ripple Mesh rendered directly from private GPU VB */
+            float rModel[16];
+            mat4RotateY(rModel, angle * 0.22f);
+            Uniforms3D ru;
+            mat4Mul(ru.mvp, vp, rModel);
+            memcpy(ru.model, rModel, sizeof(ru.model));
+            memcpy(ru.lightDir, lightDir, sizeof(ru.lightDir));
+            memcpy(ru.eyePos, eyePos, sizeof(ru.eyePos));
+            [enc setCullMode:MTLCullModeNone];
+            [enc setVertexBuffer:rippleVB offset:0 atIndex:0];
+            [enc setVertexBytes:&ru length:sizeof(ru) atIndex:1];
+            [enc setFragmentBytes:&ru length:sizeof(ru) atIndex:1];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                            indexCount:rippleIdxCount
+                             indexType:MTLIndexTypeUInt16
+                           indexBuffer:rippleIB
+                     indexBufferOffset:0];
+        } else if (ist.sceneIdx == 3) {
+            /* Scene 4: 3 concentric gimbaled gyroscope rings + glowing octahedron core */
             float rx[16], ry[16], rz[16], m1[16], m2[16], m3[16], mCore[16];
             mat4RotateY(ry, angle * 0.75f);
             mat4RotateX(rx, 0.35f + 0.25f * sinf(angle * 0.5f));
@@ -1198,7 +1654,7 @@ main(int argc, char **argv)
             mat4Mul(mCore, ry, rx);
             drawMesh(enc, &octaMesh, vp, mCore, lightDir, eyePos);
         } else {
-            /* Scene 3: Smooth (2,3) Trefoil Knot + 3 orbiting satellite cubes */
+            /* Scene 5: Smooth (2,3) Trefoil Knot + 3 orbiting satellite cubes */
             float rx[16], ry[16], kModel[16];
             mat4RotateX(rx, 0.35f * sinf(angle * 0.55f));
             mat4RotateY(ry, angle * 0.85f);
@@ -1215,6 +1671,29 @@ main(int argc, char **argv)
                 mat4Mul(sModel, tr, tmp);
                 drawMesh(enc, &cubeMesh, vp, sModel, lightDir, eyePos);
             }
+        }
+
+        /* 3. Render GPU-resident compute particles directly from private storage buffer! */
+        if (wantParticles) {
+            ParticleRenderUniforms pru;
+            memcpy(pru.vp, vp, sizeof(pru.vp));
+            pru.camRight[0] = cosf(ist.camYaw);
+            pru.camRight[1] = 0.0f;
+            pru.camRight[2] = sinf(ist.camYaw);
+            pru.camRight[3] = (ist.sceneIdx == 1) ? 0.024f : 0.017f;
+            pru.camUp[0] = -sinf(ist.camYaw) * sinf(ist.camPitch);
+            pru.camUp[1] =  cosf(ist.camPitch);
+            pru.camUp[2] =  cosf(ist.camYaw) * sinf(ist.camPitch);
+            pru.camUp[3] = (float)ist.paletteIdx;
+
+            [enc setRenderPipelineState:partPSO];
+            [enc setDepthStencilState:partDSS];
+            [enc setCullMode:MTLCullModeNone];
+            [enc setVertexBuffer:particleBuf offset:0 atIndex:0];
+            [enc setVertexBytes:&pru length:sizeof(pru) atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:0
+                    vertexCount:(NSUInteger)kParticleCount * 6u];
         }
 
         [enc endEncoding];
@@ -1244,9 +1723,10 @@ main(int argc, char **argv)
         if (frames == 0 && (rendered == 1 || (tNow - tWindowStart) >= 2.0)) {
             double dt = tNow - tWindowStart;
             double fps = (dt > 0.0) ? ((double)windowFrames / dt) : 0.0;
-            printf("  frame %d (%lux%lu @ %.2fx, %.1f FPS, %s)\n",
+            printf("  frame %d (%lux%lu @ %.2fx, %.1f FPS, %s, compute=%s)\n",
                    rendered, (unsigned long)w, (unsigned long)h,
-                   layer.contentsScale, fps, kSceneNames[ist.sceneIdx]);
+                   layer.contentsScale, fps, kSceneNames[ist.sceneIdx],
+                   ist.computeEnabled ? "ON" : "OFF");
             fflush(stdout);
             tWindowStart = tNow;
             windowFrames = 0;
@@ -1254,7 +1734,7 @@ main(int argc, char **argv)
 
         [framePool drain];
 
-        /* Paced live frame timing using poll() so mouse/keyboard input stays <2ms responsive. */
+        /* Paced live frame timing polling both KMTL_FEAT_INPUT and stdin cleanly. */
         if (targetFrameSec > 0.0 && !gStopRequested && !ist.quitRequested) {
             double deadline = tFrameStart + targetFrameSec;
             for (;;) {
@@ -1262,7 +1742,11 @@ main(int argc, char **argv)
                 if (rem <= 0.0005) break;
                 int waitMs = (int)(rem * 1000.0);
                 if (waitMs < 1) waitMs = 1;
-                if (waitMs > 16) waitMs = 16;
+                if (waitMs > 8) waitMs = 8;
+                drainNativeMetalInput(dev, hasNativeInput, shmRingPtr, &ist,
+                                      (float)(depthW > 0 ? depthW : 512),
+                                      (float)(depthH > 0 ? depthH : 512));
+                if (gStopRequested || ist.quitRequested) break;
                 if (interactiveMode) {
                     drainStdinInput(&ist, waitMs);
                     if (gStopRequested || ist.quitRequested) break;
@@ -1275,8 +1759,6 @@ main(int argc, char **argv)
 
     if (interactiveMode) {
         restoreTerminal();
-        printf("\x1b]777;kido3d=0\x07");
-        fflush(stdout);
     }
 
     if (lastCB) {
@@ -1330,12 +1812,31 @@ main(int argc, char **argv)
     freeMeshGPU(&octaMesh);
     freeMeshGPU(&cubeMesh);
     freeMeshGPU(&torusMesh);
+    [shmInputBuf release];
+    [rippleIB release];
+    [rippleVB release];
+    for (int i = 0; i < 3; i++) [rippleH[i] release];
+    [particleBuf release];
+    [rNormPSO release];
+    [rStepPSO release];
+    [rInitPSO release];
+    [partPSO release];
+    [pStepPSO release];
+    [pInitPSO release];
+    [partDSS release];
     [meshDSS release];
     [bgDSS release];
     [meshPSO release];
     [bgPSO release];
     [meshDesc release];
     [bgDesc release];
+    [rNormFn release];
+    [rStepFn release];
+    [rInitFn release];
+    [pFS release];
+    [pVS release];
+    [pStepFn release];
+    [pInitFn release];
     [meshFS release];
     [meshVS release];
     [bgFS release];

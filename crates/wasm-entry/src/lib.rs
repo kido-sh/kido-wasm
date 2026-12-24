@@ -34,13 +34,13 @@ use kido_snapshot::ram_cas::{
 };
 use kido_snapshot::{
     decompress_gzip_bounded, inspect_snapshot_header, restore_smp_snapshot_with_metal_reusing_ram,
-    restore_snapshot_with_metal_reusing_ram, ChunkedSnapshotBuf, SnapshotCompression,
-    SNAPSHOT_VERSION_V2,
+    restore_snapshot_with_metal_reusing_ram, transcode_kwsn_to_raw, ChunkedSnapshotBuf,
+    SnapshotCompression, SNAPSHOT_VERSION_V2,
 };
 use kido_virtio_metal::{
     DeviceCaps, VirtioMetal, DEFAULT_METAL_PCI_SLOT, DEFAULT_METAL_SHM_MIB, KMTL_FEAT_DISPLAY,
-    KMTL_FEAT_GRAPHICS, KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL, KMTL_FN_TYPE_VERTEX,
-    KMTL_MAX_OUT_PAYLOAD,
+    KMTL_FEAT_GRAPHICS, KMTL_FEAT_INPUT, KMTL_FN_TYPE_FRAGMENT, KMTL_FN_TYPE_KERNEL,
+    KMTL_FN_TYPE_VERTEX, KMTL_MAX_OUT_PAYLOAD,
 };
 use kido_virtio_net::{VirtioNet, DEFAULT_GUEST_MAC, DEFAULT_NET_PCI_SLOT};
 
@@ -463,7 +463,7 @@ pub unsafe extern "C" fn vm_configure_metal(
         st.last_error.clear();
         if enabled == 0 {
             let mut caps = DeviceCaps::default();
-            caps.flags &= !(KMTL_FEAT_GRAPHICS | KMTL_FEAT_DISPLAY);
+            caps.flags &= !(KMTL_FEAT_GRAPHICS | KMTL_FEAT_DISPLAY | KMTL_FEAT_INPUT);
             st.metal_cfg = Some(MetalConfig {
                 enabled: false,
                 caps,
@@ -478,7 +478,7 @@ pub unsafe extern "C" fn vm_configure_metal(
         let mut caps = DeviceCaps::default();
         caps.flags |= KMTL_FEAT_GRAPHICS;
         // Display presentation is opted in via vm_configure_metal_display once OffscreenCanvas is attached.
-        caps.flags &= !KMTL_FEAT_DISPLAY;
+        caps.flags &= !(KMTL_FEAT_DISPLAY | KMTL_FEAT_INPUT);
         if !name_bytes.is_empty() {
             let Ok(name_str) = std::str::from_utf8(name_bytes) else {
                 return st.set_error("metal device name is not valid UTF-8".to_string());
@@ -545,9 +545,26 @@ pub extern "C" fn vm_configure_metal_display(enabled: u32) -> i32 {
             return st.set_error("vm_configure_metal must be called first".to_string());
         };
         if enabled != 0 && cfg.enabled {
-            cfg.caps.flags |= KMTL_FEAT_DISPLAY;
+            cfg.caps.flags |= KMTL_FEAT_DISPLAY | KMTL_FEAT_INPUT;
         } else {
-            cfg.caps.flags &= !KMTL_FEAT_DISPLAY;
+            cfg.caps.flags &= !(KMTL_FEAT_DISPLAY | KMTL_FEAT_INPUT);
+        }
+        0
+    })
+}
+
+/// Explicitly enable or disable `KMTL_FEAT_INPUT` after `vm_configure_metal`.
+#[no_mangle]
+pub extern "C" fn vm_configure_metal_input(enabled: u32) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        let Some(ref mut cfg) = st.metal_cfg else {
+            return st.set_error("vm_configure_metal must be called first".to_string());
+        };
+        if enabled != 0 && cfg.enabled {
+            cfg.caps.flags |= KMTL_FEAT_INPUT;
+        } else {
+            cfg.caps.flags &= !KMTL_FEAT_INPUT;
         }
         0
     })
@@ -1439,6 +1456,52 @@ pub extern "C" fn vm_metal_clear_host_checkpoint() {
         st.metal_host_checkpoint.clear();
         st.metal_host_checkpoint.shrink_to_fit();
     });
+}
+
+/// Push a batch of packed 32-byte little-endian `KmtlInputEvent` records into VirtIO-Metal.
+/// Returns the number of events accepted (`>= 0`) or `-1` on error.
+///
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes when `len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vm_metal_push_input_events(ptr: *const u8, len: usize) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        let raw = match unsafe { checked_slice(ptr, len, 65_536) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let Some(ref mut machine) = st.machine else {
+            return 0;
+        };
+        machine.metal_push_input_events(raw) as i32
+    })
+}
+
+/// Update VirtIO-Metal input capability metadata (`tier`, `source_max_hz`, `cap_flags`).
+#[no_mangle]
+pub extern "C" fn vm_metal_set_input_caps(tier: u32, source_max_hz: u32, cap_flags: u32) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        let Some(ref mut machine) = st.machine else {
+            return 0;
+        };
+        machine.metal_set_input_caps(tier, source_max_hz, cap_flags);
+        0
+    })
+}
+
+/// Clear all pending input events from VirtIO-Metal (e.g. on surface close or VM reset).
+#[no_mangle]
+pub extern "C" fn vm_metal_clear_input_queue() -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        let Some(ref mut machine) = st.machine else {
+            return 0;
+        };
+        machine.metal_clear_input_queue();
+        0
+    })
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
@@ -2406,6 +2469,37 @@ pub extern "C" fn vm_snapshot_chunk_ptr(idx: usize) -> *const u8 {
 pub extern "C" fn vm_snapshot_chunk_len(idx: usize) -> usize {
     try_with_state(0, |st| {
         st.snapshot_staging.chunks().get(idx).map_or(0, Vec::len)
+    })
+}
+
+/// Pointer to the most recently captured `KWSN` snapshot bytes as a contiguous slice
+/// (lazily flattened from the chunked staging buffer).
+///
+/// Transcode any valid compressed `KWSN` snapshot in Wasm memory into an uncompressed
+/// sparse (`Raw`) `KWSN` stored in the chunked snapshot staging buffer without touching
+/// any live VM state. Returns `0` on success or `-1` on error.
+///
+/// # Safety
+/// `ptr` must be valid for `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vm_transcode_snapshot_raw(ptr: *const u8, len: usize) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        st.snapshot_staging.clear();
+        st.snapshot_flat_cache.clear();
+        st.snapshot_flat_cache.shrink_to_fit();
+
+        let data = match unsafe { checked_slice(ptr, len, MAX_FFI_SLICE_LEN) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        match transcode_kwsn_to_raw(data) {
+            Ok(buf) => {
+                st.snapshot_staging = buf;
+                0
+            }
+            Err(e) => st.set_error(e),
+        }
     })
 }
 
@@ -3492,12 +3586,26 @@ mod tests {
         assert!(fn_json.contains("{\"name\":\"bg_fs\",\"stage\":2}"), "fn_json={fn_json}");
         assert!(fn_json.contains("{\"name\":\"mesh_vs\",\"stage\":1}"), "fn_json={fn_json}");
         assert!(fn_json.contains("{\"name\":\"mesh_fs\",\"stage\":2}"), "fn_json={fn_json}");
+        assert!(fn_json.contains("{\"name\":\"particles_init\",\"stage\":3}"), "fn_json={fn_json}");
+        assert!(fn_json.contains("{\"name\":\"particles_step\",\"stage\":3}"), "fn_json={fn_json}");
+        assert!(fn_json.contains("{\"name\":\"particles_vs\",\"stage\":1}"), "fn_json={fn_json}");
+        assert!(fn_json.contains("{\"name\":\"particles_fs\",\"stage\":2}"), "fn_json={fn_json}");
+        assert!(fn_json.contains("{\"name\":\"ripple_init\",\"stage\":3}"), "fn_json={fn_json}");
+        assert!(fn_json.contains("{\"name\":\"ripple_step\",\"stage\":3}"), "fn_json={fn_json}");
+        assert!(fn_json.contains("{\"name\":\"ripple_normals\",\"stage\":3}"), "fn_json={fn_json}");
 
         for (name, stage) in [
             ("bg_vs", KMTL_FN_TYPE_VERTEX),
             ("bg_fs", KMTL_FN_TYPE_FRAGMENT),
             ("mesh_vs", KMTL_FN_TYPE_VERTEX),
             ("mesh_fs", KMTL_FN_TYPE_FRAGMENT),
+            ("particles_init", KMTL_FN_TYPE_KERNEL),
+            ("particles_step", KMTL_FN_TYPE_KERNEL),
+            ("particles_vs", KMTL_FN_TYPE_VERTEX),
+            ("particles_fs", KMTL_FN_TYPE_FRAGMENT),
+            ("ripple_init", KMTL_FN_TYPE_KERNEL),
+            ("ripple_step", KMTL_FN_TYPE_KERNEL),
+            ("ripple_normals", KMTL_FN_TYPE_KERNEL),
         ] {
             let nbytes = name.as_bytes();
             let out_len = unsafe {
@@ -3519,6 +3627,17 @@ mod tests {
                 .unwrap_or("<non-utf8>");
                 panic!("failed compiling demo3d shader {name}: {err}");
             }
+            let wgsl_json = std::str::from_utf8(unsafe {
+                slice::from_raw_parts(vm_metal_compile_out_ptr(), out_len as usize)
+            })
+            .unwrap();
+            if name == "particles_vs" {
+                assert!(
+                    wgsl_json.contains("\"bufferType\":\"read-only-storage\"")
+                        && !wgsl_json.contains("read_write"),
+                    "particles_vs must emit read-only-storage for WebGPU vertex stage: {wgsl_json}"
+                );
+            }
             let out_json = std::str::from_utf8(unsafe {
                 slice::from_raw_parts(vm_metal_compile_out_ptr(), out_len as usize)
             })
@@ -3527,8 +3646,10 @@ mod tests {
             assert!(out_json.contains(&format!("\"stage\":{stage}")));
             if stage == KMTL_FN_TYPE_VERTEX {
                 assert!(out_json.contains("@vertex"));
-            } else {
+            } else if stage == KMTL_FN_TYPE_FRAGMENT {
                 assert!(out_json.contains("@fragment"));
+            } else {
+                assert!(out_json.contains("@compute"));
             }
         }
 

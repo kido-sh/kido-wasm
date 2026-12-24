@@ -481,6 +481,19 @@ impl VirtioPciDevice {
         self.device.set_metal_host_checkpoint(blob);
     }
 
+    pub fn metal_push_input_events(&mut self, raw_events: &[u8]) -> u32 {
+        self.device.metal_push_input_events(raw_events)
+    }
+
+    pub fn metal_set_input_caps(&mut self, tier: u32, source_max_hz: u32, cap_flags: u32) {
+        self.device
+            .metal_set_input_caps(tier, source_max_hz, cap_flags);
+    }
+
+    pub fn metal_clear_input_queue(&mut self) {
+        self.device.metal_clear_input_queue();
+    }
+
     pub fn flush_pending_metal_completions(&mut self, mem: &mut GuestRam) {
         if !self.is_ready() || !self.device.has_pending_metal_completions() {
             return;

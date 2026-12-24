@@ -18,6 +18,16 @@ import {
   resolveCpuSelection,
 } from "./mips-hud.js";
 import {
+  KMTL_INPUT_CAP,
+  KMTL_INPUT_FLAG,
+  KMTL_INPUT_TIER,
+  MetalInputRingWriter,
+  charToHidCode,
+  createMetalInputSab,
+  domCodeToHid,
+  eventModifierFlags,
+} from "./metal-input-ring.js";
+import {
   PLAYGROUND_PROFILE,
   buildWebGpuTierPopover,
   canSaveWorkspace,
@@ -295,7 +305,17 @@ let gpuCanvasVisible = false;
 let gpuCanvasUserHidden = false;
 let hasMetal3dDemo = false;
 let metal3dInteractive = false;
-let kido3dOscCarry = "";
+let metalSurfaceVmGen = -1;
+let metalSurfaceGen = -1;
+const metalInputSab = createMetalInputSab();
+const metalInputWriter = new MetalInputRingWriter({
+  sab: metalInputSab,
+  onFallbackBatch: (bytes, vmGen, surfaceGen) => {
+    if (worker && metal3dInteractive) {
+      worker.postMessage({ type: "gpu-input-batch", vmGen, surfaceGen, bytes });
+    }
+  },
+});
 let lastSentGpuGeom = { width: 0, height: 0, scaleMilli: 0 };
 let gpuCanvasState = {
   hasFrames: false,
@@ -421,7 +441,7 @@ function sanitizeTerminalText(str) {
 }
 
 const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
-const PROD_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/r7/`;
+const PROD_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/r8/`;
 const PROD_EMLX_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/emlx/`;
 const PROD_WISP_URL = "wss://wisp.play.kido.sh/";
 const PROD_KL_MIRROR_BASE = "https://kl.kido.sh/";
@@ -697,8 +717,12 @@ function syncGpuCanvasAfterRestore(res) {
 function resetGpuCanvasUi() {
   gpuCanvasUserHidden = false;
   hasMetal3dDemo = false;
+  if (metal3dInteractive) {
+    metalInputWriter.releaseAllOnFocusOut(true);
+  }
+  metalSurfaceVmGen = -1;
+  metalSurfaceGen = -1;
   setMetal3dInteractive(false);
-  kido3dOscCarry = "";
   lastSentGpuGeom = { width: 0, height: 0, scaleMilli: 0 };
   gpuCanvasState = {
     hasFrames: false,
@@ -737,10 +761,19 @@ function attachFreshOffscreenCanvas(targetWorker) {
       height: geom.height,
       scaleMilli: geom.scaleMilli,
     };
+    const hasCoalesced =
+      typeof PointerEvent !== "undefined" &&
+      typeof PointerEvent.prototype.getCoalescedEvents === "function";
+    metalInputWriter.setCaps(
+      hasCoalesced ? KMTL_INPUT_TIER.WEB_COALESCED : KMTL_INPUT_TIER.FRAME_SYNC,
+      0,
+      KMTL_INPUT_CAP.REL_PTR | KMTL_INPUT_CAP.ABS_PTR | KMTL_INPUT_CAP.SCROLL,
+    );
     targetWorker.postMessage(
       {
         type: "attach-canvas",
         canvas: offscreen,
+        inputSab: metalInputSab,
         width: geom.width,
         height: geom.height,
         scaleMilli: geom.scaleMilli,
@@ -1626,15 +1659,6 @@ function showForkError(message) {
 }
 
 function appendPrimaryTranscript(str) {
-  if (str) {
-    const scan = kido3dOscCarry + str;
-    const onIdx = scan.lastIndexOf("\x1b]777;kido3d=1\x07");
-    const offIdx = scan.lastIndexOf("\x1b]777;kido3d=0\x07");
-    if (onIdx !== -1 || offIdx !== -1) {
-      setMetal3dInteractive(onIdx > offIdx);
-    }
-    kido3dOscCarry = scan.slice(-24);
-  }
   primaryTranscriptRing.append(str);
   if (primaryConsoleWaiters.size > 0 && str) {
     for (const waiter of Array.from(primaryConsoleWaiters)) {
@@ -3788,6 +3812,29 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         handleGpuFramePresented(msg);
         break;
       }
+      case "gpu-surface-state": {
+        const vmGen = msg.vmGen | 0;
+        const surfGen = msg.surfaceGen | 0;
+        if (vmGen < metalSurfaceVmGen || (vmGen === metalSurfaceVmGen && surfGen < metalSurfaceGen)) {
+          break;
+        }
+        metalSurfaceVmGen = vmGen;
+        metalSurfaceGen = surfGen;
+        if (msg.active) {
+          metalInputWriter.setLifecycle(vmGen, surfGen);
+          setMetal3dInteractive(true);
+        } else {
+          if (metal3dInteractive) {
+            metalInputWriter.releaseAllOnFocusOut(true);
+          }
+          metalInputWriter.setLifecycle(vmGen, surfGen);
+          setMetal3dInteractive(false);
+          if (document.activeElement === elGpuCanvasWrap && term) {
+            term.focus();
+          }
+        }
+        break;
+      }
       case "ready": {
         vmReady = true;
         branchLiveResumed = true;
@@ -4359,92 +4406,166 @@ async function bootUi() {
   }
 
   if (elGpuCanvasWrap) {
-    let dragPointerId = null;
+    let activePointerId = null;
     let lastX = 0;
     let lastY = 0;
-    let pendingDx = 0;
-    let pendingDy = 0;
-    let pendingDz = 0;
-    let inputRaf = 0;
+    let inputFlushRaf = 0;
 
-    const flushGpuInput = () => {
-      inputRaf = 0;
-      if (!metal3dInteractive) {
-        pendingDx = 0;
-        pendingDy = 0;
-        pendingDz = 0;
-        return;
-      }
-      if (Math.abs(pendingDx) >= 0.5 || Math.abs(pendingDy) >= 0.5) {
-        const dx = Math.round(pendingDx * 10) / 10;
-        const dy = Math.round(pendingDy * 10) / 10;
-        pendingDx = 0;
-        pendingDy = 0;
-        sendPrimaryInput(`\x1b]778;o,${dx},${dy}\x07`);
-      }
-      if (Math.abs(pendingDz) >= 1) {
-        const dz = Math.round(pendingDz);
-        pendingDz = 0;
-        sendPrimaryInput(`\x1b]778;z,${dz}\x07`);
+    const scheduleInputFlush = () => {
+      if (!inputFlushRaf) {
+        inputFlushRaf = requestAnimationFrame(() => {
+          inputFlushRaf = 0;
+          metalInputWriter.flush();
+        });
       }
     };
 
-    const scheduleGpuInputFlush = () => {
-      if (!inputRaf) {
-        inputRaf = requestAnimationFrame(flushGpuInput);
-      }
+    const canvasCoords = (ev) => {
+      const canvasEl = elGpuCanvasWrap.querySelector("canvas") || elGpuCanvasWrap;
+      const rect = canvasEl.getBoundingClientRect();
+      const dpr = Math.min(3, Math.max(1, Number(window.devicePixelRatio) || 1));
+      const x = (ev.clientX - rect.left) * dpr;
+      const y = (ev.clientY - rect.top) * dpr;
+      return { x, y, dpr };
     };
 
     elGpuCanvasWrap.addEventListener("pointerdown", (ev) => {
-      if (!metal3dInteractive || ev.button !== 0) return;
-      dragPointerId = ev.pointerId;
-      lastX = ev.clientX;
-      lastY = ev.clientY;
-      elGpuCanvasWrap.classList.add("is-dragging");
-      try {
-        elGpuCanvasWrap.setPointerCapture(ev.pointerId);
-      } catch {
-        // Ignore capture failure.
+      if (!metal3dInteractive) return;
+      elGpuCanvasWrap.focus({ preventScroll: true });
+      const { x, y } = canvasCoords(ev);
+      const flags = eventModifierFlags(ev) | KMTL_INPUT_FLAG.RAW;
+      metalInputWriter.pushButtonDown(ev.button, x, y, flags);
+      if (ev.button === 0) {
+        activePointerId = ev.pointerId;
+        lastX = ev.clientX;
+        lastY = ev.clientY;
+        elGpuCanvasWrap.classList.add("is-dragging");
+        try {
+          elGpuCanvasWrap.setPointerCapture(ev.pointerId);
+        } catch {
+          // Ignore capture failure.
+        }
       }
       ev.preventDefault();
     });
 
     elGpuCanvasWrap.addEventListener("pointermove", (ev) => {
-      if (!metal3dInteractive || dragPointerId !== ev.pointerId) return;
-      pendingDx += ev.clientX - lastX;
-      pendingDy += ev.clientY - lastY;
-      lastX = ev.clientX;
-      lastY = ev.clientY;
-      scheduleGpuInputFlush();
+      if (!metal3dInteractive) return;
+      const samples =
+        typeof ev.getCoalescedEvents === "function" ? ev.getCoalescedEvents() : null;
+      const list = samples && samples.length > 0 ? samples : [ev];
+      const modFlags = eventModifierFlags(ev);
+      for (const sample of list) {
+        const { x, y, dpr } = canvasCoords(sample);
+        let dx = 0;
+        let dy = 0;
+        if (activePointerId === ev.pointerId) {
+          dx = (sample.clientX - lastX) * dpr;
+          dy = (sample.clientY - lastY) * dpr;
+          lastX = sample.clientX;
+          lastY = sample.clientY;
+        }
+        metalInputWriter.pushPointerMove(
+          x,
+          y,
+          dx,
+          dy,
+          modFlags | KMTL_INPUT_FLAG.RAW,
+        );
+      }
+      scheduleInputFlush();
     });
 
-    const endDrag = (ev) => {
-      if (dragPointerId !== ev.pointerId) return;
-      dragPointerId = null;
-      elGpuCanvasWrap.classList.remove("is-dragging");
-      try {
-        elGpuCanvasWrap.releasePointerCapture(ev.pointerId);
-      } catch {
-        // Ignore capture release failure.
+    const endPointer = (ev) => {
+      if (!metal3dInteractive && activePointerId === null) return;
+      const { x, y } = canvasCoords(ev);
+      metalInputWriter.pushButtonUp(ev.button, x, y, eventModifierFlags(ev));
+      if (activePointerId === ev.pointerId) {
+        activePointerId = null;
+        elGpuCanvasWrap.classList.remove("is-dragging");
+        try {
+          elGpuCanvasWrap.releasePointerCapture(ev.pointerId);
+        } catch {
+          // Ignore capture release failure.
+        }
       }
     };
-    elGpuCanvasWrap.addEventListener("pointerup", endDrag);
-    elGpuCanvasWrap.addEventListener("pointercancel", endDrag);
+    elGpuCanvasWrap.addEventListener("pointerup", endPointer);
+    elGpuCanvasWrap.addEventListener("pointercancel", (ev) => {
+      endPointer(ev);
+      if (metal3dInteractive) {
+        metalInputWriter.releaseAllOnFocusOut(true);
+      }
+    });
 
     elGpuCanvasWrap.addEventListener(
       "wheel",
       (ev) => {
         if (!metal3dInteractive) return;
         ev.preventDefault();
-        pendingDz += Math.max(-240, Math.min(240, ev.deltaY));
-        scheduleGpuInputFlush();
+        const { x, y } = canvasCoords(ev);
+        const scale = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? 120 : 1;
+        const dx = Math.max(-480, Math.min(480, ev.deltaX * scale));
+        const dy = Math.max(-480, Math.min(480, ev.deltaY * scale));
+        const flags =
+          eventModifierFlags(ev) |
+          (ev.deltaMode === 0 ? KMTL_INPUT_FLAG.PRECISE : 0);
+        metalInputWriter.pushScroll(dx, dy, x, y, flags);
+        scheduleInputFlush();
       },
       { passive: false },
     );
 
-    elGpuCanvasWrap.addEventListener("dblclick", () => {
+    elGpuCanvasWrap.addEventListener("dblclick", (ev) => {
       if (!metal3dInteractive) return;
-      sendPrimaryInput("r");
+      ev.preventDefault();
+      metalInputWriter.pushSyntheticKeyTap(charToHidCode("r"));
+    });
+
+    elGpuCanvasWrap.addEventListener("keydown", (ev) => {
+      if (!metal3dInteractive) return;
+      const hid = domCodeToHid(ev.code);
+      if (!hid) return;
+      // Allow browser reload/devtools shortcuts with Ctrl/Meta.
+      if ((ev.metaKey || ev.ctrlKey) && (ev.code === "KeyR" || ev.code === "KeyI")) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      metalInputWriter.pushKeyDown(hid, eventModifierFlags(ev));
+    });
+
+    elGpuCanvasWrap.addEventListener("keyup", (ev) => {
+      if (!metal3dInteractive) return;
+      const hid = domCodeToHid(ev.code);
+      if (!hid) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      metalInputWriter.pushKeyUp(hid, eventModifierFlags(ev));
+    });
+
+    elGpuCanvasWrap.addEventListener("blur", () => {
+      activePointerId = null;
+      elGpuCanvasWrap.classList.remove("is-dragging");
+      if (metal3dInteractive) {
+        metalInputWriter.releaseAllOnFocusOut(true);
+      }
+    });
+
+    window.addEventListener("blur", () => {
+      activePointerId = null;
+      elGpuCanvasWrap.classList.remove("is-dragging");
+      if (metal3dInteractive) {
+        metalInputWriter.releaseAllOnFocusOut(true);
+      }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && metal3dInteractive) {
+        activePointerId = null;
+        elGpuCanvasWrap.classList.remove("is-dragging");
+        metalInputWriter.releaseAllOnFocusOut(true);
+      }
     });
 
     if (typeof ResizeObserver === "function") {
@@ -4471,8 +4592,9 @@ async function bootUi() {
       const btn = ev.target instanceof Element ? ev.target.closest("[data-kido3d-key]") : null;
       if (!btn || !metal3dInteractive) return;
       const key = btn.getAttribute("data-kido3d-key");
-      if (key) {
-        sendPrimaryInput(key);
+      const hid = charToHidCode(key);
+      if (hid) {
+        metalInputWriter.pushSyntheticKeyTap(hid);
       }
     });
   }

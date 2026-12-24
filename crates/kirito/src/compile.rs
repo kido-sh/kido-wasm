@@ -54,6 +54,9 @@ pub struct CompileOptions {
     /// Emit Fast-TLB miss / slow memory paths as compact side exits (`EXIT_INTERP_ONE`) instead
     /// of inline `call jit_slow_*`, eliminating call-clobber register spills in hot loops.
     pub side_exit_slow_mem: bool,
+    /// On a Fast-TLB miss inside `emit_fast_tlb_lookup`, attempt a pure no-fault
+    /// `env.jit_tlb_refill(cpu_ptr, va, is_write)` refill-and-retry before taking `$SlowMemExit`.
+    pub enable_tlb_refill: bool,
     /// Enable multi-vCPU SharedArrayBuffer SMP memory model (atomic loads/stores, `atomic.fence`,
     /// and safe `jit_interp_one` delegation for `DSB`/`SEV`/LSE/`CAS`).
     pub smp: bool,
@@ -79,6 +82,7 @@ impl Default for CompileOptions {
             enable_base_cache: true,
             enable_structured_loops: true,
             side_exit_slow_mem: false,
+            enable_tlb_refill: false,
             smp: false,
             shared_memory_max_pages: None,
             max_wasm_bytes: 0,
@@ -4937,7 +4941,30 @@ impl<'a> CompilerCtx<'a> {
         self.fb.local_set(l_host_addr);
         self.fb.i32_const(1);
         self.fb.else_();
-        self.fb.i32_const(0);
+        if self.opts.enable_tlb_refill {
+            self.fb.local_get(self.l_cpu);
+            self.fb.local_get(l_va);
+            self.fb.i32_const(if is_write { 1 } else { 0 });
+            self.fb.call(FN_TLB_REFILL);
+            self.fb.local_tee(l_host_addr);
+            self.push_if(BlockType::I32);
+            if let Some(c) = cache {
+                self.fb.local_get(l_host_addr);
+                self.fb.local_set(c.host);
+                self.fb.local_get(l_va_page);
+                self.fb.local_set(c.page);
+            }
+            self.fb.local_get(l_host_addr);
+            self.fb.local_get(l_page_off);
+            self.fb.i32_add();
+            self.fb.local_set(l_host_addr);
+            self.fb.i32_const(1);
+            self.fb.else_();
+            self.fb.i32_const(0);
+            self.pop_end();
+        } else {
+            self.fb.i32_const(0);
+        }
         self.pop_end();
 
         self.pop_end();

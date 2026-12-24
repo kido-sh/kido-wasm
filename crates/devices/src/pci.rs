@@ -813,6 +813,34 @@ impl PciBus {
         }
     }
 
+    pub fn metal_push_input_events(&mut self, raw_events: &[u8]) -> u32 {
+        for slot in &mut self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL {
+                return slot.virtio.metal_push_input_events(raw_events);
+            }
+        }
+        0
+    }
+
+    pub fn metal_set_input_caps(&mut self, tier: u32, source_max_hz: u32, cap_flags: u32) {
+        for slot in &mut self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL {
+                slot.virtio
+                    .metal_set_input_caps(tier, source_max_hz, cap_flags);
+                return;
+            }
+        }
+    }
+
+    pub fn metal_clear_input_queue(&mut self) {
+        for slot in &mut self.slots {
+            if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL {
+                slot.virtio.metal_clear_input_queue();
+                return;
+            }
+        }
+    }
+
     pub fn flush_pending_metal_completions(&mut self, mem: &mut GuestRam) {
         for slot in &mut self.slots {
             if slot.virtio.pci_device_id() == PCI_DEVICE_VIRTIO_METAL {

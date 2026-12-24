@@ -228,6 +228,27 @@ impl ActiveMachine {
         }
     }
 
+    pub fn metal_push_input_events(&mut self, raw_events: &[u8]) -> u32 {
+        match self {
+            Self::Single(m) => m.metal_push_input_events(raw_events),
+            Self::Smp(s) => s.metal_push_input_events(raw_events),
+        }
+    }
+
+    pub fn metal_set_input_caps(&mut self, tier: u32, source_max_hz: u32, cap_flags: u32) {
+        match self {
+            Self::Single(m) => m.metal_set_input_caps(tier, source_max_hz, cap_flags),
+            Self::Smp(s) => s.metal_set_input_caps(tier, source_max_hz, cap_flags),
+        }
+    }
+
+    pub fn metal_clear_input_queue(&mut self) {
+        match self {
+            Self::Single(m) => m.metal_clear_input_queue(),
+            Self::Smp(s) => s.metal_clear_input_queue(),
+        }
+    }
+
     pub fn flush_metal_completions(&mut self) {
         match self {
             Self::Single(m) => m.flush_metal_completions(),

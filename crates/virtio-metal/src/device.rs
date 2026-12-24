@@ -29,11 +29,13 @@ use crate::graphics_proto::{
 };
 use crate::proto::{
     align_up_u64, align_up_usize, KmtlCmd, KmtlCompileOpts, KmtlDeviceConfig, KmtlDeviceInfo,
-    KmtlFuncConst, KmtlFunctionReq, KmtlMacro, KmtlOpcode, KmtlReqHdr, KmtlRespHdr, KmtlStatus,
-    KMTL_COMMIT_WAIT_COMPLETED, KMTL_COMMIT_WAIT_SCHEDULED, KMTL_DEV_CFG_LEN, KMTL_FEAT_DISPLAY,
-    KMTL_FEAT_GRAPHICS, KMTL_MAGIC, KMTL_MAX_BUFFERS_PER_CLIENT, KMTL_MAX_BUFFER_SLOTS,
-    KMTL_MAX_CLIENTS, KMTL_MAX_CMD_PAYLOAD, KMTL_MAX_DISPATCHES_PER_COMMIT,
-    KMTL_MAX_FNS_PER_CLIENT, KMTL_MAX_FUNC_CONSTANTS, KMTL_MAX_IN_PAYLOAD,
+    KmtlFuncConst, KmtlFunctionReq, KmtlInputCaps, KmtlInputEvent, KmtlInputPollResp, KmtlMacro,
+    KmtlOpcode, KmtlReqHdr, KmtlRespHdr, KmtlStatus, KMTL_COMMIT_WAIT_COMPLETED,
+    KMTL_COMMIT_WAIT_SCHEDULED, KMTL_DEV_CFG_LEN, KMTL_FEAT_DISPLAY, KMTL_FEAT_GRAPHICS,
+    KMTL_FEAT_INPUT, KMTL_INPUT_FLAG_COALESCED, KMTL_INPUT_FLAG_SYNTHETIC, KMTL_IN_EV_FOCUS,
+    KMTL_IN_EV_PTR_MOVE, KMTL_IN_EV_SCROLL, KMTL_MAGIC, KMTL_MAX_BUFFERS_PER_CLIENT,
+    KMTL_MAX_BUFFER_SLOTS, KMTL_MAX_CLIENTS, KMTL_MAX_CMD_PAYLOAD, KMTL_MAX_DISPATCHES_PER_COMMIT,
+    KMTL_MAX_FNS_PER_CLIENT, KMTL_MAX_FUNC_CONSTANTS, KMTL_MAX_INPUT_BATCH, KMTL_MAX_IN_PAYLOAD,
     KMTL_MAX_LIBS_PER_CLIENT, KMTL_MAX_LIB_BINARY_BYTES, KMTL_MAX_LIB_SOURCE_BYTES,
     KMTL_MAX_MACROS, KMTL_MAX_OUT_PAYLOAD, KMTL_MAX_PSOS_PER_CLIENT, KMTL_MAX_QUEUES_PER_CLIENT,
     KMTL_PCI_CLASS_CODE, KMTL_PCI_DEVICE_ID, KMTL_PROTO_VERSION, KMTL_REQ_HDR_LEN,
@@ -51,6 +53,127 @@ const MAX_FUNC_NAME_LEN: usize = 256;
 const MAX_CREATE_FUNC_PAYLOAD: usize = 64 * 1024;
 const MAX_CREATE_LIB_SRC_PAYLOAD: usize = KMTL_MAX_LIB_SOURCE_BYTES + 4 * 1024 * 1024;
 const MAX_CREATE_RENDER_PSO_PAYLOAD: usize = 65536;
+const INPUT_RING_CAPACITY: usize = 512;
+const INPUT_EDGE_RESERVE: usize = 64;
+const KMTL_BUF_OPT_INPUT_RING: u64 = 1u64 << 31;
+const SHM_INPUT_RING_MAGIC: u32 = 0x504E_494B; // "KINP"
+const SHM_INPUT_RING_CAPACITY: u32 = 256;
+const SHM_INPUT_RING_HDR_BYTES: u64 = 64;
+const SHM_INPUT_RING_MIN_BYTES: u64 = SHM_INPUT_RING_HDR_BYTES + (SHM_INPUT_RING_CAPACITY as u64) * 32;
+
+#[derive(Debug, Clone, Copy)]
+struct ShmInputRing {
+    handle: u64,
+    client_id: u32,
+    shm_offset: u64,
+    write_idx: u32,
+}
+
+/// Bounded host->guest input event ring with adjacent motion/scroll coalescing
+/// and reserved headroom for discrete key/button/focus edge events.
+#[derive(Debug, Clone)]
+struct InputQueue {
+    events: VecDeque<KmtlInputEvent>,
+    caps: KmtlInputCaps,
+    coalesced_count: u64,
+    dropped_count: u64,
+}
+
+impl InputQueue {
+    fn new() -> Self {
+        let caps = KmtlInputCaps {
+            ring_capacity: INPUT_RING_CAPACITY as u32,
+            ..KmtlInputCaps::default()
+        };
+        Self {
+            events: VecDeque::with_capacity(INPUT_RING_CAPACITY),
+            caps,
+            coalesced_count: 0,
+            dropped_count: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.events.clear();
+    }
+
+    fn set_caps(&mut self, tier: u32, source_max_hz: u32, cap_flags: u32) {
+        self.caps.tier = tier.min(3);
+        self.caps.source_max_hz = source_max_hz;
+        self.caps.ring_capacity = INPUT_RING_CAPACITY as u32;
+        self.caps.cap_flags = cap_flags;
+    }
+
+    fn push_event(&mut self, ev: KmtlInputEvent) {
+        let can_coalesce = matches!(ev.ev_type, KMTL_IN_EV_PTR_MOVE | KMTL_IN_EV_SCROLL);
+        if can_coalesce {
+            if let Some(back) = self.events.back_mut() {
+                let cmp_mask = !KMTL_INPUT_FLAG_COALESCED;
+                if back.ev_type == ev.ev_type
+                    && back.code == ev.code
+                    && (back.flags & cmp_mask) == (ev.flags & cmp_mask)
+                {
+                    back.timestamp_ns = ev.timestamp_ns;
+                    back.flags |= KMTL_INPUT_FLAG_COALESCED;
+                    back.x_q16 = ev.x_q16;
+                    back.y_q16 = ev.y_q16;
+                    back.dx_q16 = back.dx_q16.saturating_add(ev.dx_q16);
+                    back.dy_q16 = back.dy_q16.saturating_add(ev.dy_q16);
+                    self.coalesced_count = self.coalesced_count.saturating_add(1);
+                    return;
+                }
+            }
+        }
+
+        if ev.is_motion_like() {
+            // Preserve INPUT_EDGE_RESERVE headroom for key/button/focus edges.
+            if self.events.len() >= INPUT_RING_CAPACITY.saturating_sub(INPUT_EDGE_RESERVE) {
+                if let Some(pos) = self.events.iter().position(KmtlInputEvent::is_motion_like) {
+                    self.events.remove(pos);
+                } else {
+                    self.dropped_count = self.dropped_count.saturating_add(1);
+                    return;
+                }
+                self.dropped_count = self.dropped_count.saturating_add(1);
+            }
+        } else if self.events.len() >= INPUT_RING_CAPACITY {
+            // Edge event arriving at full ring: evict oldest motion first, else oldest entry.
+            if let Some(pos) = self.events.iter().position(KmtlInputEvent::is_motion_like) {
+                self.events.remove(pos);
+            } else {
+                self.events.pop_front();
+            }
+            self.dropped_count = self.dropped_count.saturating_add(1);
+        }
+
+        self.events.push_back(ev);
+    }
+
+    fn poll(&mut self, max_count: u32, out_cap: usize) -> Result<(u32, u32, Vec<u8>), &'static str> {
+        if out_cap < KmtlInputPollResp::WIRE_LEN {
+            return Err("poll input output buffer smaller than header");
+        }
+        let max_by_cap = (out_cap - KmtlInputPollResp::WIRE_LEN) / KmtlInputEvent::WIRE_LEN;
+        let limit = (max_count.min(KMTL_MAX_INPUT_BATCH) as usize).min(max_by_cap);
+        let take = self.events.len().min(limit);
+        let pending = self.events.len().saturating_sub(take) as u32;
+        let resp = KmtlInputPollResp {
+            caps: self.caps,
+            count: take as u32,
+            pending,
+            coalesced_count: self.coalesced_count,
+            dropped_count: self.dropped_count,
+        };
+        let mut out = Vec::with_capacity(KmtlInputPollResp::WIRE_LEN + take * KmtlInputEvent::WIRE_LEN);
+        resp.encode_into(&mut out);
+        for _ in 0..take {
+            if let Some(ev) = self.events.pop_front() {
+                ev.encode_into(&mut out);
+            }
+        }
+        Ok((take as u32, pending, out))
+    }
+}
 
 /// Binary host-delegated operation opcodes sent from Wasm `VirtioMetal` to browser WebGPU worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +328,7 @@ enum PendingMetalAction {
         handle: u64,
         shm_offset: u64,
         aligned_len: u64,
+        is_input_ring: bool,
     },
     DestroyBuffer {
         client_id: u32,
@@ -493,6 +617,8 @@ pub struct VirtioMetal {
     render_pipelines: BTreeMap<u64, ClientObjMeta>,
     surfaces: BTreeMap<u64, SurfaceMeta>,
     host_checkpoint: Vec<u8>,
+    input: InputQueue,
+    shm_input_ring: Option<ShmInputRing>,
 }
 
 impl VirtioMetal {
@@ -523,6 +649,8 @@ impl VirtioMetal {
             render_pipelines: BTreeMap::new(),
             surfaces: BTreeMap::new(),
             host_checkpoint: Vec::new(),
+            input: InputQueue::new(),
+            shm_input_ring: None,
         }
     }
 
@@ -555,6 +683,8 @@ impl VirtioMetal {
             render_pipelines: BTreeMap::new(),
             surfaces: BTreeMap::new(),
             host_checkpoint: Vec::new(),
+            input: InputQueue::new(),
+            shm_input_ring: None,
         }
     }
 
@@ -592,6 +722,8 @@ impl VirtioMetal {
             render_pipelines: BTreeMap::new(),
             surfaces: BTreeMap::new(),
             host_checkpoint: Vec::new(),
+            input: InputQueue::new(),
+            shm_input_ring: None,
         })
     }
 
@@ -1143,6 +1275,8 @@ impl VirtioMetal {
         self.next_handle = live.next_handle.max(max_handle.saturating_add(1));
         self.next_client_gen = live.next_client_gen;
         self.host_checkpoint.clear();
+        self.input.clear();
+        self.shm_input_ring = None;
 
         // Preserve KMTL_FEAT_DISPLAY on headless forks when live surfaces exist.
         if !self.surfaces.is_empty() && (self.caps.flags & KMTL_FEAT_DISPLAY) == 0 {
@@ -1151,6 +1285,20 @@ impl VirtioMetal {
             let (norm, cfg) = normalize_caps(next_caps, self.shm_size);
             self.caps = norm;
             self.dev_config = cfg;
+        }
+        // If restoring a live display surface with input enabled, inject a synthetic
+        // focus-out event so restored guest apps reset any previously held keys/buttons.
+        if !self.surfaces.is_empty() && (self.caps.flags & KMTL_FEAT_INPUT) != 0 {
+            self.input.push_event(KmtlInputEvent {
+                timestamp_ns: 0,
+                ev_type: KMTL_IN_EV_FOCUS,
+                code: 0,
+                flags: KMTL_INPUT_FLAG_SYNTHETIC,
+                x_q16: 0,
+                y_q16: 0,
+                dx_q16: 0,
+                dy_q16: 0,
+            });
         }
         Ok(())
     }
@@ -1245,6 +1393,9 @@ impl VirtioMetal {
     fn close_client(&mut self, client_id: u32) {
         self.drain_client_queues(client_id);
         self.clients.remove(&client_id);
+        if self.shm_input_ring.is_some_and(|r| r.client_id == client_id) {
+            self.shm_input_ring = None;
+        }
 
         let q_handles: Vec<u64> = self
             .queues
@@ -1589,6 +1740,102 @@ impl VirtioMetal {
                     _ => unreachable!(),
                 }
             }
+            KmtlOpcode::PollInput => self.handle_poll_input(req, out_cap),
+        }
+    }
+
+    fn init_shm_input_ring(&mut self, handle: u64, client_id: u32, shm_offset: u64, aligned_len: u64) {
+        if (self.caps.flags & KMTL_FEAT_INPUT) == 0 || aligned_len < SHM_INPUT_RING_MIN_BYTES {
+            return;
+        }
+        let Some(ref shm) = self.shm else {
+            return;
+        };
+        let mut hdr = [0u8; 64];
+        hdr[0..4].copy_from_slice(&SHM_INPUT_RING_MAGIC.to_le_bytes());
+        hdr[4..8].copy_from_slice(&SHM_INPUT_RING_CAPACITY.to_le_bytes());
+        if shm.write_bytes(shm_offset, &hdr).is_ok() {
+            self.shm_input_ring = Some(ShmInputRing {
+                handle,
+                client_id,
+                shm_offset,
+                write_idx: 0,
+            });
+        }
+    }
+
+    fn mirror_event_to_shm_ring(&mut self, ev: &KmtlInputEvent) {
+        let Some(mut ring) = self.shm_input_ring else {
+            return;
+        };
+        let Some(ref shm) = self.shm else {
+            return;
+        };
+        let mut read_bytes = [0u8; 4];
+        if shm.read_bytes(ring.shm_offset + 12, &mut read_bytes).is_err() {
+            return;
+        }
+        let read_idx = u32::from_le_bytes(read_bytes);
+        let used = ring.write_idx.wrapping_sub(read_idx);
+        if used >= SHM_INPUT_RING_CAPACITY {
+            return;
+        }
+        let slot = (ring.write_idx & (SHM_INPUT_RING_CAPACITY - 1)) as u64;
+        let mut raw = Vec::with_capacity(KmtlInputEvent::WIRE_LEN);
+        ev.encode_into(&mut raw);
+        let slot_off = ring.shm_offset + SHM_INPUT_RING_HDR_BYTES + slot * 32;
+        if shm.write_bytes(slot_off, &raw).is_ok() {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            ring.write_idx = ring.write_idx.wrapping_add(1);
+            let _ = shm.write_bytes(ring.shm_offset + 8, &ring.write_idx.to_le_bytes());
+            self.shm_input_ring = Some(ring);
+        }
+    }
+
+    pub fn push_input_event(&mut self, ev: KmtlInputEvent) {
+        self.input.push_event(ev);
+        self.mirror_event_to_shm_ring(&ev);
+    }
+
+    pub fn push_input_events_raw(&mut self, raw: &[u8]) -> u32 {
+        let count = raw.len() / KmtlInputEvent::WIRE_LEN;
+        let mut pushed = 0u32;
+        for i in 0..count {
+            let off = i * KmtlInputEvent::WIRE_LEN;
+            if let Some(ev) = KmtlInputEvent::decode(&raw[off..off + KmtlInputEvent::WIRE_LEN]) {
+                self.input.push_event(ev);
+                self.mirror_event_to_shm_ring(&ev);
+                pushed = pushed.saturating_add(1);
+            }
+        }
+        pushed
+    }
+
+    pub fn set_input_caps(&mut self, tier: u32, source_max_hz: u32, cap_flags: u32) {
+        self.input.set_caps(tier, source_max_hz, cap_flags);
+    }
+
+    pub fn clear_input_queue(&mut self) {
+        self.input.clear();
+    }
+
+    fn handle_poll_input(&mut self, req: &KmtlReqHdr, out_cap: usize) -> (KmtlRespHdr, Vec<u8>) {
+        if (self.caps.flags & KMTL_FEAT_INPUT) == 0 {
+            return Self::err_response(
+                KmtlStatus::ErrUnsupp,
+                "native input disabled on GPU",
+                out_cap,
+            );
+        }
+        if !self.clients.contains_key(&req.client_id) {
+            return Self::err_response(KmtlStatus::ErrPerm, "unknown client", out_cap);
+        }
+        let max_count = u32::try_from(req.arg0.min(KMTL_MAX_INPUT_BATCH as u64)).unwrap_or(KMTL_MAX_INPUT_BATCH);
+        match self.input.poll(max_count, out_cap) {
+            Ok((count, pending, payload)) => {
+                Self::ok_response(0, count as u64, pending as u64, payload, out_cap)
+            }
+            Err(msg) => Self::err_response(KmtlStatus::ErrInval, msg, out_cap),
         }
     }
 
@@ -1668,6 +1915,9 @@ impl VirtioMetal {
                 aligned_len,
             },
         );
+        if (req.arg1 & KMTL_BUF_OPT_INPUT_RING) != 0 {
+            self.init_shm_input_ring(handle, req.client_id, shm_off, aligned_len);
+        }
         Self::ok_response(handle, shm_off, aligned_len, Vec::new(), out_cap)
     }
 
@@ -4360,6 +4610,7 @@ impl VirtioMetal {
                         buf.extend_from_slice(&shm_off.to_le_bytes());
                         buf.extend_from_slice(&aligned_len.to_le_bytes());
                         buf.extend_from_slice(&req_len.to_le_bytes());
+                        buf.extend_from_slice(&req.arg1.to_le_bytes());
                     },
                     PendingMetalAction::CreateBuffer {
                         client_id: req.client_id,
@@ -4367,12 +4618,16 @@ impl VirtioMetal {
                         handle,
                         shm_offset: shm_off,
                         aligned_len,
+                        is_input_ring: (req.arg1 & KMTL_BUF_OPT_INPUT_RING) != 0,
                     },
                 );
                 AsyncDispatchOutcome::Deferred
             }
 
             KmtlOpcode::DestroyBuffer => {
+                if self.shm_input_ring.is_some_and(|r| r.handle == req.handle) {
+                    self.shm_input_ring = None;
+                }
                 let Some(&meta) = self.buffers.get(&req.handle) else {
                     let (h, e) = Self::err_response(
                         KmtlStatus::ErrNoent,
@@ -6018,6 +6273,10 @@ impl VirtioMetal {
                     _ => unreachable!(),
                 }
             }
+            KmtlOpcode::PollInput => {
+                let (h, e) = self.handle_poll_input(req, out_cap);
+                AsyncDispatchOutcome::Immediate(h, e)
+            }
         }
     }
 
@@ -6338,6 +6597,8 @@ impl VirtioDevice for VirtioMetal {
         self.total_lib_bytes = 0;
         self.pending_lib_bytes = 0;
         self.host_checkpoint.clear();
+        self.input.clear();
+        self.shm_input_ring = None;
         self.shm_alloc.reset();
         self.zero_shm_span(0, self.shm_size);
         match self.mode {
@@ -6365,6 +6626,18 @@ impl VirtioDevice for VirtioMetal {
 
     fn set_metal_host_checkpoint(&mut self, blob: Vec<u8>) {
         self.host_checkpoint = blob;
+    }
+
+    fn metal_push_input_events(&mut self, raw_events: &[u8]) -> u32 {
+        self.push_input_events_raw(raw_events)
+    }
+
+    fn metal_set_input_caps(&mut self, tier: u32, source_max_hz: u32, cap_flags: u32) {
+        self.set_input_caps(tier, source_max_hz, cap_flags);
+    }
+
+    fn metal_clear_input_queue(&mut self) {
+        self.clear_input_queue();
     }
 
     fn has_pending_metal_req(&self) -> bool {
@@ -6428,6 +6701,7 @@ impl VirtioDevice for VirtioMetal {
                 handle,
                 shm_offset,
                 aligned_len,
+                is_input_ring,
             } => {
                 if is_ok && self.clients.get(&client_id) == Some(&session_gen) {
                     self.buffers.insert(
@@ -6438,6 +6712,9 @@ impl VirtioDevice for VirtioMetal {
                             aligned_len,
                         },
                     );
+                    if is_input_ring {
+                        self.init_shm_input_ring(handle, client_id, shm_offset, aligned_len);
+                    }
                     Self::ok_response(handle, shm_offset, aligned_len, Vec::new(), cap)
                 } else {
                     self.zero_shm_span(shm_offset, aligned_len);
