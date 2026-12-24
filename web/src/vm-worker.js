@@ -131,13 +131,16 @@ const TARGET_BATCH_MS = 4.0;
 const INTERACTIVE_BURST_BATCHES = 8;
 const JIT_TABLE_GROW_PRIMARY = 16_384;
 const JIT_TABLE_GROW_FALLBACK = 4_096;
-const JIT_DEFAULT_HOT_THRESHOLD = 4;
+const JIT_DEFAULT_HOT_THRESHOLD = 64;
 const IDLE_JIT_QUIET_MS = 2_000;
 const JIT_RESUME_INSNS = 2_000_000;
 const SMP_IDLE_MIPS = 2.5;
 const SMP_RESUME_MIPS = 8.0;
 const JIT_MAX_ENTRIES_PER_PAGE = 512;
-const JIT_MAX_INFLIGHT_COMPILES = 24;
+const JIT_MAX_INFLIGHT_COMPILES = 8;
+const JIT_MAX_COMPILES_PER_SLICE = 4;
+const JIT_RECOMPILE_COOLDOWN_MS = 1_500;
+const JIT_MAX_RECOMPILES_PER_PA = 2;
 const OPFS_DISK_CACHE_MAGIC = 0x4b444331; // "KDC1"
 const OPFS_DISK_CACHE_VERSION = 1;
 const OPFS_DISK_CACHE_HEADER_BYTES = 32;
@@ -1197,6 +1200,8 @@ async function compileAndInstallJitPage(pa, va, expectedBootGen, extraOffsets = 
       module: mod,
       wasmBytes,
       extraOffsets: mergedOffsets,
+      recompiles: sameVa ? (prev.recompiles || 0) + 1 : 0,
+      compiledAt: performance.now(),
     };
     jitCompiledPages.set(pa, record);
     broadcastKiritoInstall(record);
@@ -1205,22 +1210,9 @@ async function compileAndInstallJitPage(pa, va, expectedBootGen, extraOffsets = 
     // Non-fatal: interpreter seamlessly continues executing the page.
   } finally {
     jitInFlightPages.delete(pa);
-    const deferred = jitDeferredOffsets.get(pa);
-    if (deferred) {
+    const cur = jitCompiledPages.get(pa);
+    if (cur && (cur.recompiles || 0) >= JIT_MAX_RECOMPILES_PER_PA) {
       jitDeferredOffsets.delete(pa);
-      if (running && expectedBootGen === metalBootGen && wasmExports) {
-        const cur = jitCompiledPages.get(pa);
-        const curSet = new Set(cur && (cur.va & ~0xfffn) === (deferred.va & ~0xfffn) ? cur.extraOffsets : []);
-        const missing = [];
-        for (const off of deferred.offsets) {
-          if (!curSet.has(off)) missing.push(off);
-        }
-        if (missing.length > 0) {
-          const merged = [...curSet, ...missing];
-          jitInFlightPages.add(pa);
-          void compileAndInstallJitPage(pa, deferred.va, expectedBootGen, merged);
-        }
-      }
     }
   }
 }
@@ -1262,6 +1254,7 @@ function pollJitRuntime(deferCompile = false) {
   // 2. Drain hot 4 KiB page compile requests (batching multiple offsets per PA across SMP cores!).
   if (wasmExports.vm_jit_poll_compile_request && wasmExports.vm_kirito_compile_page && jitPollPtr) {
     const myGen = metalBootGen;
+    const nowMs = performance.now();
     const batch = new Map();
     for (let i = 0; i < 32; i++) {
       if (jitInFlightPages.size + batch.size >= JIT_MAX_INFLIGHT_COMPILES) break;
@@ -1283,7 +1276,24 @@ function pollJitRuntime(deferCompile = false) {
         continue;
       }
       const triggerOff = Number(va & 0xffcn) >>> 0;
-      if (jitInFlightPages.has(pa)) {
+      const existing = jitCompiledPages.get(pa);
+      if (existing && (existing.va & ~0xfffn) === (va & ~0xfffn)) {
+        if ((existing.recompiles || 0) >= JIT_MAX_RECOMPILES_PER_PA) {
+          continue;
+        }
+        if (existing.extraOffsets.includes(triggerOff)) {
+          continue;
+        }
+        if (jitInFlightPages.has(pa) || nowMs - (existing.compiledAt || 0) < JIT_RECOMPILE_COOLDOWN_MS) {
+          let def = jitDeferredOffsets.get(pa);
+          if (!def || (def.va & ~0xfffn) !== (va & ~0xfffn)) {
+            def = { va, offsets: new Set() };
+            jitDeferredOffsets.set(pa, def);
+          }
+          def.offsets.add(triggerOff);
+          continue;
+        }
+      } else if (jitInFlightPages.has(pa)) {
         let def = jitDeferredOffsets.get(pa);
         if (!def || (def.va & ~0xfffn) !== (va & ~0xfffn)) {
           def = { va, offsets: new Set() };
@@ -1299,10 +1309,33 @@ function pollJitRuntime(deferCompile = false) {
       }
       item.offsets.add(triggerOff);
     }
+
+    // Flush any cooldown-expired deferred recompile batches when slots are free.
+    if (jitDeferredOffsets.size > 0 && jitInFlightPages.size + batch.size < JIT_MAX_INFLIGHT_COMPILES) {
+      for (const [pa, def] of jitDeferredOffsets.entries()) {
+        if (jitInFlightPages.size + batch.size >= JIT_MAX_INFLIGHT_COMPILES) break;
+        if (jitInFlightPages.has(pa) || batch.has(pa)) continue;
+        const existing = jitCompiledPages.get(pa);
+        if (
+          existing &&
+          (existing.va & ~0xfffn) === (def.va & ~0xfffn) &&
+          ((existing.recompiles || 0) >= JIT_MAX_RECOMPILES_PER_PA ||
+            nowMs - (existing.compiledAt || 0) < JIT_RECOMPILE_COOLDOWN_MS)
+        ) {
+          continue;
+        }
+        batch.set(pa, { va: def.va, offsets: new Set(def.offsets) });
+        jitDeferredOffsets.delete(pa);
+      }
+    }
+
+    let launched = 0;
     for (const [pa, item] of batch.entries()) {
+      if (launched >= JIT_MAX_COMPILES_PER_SLICE) break;
       const existing = jitCompiledPages.get(pa);
       let extraOffsets = [...item.offsets];
       if (existing && (existing.va & ~0xfffn) === (item.va & ~0xfffn)) {
+        if ((existing.recompiles || 0) >= JIT_MAX_RECOMPILES_PER_PA) continue;
         const curSet = new Set(existing.extraOffsets);
         let anyNew = false;
         for (const off of item.offsets) {
@@ -1314,7 +1347,9 @@ function pollJitRuntime(deferCompile = false) {
         if (!anyNew) continue;
         extraOffsets = [...curSet];
       }
+      jitDeferredOffsets.delete(pa);
       jitInFlightPages.add(pa);
+      launched++;
       void compileAndInstallJitPage(pa, item.va, myGen, extraOffsets);
     }
   }
