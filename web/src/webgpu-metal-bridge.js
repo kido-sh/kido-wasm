@@ -1467,6 +1467,10 @@ export class WebGpuMetalBridge {
     return this.graphics.attachCanvas(canvas, scaleMilli);
   }
 
+  updateDisplayGeometry(width, height, scaleMilli = 0) {
+    this.graphics.updateDisplayGeometry(width, height, scaleMilli);
+  }
+
   setDisplayHidden(hidden) {
     this.graphics.setDisplayHidden(hidden);
   }

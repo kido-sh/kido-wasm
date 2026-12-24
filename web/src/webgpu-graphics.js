@@ -1404,8 +1404,9 @@ export class WebGpuGraphicsEngine {
   }
 
   updateDisplayGeometry(width, height, scaleMilli = 0) {
-    const w = Math.max(1, width | 0);
-    const h = Math.max(1, height | 0);
+    const maxDim = this._maxTextureDim2D();
+    const w = Math.max(1, Math.min(maxDim, width | 0));
+    const h = Math.max(1, Math.min(maxDim, height | 0));
     if (w !== this._displayWidth || h !== this._displayHeight) {
       this._displayWidth = w;
       this._displayHeight = h;
@@ -1671,6 +1672,7 @@ export class WebGpuGraphicsEngine {
       return {
         width: w,
         height: h,
+        scaleMilli: this._displayScaleMilli,
         fps: this._lastFps,
         frameCount: this._frameCount,
         drawCalls: this._drawCallCount,
@@ -1704,6 +1706,7 @@ export class WebGpuGraphicsEngine {
     const info = {
       width: w,
       height: h,
+      scaleMilli: this._displayScaleMilli,
       fps: this._lastFps,
       frameCount: this._frameCount,
       drawCalls: this._drawCallCount,
@@ -1730,13 +1733,17 @@ export class WebGpuGraphicsEngine {
 
   _liveCanvasDims() {
     const w =
-      this._canvas && this._canvas.width > 0
-        ? Math.max(1, this._canvas.width | 0)
-        : Math.max(1, this._displayWidth | 0);
+      this._displayWidth > 0
+        ? Math.max(1, this._displayWidth | 0)
+        : this._canvas && this._canvas.width > 0
+          ? Math.max(1, this._canvas.width | 0)
+          : 512;
     const h =
-      this._canvas && this._canvas.height > 0
-        ? Math.max(1, this._canvas.height | 0)
-        : Math.max(1, this._displayHeight | 0);
+      this._displayHeight > 0
+        ? Math.max(1, this._displayHeight | 0)
+        : this._canvas && this._canvas.height > 0
+          ? Math.max(1, this._canvas.height | 0)
+          : 512;
     return { width: w, height: h };
   }
 

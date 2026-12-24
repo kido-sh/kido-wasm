@@ -287,6 +287,16 @@
         <div class="gpu-canvas-body" id="gpu-canvas-wrap">
           <canvas id="gpu-canvas" class="gpu-canvas" width="512" height="512" aria-label="Live WebGPU 3D output"></canvas>
         </div>
+        <div class="gpu-canvas-controls" id="gpu-canvas-controls" hidden>
+          <span class="gpu-controls-hint">Drag to orbit | Scroll to zoom</span>
+          <div class="gpu-controls-btns">
+            <button type="button" class="gpu-ctrl-btn" data-kido3d-key="n" title="Switch 3D scene (1/2/3)">Scene</button>
+            <button type="button" class="gpu-ctrl-btn" data-kido3d-key="c" title="Cycle color palette (c)">Palette</button>
+            <button type="button" class="gpu-ctrl-btn" data-kido3d-key=" " title="Pause or resume rotation (Space)">Pause</button>
+            <button type="button" class="gpu-ctrl-btn" data-kido3d-key="r" title="Reset camera (r)">Reset</button>
+            <button type="button" class="gpu-ctrl-btn gpu-ctrl-stop" data-kido3d-key="q" title="Stop 3D demo (q)">Stop</button>
+          </div>
+        </div>
       </section>
 
       <aside class="mips-hud" id="mips-hud" hidden aria-label="Live Multi-Core MIPS and JIT Telemetry">
@@ -378,7 +388,7 @@
     <footer class="cmdbar" aria-label="Quick commands">
       <span class="cmdbar-label" id="cmdbar-label">Try</span>
       <div class="cmd-chips" id="cmd-chips">
-        <button type="button" class="chip chip-metal3d" id="chip-metal-3d" data-cmd="/usr/local/bin/kido-metal-3d --frames 180" title="Render a live 3D Darwin QuartzCore (CAMetalLayer) + Metal scene on WebGPU" hidden>Metal 3D</button>
+        <button type="button" class="chip chip-metal3d" id="chip-metal-3d" data-cmd="/usr/local/bin/kido-metal-3d --fps 60" title="Render a live interactive 3D Darwin QuartzCore (CAMetalLayer) + Metal scene on WebGPU" hidden>Metal 3D</button>
         <button type="button" class="chip chip-cpu-demo" data-cmd="/usr/local/bin/kido-raytrace --frames 60" title="Multi-core ARM64 3D Monte Carlo path tracer (24-bit ANSI)">Raytrace</button>
         <button type="button" class="chip chip-cpu-demo" data-cmd="/usr/local/bin/kido-mandelbrot --frames 90" title="Multi-core ARM64 NEON f64x2 Seahorse Valley Mandelbrot flythrough">Fractal</button>
         <button type="button" class="chip chip-cpu-demo" data-cmd="/usr/local/bin/kido-fluid --frames 90" title="Multi-core ARM64 2D Navier-Stokes vortex fluid simulation">Fluid</button>

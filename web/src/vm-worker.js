@@ -243,6 +243,7 @@ let cachedFutexBuf = null;
 let cachedFutexI32 = null;
 let statsTimer = null;
 let lastStatsEmitMs = 0;
+let lastNetPollMs = 0;
 let lastIdleStatsSig = "";
 const stepChannel = typeof MessageChannel === "function" ? new MessageChannel() : null;
 if (stepChannel) {
@@ -293,6 +294,8 @@ let metalLastResetGen = 0n;
 let metalBootGen = 0;
 let pendingForkPrepare = null;
 let pendingOffscreenCanvas = null;
+let pendingCanvasWidth = 0;
+let pendingCanvasHeight = 0;
 let pendingCanvasScaleMilli = 1000;
 let pendingColdAutoCommand = null;
 let coldAutoCommandDecoder = null;
@@ -2142,9 +2145,17 @@ function validateWispUrl(rawUrl, allowUntrustedHost) {
   return null;
 }
 
+function pollNetworkClock(nowMs = performance.now(), force = false) {
+  if (!wasmExports || !wasmExports.vm_net_poll) return;
+  if (!force && nowMs - lastNetPollMs < 250) return;
+  lastNetPollMs = nowMs;
+  wasmExports.vm_net_poll(nowMs);
+}
+
 function pushWispFrameToWasm(bytes) {
   if (!wasmExports || !wasmMemory || !wasmExports.vm_net_push_wisp) return;
   if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_WISP_FRAME_BYTES) return;
+  pollNetworkClock(performance.now(), true);
   let ptr = 0;
   try {
     ptr = copyIntoWasm(bytes);
@@ -2156,9 +2167,7 @@ function pushWispFrameToWasm(bytes) {
       wasmExports.wasm_dealloc(ptr, bytes.byteLength);
     }
   }
-  if (wasmExports.vm_net_poll) {
-    wasmExports.vm_net_poll(performance.now());
-  }
+  pollNetworkClock(performance.now(), true);
 }
 
 function getStreamRxRoom(streamId) {
@@ -2780,6 +2789,7 @@ function buildMetalBridgeOptions() {
         type: "gpu-frame",
         width: info.width,
         height: info.height,
+        scaleMilli: info.scaleMilli || pendingCanvasScaleMilli,
         fps: info.fps,
         frameCount: info.frameCount,
         drawCalls: info.drawCalls || 0,
@@ -2801,6 +2811,13 @@ function attachPendingCanvasToBridge() {
   }
   try {
     const ok = metalBridge.attachCanvas(pendingOffscreenCanvas, pendingCanvasScaleMilli);
+    if (pendingCanvasWidth > 0 && pendingCanvasHeight > 0) {
+      metalBridge.updateDisplayGeometry?.(
+        pendingCanvasWidth,
+        pendingCanvasHeight,
+        pendingCanvasScaleMilli,
+      );
+    }
     metalBridge.setDisplayHidden?.(pageHidden);
     return ok;
   } catch {
@@ -3410,6 +3427,13 @@ function setPageVisibility(hidden) {
       setJitCompilePaused(true);
     }
   } else if (running) {
+    pollNetworkClock(performance.now(), true);
+    if (
+      wispUrl &&
+      (!wispSocket || wispSocket.readyState === WebSocket.CLOSED)
+    ) {
+      connectWisp(wispUrl);
+    }
     wasmExports?.vm_smp_wake_all?.();
     wakeFromIdle();
     const isIdleNow = emitStats(performance.now(), true);
@@ -3575,6 +3599,7 @@ function pumpStep() {
   drainConsole();
 
   if (wasmExports.vm_net_drain_wisp) {
+    pollNetworkClock(t1, false);
     drainWispTx();
     if (klMirrorHandler) {
       klMirrorHandler.notifyRxProgress();
@@ -3706,6 +3731,7 @@ function pumpStep() {
 
 function emitStats(nowMs = performance.now(), force = false) {
   if (!running || !wasmExports) return false;
+  pollNetworkClock(nowMs, false);
   if (pageHidden && !force) return lastIdle;
   let hadFreshActive = false;
   const elapsedStatsMs = Math.max(1, nowMs - lastStatsEmitMs);
@@ -3822,7 +3848,9 @@ function startLoop(targetWispUrl, mirrorBaseUrl, startPausedJit = false) {
 
   // Always activate the local Wisp multiplexer inside Wasm so the browser-local
   // kl mirror works even when the remote Wisp relay is offline or disabled.
+  lastNetPollMs = 0;
   if (wasmExports && wasmExports.vm_net_set_connected) {
+    pollNetworkClock(performance.now(), true);
     wasmExports.vm_net_set_connected(1);
     pushWispFrameToWasm(encodeWispContinue(0, INITIAL_WISP_CREDITS));
     drainWispTx();
@@ -5464,11 +5492,33 @@ self.onmessage = async (event) => {
 
   if (msg.type === "attach-canvas") {
     pendingOffscreenCanvas = msg.canvas || null;
+    if (typeof msg.width === "number" && msg.width > 0) {
+      pendingCanvasWidth = Math.round(msg.width);
+    }
+    if (typeof msg.height === "number" && msg.height > 0) {
+      pendingCanvasHeight = Math.round(msg.height);
+    }
     if (typeof msg.scaleMilli === "number" && msg.scaleMilli > 0) {
       pendingCanvasScaleMilli = Math.round(msg.scaleMilli);
     }
     attachPendingCanvasToBridge();
     syncMetalDisplayFeature();
+    return;
+  }
+
+  if (msg.type === "resize-canvas") {
+    const w = typeof msg.width === "number" && msg.width > 0 ? Math.round(msg.width) : 0;
+    const h = typeof msg.height === "number" && msg.height > 0 ? Math.round(msg.height) : 0;
+    const sm =
+      typeof msg.scaleMilli === "number" && msg.scaleMilli > 0
+        ? Math.round(msg.scaleMilli)
+        : pendingCanvasScaleMilli;
+    if (w > 0 && h > 0) {
+      pendingCanvasWidth = w;
+      pendingCanvasHeight = h;
+      pendingCanvasScaleMilli = sm;
+      metalBridge?.updateDisplayGeometry?.(w, h, sm);
+    }
     return;
   }
 

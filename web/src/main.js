@@ -124,6 +124,7 @@ const elGpuFlagCode = document.getElementById("gpu-flag-code");
 const btnCopyWebGpuFlag = document.getElementById("btn-copy-webgpu-flag");
 const elPaneGpuCanvas = document.getElementById("pane-gpu-canvas");
 const elGpuCanvasWrap = document.getElementById("gpu-canvas-wrap");
+const elGpuCanvasControls = document.getElementById("gpu-canvas-controls");
 const elGpuCanvasFps = document.getElementById("gpu-canvas-fps");
 const elGpuCanvasRes = document.getElementById("gpu-canvas-res");
 const btnHideGpuCanvas = document.getElementById("btn-hide-gpu-canvas");
@@ -293,10 +294,14 @@ const MAX_WGSL_FEED_ITEMS = 12;
 let gpuCanvasVisible = false;
 let gpuCanvasUserHidden = false;
 let hasMetal3dDemo = false;
+let metal3dInteractive = false;
+let kido3dOscCarry = "";
+let lastSentGpuGeom = { width: 0, height: 0, scaleMilli: 0 };
 let gpuCanvasState = {
   hasFrames: false,
   width: 0,
   height: 0,
+  scaleMilli: 1000,
   fps: 0,
   frameCount: 0,
   drawCalls: 0,
@@ -416,7 +421,7 @@ function sanitizeTerminalText(str) {
 }
 
 const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
-const PROD_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/r6/`;
+const PROD_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/r7/`;
 const PROD_EMLX_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/emlx/`;
 const PROD_WISP_URL = "wss://wisp.play.kido.sh/";
 const PROD_KL_MIRROR_BASE = "https://kl.kido.sh/";
@@ -533,6 +538,87 @@ function resetWgslFeed() {
   renderWgslFeed();
 }
 
+function formatScaleFactor(scaleMilli) {
+  const s = Math.max(1, (Number(scaleMilli) || 1000) / 1000);
+  const rounded = Math.round(s * 100) / 100;
+  return `${Number.isInteger(rounded) ? rounded.toFixed(0) : String(rounded)}x`;
+}
+
+function updateGpuResBadge(width, height, scaleMilli) {
+  if (!elGpuCanvasRes) return;
+  if (width <= 0 || height <= 0) {
+    elGpuCanvasRes.textContent = "0x0";
+    elGpuCanvasRes.title = "";
+    return;
+  }
+  const effScaleMilli = Math.max(1000, Math.round(Number(scaleMilli) || (window.devicePixelRatio || 1) * 1000));
+  const scale = effScaleMilli / 1000;
+  const cssW = Math.max(1, Math.round(width / scale));
+  const cssH = Math.max(1, Math.round(height / scale));
+  const scaleLabel = formatScaleFactor(effScaleMilli);
+  elGpuCanvasRes.textContent = `${width}x${height} @ ${scaleLabel}`;
+  elGpuCanvasRes.title = `${width}x${height} backing px (${cssW}x${cssH} CSS @ ${scaleLabel})`;
+}
+
+function setMetal3dInteractive(active) {
+  const next = Boolean(active);
+  metal3dInteractive = next;
+  if (elGpuCanvasControls) {
+    elGpuCanvasControls.hidden = !next;
+  }
+  if (elGpuCanvasWrap) {
+    elGpuCanvasWrap.classList.toggle("is-interactive", next);
+    if (!next) {
+      elGpuCanvasWrap.classList.remove("is-dragging");
+    }
+  }
+}
+
+function computeGpuCanvasGeometry() {
+  const dpr = Math.min(3, Math.max(1, Number(window.devicePixelRatio) || 1));
+  const scaleMilli = Math.round(dpr * 1000);
+  let logicalW = 512;
+  let logicalH = 512;
+  if (elGpuCanvasWrap && gpuCanvasVisible) {
+    const rect = elGpuCanvasWrap.getBoundingClientRect();
+    const availW = Math.floor(rect.width - 24);
+    const availH = Math.floor(rect.height - 24);
+    if (availW >= 240 && availH >= 240) {
+      logicalW = Math.min(960, availW);
+      logicalH = Math.min(960, availH);
+    }
+  }
+  const maxBacking = 2048;
+  let width = Math.max(1, Math.round(logicalW * dpr));
+  let height = Math.max(1, Math.round(logicalH * dpr));
+  if (width > maxBacking || height > maxBacking) {
+    const k = maxBacking / Math.max(width, height);
+    width = Math.max(1, Math.round(width * k));
+    height = Math.max(1, Math.round(height * k));
+  }
+  return { width, height, scaleMilli, logicalW, logicalH };
+}
+
+function syncGpuCanvasGeometryToWorker(force = false) {
+  if (!worker) return;
+  const g = computeGpuCanvasGeometry();
+  if (
+    !force &&
+    g.width === lastSentGpuGeom.width &&
+    g.height === lastSentGpuGeom.height &&
+    g.scaleMilli === lastSentGpuGeom.scaleMilli
+  ) {
+    return;
+  }
+  lastSentGpuGeom = { width: g.width, height: g.height, scaleMilli: g.scaleMilli };
+  worker.postMessage({
+    type: "resize-canvas",
+    width: g.width,
+    height: g.height,
+    scaleMilli: g.scaleMilli,
+  });
+}
+
 function setGpuCanvasVisible(visible, { userAction = false } = {}) {
   const next = Boolean(visible);
   if (userAction) {
@@ -553,6 +639,9 @@ function setGpuCanvasVisible(visible, { userAction = false } = {}) {
   }
   requestAnimationFrame(() => {
     refitAllTerminals();
+    if (next) {
+      syncGpuCanvasGeometryToWorker(false);
+    }
   });
 }
 
@@ -608,17 +697,21 @@ function syncGpuCanvasAfterRestore(res) {
 function resetGpuCanvasUi() {
   gpuCanvasUserHidden = false;
   hasMetal3dDemo = false;
+  setMetal3dInteractive(false);
+  kido3dOscCarry = "";
+  lastSentGpuGeom = { width: 0, height: 0, scaleMilli: 0 };
   gpuCanvasState = {
     hasFrames: false,
     width: 0,
     height: 0,
+    scaleMilli: Math.max(1000, Math.round((window.devicePixelRatio || 1) * 1000)),
     fps: 0,
     frameCount: 0,
     drawCalls: 0,
     frameDrawCalls: 0,
   };
   if (elGpuCanvasFps) elGpuCanvasFps.textContent = "-- fps";
-  if (elGpuCanvasRes) elGpuCanvasRes.textContent = "0x0";
+  updateGpuResBadge(0, 0, 1000);
   setGpuCanvasVisible(false);
   updateMetal3dChipVisibility();
   renderTelemetryStrip();
@@ -626,11 +719,12 @@ function resetGpuCanvasUi() {
 
 function attachFreshOffscreenCanvas(targetWorker) {
   if (!elGpuCanvasWrap || !targetWorker) return;
+  const geom = computeGpuCanvasGeometry();
   const fresh = document.createElement("canvas");
   fresh.id = "gpu-canvas";
   fresh.className = "gpu-canvas";
-  fresh.width = 512;
-  fresh.height = 512;
+  fresh.width = geom.width;
+  fresh.height = geom.height;
   fresh.setAttribute("aria-label", "Live WebGPU 3D output");
   elGpuCanvasWrap.replaceChildren(fresh);
   if (typeof fresh.transferControlToOffscreen !== "function") {
@@ -638,8 +732,21 @@ function attachFreshOffscreenCanvas(targetWorker) {
   }
   try {
     const offscreen = fresh.transferControlToOffscreen();
-    const scaleMilli = Math.max(1000, Math.round((window.devicePixelRatio || 1) * 1000));
-    targetWorker.postMessage({ type: "attach-canvas", canvas: offscreen, scaleMilli }, [offscreen]);
+    lastSentGpuGeom = {
+      width: geom.width,
+      height: geom.height,
+      scaleMilli: geom.scaleMilli,
+    };
+    targetWorker.postMessage(
+      {
+        type: "attach-canvas",
+        canvas: offscreen,
+        width: geom.width,
+        height: geom.height,
+        scaleMilli: geom.scaleMilli,
+      },
+      [offscreen],
+    );
   } catch {
     // Non-fatal fallback if OffscreenCanvas transfer is unavailable.
   }
@@ -648,6 +755,9 @@ function attachFreshOffscreenCanvas(targetWorker) {
 function handleGpuFramePresented(msg) {
   const width = Number(msg.width || 0);
   const height = Number(msg.height || 0);
+  const scaleMilli = Number(
+    msg.scaleMilli || Math.max(1000, Math.round((window.devicePixelRatio || 1) * 1000)),
+  );
   const fps = Number(msg.fps || 0);
   const frameCount = Number(msg.frameCount || gpuCanvasState.frameCount + 1);
   const drawCalls = Number(msg.drawCalls || gpuCanvasState.drawCalls || 0);
@@ -656,6 +766,7 @@ function handleGpuFramePresented(msg) {
     hasFrames: true,
     width,
     height,
+    scaleMilli,
     fps,
     frameCount,
     drawCalls,
@@ -668,9 +779,7 @@ function handleGpuFramePresented(msg) {
   if (elGpuCanvasFps) {
     elGpuCanvasFps.textContent = `${Math.max(1, Math.round(fps))} fps`;
   }
-  if (elGpuCanvasRes) {
-    elGpuCanvasRes.textContent = `${width}x${height}`;
-  }
+  updateGpuResBadge(width, height, scaleMilli);
   if (!gpuCanvasUserHidden && !gpuCanvasVisible) {
     setGpuCanvasVisible(true);
   } else if (btnShowGpuCanvas) {
@@ -1517,6 +1626,15 @@ function showForkError(message) {
 }
 
 function appendPrimaryTranscript(str) {
+  if (str) {
+    const scan = kido3dOscCarry + str;
+    const onIdx = scan.lastIndexOf("\x1b]777;kido3d=1\x07");
+    const offIdx = scan.lastIndexOf("\x1b]777;kido3d=0\x07");
+    if (onIdx !== -1 || offIdx !== -1) {
+      setMetal3dInteractive(onIdx > offIdx);
+    }
+    kido3dOscCarry = scan.slice(-24);
+  }
   primaryTranscriptRing.append(str);
   if (primaryConsoleWaiters.size > 0 && str) {
     for (const waiter of Array.from(primaryConsoleWaiters)) {
@@ -4238,6 +4356,125 @@ async function bootUi() {
   }
   if (btnModeEmlx) {
     btnModeEmlx.addEventListener("click", () => handleProfileSwitch(PLAYGROUND_PROFILE.EMLX));
+  }
+
+  if (elGpuCanvasWrap) {
+    let dragPointerId = null;
+    let lastX = 0;
+    let lastY = 0;
+    let pendingDx = 0;
+    let pendingDy = 0;
+    let pendingDz = 0;
+    let inputRaf = 0;
+
+    const flushGpuInput = () => {
+      inputRaf = 0;
+      if (!metal3dInteractive) {
+        pendingDx = 0;
+        pendingDy = 0;
+        pendingDz = 0;
+        return;
+      }
+      if (Math.abs(pendingDx) >= 0.5 || Math.abs(pendingDy) >= 0.5) {
+        const dx = Math.round(pendingDx * 10) / 10;
+        const dy = Math.round(pendingDy * 10) / 10;
+        pendingDx = 0;
+        pendingDy = 0;
+        sendPrimaryInput(`\x1b]778;o,${dx},${dy}\x07`);
+      }
+      if (Math.abs(pendingDz) >= 1) {
+        const dz = Math.round(pendingDz);
+        pendingDz = 0;
+        sendPrimaryInput(`\x1b]778;z,${dz}\x07`);
+      }
+    };
+
+    const scheduleGpuInputFlush = () => {
+      if (!inputRaf) {
+        inputRaf = requestAnimationFrame(flushGpuInput);
+      }
+    };
+
+    elGpuCanvasWrap.addEventListener("pointerdown", (ev) => {
+      if (!metal3dInteractive || ev.button !== 0) return;
+      dragPointerId = ev.pointerId;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      elGpuCanvasWrap.classList.add("is-dragging");
+      try {
+        elGpuCanvasWrap.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore capture failure.
+      }
+      ev.preventDefault();
+    });
+
+    elGpuCanvasWrap.addEventListener("pointermove", (ev) => {
+      if (!metal3dInteractive || dragPointerId !== ev.pointerId) return;
+      pendingDx += ev.clientX - lastX;
+      pendingDy += ev.clientY - lastY;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      scheduleGpuInputFlush();
+    });
+
+    const endDrag = (ev) => {
+      if (dragPointerId !== ev.pointerId) return;
+      dragPointerId = null;
+      elGpuCanvasWrap.classList.remove("is-dragging");
+      try {
+        elGpuCanvasWrap.releasePointerCapture(ev.pointerId);
+      } catch {
+        // Ignore capture release failure.
+      }
+    };
+    elGpuCanvasWrap.addEventListener("pointerup", endDrag);
+    elGpuCanvasWrap.addEventListener("pointercancel", endDrag);
+
+    elGpuCanvasWrap.addEventListener(
+      "wheel",
+      (ev) => {
+        if (!metal3dInteractive) return;
+        ev.preventDefault();
+        pendingDz += Math.max(-240, Math.min(240, ev.deltaY));
+        scheduleGpuInputFlush();
+      },
+      { passive: false },
+    );
+
+    elGpuCanvasWrap.addEventListener("dblclick", () => {
+      if (!metal3dInteractive) return;
+      sendPrimaryInput("r");
+    });
+
+    if (typeof ResizeObserver === "function") {
+      let resizeDebounce = null;
+      const gpuRo = new ResizeObserver(() => {
+        if (!gpuCanvasVisible) return;
+        if (resizeDebounce !== null) clearTimeout(resizeDebounce);
+        resizeDebounce = setTimeout(() => {
+          resizeDebounce = null;
+          syncGpuCanvasGeometryToWorker(false);
+        }, 120);
+      });
+      gpuRo.observe(elGpuCanvasWrap);
+    }
+    window.addEventListener("resize", () => {
+      if (gpuCanvasVisible) {
+        syncGpuCanvasGeometryToWorker(false);
+      }
+    });
+  }
+
+  if (elGpuCanvasControls) {
+    elGpuCanvasControls.addEventListener("click", (ev) => {
+      const btn = ev.target instanceof Element ? ev.target.closest("[data-kido3d-key]") : null;
+      if (!btn || !metal3dInteractive) return;
+      const key = btn.getAttribute("data-kido3d-key");
+      if (key) {
+        sendPrimaryInput(key);
+      }
+    });
   }
 
   if (btnGpuTier && elGpuTierWrap) {

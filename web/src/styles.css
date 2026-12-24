@@ -1015,6 +1015,71 @@ button:focus-visible {
   border: 1px solid var(--l);
   background: #000;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+  touch-action: none;
+}
+
+.gpu-canvas-body.is-interactive .gpu-canvas {
+  cursor: grab;
+}
+
+.gpu-canvas-body.is-interactive.is-dragging .gpu-canvas {
+  cursor: grabbing;
+}
+
+.gpu-canvas-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--l);
+  background: var(--c);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.gpu-canvas-controls[hidden] {
+  display: none;
+}
+
+.gpu-controls-hint {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--m);
+  white-space: nowrap;
+}
+
+.gpu-controls-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.gpu-ctrl-btn {
+  appearance: none;
+  border: 1px solid var(--l);
+  border-radius: 6px;
+  padding: 2px 7px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.gpu-ctrl-btn:hover {
+  border-color: var(--ab);
+  background: var(--as);
+  color: var(--a);
+}
+
+.gpu-ctrl-btn.gpu-ctrl-stop:hover {
+  border-color: rgba(255, 123, 102, 0.55);
+  background: rgba(255, 123, 102, 0.12);
+  color: #ff7b66;
 }
 
 /* Live Multi-Core MIPS & JIT Telemetry HUD */
