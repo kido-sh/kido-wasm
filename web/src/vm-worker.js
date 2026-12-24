@@ -3913,8 +3913,8 @@ async function bootVm(
   }
 
   const [manifestRes, diskRes] = await Promise.all([
-    fetch(safeJoinUrl(baseUrl, "manifest.json")),
-    fetch(safeJoinUrl(baseUrl, "disk.manifest.json")),
+    fetch(safeJoinUrl(baseUrl, "manifest.json"), { cache: "no-cache" }),
+    fetch(safeJoinUrl(baseUrl, "disk.manifest.json"), { cache: "no-cache" }),
   ]);
   if (myBootGen !== metalBootGen) return;
   if (!manifestRes.ok) {
