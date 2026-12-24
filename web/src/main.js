@@ -180,6 +180,7 @@ let smpWasmModulePromise = null;
 let ghosttyWasmModule = null;
 const sabAvailable = canUseSharedMemory(window);
 const hostCoreCount = Math.max(1, Math.floor(Number(navigator.hardwareConcurrency) || 4));
+const enableKiritoJit = new URLSearchParams(window.location.search).get("jit") === "1";
 let cpuPlan = parseCpuParam(window.location.search, hostCoreCount, sabAvailable);
 let selectedRamMib = parseRamParam(window.location.search);
 let maxGuestRamMib = 2046;
@@ -4050,6 +4051,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     cpus: targetCpus,
     cpuSelection: cpuPlan.selection,
     ramMib: selectedRamMib,
+    enableJit: enableKiritoJit,
     profile: activeProfile,
     resetWorkspace: Boolean(resetWorkspace),
     branchSessionId,

@@ -208,6 +208,7 @@ const jitDeferredOffsets = new Map();
 let jitEnvImports = null;
 let jitHotPagesObserved = 0;
 let jitCompileErrors = 0;
+let jitEnabledByConfig = false;
 
 let requestedVcpus = 1;
 let activeVcpus = 1;
@@ -1099,7 +1100,7 @@ function resetJitPoolForNewVm() {
   jitHotPagesObserved = 0;
   jitCompileErrors = 0;
 
-  if (wasmExports?.vm_jit_init && jitTableBase > 0 && jitTableCapacity > 0) {
+  if (jitEnabledByConfig && wasmExports?.vm_jit_init && jitTableBase > 0 && jitTableCapacity > 0) {
     wasmExports.vm_jit_init(jitTableBase >>> 0, jitTableCapacity >>> 0, JIT_DEFAULT_HOT_THRESHOLD);
   }
 }
@@ -1218,7 +1219,7 @@ async function compileAndInstallJitPage(pa, va, expectedBootGen, extraOffsets = 
 }
 
 function pollJitRuntime(deferCompile = false) {
-  if (!wasmExports || !wasmMemory || jitTableCapacity === 0) return;
+  if (!jitEnabledByConfig || !wasmExports || !wasmMemory || jitTableCapacity === 0) return;
 
   // 1. Drain SMC / IC IVAU invalidated PAs and recycle their Wasm table slots.
   if (wasmExports.vm_jit_poll_invalidations && jitInvPtr) {
@@ -1974,7 +1975,7 @@ async function spawnSecondaryWorkers(numVcpus, expectedBootGen = metalBootGen) {
       alignedTlsPtr = ((tlsPtr + tlsAlign - 1) & ~(tlsAlign - 1)) >>> 0;
     }
     let workerJitEntriesPtr = 0;
-    if (jitTableCapacity > 0 && jitTableBase > 0) {
+    if (jitEnabledByConfig && jitTableCapacity > 0 && jitTableBase > 0) {
       workerJitEntriesPtr = wasmExports.wasm_alloc(workerJitEntriesSize) >>> 0;
       if (!workerJitEntriesPtr) {
         wasmExports.wasm_dealloc(stackPtr, SMP_WORKER_STACK_BYTES);
@@ -2038,8 +2039,8 @@ async function spawnSecondaryWorkers(numVcpus, expectedBootGen = metalBootGen) {
       ramChunkTemplate,
       ramCasPairs: ramCasPairsForWorkers,
       originMs: smpSharedOriginMs,
-      jitTableBase,
-      jitTableCapacity,
+      jitTableBase: jitEnabledByConfig ? jitTableBase : 0,
+      jitTableCapacity: jitEnabledByConfig ? jitTableCapacity : 0,
       hidden: pageHidden,
     });
     secondaryWorkers.push({
@@ -3913,8 +3914,10 @@ async function bootVm(
   resetWorkspace = false,
   branchSessionId = "",
   rawRamMib = 512,
+  rawEnableJit = false,
 ) {
   ramPrefetchGeneration++;
+  jitEnabledByConfig = Boolean(rawEnableJit);
   const stopPromise = stopLoop();
   const myBootGen = metalBootGen;
   await stopPromise;
@@ -5647,6 +5650,7 @@ self.onmessage = async (event) => {
         Boolean(msg.resetWorkspace),
         typeof msg.branchSessionId === "string" ? msg.branchSessionId : "",
         msg.ramMib,
+        Boolean(msg.enableJit),
       );
     } catch (err) {
       stopLoop();
