@@ -882,8 +882,8 @@ fn snapshot_v2_roundtrip_16_vcpus_and_v1_compat() {
     let up_state = upgraded.snapshot_state().unwrap();
     assert_eq!(up_state.vcpus[0].cpu.pc, v1_expected.cpu.pc);
     assert_eq!(up_state.vcpus[0].cpu.x, v1_expected.cpu.x);
-    for i in 1..4 {
-        assert_eq!(up_state.vcpus[i].online_state, VCPU_STATE_OFF as u8);
+    for vcpu in up_state.vcpus.iter().take(4).skip(1) {
+        assert_eq!(vcpu.online_state, VCPU_STATE_OFF as u8);
     }
 }
 

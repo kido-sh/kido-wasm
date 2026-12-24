@@ -455,9 +455,9 @@ fn run_in_v8_ext(
         j.push_str(&format!("\"{}\"", va));
     }
     j.push_str("],\"x\":[");
-    for i in 0..31 {
+    for (i, &x) in init_cpu.x.iter().enumerate().take(31) {
         if i > 0 { j.push(','); }
-        j.push_str(&format!("\"{}\"", init_cpu.x[i]));
+        j.push_str(&format!("\"{}\"", x));
     }
     j.push_str(&format!(
         "],\"sp\":\"{}\",\"pc\":\"{}\",\"pstate\":\"{}\",\"v_lo\":[",
@@ -465,14 +465,14 @@ fn run_in_v8_ext(
         init_cpu.pc,
         init_cpu.pstate
     ));
-    for i in 0..32 {
+    for (i, &v) in init_cpu.v.iter().enumerate().take(32) {
         if i > 0 { j.push(','); }
-        j.push_str(&format!("\"{}\"", init_cpu.v[i] as u64));
+        j.push_str(&format!("\"{}\"", v as u64));
     }
     j.push_str("],\"v_hi\":[");
-    for i in 0..32 {
+    for (i, &v) in init_cpu.v.iter().enumerate().take(32) {
         if i > 0 { j.push(','); }
-        j.push_str(&format!("\"{}\"", (init_cpu.v[i] >> 64) as u64));
+        j.push_str(&format!("\"{}\"", (v >> 64) as u64));
     }
     j.push_str("],\"init_ram\":[");
     for (i, &b) in init_ram.iter().enumerate() {
@@ -1513,8 +1513,8 @@ fn diff_randomized_instruction_fuzz() {
             &insns,
             |cpu, bus| {
                 let mut s = Rng(0xDEAD_BEEF_CAFE_BABEu64 ^ seed_idx.wrapping_mul(0x517C_C1B7_2722_0A95));
-                for r in 0..12 {
-                    cpu.x[r] = s.next();
+                for slot in cpu.x.iter_mut().take(12) {
+                    *slot = s.next();
                 }
                 cpu.x[20] = GUEST_RAM_BASE + 0x1_8000;
                 for i in 0..128 {
