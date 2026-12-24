@@ -142,17 +142,17 @@ const env = {
     }
 
     s.push_str("function resetCpu() {\n");
-    for r in 0..31 {
-        s.push_str(&format!("  dv.setBigUint64(CPU_PTR + {}, {}n, true);\n", r * 8, b.init_x[r]));
+    for (r, &x) in b.init_x.iter().enumerate().take(31) {
+        s.push_str(&format!("  dv.setBigUint64(CPU_PTR + {}, {}n, true);\n", r * 8, x));
     }
     s.push_str(&format!("  dv.setBigUint64(CPU_PTR + 264, {}n, true);\n", b.init_sp));
     s.push_str("  dv.setBigUint64(CPU_PTR + 272, entryPc, true);\n");
     s.push_str(&format!("  dv.setBigUint64(CPU_PTR + 280, {}n, true);\n", PSTATE_EL1H_MASKED));
-    for r in 0..32 {
+    for (r, &v_lo) in b.init_v_lo.iter().enumerate().take(32) {
         s.push_str(&format!(
             "  dv.setBigUint64(CPU_PTR + {}, {}n, true); dv.setBigUint64(CPU_PTR + {}, 0n, true);\n",
             288 + r * 16,
-            b.init_v_lo[r],
+            v_lo,
             288 + r * 16 + 8
         ));
     }
