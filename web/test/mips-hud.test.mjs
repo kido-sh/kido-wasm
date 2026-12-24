@@ -283,6 +283,30 @@ test("selectBootStrategy picks SMP v2 snapshot, 1c snapshot, or exact cold boot 
   assert.equal(canInstantBootCpuSelection(resolveCpuSelection(4, 18, true), 16), false);
   assert.equal(canInstantBootCpuSelection(resolveCpuSelection(8, 18, true), 8), true);
   assert.equal(canInstantBootCpuSelection(resolveCpuSelection(16, 18, false), 16), true);
+  assert.equal(canInstantBootCpuSelection(resolveCpuSelection(2, 18, true), [2, 4, 8, 16]), true);
+  assert.equal(canInstantBootCpuSelection(resolveCpuSelection(4, 18, true), [2, 4, 8, 16]), true);
+  assert.equal(canInstantBootCpuSelection(resolveCpuSelection(16, 18, true), [2, 4, 8, 16]), true);
+  assert.deepEqual(
+    selectBootStrategy({
+      requestedMode: "instant",
+      cpuSelection: 4,
+      requestedVcpus: 4,
+      sabAvailable: true,
+      smpSnapshots: {
+        2: { path: "snapshot-2c.kwsn", cpus: 2 },
+        4: { path: "snapshot-4c.kwsn", cpus: 4 },
+        8: { path: "snapshot-smp.kwsn", cpus: 8 },
+        16: { path: "snapshot-16c.kwsn", cpus: 16 },
+      },
+    }),
+    {
+      effectiveMode: "instant",
+      snapshotKind: "smp",
+      wantSmpWasm: true,
+      configureCpus: 4,
+      smpSnapshotCpus: 4,
+    },
+  );
 });
 
 test("normalizeColdAutoCommand validates and normalizes coldBoot.autoCommand", () => {

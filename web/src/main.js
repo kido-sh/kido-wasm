@@ -3681,6 +3681,12 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         latestStats.numVcpus = Math.max(1, Number(msg.numVcpus || 1));
         latestStats.smpMode = Boolean(msg.smpMode && latestStats.numVcpus > 1);
         latestStats.smpSnapshotCpus = Math.max(0, Math.floor(Number(msg.smpSnapshotCpus || 0)));
+        const smpCpusList = Array.isArray(msg.smpSnapshotCpusList)
+          ? msg.smpSnapshotCpusList
+          : latestStats.smpSnapshotCpus >= 2
+            ? [latestStats.smpSnapshotCpus]
+            : [];
+        latestStats.smpSnapshotCpusList = smpCpusList;
         latestStats.onlineMask =
           typeof msg.onlineMask === "number" ? msg.onlineMask >>> 0 : 1;
         latestStats.runningMask =
@@ -3690,8 +3696,9 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           : [2];
         latestStats.jitTableCapacity = Number(msg.jitTableCapacity || 0);
         latestStats.ramMib = Number(msg.ramMib || 512);
-        if (typeof msg.smpSnapshotCpus === "number") {
-          knownSmpSnapshotCpusByProfile[activeProfile] = latestStats.smpSnapshotCpus;
+        if (smpCpusList.length > 0 || typeof msg.smpSnapshotCpus === "number") {
+          knownSmpSnapshotCpusByProfile[activeProfile] =
+            smpCpusList.length > 0 ? smpCpusList : latestStats.smpSnapshotCpus;
         }
         mipsHud?.setCpuPlan(cpuPlan, latestStats.numVcpus, latestStats.smpMode);
         mipsHud?.update({
@@ -3721,6 +3728,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           prompt: msg.prompt || "# ",
           ramMib: msg.ramMib || 512,
           smpSnapshotCpus: latestStats.smpSnapshotCpus,
+          smpSnapshotCpusList: latestStats.smpSnapshotCpusList || [],
         };
 
         elStatCache.hidden = !msg.cached;
@@ -4031,12 +4039,18 @@ function handleCpuSelectionChange(nextSelection, { updateUrl = true, boot = true
   }
   const hasKnownSmpMeta =
     primaryBootInfo !== null || knownSmpSnapshotCpusByProfile[activeProfile] !== undefined;
-  const knownSmpSnapCpus = Number(
-    primaryBootInfo?.smpSnapshotCpus ?? knownSmpSnapshotCpusByProfile[activeProfile] ?? 0,
-  );
+  const knownSmpMeta =
+    primaryBootInfo?.smpSnapshotCpusList?.length
+      ? primaryBootInfo.smpSnapshotCpusList
+      : knownSmpSnapshotCpusByProfile[activeProfile] ?? primaryBootInfo?.smpSnapshotCpus ?? 0;
+  const knownSmpSnapCpus = Array.isArray(knownSmpMeta)
+    ? (knownSmpMeta.includes(cpuPlan.effectiveVcpus)
+        ? cpuPlan.effectiveVcpus
+        : knownSmpMeta[knownSmpMeta.length - 1] || 0)
+    : Number(knownSmpMeta || 0);
   const willSmp = cpuPlan.effectiveVcpus > 1 && sabAvailable;
   const useInstant = hasKnownSmpMeta
-    ? canInstantBootCpuSelection(cpuPlan, knownSmpSnapCpus)
+    ? canInstantBootCpuSelection(cpuPlan, knownSmpMeta)
     : true;
   const displayVcpus =
     useInstant && willSmp && knownSmpSnapCpus >= 2 && cpuPlan.selection === "auto"
@@ -4150,9 +4164,11 @@ async function bootUi() {
     }
   });
 
-  btnColdBoot.addEventListener("click", () => {
-    void spawnBoot("cold");
-  });
+  if (btnColdBoot) {
+    btnColdBoot.addEventListener("click", () => {
+      void spawnBoot("cold");
+    });
+  }
 
   const handleProfileSwitch = (nextProfile) => {
     const normalized = normalizePlaygroundProfile(nextProfile);

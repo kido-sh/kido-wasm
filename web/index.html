@@ -91,7 +91,6 @@
           <button type="button" class="btn btn-subtle" id="btn-restore" disabled title="Take a snapshot first">Restore</button>
           <button type="button" class="btn btn-primary" id="btn-fork" disabled title="Clone live VM 1 into a second browser worker. Playground caps at 2 VMs for tab RAM, while native kido fork scales with OS copy-on-write.">Fork</button>
           <span class="actions-sep" aria-hidden="true"></span>
-          <button type="button" class="btn btn-subtle" id="btn-cold-boot" title="Boot unmodified Apple XNU from instruction 0">Cold Boot</button>
           <button type="button" class="btn btn-subtle" id="btn-reset" title="Wipe saved local OPFS workspace and restore fresh warm snapshot">Reset</button>
         </div>
 
@@ -336,22 +335,18 @@
             <div class="hud-core-list" id="hud-core-list"></div>
           </div>
 
-          <div class="hud-metrics-grid">
-            <div class="hud-metric">
-              <span class="hud-metric-k">JIT Blocks</span>
-              <span class="hud-metric-v" id="hud-jit-blocks">0 (interp)</span>
+          <div class="hud-meta-list">
+            <div class="hud-meta-row">
+              <span class="hud-meta-k">JIT Blocks</span>
+              <span class="hud-meta-v" id="hud-jit-blocks">0 (interp)</span>
             </div>
-            <div class="hud-metric">
-              <span class="hud-metric-k">Guest RAM</span>
-              <span class="hud-metric-v" id="hud-ram">--</span>
+            <div class="hud-meta-row">
+              <span class="hud-meta-k">Guest RAM</span>
+              <span class="hud-meta-v" id="hud-ram">--</span>
             </div>
-            <div class="hud-metric">
-              <span class="hud-metric-k">Disk Chunks</span>
-              <span class="hud-metric-v" id="hud-chunks">0</span>
-            </div>
-            <div class="hud-metric">
-              <span class="hud-metric-k">Engine</span>
-              <span class="hud-metric-v" id="hud-engine">Wasm 1c</span>
+            <div class="hud-meta-row">
+              <span class="hud-meta-k">Disk Chunks</span>
+              <span class="hud-meta-v" id="hud-chunks">0</span>
             </div>
           </div>
         </div>

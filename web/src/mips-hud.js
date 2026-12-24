@@ -174,25 +174,94 @@ export function parseCpuParam(search, hwConcurrency = 4, sabAvailable = false) {
  *   smpSnapshotCpus: number,
  * }}
  */
+export function resolveSmpSnapshot({
+  smpSnapshot = null,
+  smpSnapshots = null,
+  requestedVcpus = 1,
+  isAuto = false,
+} = {}) {
+  const byCpus = new Map();
+  if (smpSnapshots && typeof smpSnapshots === "object") {
+    for (const [k, entry] of Object.entries(smpSnapshots)) {
+      if (!entry || typeof entry.path !== "string" || entry.path.length === 0) continue;
+      const cpus = Math.floor(Number(entry.cpus ?? k) || 0);
+      if (cpus >= 2 && cpus <= MAX_SMP_VCPUS) {
+        byCpus.set(cpus, { ...entry, cpus });
+      }
+    }
+  }
+  if (smpSnapshot && typeof smpSnapshot.path === "string" && smpSnapshot.path.length > 0) {
+    const cpus = Math.floor(Number(smpSnapshot.cpus) || 0);
+    if (cpus >= 2 && cpus <= MAX_SMP_VCPUS && !byCpus.has(cpus)) {
+      byCpus.set(cpus, { ...smpSnapshot, cpus });
+    }
+  }
+  if (byCpus.size === 0) return null;
+
+  const clampedReq = Math.max(1, Math.min(MAX_SMP_VCPUS, Math.floor(Number(requestedVcpus) || 1)));
+  if (byCpus.has(clampedReq)) {
+    return byCpus.get(clampedReq);
+  }
+  if (isAuto) {
+    const sorted = Array.from(byCpus.keys()).sort((a, b) => a - b);
+    let best = null;
+    for (const c of sorted) {
+      if (c <= clampedReq) best = c;
+    }
+    if (best !== null) return byCpus.get(best);
+    if (smpSnapshot && typeof smpSnapshot.path === "string" && smpSnapshot.path.length > 0) {
+      const cpus = Math.floor(Number(smpSnapshot.cpus) || 0);
+      if (cpus >= 2 && cpus <= MAX_SMP_VCPUS) return { ...smpSnapshot, cpus };
+    }
+    return byCpus.get(sorted[0]);
+  }
+  return null;
+}
+
+export function listSmpSnapshotCpus(smpSnapshot = null, smpSnapshots = null) {
+  const set = new Set();
+  if (smpSnapshots && typeof smpSnapshots === "object") {
+    for (const [k, entry] of Object.entries(smpSnapshots)) {
+      if (!entry || typeof entry.path !== "string" || entry.path.length === 0) continue;
+      const cpus = Math.floor(Number(entry.cpus ?? k) || 0);
+      if (cpus >= 2 && cpus <= MAX_SMP_VCPUS) set.add(cpus);
+    }
+  }
+  if (smpSnapshot && typeof smpSnapshot.path === "string" && smpSnapshot.path.length > 0) {
+    const cpus = Math.floor(Number(smpSnapshot.cpus) || 0);
+    if (cpus >= 2 && cpus <= MAX_SMP_VCPUS) set.add(cpus);
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
+
 export function selectBootStrategy({
   requestedMode = "instant",
   cpuSelection = "auto",
   requestedVcpus = 1,
   sabAvailable = false,
   smpSnapshot = null,
+  smpSnapshots = null,
 } = {}) {
   const sab = Boolean(sabAvailable);
   const clampedReq = sab
     ? Math.max(1, Math.min(MAX_SMP_VCPUS, Math.floor(Number(requestedVcpus) || 1)))
     : 1;
   const isAuto = cpuSelection === "auto" || cpuSelection === null || cpuSelection === undefined;
-  const rawSnapCpus =
+  const matchedSmp = resolveSmpSnapshot({
+    smpSnapshot,
+    smpSnapshots,
+    requestedVcpus: clampedReq,
+    isAuto,
+  });
+  const fallbackSnapCpus =
     smpSnapshot && typeof smpSnapshot.path === "string" && smpSnapshot.path.length > 0
       ? Math.floor(Number(smpSnapshot.cpus) || 0)
       : 0;
-  const smpSnapshotCpus =
-    rawSnapCpus >= 2 && rawSnapCpus <= MAX_SMP_VCPUS ? rawSnapCpus : 0;
-  const hasSmpSnapshot = smpSnapshotCpus >= 2;
+  const smpSnapshotCpus = matchedSmp
+    ? matchedSmp.cpus
+    : fallbackSnapCpus >= 2 && fallbackSnapCpus <= MAX_SMP_VCPUS
+      ? fallbackSnapCpus
+      : 0;
 
   if (requestedMode === "cold") {
     return {
@@ -214,13 +283,13 @@ export function selectBootStrategy({
     };
   }
 
-  if (hasSmpSnapshot && (isAuto || clampedReq === smpSnapshotCpus)) {
+  if (matchedSmp) {
     return {
       effectiveMode: "instant",
       snapshotKind: "smp",
       wantSmpWasm: true,
-      configureCpus: smpSnapshotCpus,
-      smpSnapshotCpus,
+      configureCpus: matchedSmp.cpus,
+      smpSnapshotCpus: matchedSmp.cpus,
     };
   }
 
@@ -238,18 +307,34 @@ export function selectBootStrategy({
  * snapshot or a matching SMP v2 snapshot instead of cold booting.
  *
  * @param {{ selection: "auto" | number, effectiveVcpus: number, sabAvailable: boolean } | null} cpuPlan
- * @param {number} [smpSnapshotCpus]
+ * @param {number | number[]} [smpSnapshotCpus]
  * @returns {boolean}
  */
 export function canInstantBootCpuSelection(cpuPlan, smpSnapshotCpus = 0) {
   if (!cpuPlan) return true;
-  const snapCpus = Math.floor(Number(smpSnapshotCpus) || 0);
+  let smpSnapshot = null;
+  let smpSnapshots = null;
+  if (Array.isArray(smpSnapshotCpus)) {
+    smpSnapshots = {};
+    for (const c of smpSnapshotCpus) {
+      const n = Math.floor(Number(c) || 0);
+      if (n >= 2 && n <= MAX_SMP_VCPUS) {
+        smpSnapshots[String(n)] = { path: `snapshot-${n}c.kwsn`, cpus: n };
+      }
+    }
+  } else {
+    const snapCpus = Math.floor(Number(smpSnapshotCpus) || 0);
+    if (snapCpus >= 2) {
+      smpSnapshot = { path: "snapshot-smp.kwsn", cpus: snapCpus };
+    }
+  }
   const strategy = selectBootStrategy({
     requestedMode: "instant",
     cpuSelection: cpuPlan.selection,
     requestedVcpus: cpuPlan.effectiveVcpus,
     sabAvailable: cpuPlan.sabAvailable,
-    smpSnapshot: snapCpus >= 2 ? { path: "snapshot-smp.kwsn", cpus: snapCpus } : null,
+    smpSnapshot,
+    smpSnapshots,
   });
   return strategy.effectiveMode === "instant";
 }
@@ -387,7 +472,6 @@ export class MipsHudController {
     this.elJitBlocks = this.root?.querySelector("#hud-jit-blocks") || null;
     this.elRam = this.root?.querySelector("#hud-ram") || null;
     this.elChunks = this.root?.querySelector("#hud-chunks") || null;
-    this.elEngine = this.root?.querySelector("#hud-engine") || null;
 
     this._bindEvents();
   }
@@ -486,16 +570,8 @@ export class MipsHudController {
       }
     }
 
-    if (this.elEngine) {
-      this.elEngine.textContent =
-        this.smpMode && this.activeVcpus > 1
-          ? `Wasm JIT (${this.activeVcpus}c)`
-          : "Wasm JIT (1c)";
-    }
-
     if (this.toggleBtn) {
-      this.toggleBtn.textContent =
-        this.smpMode && this.activeVcpus > 1 ? `CPU ${this.activeVcpus}c` : `CPU ${this.activeVcpus}c`;
+      this.toggleBtn.textContent = `CPU ${this.activeVcpus}c`;
     }
 
     this._ensureCoreRows(this.activeVcpus);
@@ -729,26 +805,6 @@ export class MipsHudController {
         this._setText("jitBlocks", this.elJitBlocks, "0 (JIT)", "Wasm JIT armed");
       } else {
         this._setText("jitBlocks", this.elJitBlocks, "0 (interp)", "Interpreter mode");
-      }
-    }
-    if (this.elEngine) {
-      const hasJit = Number(stats.jitTableCapacity || 0) > 0 || Number(stats.jitBlocks || 0) > 0;
-      if (this.smpMode && this.activeVcpus > 1) {
-        this._setText(
-          "engine",
-          this.elEngine,
-          hasJit ? `Wasm JIT (${this.activeVcpus}c)` : `Wasm SMP (${this.activeVcpus}c)`,
-          hasJit
-            ? `Wasm JIT + SMP (${this.activeVcpus} workers)`
-            : `Wasm SMP (${this.activeVcpus} workers)`,
-        );
-      } else {
-        this._setText(
-          "engine",
-          this.elEngine,
-          hasJit ? "Wasm JIT (1c)" : "Wasm (1c)",
-          hasJit ? "Wasm JIT (1 worker)" : "Wasm interpreter (1 worker)",
-        );
       }
     }
     if (this.elRam && Number(stats.ramMib) > 0) {

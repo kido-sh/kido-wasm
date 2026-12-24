@@ -2,7 +2,9 @@
 
 import {
   canUseSharedMemory,
+  listSmpSnapshotCpus,
   normalizeColdAutoCommand,
+  resolveSmpSnapshot,
   selectBootStrategy,
   toUnsharedBytes,
 } from "./mips-hud.js";
@@ -3750,6 +3752,7 @@ async function bootVm(
     requestedVcpus,
     sabAvailable: canUseSharedMemory(),
     smpSnapshot: manifest.smpSnapshot || null,
+    smpSnapshots: manifest.smpSnapshots || null,
   });
   const effectiveMode = strategy.effectiveMode;
   let snapshotKind = strategy.snapshotKind;
@@ -3773,11 +3776,21 @@ async function bootVm(
   if (wasmExports.vm_configure_cpus) {
     wasmExports.vm_configure_cpus(targetCpus >>> 0);
   }
+  const matchedSmpSnap = resolveSmpSnapshot({
+    smpSnapshot: manifest.smpSnapshot || null,
+    smpSnapshots: manifest.smpSnapshots || null,
+    requestedVcpus: targetCpus,
+    isAuto: rawCpuSelection === "auto" || rawCpuSelection == null,
+  });
   const selectedSnap =
-    effectiveMode === "instant" && snapshotKind === "smp" && manifest.smpSnapshot
-      ? manifest.smpSnapshot
+    effectiveMode === "instant" && snapshotKind === "smp" && matchedSmpSnap
+      ? matchedSmpSnap
       : manifest.snapshot;
   const smpSnapshotCpus = strategy.smpSnapshotCpus;
+  const smpSnapshotCpusList = listSmpSnapshotCpus(
+    manifest.smpSnapshot || null,
+    manifest.smpSnapshots || null,
+  );
   const kindTag = snapshotKind === "smp" ? `smp${smpSnapshotCpus}` : "1c";
   const wsTagIdentity = [
     baseUrl.pathname,
@@ -3943,6 +3956,7 @@ async function bootVm(
       numVcpus: activeVcpus,
       smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
       smpSnapshotCpus,
+      smpSnapshotCpusList,
       onlineMask: initSmp ? initSmp.onlineMask : 1,
       runningMask: initSmp ? initSmp.runningMask : 0,
       perCpuStates: initSmp ? initSmp.perCpuStates : [2],
