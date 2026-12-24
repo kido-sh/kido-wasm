@@ -785,21 +785,17 @@ impl SharedGic {
 
         let mut woke_mask = 0u32;
         if irm {
-            for target in 0..self.num_vcpus {
+            for (target, redist) in self.redist.iter().enumerate().take(self.num_vcpus) {
                 if target != sender_vcpu {
-                    self.redist[target]
-                        .pending0
-                        .fetch_or(sgi_bit, Ordering::Release);
+                    redist.pending0.fetch_or(sgi_bit, Ordering::Release);
                     woke_mask |= 1u32 << target;
                 }
             }
         } else if aff1 == 0 && aff2 == 0 && aff3 == 0 {
-            for target in 0..self.num_vcpus {
+            for (target, redist) in self.redist.iter().enumerate().take(self.num_vcpus) {
                 if (target_list & (1u32 << target)) != 0 {
                     // Self-IPI is explicitly permitted and required by XNU PDArmCPU.cpp:419-428.
-                    self.redist[target]
-                        .pending0
-                        .fetch_or(sgi_bit, Ordering::Release);
+                    redist.pending0.fetch_or(sgi_bit, Ordering::Release);
                     woke_mask |= 1u32 << target;
                 }
             }
@@ -2073,8 +2069,8 @@ impl SmpShared {
     }
 
     pub fn wake_all(&self) {
-        for i in 0..self.num_vcpus {
-            self.vcpus[i].wake();
+        for vcpu in self.vcpus.iter().take(self.num_vcpus) {
+            vcpu.wake();
         }
     }
 
@@ -2210,14 +2206,14 @@ impl SmpShared {
         }
         let mut earliest = u64::MAX;
         let mut any_booting = false;
-        for i in 0..self.num_vcpus {
-            let st = self.vcpus[i].state.load(Ordering::Acquire);
+        for vcpu in self.vcpus.iter().take(self.num_vcpus) {
+            let st = vcpu.state.load(Ordering::Acquire);
             if st == VCPU_STATE_STARTING || st == VCPU_STATE_BOOTING || st == VCPU_STATE_RUNNING {
                 any_booting = true;
                 break;
             }
             if st == VCPU_STATE_WFI {
-                let dl = self.vcpus[i].next_deadline_ticks.load(Ordering::Acquire);
+                let dl = vcpu.next_deadline_ticks.load(Ordering::Acquire);
                 if dl < earliest {
                     earliest = dl;
                 }
@@ -2253,8 +2249,8 @@ impl SmpShared {
         if self.online_running_mask.load(Ordering::SeqCst) != 0 {
             return false;
         }
-        for i in 0..self.num_vcpus {
-            let st = self.vcpus[i].state.load(Ordering::Acquire);
+        for vcpu in self.vcpus.iter().take(self.num_vcpus) {
+            let st = vcpu.state.load(Ordering::Acquire);
             if st == VCPU_STATE_STARTING || st == VCPU_STATE_BOOTING || st == VCPU_STATE_RUNNING {
                 return false;
             }
@@ -2339,8 +2335,8 @@ impl SmpShared {
         let mut any_active = self.online_running_mask.load(Ordering::Acquire) != 0;
         let mut earliest_all = u64::MAX;
         if !any_active {
-            for i in 0..self.num_vcpus {
-                let st = self.vcpus[i].state.load(Ordering::Acquire);
+            for vcpu in self.vcpus.iter().take(self.num_vcpus) {
+                let st = vcpu.state.load(Ordering::Acquire);
                 if matches!(
                     st,
                     VCPU_STATE_STARTING | VCPU_STATE_BOOTING | VCPU_STATE_RUNNING
@@ -2349,7 +2345,7 @@ impl SmpShared {
                     break;
                 }
                 if st == VCPU_STATE_WFI {
-                    let dl = self.vcpus[i].next_deadline_ticks.load(Ordering::Acquire);
+                    let dl = vcpu.next_deadline_ticks.load(Ordering::Acquire);
                     if dl < earliest_all {
                         earliest_all = dl;
                     }
@@ -2375,8 +2371,8 @@ impl SmpShared {
     /// Return bitmask of vCPUs that are currently online (`STARTING`, `BOOTING`, `RUNNING`, or `WFI`).
     pub fn online_mask(&self) -> u32 {
         let mut mask = 0u32;
-        for i in 0..self.num_vcpus {
-            let st = self.vcpus[i].state.load(Ordering::Acquire);
+        for (i, vcpu) in self.vcpus.iter().enumerate().take(self.num_vcpus) {
+            let st = vcpu.state.load(Ordering::Acquire);
             if matches!(
                 st,
                 VCPU_STATE_STARTING | VCPU_STATE_BOOTING | VCPU_STATE_RUNNING | VCPU_STATE_WFI
@@ -2397,8 +2393,8 @@ impl SmpShared {
     /// Total instructions executed across all vCPUs (lock-free telemetry sum).
     pub fn total_insns(&self) -> u64 {
         let mut sum = 0u64;
-        for i in 0..self.num_vcpus {
-            sum = sum.saturating_add(self.vcpus[i].insn_count_shared.load(Ordering::Relaxed));
+        for vcpu in self.vcpus.iter().take(self.num_vcpus) {
+            sum = sum.saturating_add(vcpu.insn_count_shared.load(Ordering::Relaxed));
         }
         sum
     }
