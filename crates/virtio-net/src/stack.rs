@@ -328,6 +328,10 @@ impl NetStack {
         !self.phy.egress.is_empty()
     }
 
+    pub fn has_wisp_tx(&self) -> bool {
+        !self.wisp_tx.is_empty()
+    }
+
     /// Process an Ethernet frame transmitted by the guest OS.
     pub fn ingest_guest_frame(&mut self, frame: Vec<u8>) {
         let Ok(eth) = EthernetFrame::new_checked(&frame) else {

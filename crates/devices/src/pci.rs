@@ -739,6 +739,10 @@ impl PciBus {
         }
     }
 
+    pub fn has_wisp_tx(&self) -> bool {
+        self.slots.iter().any(|s| s.virtio.has_wisp_tx())
+    }
+
     pub fn drain_wisp_tx_frame(&mut self) -> Option<Vec<u8>> {
         for slot in &mut self.slots {
             if let Some(frame) = slot.virtio.drain_wisp_tx_frame() {

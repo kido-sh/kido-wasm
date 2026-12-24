@@ -677,3 +677,96 @@ fn local_mirror_endpoint_allowed_and_other_private_blocked() {
         );
     }
 }
+
+#[test]
+fn tcp_connect_after_long_idle_with_fresh_poll_clock_succeeds() {
+    let mut stack = NetStack::new(DEFAULT_GUEST_MAC);
+    stack.poll(1_000);
+    stack.set_wisp_connected(true);
+    stack.push_wisp_rx_frame(&encode_continue(0, 16));
+    assert!(!stack.has_wisp_tx());
+
+    // Simulate >120s idle period followed by fresh clock poll before guest connects.
+    stack.poll(181_000);
+    let dns_q = build_dns_query(0x5151, "kl.kido.sh", 1);
+    stack.ingest_guest_frame(build_udp_eth(
+        DEFAULT_GUEST_MAC,
+        ROUTER_MAC,
+        GUEST_IP,
+        55123,
+        DNS_IP,
+        53,
+        &dns_q,
+    ));
+    let dns_frames = drain_egress(&mut stack);
+    assert_eq!(dns_frames.len(), 1);
+    let synth_ip = {
+        let eth = EthernetFrame::new_checked(&dns_frames[0]).unwrap();
+        let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        let payload = udp.payload();
+        Ipv4Addr::new(
+            payload[payload.len() - 4],
+            payload[payload.len() - 3],
+            payload[payload.len() - 2],
+            payload[payload.len() - 1],
+        )
+    };
+    stack.ingest_guest_frame(build_tcp_eth(
+        GUEST_IP,
+        44123,
+        synth_ip,
+        443,
+        TcpControl::Syn,
+        9000,
+        None,
+        &[],
+    ));
+    assert!(stack.has_wisp_tx());
+    let wisp_frames = stack.drain_wisp_tx_frames();
+    assert!(!stack.has_wisp_tx());
+    assert_eq!(wisp_frames.len(), 1);
+    let stream_id = match decode_packet(&wisp_frames[0]).unwrap() {
+        WispPacket::Connect { stream_id, port, host, .. } => {
+            assert_eq!(port, 443);
+            assert_eq!(host, "kl.kido.sh");
+            stream_id
+        }
+        other => panic!("expected CONNECT, got {other:?}"),
+    };
+    let synack = drain_egress(&mut stack);
+    assert_eq!(synack.len(), 1);
+
+    // Complete handshake with guest ACK + TLS ClientHello, then receive CONTINUE + DATA.
+    let synack_seq = {
+        let eth = EthernetFrame::new_checked(&synack[0]).unwrap();
+        let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+        TcpPacket::new_checked(ip.payload()).unwrap().seq_number().0
+    };
+    stack.ingest_guest_frame(build_tcp_eth(
+        GUEST_IP,
+        44123,
+        synth_ip,
+        443,
+        TcpControl::None,
+        9001,
+        Some(synack_seq.wrapping_add(1)),
+        b"CLIENTHELLO",
+    ));
+    let _ = stack.drain_wisp_tx_frames();
+
+    stack.poll(181_150);
+    stack.push_wisp_rx_frame(&encode_continue(stream_id, 15));
+    stack.push_wisp_rx_frame(&encode_data(stream_id, b"SERVERHELLO"));
+    stack.poll(181_200);
+
+    let egress = drain_egress(&mut stack);
+    assert!(
+        egress.iter().any(|f| {
+            let eth = EthernetFrame::new_checked(f).unwrap();
+            let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+            TcpPacket::new_checked(ip.payload()).unwrap().payload() == b"SERVERHELLO"
+        }),
+        "guest must receive downlink TLS ServerHello after >120s idle period"
+    );
+}

@@ -644,6 +644,9 @@ impl SystemBus for SmpVcpuBus {
                     self.metal_yield_hint.store(1, Ordering::Release);
                     wake_vcpu0 = true;
                 }
+                if self.vcpu_id > 0 && pci.has_wisp_tx() {
+                    wake_vcpu0 = true;
+                }
                 dev.sync_device_irqs(&self.shared);
             } else if Self::in_range(addr, size, PCIE_MMIO64_BASE, PCIE_MMIO64_SIZE).is_some() {
                 let bytes = val.to_le_bytes();

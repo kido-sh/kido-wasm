@@ -445,6 +445,10 @@ impl VirtioPciDevice {
         }
     }
 
+    pub fn has_wisp_tx(&self) -> bool {
+        self.device.has_wisp_tx()
+    }
+
     pub fn drain_wisp_tx_frame(&mut self) -> Option<Vec<u8>> {
         self.device.drain_wisp_tx_frame()
     }

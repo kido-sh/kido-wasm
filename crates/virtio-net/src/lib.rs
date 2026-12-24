@@ -312,6 +312,10 @@ impl VirtioDevice for VirtioNet {
         self.stack.has_egress_frame()
     }
 
+    fn has_wisp_tx(&self) -> bool {
+        self.stack.has_wisp_tx()
+    }
+
     fn drain_wisp_tx_frame(&mut self) -> Option<Vec<u8>> {
         self.stack.pop_wisp_tx_frame()
     }

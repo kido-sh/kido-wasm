@@ -167,6 +167,9 @@ pub trait VirtioDevice: Send {
     fn has_pending_rx(&self) -> bool {
         false
     }
+    fn has_wisp_tx(&self) -> bool {
+        false
+    }
     fn drain_wisp_tx_frame(&mut self) -> Option<Vec<u8>> {
         None
     }
