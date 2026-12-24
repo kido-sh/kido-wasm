@@ -267,10 +267,35 @@ pub struct SmpVcpuBus {
     pub wfe_streak: u32,
     pub last_wfe_insns: u64,
     pub tlb_resync_needed: bool,
+    pub tlb_ops_scratch: Vec<kido_arm64_core::TlbShootdownOp>,
     pub ecam: EcamLayout,
 }
 
 impl SmpVcpuBus {
+    #[inline]
+    fn apply_pending_tlb_ops(&mut self, cpu: &mut Cpu) {
+        let ram_base = self.ram.base();
+        match self
+            .shared
+            .drain_tlb_ops(cpu.local_tlb_epoch, &mut self.tlb_ops_scratch)
+        {
+            Some(ep) => {
+                for &op in &self.tlb_ops_scratch {
+                    cpu.apply_tlb_shootdown_op(op, ram_base);
+                }
+                cpu.local_tlb_epoch = ep;
+            }
+            None => {
+                cpu.flush_tlb_all();
+                cpu.local_tlb_epoch = self.shared.tlb_global_epoch.load(Ordering::Acquire);
+            }
+        }
+        self.shared.vcpus[self.vcpu_id]
+            .tlb_ack_epoch
+            .store(cpu.local_tlb_epoch, Ordering::Release);
+        self.last_seen_epoch = cpu.local_tlb_epoch;
+    }
+
     #[inline]
     fn flush_clock(&mut self, insn_count: u64, threshold: u64, force_wall_sample: bool) {
         self.clock_safepoints = self.clock_safepoints.wrapping_add(1);
@@ -345,6 +370,16 @@ impl SystemBus for SmpVcpuBus {
     #[inline(always)]
     fn mark_ram_dirty(&self, off: usize, len: usize) {
         self.ram.mark_range_dirty(off, len);
+    }
+
+    #[inline(always)]
+    fn dma_write_gen(&self) -> u64 {
+        self.ram.dma_write_gen()
+    }
+
+    #[inline(always)]
+    fn collect_dma_dirty_4k_since(&self, since_gen: u64, out: &mut Vec<usize>) -> Option<u64> {
+        self.ram.collect_dma_dirty_4k_since(since_gen, out)
     }
 
     #[inline(always)]
@@ -647,6 +682,11 @@ impl SystemBus for SmpVcpuBus {
                 && (self.metal_yield_hint.load(Ordering::Acquire) != 0
                     || (self.shared.jit_compile_yield_hint.load(Ordering::Relaxed) != 0
                         && self.shared.jit_compile_yield_hint.swap(0, Ordering::AcqRel) != 0)))
+            || (self.vcpu_id > 0
+                && self.shared.jit_install_posted_seq.load(Ordering::Relaxed)
+                    != self.shared.vcpus[self.vcpu_id]
+                        .jit_install_seen_seq
+                        .load(Ordering::Relaxed))
     }
 
     #[inline(always)]
@@ -833,17 +873,13 @@ impl SystemBus for SmpVcpuBus {
         }
         let epoch = self.shared.enter_running(self.vcpu_id);
         if epoch != cpu.local_tlb_epoch {
-            cpu.flush_tlb_all();
-            cpu.local_tlb_epoch = epoch;
-            self.shared.vcpus[self.vcpu_id]
-                .tlb_ack_epoch
-                .store(epoch, Ordering::Release);
+            self.apply_pending_tlb_ops(cpu);
         }
         let jit_smc = self.shared.jit_smc_epoch.load(Ordering::Acquire);
         if jit_smc != cpu.local_jit_smc_epoch {
             cpu.sync_smp_jit_invalidations(&self.shared, self.ram.base());
         }
-        self.last_seen_epoch = epoch;
+        self.last_seen_epoch = cpu.local_tlb_epoch;
         self.tlb_resync_needed = false;
     }
 
@@ -865,12 +901,7 @@ impl SystemBus for SmpVcpuBus {
         self.flush_clock(cpu.insn_count, 1024, false);
         let cur = self.shared.tlb_global_epoch.load(Ordering::Acquire);
         if cur != cpu.local_tlb_epoch {
-            cpu.flush_tlb_all();
-            cpu.local_tlb_epoch = cur;
-            self.shared.vcpus[self.vcpu_id]
-                .tlb_ack_epoch
-                .store(cur, Ordering::Release);
-            self.last_seen_epoch = cur;
+            self.apply_pending_tlb_ops(cpu);
         }
         let jit_smc = self.shared.jit_smc_epoch.load(Ordering::Acquire);
         if jit_smc != cpu.local_jit_smc_epoch {
@@ -886,8 +917,17 @@ impl SystemBus for SmpVcpuBus {
 
     #[inline]
     fn smp_tlbi_broadcast(&mut self, cpu: &mut Cpu) {
-        cpu.flush_tlb_all();
-        let epoch = self.shared.broadcast_tlb_invalidation(self.vcpu_id);
+        self.smp_tlbi_broadcast_op(cpu, kido_arm64_core::TlbShootdownOp::All);
+    }
+
+    #[inline]
+    fn smp_tlbi_broadcast_op(&mut self, cpu: &mut Cpu, op: kido_arm64_core::TlbShootdownOp) {
+        // First apply any older peer shootdowns so local epoch stays contiguous before our op.
+        if self.shared.tlb_global_epoch.load(Ordering::Acquire) != cpu.local_tlb_epoch {
+            self.apply_pending_tlb_ops(cpu);
+        }
+        cpu.apply_tlb_shootdown_op(op, self.ram.base());
+        let epoch = self.shared.broadcast_tlb_op(self.vcpu_id, op);
         cpu.local_tlb_epoch = epoch;
         cpu.pending_tlbi_ish = true;
         cpu.pending_tlbi_epoch = epoch;
@@ -898,12 +938,26 @@ impl SystemBus for SmpVcpuBus {
     fn smp_dsb_ish(&mut self, cpu: &mut Cpu) {
         let need = cpu.pending_tlbi_epoch;
         cpu.pending_tlbi_ish = false;
+        let ram_base = self.ram.base();
+        let mut ops = Vec::new();
         self.shared.wait_tlb_shootdown(self.vcpu_id, need, || {
-            cpu.flush_tlb_all();
+            match self.shared.drain_tlb_ops(cpu.local_tlb_epoch, &mut ops) {
+                Some(ep) => {
+                    for &op in &ops {
+                        cpu.apply_tlb_shootdown_op(op, ram_base);
+                    }
+                    cpu.local_tlb_epoch = ep;
+                }
+                None => {
+                    cpu.flush_tlb_all();
+                    cpu.local_tlb_epoch = self.shared.tlb_global_epoch.load(Ordering::Acquire);
+                }
+            }
         });
-        let cur = self.shared.tlb_global_epoch.load(Ordering::Acquire);
-        cpu.local_tlb_epoch = cur;
-        self.last_seen_epoch = cur;
+        if self.shared.tlb_global_epoch.load(Ordering::Acquire) != cpu.local_tlb_epoch {
+            self.apply_pending_tlb_ops(cpu);
+        }
+        self.last_seen_epoch = cpu.local_tlb_epoch;
     }
 
     #[inline]
@@ -928,17 +982,49 @@ impl SystemBus for SmpVcpuBus {
             std::hint::spin_loop();
             return;
         }
+        // XNU ticket-lock waiters execute `LDXR` + `WFE` waiting for a release store (`STLR`/LSE)
+        // on the monitored word. Spin-poll the monitored RAM word briefly before parking in
+        // `wait_sev_brief()` so lock handoffs wake in nanoseconds instead of 20-60 us wait timeouts.
+        if cpu.excl.valid && !cpu.excl_is_pair && cpu.excl_size <= 3 {
+            let width = 1usize << cpu.excl_size;
+            let pa = cpu.excl_pa;
+            if (pa & ((width - 1) as u64)) == 0 {
+                if let Some(off) = self.ram_offset(pa, width) {
+                    let ptr = unsafe { self.ram_raw_ptr().add(off) };
+                    for iter in 0..2048u32 {
+                        if unsafe {
+                            SmpShared::monitored_word_changed(
+                                ptr,
+                                cpu.excl_size,
+                                cpu.excl_expected_lo,
+                            )
+                        } {
+                            self.wfe_streak = 0;
+                            return;
+                        }
+                        if (iter & 63) == 63 {
+                            self.smp_safepoint(cpu);
+                            let _ = self.shared.sync_vcpu_timer(self.vcpu_id, &cpu.timer);
+                            if self.shared.gic.has_pending_any(self.vcpu_id, &self.cpu_if)
+                                || self.shared.pause_requested.load(Ordering::Acquire) != 0
+                                || self.shared.halt_requested.load(Ordering::Acquire) != 0
+                            {
+                                self.wfe_streak = 0;
+                                return;
+                            }
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
         self.shared.leave_running(self.vcpu_id);
         self.shared.wait_sev_brief();
         let epoch = self.shared.enter_running(self.vcpu_id);
         if epoch != cpu.local_tlb_epoch {
-            cpu.flush_tlb_all();
-            cpu.local_tlb_epoch = epoch;
-            self.shared.vcpus[self.vcpu_id]
-                .tlb_ack_epoch
-                .store(epoch, Ordering::Release);
+            self.apply_pending_tlb_ops(cpu);
         }
-        self.last_seen_epoch = epoch;
+        self.last_seen_epoch = cpu.local_tlb_epoch;
     }
 
     #[inline(always)]
@@ -1003,6 +1089,7 @@ impl SmpMachine {
                 wfe_streak: 0,
                 last_wfe_insns: 0,
                 tlb_resync_needed: false,
+                tlb_ops_scratch: Vec::with_capacity(16),
                 ecam,
             };
             vcpus.push(Mutex::new(SmpVcpuSlot { cpu, bus }));
@@ -1698,6 +1785,7 @@ impl SmpMachine {
                 wfe_streak: 0,
                 last_wfe_insns: cpu.insn_count,
                 tlb_resync_needed: false,
+                tlb_ops_scratch: Vec::with_capacity(16),
                 ecam: state.ecam,
             };
             vcpus.push(Mutex::new(SmpVcpuSlot { cpu, bus }));

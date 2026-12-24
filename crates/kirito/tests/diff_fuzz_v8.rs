@@ -85,7 +85,7 @@ const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const CPU_PTR = 0x0400;
 const TLB_PTR = 0x1000;
 const CHAIN_PTR = 0x10000;
-const RAM_PTR = 0x40000;
+const RAM_PTR = 0x100000;
 
 const mem = new WebAssembly.Memory({ initial: 64 });
 const buf = mem.buffer;
@@ -115,7 +115,7 @@ for (let i = 0; i < 2048; i++) {
   dv.setUint32(e + 8, 0, true);
   dv.setUint32(e + 12, 0, true);
 }
-for (let i = 0; i < 4096; i++) {
+for (let i = 0; i < 32768; i++) {
   const e = CHAIN_PTR + i * 16;
   dv.setBigUint64(e, 0xFFFFFFFFFFFFFFFFn, true);
   dv.setUint32(e + 8, 0, true);
@@ -304,6 +304,15 @@ const env = {
     u8.fill(0, c.host, c.host + 64);
     return 0;
   },
+  jit_tlb_refill(cpuPtr, va, isWrite) {
+    const uVa = BigInt.asUintN(64, va);
+    const c = checkByteAccess(uVa, isWrite !== 0);
+    if (!c.ok) return 0;
+    if (isWrite !== 0 && smcPages.has(c.vaPage << BigInt(pageShift))) return 0;
+    if (!populateTlbPage(c.vaPage)) return 0;
+    const pageBase = c.vaPage << BigInt(pageShift);
+    return RAM_PTR + Number(pageBase - guestRamBase);
+  },
 };
 
 const pageModules = new Map();
@@ -320,14 +329,14 @@ for (let i = 0; i < input.pages.length; i++) {
   if (input.chain_mode === 'exact') {
     for (const off of p.entry_offsets) {
       const va = baseVa + BigInt(off);
-      const idx = (Number((va >> 2n) & 0xFFFFFFFFn) + Math.imul(Number((va >> 14n) & 0xFFFFFFFFn), 131)) & 4095;
+      const idx = (Number((va >> 2n) & 0xFFFFFFFFn) + Math.imul(Number((va >> 14n) & 0xFFFFFFFFn), 40503)) & 32767;
       const ce = CHAIN_PTR + idx * 16;
       dv.setBigUint64(ce, va, true);
       dv.setUint32(ce + 8, slot, true);
       dv.setUint32(ce + 12, input.jit_epoch, true);
     }
   } else if (input.chain_mode === 'page') {
-    const idx = Number((baseVa >> BigInt(pageShift)) & 4095n);
+    const idx = Number((baseVa >> BigInt(pageShift)) & 32767n);
     const ce = CHAIN_PTR + idx * 16;
     dv.setBigUint64(ce, baseVa, true);
     dv.setUint32(ce + 8, slot, true);

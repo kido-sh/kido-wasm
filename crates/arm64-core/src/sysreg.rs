@@ -738,7 +738,7 @@ pub fn sys_op<B: SystemBus>(
             }
             cpu.verify_ic_all(bus);
             if bus.is_smp() {
-                bus.smp_tlbi_broadcast(cpu);
+                bus.smp_tlbi_broadcast_op(cpu, crate::TlbShootdownOp::IcSync);
             }
             cpu.pc = cpu.pc.wrapping_add(4);
         }
@@ -754,7 +754,7 @@ pub fn sys_op<B: SystemBus>(
         // Other IC instructions (CRn=7, CRm=1 inner-shareable or CRm=5 local): invalidate fetch cache
         (_, 7, 1, _) => {
             if bus.is_smp() {
-                bus.smp_tlbi_broadcast(cpu);
+                bus.smp_tlbi_broadcast_op(cpu, crate::TlbShootdownOp::IcSync);
             } else {
                 cpu.invalidate_fetch_cache();
             }
@@ -792,7 +792,29 @@ pub fn sys_op<B: SystemBus>(
                 return;
             }
             if bus.is_smp() && crm != 7 {
-                bus.smp_tlbi_broadcast(cpu);
+                let op = if op1 == 0 && matches!(crm, 1 | 3) {
+                    match op2 {
+                        1 | 5 => {
+                            let xt = cpu.reg(rt);
+                            crate::TlbShootdownOp::Va {
+                                va: decode_tlbi_va(xt),
+                                asid: Some((xt >> 48) as u16),
+                            }
+                        }
+                        3 | 7 => {
+                            let xt = cpu.reg(rt);
+                            crate::TlbShootdownOp::Va {
+                                va: decode_tlbi_va(xt),
+                                asid: None,
+                            }
+                        }
+                        2 => crate::TlbShootdownOp::Asid((cpu.reg(rt) >> 48) as u16),
+                        _ => crate::TlbShootdownOp::All,
+                    }
+                } else {
+                    crate::TlbShootdownOp::All
+                };
+                bus.smp_tlbi_broadcast_op(cpu, op);
             } else if op1 == 0 && matches!(crm, 1 | 3 | 7) {
                 match op2 {
                     // VAE1* / VALE1*: invalidate targeted VA (+ ASID for non-global entries)

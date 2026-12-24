@@ -1009,6 +1009,7 @@ function initJitTablePool() {
         jit_slow_store_v128: wasmExports.jit_slow_store_v128,
         jit_interp_one: wasmExports.jit_interp_one,
         jit_dc_zva: wasmExports.jit_dc_zva,
+        jit_tlb_refill: wasmExports.jit_tlb_refill || (() => 0),
       },
     };
   }
@@ -1039,11 +1040,15 @@ function freeJitSlot(slot) {
 function broadcastKiritoInstall(entry) {
   if (!wasmIsSmp || secondaryWorkers.length === 0) return;
   const gen = wasmExports?.vm_smp_generation ? (wasmExports.vm_smp_generation() >>> 0) : 0;
+  const installSeq = wasmExports?.vm_smp_jit_notify_posted
+    ? (wasmExports.vm_smp_jit_notify_posted() >>> 0)
+    : 0;
   for (const sw of secondaryWorkers) {
     try {
       sw.worker.postMessage({
         type: "kirito-install",
         generation: gen,
+        installSeq,
         pa: entry.pa,
         va: entry.va,
         slot: entry.slot,
@@ -1055,6 +1060,7 @@ function broadcastKiritoInstall(entry) {
       sw.worker.postMessage({
         type: "kirito-install",
         generation: gen,
+        installSeq,
         pa: entry.pa,
         va: entry.va,
         slot: entry.slot,

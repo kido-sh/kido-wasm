@@ -500,6 +500,15 @@ pub extern "C" fn jit_dc_zva(_cpu_ptr: u32, va: u64) -> u32 {
     dispatch_active_jit_host!(JIT_EXIT_FAULT, |cpu, bus| dc_zva_impl(cpu, bus, va))
 }
 
+/// Pure, no-fault Fast-TLB refill helper called on cold Fast-TLB misses inside Kirito JIT.
+/// Returns non-zero `host_ram_ptr` on a clean RAM mapping, or `0` to bail to `$SlowMemExit`.
+#[no_mangle]
+pub extern "C" fn jit_tlb_refill(_cpu_ptr: u32, va: u64, is_write: u32) -> u32 {
+    dispatch_active_jit_host!(0, |cpu, bus| {
+        kido_arm64_core::mmu::refill_fast_tlb_nofault(cpu, bus, va, is_write != 0)
+    })
+}
+
 // ============================================================================
 // Live Kirito ARM64 -> Wasm page compiler FFI exports
 // ============================================================================
@@ -591,6 +600,13 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
         // 4 KiB pages within +/- 256 KiB of `va_4k` so hot direct `BL`/`RET` call trees execute
         // intra-module with zero register flush/reload and zero `return_call_indirect`.
         let mut dep_pages: Vec<(i32, u64, u64)> = Vec::new();
+        // In SMP mode, when the guest uses 16 KiB pages (`TG0/TG1 = 16K`), compile an aligned
+        // 16 KiB region covering all 4 contiguous 4 KiB subpages inside the same guest page.
+        // Because all 4 subpages share one 16 KiB guest page translation, the resulting Wasm
+        // unit stays 100% position-independent across ASIDs and workers with zero cross-page
+        // translation dependencies, eliminating `lookup_bid` and `return_call_indirect` within
+        // every 16 KiB Mach-O / JIT page.
+        let mut smp_page_hash: Option<u64> = None;
         let compiled = if smp == 0 {
             if let Some(ActiveMachine::Single(ref mut m)) = st.machine {
                 let ram_base = m.bus.ram_base();
@@ -685,6 +701,84 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
                 opts.max_wasm_bytes = KIRITO_MAX_WASM_BYTES;
                 compile_page(&code_buf, &opts)
             }
+        } else if let Some(ActiveMachine::Smp(ref s)) = st.machine {
+            let ram_base = s.ram.base();
+            let ram_len = s.ram.len() as u64;
+            let pa_16k = pa_4k & !0x3FFF;
+            let va_16k = va_4k & !0x3FFF;
+            let has_16k_ram = pa_16k >= ram_base
+                && (pa_16k - ram_base).saturating_add(0x4000) <= ram_len;
+
+            let mut region_buf = [0u8; 16384];
+            let read_16k_ok = has_16k_ram && s.ram.read_slice(pa_16k, &mut region_buf).is_ok();
+            if read_16k_ok {
+                smp_page_hash = Some(Cpu::hash_code_page_bytes(&region_buf));
+            }
+
+            let tg_is_16k = {
+                let g = s.vcpus[0].lock().unwrap_or_else(|e| e.into_inner());
+                let tcr = g.cpu.sys.tcr_el1;
+                if (va_4k >> 55) != 0 {
+                    ((tcr >> 30) & 3) == 1 // TG1 == 16 KiB
+                } else {
+                    ((tcr >> 14) & 3) == 2 // TG0 == 16 KiB
+                }
+            };
+            let any_subpage_thrashing = if read_16k_ok {
+                let base_p4k = ((pa_16k - ram_base) >> JIT_CODE_PAGE_SHIFT) as usize;
+                s.shared.jit_smc_counts.get().is_some_and(|cnts| {
+                    (0..4).any(|sub| {
+                        let idx = base_p4k + sub;
+                        idx < cnts.len()
+                            && cnts[idx].load(Ordering::Relaxed)
+                                > kido_arm64_core::JIT_SMC_THRASH_LIMIT
+                    })
+                })
+            } else {
+                false
+            };
+
+            if read_16k_ok
+                && tg_is_16k
+                && !any_subpage_thrashing
+                && (pa_4k & 0x3FFF) == (va_4k & 0x3FFF)
+            {
+                let region_res = compile_region(&opts, |target_va| {
+                    if (target_va & 3) != 0 {
+                        return None;
+                    }
+                    if target_va < va_16k || target_va >= va_16k.wrapping_add(0x4000) {
+                        return None;
+                    }
+                    let off = (target_va - va_16k) as usize;
+                    Some(u32::from_le_bytes([
+                        region_buf[off],
+                        region_buf[off + 1],
+                        region_buf[off + 2],
+                        region_buf[off + 3],
+                    ]))
+                });
+                match region_res {
+                    Ok(c) => Ok(c),
+                    Err(kido_kirito::CompileError::OutputTooLarge { .. }) => {
+                        opts.max_blocks = JIT_RETRY_BLOCKS;
+                        opts.max_wasm_bytes = KIRITO_MAX_WASM_BYTES;
+                        compile_page(&code_buf, &opts)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                opts.max_blocks = JIT_RETRY_BLOCKS;
+                opts.max_wasm_bytes = KIRITO_MAX_WASM_BYTES;
+                match compile_page(&code_buf, &opts) {
+                    Ok(c) => Ok(c),
+                    Err(kido_kirito::CompileError::OutputTooLarge { .. }) => {
+                        opts.max_blocks = 16;
+                        compile_page(&code_buf, &opts)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         } else {
             opts.max_blocks = JIT_RETRY_BLOCKS;
             opts.max_wasm_bytes = KIRITO_MAX_WASM_BYTES;
@@ -698,7 +792,7 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
             }
         };
 
-        let compiled_hash = Cpu::hash_code_page_bytes(&code_buf);
+        let compiled_hash = smp_page_hash.unwrap_or_else(|| Cpu::hash_code_page_bytes(&code_buf));
         match compiled {
             Ok(compiled) => {
                 let Ok(len_i32) = i32::try_from(compiled.wasm_bytes.len()) else {
@@ -987,12 +1081,25 @@ pub unsafe extern "C" fn vm_jit_register_compiled_page_entries(
             }
             Some(ActiveMachine::Smp(ref smp)) => {
                 let ram_base = smp.ram.base();
+                let ram_len = smp.ram.len() as u64;
                 let pa_4k = pa & !JIT_PAGE_MASK;
-                let mut page_buf = [0u8; JIT_CODE_PAGE_SIZE];
-                let page_hash = if smp.ram.read_slice(pa_4k, &mut page_buf).is_ok() {
-                    Cpu::hash_code_page_bytes(&page_buf)
+                let pa_16k = pa_4k & !0x3FFF;
+                let page_hash = if pa_16k >= ram_base
+                    && (pa_16k - ram_base).saturating_add(0x4000) <= ram_len
+                {
+                    let mut buf_16k = [0u8; 16384];
+                    if smp.ram.read_slice(pa_16k, &mut buf_16k).is_ok() {
+                        Cpu::hash_code_page_bytes(&buf_16k)
+                    } else {
+                        0
+                    }
                 } else {
-                    0
+                    let mut page_buf = [0u8; JIT_CODE_PAGE_SIZE];
+                    if smp.ram.read_slice(pa_4k, &mut page_buf).is_ok() {
+                        Cpu::hash_code_page_bytes(&page_buf)
+                    } else {
+                        0
+                    }
                 };
                 if expected_hash != 0 && page_hash != expected_hash {
                     return -2;
@@ -1001,6 +1108,14 @@ pub unsafe extern "C" fn vm_jit_register_compiled_page_entries(
                     .shared
                     .pa_page_has_jit_code(pa_4k, JIT_CODE_PAGE_SHIFT, ram_base);
                 smp.shared.mark_jit_page_compiled(pa_4k, ram_base);
+                if !was_compiled {
+                    // Quiesce any peer vCPU holding a writable Fast-TLB entry without `HAS_JIT_CODE`
+                    // for this page so guest stores always trap for SMC invalidation.
+                    let ep = smp
+                        .shared
+                        .broadcast_tlb_op(0, kido_arm64_core::TlbShootdownOp::ProtectPa(pa_4k));
+                    smp.shared.wait_tlb_shootdown(0, ep, || {});
+                }
                 let res = {
                     let mut g = smp.vcpus[0].lock().unwrap_or_else(|e| e.into_inner());
                     if g.cpu.jit_page_slots.is_empty() {
@@ -1063,6 +1178,7 @@ pub unsafe extern "C" fn vm_smp_jit_register_vcpu_page(
         return -1;
     }
     let ram_base = smp.ram.base();
+    let ram_len = smp.ram.len() as u64;
     let pa_4k = pa & !JIT_PAGE_MASK;
     // Skip install if page was already SMC-invalidated while postMessage was in flight!
     if !smp
@@ -1077,11 +1193,22 @@ pub unsafe extern "C" fn vm_smp_jit_register_vcpu_page(
         let len = (entries_len as usize).min(KIRITO_MAX_BLOCKS);
         unsafe { slice::from_raw_parts(entries_ptr, len) }
     };
-    let mut page_buf = [0u8; JIT_CODE_PAGE_SIZE];
-    let page_hash = if smp.ram.read_slice(pa_4k, &mut page_buf).is_ok() {
-        Cpu::hash_code_page_bytes(&page_buf)
+    let pa_16k = pa_4k & !0x3FFF;
+    let page_hash = if pa_16k >= ram_base && (pa_16k - ram_base).saturating_add(0x4000) <= ram_len
+    {
+        let mut buf_16k = [0u8; 16384];
+        if smp.ram.read_slice(pa_16k, &mut buf_16k).is_ok() {
+            Cpu::hash_code_page_bytes(&buf_16k)
+        } else {
+            0
+        }
     } else {
-        0
+        let mut page_buf = [0u8; JIT_CODE_PAGE_SIZE];
+        if smp.ram.read_slice(pa_4k, &mut page_buf).is_ok() {
+            Cpu::hash_code_page_bytes(&page_buf)
+        } else {
+            0
+        }
     };
     if expected_hash != 0 && page_hash != expected_hash {
         return -2;
@@ -1099,6 +1226,41 @@ pub unsafe extern "C" fn vm_smp_jit_register_vcpu_page(
             0
         }
         Err(_) => -1,
+    }
+}
+
+/// Increment and return the SMP Kirito broadcast install sequence number so busy secondary
+/// workers yield cleanly to install newly compiled modules in microseconds.
+#[no_mangle]
+pub extern "C" fn vm_smp_jit_notify_posted() -> u32 {
+    try_with_state(0, |st| match st.machine {
+        Some(ActiveMachine::Smp(ref smp)) => smp
+            .shared
+            .jit_install_posted_seq
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1),
+        _ => 0,
+    })
+}
+
+/// Record that secondary vCPU `vcpu_id` has processed Kirito install messages up to `seq`.
+#[no_mangle]
+pub extern "C" fn vm_smp_jit_mark_installed(vcpu_id: u32, generation: u32, seq: u32) {
+    let _worker_guard = crate::smp::ActiveWorkerGuard::enter();
+    let Some(smp) = get_smp_machine_for_gen(generation) else {
+        return;
+    };
+    let vid = vcpu_id as usize;
+    if vid == 0 || vid >= smp.num_vcpus || seq == 0 {
+        return;
+    }
+    let seen = &smp.shared.vcpus[vid].jit_install_seen_seq;
+    let mut cur = seen.load(Ordering::Relaxed);
+    while seq.wrapping_sub(cur) < 0x8000_0000 && seq != cur {
+        match seen.compare_exchange_weak(cur, seq, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
     }
 }
 

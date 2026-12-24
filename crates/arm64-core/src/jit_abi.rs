@@ -22,15 +22,15 @@ pub const FAST_TLB_GEN_MASK: u32 = 0xFFFF_FF00;
 /// Maximum valid 24-bit TLB generation (wraps back to 1 on overflow).
 pub const FAST_TLB_MAX_GEN: u32 = 0x00FF_FFFF;
 
-/// Number of entries in the direct-mapped inter-page JIT chain table (64 KiB, matches `kido-kirito`).
-pub const JIT_CHAIN_SIZE: usize = 4096;
+/// Number of entries in the direct-mapped inter-page JIT chain table (512 KiB, matches `kido-kirito`).
+pub const JIT_CHAIN_SIZE: usize = 32768;
 pub const JIT_CHAIN_MASK: u32 = (JIT_CHAIN_SIZE - 1) as u32;
 
 /// Direct-mapped index into `[JitChainEntry; JIT_CHAIN_SIZE]` for exact-PC chaining.
-/// Mixes 16 KiB page number (`va >> 14`) with prime stride `131` so nearby 16 KiB pages never collide.
+/// Mixes 16 KiB page number (`va >> 14`) with 16-bit golden-ratio multiplier `40503` across all 15 bits.
 #[inline(always)]
 pub const fn jit_chain_index_pc(va: u64) -> usize {
-    (((va >> 2) as u32).wrapping_add(((va >> 14) as u32).wrapping_mul(131)) as usize)
+    (((va >> 2) as u32).wrapping_add(((va >> 14) as u32).wrapping_mul(40503)) as usize)
         & (JIT_CHAIN_SIZE - 1)
 }
 
@@ -152,8 +152,9 @@ pub struct JitCpuState {
     pub cnt_base: u64,
     pub cnt_start_insn: u64,
     pub cnt_shift: u32,
-    pub _pad2: u32,
-    pub _pad3: u64,
+    pub wfe_waiters_ptr: u32,
+    pub sev_epoch_ptr: u32,
+    pub smp_cnt_ptr: u32,
 }
 
 impl Default for JitCpuState {
@@ -195,8 +196,9 @@ impl JitCpuState {
             cnt_base: 0,
             cnt_start_insn: 0,
             cnt_shift: u32::MAX,
-            _pad2: 0,
-            _pad3: 0,
+            wfe_waiters_ptr: 0,
+            sev_epoch_ptr: 0,
+            smp_cnt_ptr: 0,
         }
     }
 }
@@ -247,4 +249,7 @@ const _: () = {
     assert!(offset_of!(JitCpuState, cnt_base) == 896);
     assert!(offset_of!(JitCpuState, cnt_start_insn) == 904);
     assert!(offset_of!(JitCpuState, cnt_shift) == 912);
+    assert!(offset_of!(JitCpuState, wfe_waiters_ptr) == 916);
+    assert!(offset_of!(JitCpuState, sev_epoch_ptr) == 920);
+    assert!(offset_of!(JitCpuState, smp_cnt_ptr) == 924);
 };

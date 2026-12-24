@@ -1618,3 +1618,88 @@ fn smp_idle_clock_and_deadline_hygiene() {
     let dl_peer_running = smp.next_wfi_deadline_ns().expect("vCPU 0 deadline");
     assert!((49_900_000..=50_100_000).contains(&dl_peer_running));
 }
+
+#[test]
+fn smp_targeted_tlbi_shootdown_and_protect_pa() {
+    use crate::jit_abi::{FastTlbEntry, FAST_TLB_FLAG_HAS_JIT_CODE};
+    use crate::smp::{SmpShared, TlbShootdownOp};
+    use crate::Cpu;
+
+    let smp = SmpShared::new(4);
+    let mut cpu = Cpu::new();
+    cpu.vcpu_id = 1;
+    cpu.tlb_page_shift = 14;
+    cpu.tlb_page_mask = (1u64 << 14) - 1;
+    cpu.tlb_gen = 5;
+    cpu.local_tlb_epoch = 1;
+
+    let target_va: u64 = 0x0000_0001_0004_0000;
+    let keep_va: u64 = 0x0000_0001_0008_0000;
+    let target_pa: u64 = TEST_RAM_BASE + 0x4_0000;
+    let keep_pa: u64 = TEST_RAM_BASE + 0x8_0000;
+
+    let idx_target = ((target_va >> 14) as usize) & (crate::mmu::TLB_SIZE - 1);
+    let idx_keep = ((keep_va >> 14) as usize) & (crate::mmu::TLB_SIZE - 1);
+    cpu.fast_tlb[idx_target] = FastTlbEntry {
+        va_page: target_va >> 14,
+        host_ram_ptr: 0x4_0000,
+        meta: (5 << 8) | 0x3F,
+    };
+    cpu.tlb_aux[idx_target].gen = 5;
+    cpu.tlb_aux[idx_target].va_page = target_va;
+    cpu.tlb_aux[idx_target].pa_page = target_pa;
+    cpu.tlb_aux[idx_target].ram_off = 0x4_0000;
+
+    cpu.fast_tlb[idx_keep] = FastTlbEntry {
+        va_page: keep_va >> 14,
+        host_ram_ptr: 0x8_0000,
+        meta: (5 << 8) | 0x3F,
+    };
+    cpu.tlb_aux[idx_keep].gen = 5;
+    cpu.tlb_aux[idx_keep].va_page = keep_va;
+    cpu.tlb_aux[idx_keep].pa_page = keep_pa;
+    cpu.tlb_aux[idx_keep].ram_off = 0x8_0000;
+
+    // 1. Broadcast IcSync, ProtectPa(keep_pa), and Va(target_va) in sequence.
+    let ep2 = smp.broadcast_tlb_op(0, TlbShootdownOp::IcSync);
+    let ep3 = smp.broadcast_tlb_op(0, TlbShootdownOp::ProtectPa(keep_pa + 0x1000));
+    let ep4 = smp.broadcast_tlb_op(
+        0,
+        TlbShootdownOp::Va {
+            va: target_va,
+            asid: None,
+        },
+    );
+    assert_eq!(ep2, 2);
+    assert_eq!(ep3, 3);
+    assert_eq!(ep4, 4);
+
+    let mut ops = Vec::new();
+    let drained_ep = smp
+        .drain_tlb_ops(cpu.local_tlb_epoch, &mut ops)
+        .expect("ring must not overflow for 3 ops");
+    assert_eq!(drained_ep, ep4);
+    assert_eq!(ops.len(), 3);
+    for op in ops {
+        cpu.apply_tlb_shootdown_op(op, TEST_RAM_BASE);
+    }
+    cpu.local_tlb_epoch = drained_ep;
+
+    // target_va must be invalidated, while keep_va stays live with HAS_JIT_CODE set.
+    assert_eq!(cpu.fast_tlb[idx_target].va_page, u64::MAX);
+    assert_eq!(cpu.fast_tlb[idx_keep].va_page, keep_va >> 14);
+    assert_ne!(
+        cpu.fast_tlb[idx_keep].meta & FAST_TLB_FLAG_HAS_JIT_CODE,
+        0,
+        "ProtectPa must set HAS_JIT_CODE on peer Fast-TLB entry without flushing it"
+    );
+
+    // 2. Ring overflow (> 64 ops) must return None so caller falls back to flush_tlb_all().
+    for _ in 0..70 {
+        smp.broadcast_tlb_op(0, TlbShootdownOp::IcSync);
+    }
+    assert!(
+        smp.drain_tlb_ops(cpu.local_tlb_epoch, &mut Vec::new()).is_none(),
+        "ring overflow must force full TLB flush fallback"
+    );
+}

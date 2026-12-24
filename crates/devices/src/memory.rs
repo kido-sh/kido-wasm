@@ -1,4 +1,5 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::collections::VecDeque;
 use std::fmt;
 use std::ptr::{self, NonNull};
 use std::slice;
@@ -283,6 +284,7 @@ struct RamBacking {
     dma_write_gen: AtomicU64,
     dma_dirty_4k_bitmap: Box<[AtomicU64]>,
     dma_dirty_4k_list: Mutex<Vec<usize>>,
+    dma_dirty_log: Mutex<VecDeque<(u64, usize)>>,
 }
 
 // SAFETY: Concurrent guest accesses synchronize through ARM64 atomics / memory barriers,
@@ -318,6 +320,7 @@ impl RamBacking {
             dma_write_gen: AtomicU64::new(0),
             dma_dirty_4k_bitmap: dma_dirty_4k_bitmap.into_boxed_slice(),
             dma_dirty_4k_list: Mutex::new(Vec::new()),
+            dma_dirty_log: Mutex::new(VecDeque::with_capacity(256)),
         })
     }
 }
@@ -542,10 +545,10 @@ impl GuestRam {
 
     #[inline]
     pub fn mark_dma_dirty_4k(&self, off: usize, len: usize) {
+        const DMA_DIRTY_LOG_CAP: usize = 4096;
         if len == 0 {
             return;
         }
-        self.backing.dma_write_gen.fetch_add(1, Ordering::Release);
         let first_p4k = off >> 12;
         let last_p4k = off.saturating_add(len - 1) >> 12;
         let mut newly_dirty: Vec<usize> = Vec::new();
@@ -568,6 +571,60 @@ impl GuestRam {
                 .unwrap_or_else(|e| e.into_inner());
             list.extend(newly_dirty);
         }
+        // Record monotonically ordered `(gen, p4k)` entries for concurrent SMP `verify_ic_all` readers
+        // BEFORE releasing `dma_write_gen` so no reader can observe `new_gen` without seeing its pages.
+        let mut log = self
+            .backing
+            .dma_dirty_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let new_gen = self.backing.dma_write_gen.load(Ordering::Relaxed).wrapping_add(1);
+        for p4k in first_p4k..=last_p4k {
+            if log.len() >= DMA_DIRTY_LOG_CAP {
+                log.pop_front();
+            }
+            log.push_back((new_gen, p4k));
+        }
+        self.backing.dma_write_gen.store(new_gen, Ordering::Release);
+    }
+
+    /// Commit a DMA write to `[gpa, gpa + len)` after the bytes have been written into guest RAM,
+    /// ensuring `dma_write_gen` advances with Release ordering after the payload is visible.
+    #[inline]
+    pub fn commit_dma_write(&self, gpa: u64, len: usize) {
+        if let Ok(off) = self.offset_of(gpa, len) {
+            self.mark_dma_dirty_4k(off, len);
+        }
+    }
+
+    /// Non-destructively collect 4 KiB page indices dirtied by DMA after `since_gen`.
+    /// Returns `Some(latest_gen)` if all pages since `since_gen` are present in the ring,
+    /// or `None` if `since_gen == 0` or the ring overflowed.
+    #[inline]
+    pub fn collect_dma_dirty_4k_since(&self, since_gen: u64, out: &mut Vec<usize>) -> Option<u64> {
+        let cur = self.backing.dma_write_gen.load(Ordering::Acquire);
+        if cur == since_gen {
+            return Some(cur);
+        }
+        if since_gen == 0 || cur < since_gen {
+            return None;
+        }
+        let log = self
+            .backing
+            .dma_dirty_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let latest = self.backing.dma_write_gen.load(Ordering::Acquire);
+        let first_gen = log.front().map(|&(g, _)| g)?;
+        if first_gen > since_gen.saturating_add(1) {
+            return None;
+        }
+        for &(g, p4k) in log.iter() {
+            if g > since_gen {
+                out.push(p4k);
+            }
+        }
+        Some(latest)
     }
 
     #[inline]
@@ -670,11 +727,11 @@ impl GuestRam {
         if !src.is_empty() {
             self.ensure_range_present(off, src.len());
             self.mark_range_dirty(off, src.len());
-            self.mark_dma_dirty_4k(off, src.len());
             // SAFETY: `off + src.len() <= self.backing.len`, `src` does not overlap guest RAM.
             unsafe {
                 ptr::copy_nonoverlapping(src.as_ptr(), self.backing.ptr.as_ptr().add(off), src.len());
             }
+            self.mark_dma_dirty_4k(off, src.len());
         }
         Ok(())
     }
@@ -696,11 +753,11 @@ impl GuestRam {
         if len > 0 {
             self.ensure_range_present(off, len);
             self.mark_range_dirty(off, len);
-            self.mark_dma_dirty_4k(off, len);
             // SAFETY: `off + len <= self.backing.len`.
             unsafe {
                 ptr::write_bytes(self.backing.ptr.as_ptr().add(off), 0, len);
             }
+            self.mark_dma_dirty_4k(off, len);
         }
         Ok(())
     }

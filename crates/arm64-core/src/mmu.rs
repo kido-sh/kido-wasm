@@ -589,6 +589,125 @@ fn translate_slow<B: SystemBus>(
     Ok((res.pa, ram_off))
 }
 
+/// Pure, no-fault Fast-TLB refill for Kirito JIT cold TLB misses.
+///
+/// Walks Stage-1 page tables without mutating any guest architectural state (GPRs, flags,
+/// exceptions, or JIT code invalidation). Returns non-zero `host_ram_ptr` (page base in Wasm
+/// linear memory) on a clean RAM mapping with required permissions (and `!HAS_JIT_CODE` on
+/// writes), or `0` to bail to the exact slow path (fault, MMIO, SMC, or MMU-off).
+pub fn refill_fast_tlb_nofault<B: SystemBus>(
+    cpu: &mut Cpu,
+    bus: &mut B,
+    raw_va: u64,
+    is_write: bool,
+) -> u32 {
+    if !cpu.mmu_enabled() {
+        return 0;
+    }
+    let el = cpu.current_el();
+    let access = if is_write {
+        AccessType::Write
+    } else {
+        AccessType::Read
+    };
+    let page_shift = cpu.tlb_page_shift;
+    let page_size = 1usize << page_shift;
+    let page_mask = (page_size as u64) - 1;
+    let va = untag_va(cpu.sys.tcr_el1, raw_va, false);
+    let va_page = va & !page_mask;
+    let va_vpn = va >> page_shift;
+    let idx = (va_vpn as usize) & TLB_MASK;
+    let tlb_gen_shifted = cpu.tlb_gen_shifted;
+    let pan_active = el == 1 && (cpu.pstate & PSTATE_PAN) != 0;
+    let fast_req = fast_tlb_req_perm(el, access, pan_active);
+
+    // If a write already hits a cached Fast-TLB entry marked HAS_JIT_CODE, bail immediately to SMC.
+    if is_write {
+        let entry = cpu.fast_tlb[idx];
+        let smc_mask = FAST_TLB_GEN_MASK | fast_req;
+        if entry.va_page == va_vpn
+            && (entry.meta & smc_mask) == (tlb_gen_shifted | fast_req)
+            && (entry.meta & FAST_TLB_FLAG_HAS_JIT_CODE) != 0
+        {
+            return 0;
+        }
+    }
+
+    // Cached MMIO entry in cold `tlb_aux`: bail to slow path.
+    let asid = cpu.active_asid();
+    let req = req_perm_bit(el, access);
+    let aux = cpu.tlb_aux[idx];
+    if aux.gen == cpu.tlb_gen
+        && aux.ram_off == usize::MAX
+        && aux.va_page == va_page
+        && (aux.global || aux.asid == asid)
+        && (aux.perms & req) == req
+        && !(pan_active && (aux.perms & PERM_PAN_BLOCK) != 0)
+    {
+        return 0;
+    }
+
+    // Stage-1 walk (pure read-only on error -> zero architectural side effects).
+    cpu.tlb_misses += 1;
+    if let Some(shared) = bus.smp_shared() {
+        shared
+            .tlb_misses_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let Ok(res) = walk_stage1(cpu, bus, raw_va, el, access) else {
+        return 0;
+    };
+    let pa_page = res.pa & !page_mask;
+    let ram_off = bus.ram_offset(pa_page, page_size).unwrap_or(usize::MAX);
+    if ram_off == usize::MAX {
+        cpu.tlb_aux[idx] = TlbAux {
+            va_page,
+            pa_page,
+            ram_off: usize::MAX,
+            gen: cpu.tlb_gen,
+            asid,
+            perms: res.perms,
+            global: res.global,
+            is_block: res.block_shift > page_shift,
+        };
+        cpu.set_non_global_tlb_slot(idx, !res.global);
+        cpu.fast_tlb[idx] = FastTlbEntry::empty();
+        return 0;
+    }
+
+    let has_jit = cpu.pa_page_has_jit_code_with_bus(bus, pa_page, page_shift);
+    if is_write && has_jit {
+        // Must trap to exact SMC invalidation path outside the JIT block.
+        return 0;
+    }
+
+    cpu.tlb_aux[idx] = TlbAux {
+        va_page,
+        pa_page,
+        ram_off,
+        gen: cpu.tlb_gen,
+        asid,
+        perms: res.perms,
+        global: res.global,
+        is_block: res.block_shift > page_shift,
+    };
+    cpu.set_non_global_tlb_slot(idx, !res.global);
+    if is_write || (res.perms & (PERM_EL1_W | PERM_EL0_W)) != 0 {
+        bus.mark_ram_dirty(ram_off, page_size);
+    }
+
+    let host_ram_ptr = (bus.ram_raw_ptr() as usize).wrapping_add(ram_off) as u32;
+    let meta = tlb_gen_shifted
+        | if has_jit { FAST_TLB_FLAG_HAS_JIT_CODE } else { 0 }
+        | encode_fast_tlb_perms(res.perms);
+    cpu.fast_tlb[idx] = FastTlbEntry {
+        va_page: va_vpn,
+        host_ram_ptr,
+        meta,
+    };
+    host_ram_ptr
+}
+
 #[cold]
 pub fn fetch_insn_slow<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, pc: u64) -> Option<u32> {
     if (pc & 3) != 0 {

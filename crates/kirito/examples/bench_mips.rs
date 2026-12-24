@@ -62,7 +62,7 @@ fn build_js_runner(b: &KernelBench, is_jsc: bool) -> String {
 const CPU_PTR = 0x0400;
 const TLB_PTR = 0x1000;
 const CHAIN_PTR = 0x10000;
-const RAM_PTR = 0x40000;
+const RAM_PTR = 0x100000;
 const mem = new WebAssembly.Memory({ initial: 64 });
 const dv = new DataView(mem.buffer);
 const u8 = new Uint8Array(mem.buffer);
@@ -84,7 +84,7 @@ const tlbGenShifted = 1 << 8;
 for (let i = 0; i < 2048; i++) {
   dv.setBigUint64(TLB_PTR + i * 16, 0xFFFFFFFFFFFFFFFFn, true);
 }
-for (let i = 0; i < 4096; i++) {
+for (let i = 0; i < 32768; i++) {
   dv.setBigUint64(CHAIN_PTR + i * 16, 0xFFFFFFFFFFFFFFFFn, true);
 }
 const numPages = 0x80000 >>> pageShift;
@@ -113,6 +113,7 @@ const env = {
     return 1;
   },
   jit_dc_zva() { return 0; },
+  jit_tlb_refill() { return 0; },
 };
 "#,
     );

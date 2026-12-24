@@ -1283,6 +1283,35 @@ impl SharedGic {
     }
 }
 
+/// Granular cross-vCPU TLB / IC shootdown operation recorded in `SmpShared`'s shootdown ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlbShootdownOp {
+    /// Full TLB + fetch cache flush (`TLBI VMALLE1IS`, `SCTLR`/`TCR` change, or ring overflow).
+    All,
+    /// Non-global ASID flush (`TLBI ASIDE1IS`), preserving global kernel `TTBR1` entries.
+    Asid(u16),
+    /// Targeted VA flush (`TLBI VAE1IS`/`VALE1IS`/`VAAE1IS`/`VAALE1IS`), preserving unrelated TLB entries.
+    Va { va: u64, asid: Option<u16> },
+    /// Instruction-cache synchronization (`IC IALLUIS`/`IC *IS`): flushes fetch cache without nuking data TLBs.
+    IcSync,
+    /// Mark matching Fast-TLB entries for 4 KiB physical page `pa_4k` with `HAS_JIT_CODE` (SMC protection).
+    ProtectPa(u64),
+}
+
+const TLBI_RING_SIZE: usize = 64;
+
+struct TlbShootdownRing {
+    entries: [(u64, TlbShootdownOp); TLBI_RING_SIZE],
+}
+
+impl TlbShootdownRing {
+    const fn new() -> Self {
+        Self {
+            entries: [(0, TlbShootdownOp::All); TLBI_RING_SIZE],
+        }
+    }
+}
+
 /// Per-vCPU shared control block for PSCI boot, wakeups, TLB shootdowns, and live telemetry.
 #[repr(C, align(64))]
 pub struct VcpuControlBlock {
@@ -1294,6 +1323,8 @@ pub struct VcpuControlBlock {
     pub insn_count_shared: AtomicU64,
     pub pc_shared: AtomicU64,
     pub next_deadline_ticks: AtomicU64,
+    /// Latest `jit_install_posted_seq` observed & installed by this secondary vCPU worker.
+    pub jit_install_seen_seq: AtomicU32,
     #[cfg(not(target_arch = "wasm32"))]
     native_wake: NativeWake,
 }
@@ -1309,6 +1340,7 @@ impl VcpuControlBlock {
             insn_count_shared: AtomicU64::new(0),
             pc_shared: AtomicU64::new(0),
             next_deadline_ticks: AtomicU64::new(u64::MAX),
+            jit_install_seen_seq: AtomicU32::new(0),
             #[cfg(not(target_arch = "wasm32"))]
             native_wake: NativeWake::new(),
         }
@@ -1522,6 +1554,11 @@ impl SmpClock {
         self.virtual_ticks.load(Ordering::Acquire)
     }
 
+    #[inline(always)]
+    pub fn virtual_ticks_ptr(&self) -> *const AtomicU64 {
+        &self.virtual_ticks
+    }
+
     /// Advance shared counter proportionally to executed instructions on running vCPUs.
     /// When wall-clock mode is enabled, strictly clamps at `wall_ceiling_ticks` (1.0x real time),
     /// returning with zero atomic writes once already at the real-time ceiling.
@@ -1667,8 +1704,14 @@ pub struct SmpShared {
     pub online_running_mask: AtomicU32,
     /// Global TLB/IC shootdown epoch incremented on `TLBI *IS` and `IC *IS`.
     pub tlb_global_epoch: AtomicU64,
+    /// Ring buffer of recent granular TLB/IC shootdown ops (accessed only when `epoch != local`).
+    tlb_ring: Mutex<TlbShootdownRing>,
     /// Monotonic counter bumped on `SEV`.
     pub sev_epoch: AtomicU32,
+    /// Number of vCPUs currently parked inside `wait_sev_brief` (checked lock-free by inline `STLR`/LSE).
+    pub wfe_waiters: AtomicU32,
+    /// Monotonic sequence bumped each time vCPU 0 broadcasts a compiled JIT page to secondary workers.
+    pub jit_install_posted_seq: AtomicU32,
     /// Non-zero when snapshot / shutdown requests all vCPUs to pause at a safe barrier.
     pub pause_requested: AtomicU32,
     /// Non-zero when VM halted (`SYSTEM_OFF`, `SYSTEM_RESET`, stop requested).
@@ -1733,7 +1776,10 @@ impl SmpShared {
             vcpus,
             online_running_mask: AtomicU32::new(0),
             tlb_global_epoch: AtomicU64::new(1),
+            tlb_ring: Mutex::new(TlbShootdownRing::new()),
             sev_epoch: AtomicU32::new(0),
+            wfe_waiters: AtomicU32::new(0),
+            jit_install_posted_seq: AtomicU32::new(0),
             pause_requested: AtomicU32::new(0),
             halt_requested: AtomicU32::new(0),
             halt_code: AtomicU32::new(0),
@@ -1804,6 +1850,10 @@ impl SmpShared {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.jit_compile_yield_hint.store(0, Ordering::Release);
+        self.jit_install_posted_seq.store(0, Ordering::Release);
+        for v in &self.vcpus {
+            v.jit_install_seen_seq.store(0, Ordering::Release);
+        }
         self.jit_blocks_compiled.store(0, Ordering::Relaxed);
         self.jit_insns_executed.store(0, Ordering::Relaxed);
         self.interp_insns_executed.store(0, Ordering::Relaxed);
@@ -2135,11 +2185,51 @@ impl SmpShared {
     /// Returns the new epoch that other running vCPUs must acknowledge on `DSB ISH`.
     #[inline]
     pub fn broadcast_tlb_invalidation(&self, sender_vcpu: usize) -> u64 {
+        self.broadcast_tlb_op(sender_vcpu, TlbShootdownOp::All)
+    }
+
+    /// Broadcast a granular cross-vCPU TLB / IC shootdown operation (`Va`, `Asid`, `IcSync`, `ProtectPa`, `All`).
+    pub fn broadcast_tlb_op(&self, sender_vcpu: usize, op: TlbShootdownOp) -> u64 {
+        let mut ring = self.tlb_ring.lock().unwrap_or_else(|e| e.into_inner());
         let new_epoch = self.tlb_global_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        ring.entries[(new_epoch as usize) & (TLBI_RING_SIZE - 1)] = (new_epoch, op);
+        drop(ring);
         self.vcpus[sender_vcpu]
             .tlb_ack_epoch
             .store(new_epoch, Ordering::Release);
         new_epoch
+    }
+
+    /// Drain all granular shootdown operations in `(from_epoch + 1)..=cur_epoch` into `out`.
+    /// Returns `Some(cur_epoch)` if all ops were replayed cleanly, or `None` on ring overflow
+    /// (caller must fall back to `flush_tlb_all()` and advance `local_tlb_epoch` to `tlb_global_epoch`).
+    pub fn drain_tlb_ops(
+        &self,
+        from_epoch: u64,
+        out: &mut Vec<TlbShootdownOp>,
+    ) -> Option<u64> {
+        out.clear();
+        let cur = self.tlb_global_epoch.load(Ordering::Acquire);
+        if cur == from_epoch {
+            return Some(cur);
+        }
+        if cur < from_epoch || cur.saturating_sub(from_epoch) > (TLBI_RING_SIZE as u64) {
+            return None;
+        }
+        let ring = self.tlb_ring.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = self.tlb_global_epoch.load(Ordering::Acquire);
+        if latest.saturating_sub(from_epoch) > (TLBI_RING_SIZE as u64) {
+            return None;
+        }
+        for ep in (from_epoch + 1)..=latest {
+            let (slot_ep, op) = ring.entries[(ep as usize) & (TLBI_RING_SIZE - 1)];
+            if slot_ep != ep {
+                out.clear();
+                return None;
+            }
+            out.push(op);
+        }
+        Some(latest)
     }
 
     /// Complete a `DSB ISH` barrier after `TLBI *IS`, waiting until all other currently-running
@@ -2278,6 +2368,7 @@ impl SmpShared {
     /// Briefly yield host execution on `WFE` so contending spinlock waiters do not starve lock holders.
     #[inline]
     pub fn wait_sev_brief(&self) {
+        self.wfe_waiters.fetch_add(1, Ordering::SeqCst);
         #[cfg(not(target_arch = "wasm32"))]
         {
             std::thread::yield_now();
@@ -2291,6 +2382,16 @@ impl SmpShared {
         {
             std::hint::spin_loop();
         }
+        self.wfe_waiters.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Check whether a monitored exclusive RAM word has changed from `expected`.
+    ///
+    /// # Safety
+    /// `ptr` must point to naturally aligned valid guest RAM for `1 << size` bytes.
+    #[inline]
+    pub unsafe fn monitored_word_changed(ptr: *mut u8, size: u8, expected: u64) -> bool {
+        atomic_load_aligned(ptr, size as u32, Ordering::Acquire) != expected
     }
 
     /// Return earliest enabled, unmasked timer deadline (in 24 MHz ticks) for `vcpu_id`, or `None`.

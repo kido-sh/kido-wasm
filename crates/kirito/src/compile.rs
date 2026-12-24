@@ -6,7 +6,8 @@
 use crate::abi::*;
 use crate::cfg::{
     build_page_cfg, build_region_cfg, is_clrex, is_dc_zva, is_dmb, is_dsb, is_mrs_cntvct_or_cntpct,
-    is_mrs_daif, is_mrs_tpidr_el1, is_mrs_tpidrro_el0, is_msr_daifset, is_pure_nop_sys_for, is_sev,
+    is_mrs_daif, is_mrs_fpcr, is_mrs_fpsr, is_mrs_tpidr_el1, is_mrs_tpidrro_el0, is_msr_daifset,
+    is_pure_nop_sys_for, is_sev,
     BasicBlock, BlockTerm, PageCfg,
 };
 use crate::decode::{decode_bitmasks, sign_extend};
@@ -126,6 +127,7 @@ pub(crate) const FN_SLOW_LOAD_V128: u32 = 2;
 pub(crate) const FN_SLOW_STORE_V128: u32 = 3;
 pub(crate) const FN_INTERP_ONE: u32 = 4;
 pub(crate) const FN_DC_ZVA: u32 = 5;
+pub(crate) const FN_TLB_REFILL: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LabelKind {
@@ -453,9 +455,18 @@ fn compile_from_cfg(cfg: PageCfg, opts: &CompileOptions) -> Result<CompiledPage,
     let f3 = mb.import_func("env", "jit_slow_store_v128", ty_slow_v128);
     let f4 = mb.import_func("env", "jit_interp_one", ty_interp_dc);
     let f5 = mb.import_func("env", "jit_dc_zva", ty_interp_dc);
+    let f6 = mb.import_func("env", "jit_tlb_refill", ty_slow_v128);
     debug_assert_eq!(
-        (f0, f1, f2, f3, f4, f5),
-        (FN_SLOW_LOAD, FN_SLOW_STORE, FN_SLOW_LOAD_V128, FN_SLOW_STORE_V128, FN_INTERP_ONE, FN_DC_ZVA)
+        (f0, f1, f2, f3, f4, f5, f6),
+        (
+            FN_SLOW_LOAD,
+            FN_SLOW_STORE,
+            FN_SLOW_LOAD_V128,
+            FN_SLOW_STORE_V128,
+            FN_INTERP_ONE,
+            FN_DC_ZVA,
+            FN_TLB_REFILL
+        )
     );
 
     // Optional globals for exact f64 FMA fallback and 2-way inline PIC caches.
@@ -2219,7 +2230,7 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.local_get(target_loc);
                 self.fb.local_set(self.l_t64_b);
 
-                // entry_addr = jit_chain_ptr + ((((target >> 2) + (target >> 14) * 131) & 4095) << 4)
+                // entry_addr = jit_chain_ptr + ((((target >> 2) + (target >> 14) * 40503) & JIT_CHAIN_MASK) << 4)
                 self.fb.local_get(self.l_t32_b);
                 self.fb.local_get(target_loc);
                 self.fb.i64_const(2);
@@ -2229,7 +2240,7 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.i64_const(14);
                 self.fb.i64_shr_u();
                 self.fb.i32_wrap_i64();
-                self.fb.i32_const(131);
+                self.fb.i32_const(40503);
                 self.fb.i32_mul();
                 self.fb.i32_add();
                 self.fb.i32_const(JIT_CHAIN_MASK as i32);
@@ -3654,6 +3665,40 @@ impl<'a> CompilerCtx<'a> {
             }
             return true;
         }
+        // Inline `MRS Xt, FPCR` / `FPSR` when FP is not trapped (hot in libm/BEAM/Swift float paths).
+        if !self.opts.fp_trapped && is_mrs_fpcr(insn) {
+            let rt = insn & 0x1F;
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_FPCR);
+            self.fb.i64_extend_i32_u();
+            self.emit_write_gpr(rt);
+            return true;
+        }
+        if !self.opts.fp_trapped && is_mrs_fpsr(insn) {
+            let rt = insn & 0x1F;
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_FPSR);
+            self.fb.i64_extend_i32_u();
+            self.emit_write_gpr(rt);
+            return true;
+        }
+        // Inline `MRS Xt, CNTVCT_EL0` / `CNTPCT_EL0` in SMP mode via 1 atomic load of `SmpClock.virtual_ticks`.
+        if is_mrs_cntvct_or_cntpct(insn) && self.opts.smp && self.opts.shared_memory_max_pages.is_some() {
+            let rt = insn & 0x1F;
+            self.emit_materialize_lazy_flags();
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_SMP_CNT_PTR);
+            self.fb.local_tee(self.l_t32_a);
+            self.fb.i32_eqz();
+            self.push_if(BlockType::Void);
+            self.emit_interp_fallback_inline(pc);
+            self.fb.else_();
+            self.fb.local_get(self.l_t32_a);
+            self.fb.i64_atomic_load(0);
+            self.emit_write_gpr(rt);
+            self.pop_end();
+            return true;
+        }
         // Inline `MRS Xt, CNTVCT_EL0` / `CNTPCT_EL0` in single-core mode (BEAM scheduler / rtclock hotpath!).
         if is_mrs_cntvct_or_cntpct(insn) && !self.opts.smp {
             let rt = insn & 0x1F;
@@ -4898,6 +4943,37 @@ impl<'a> CompilerCtx<'a> {
         self.pop_end();
     }
 
+    /// Fast-path inline SMP WFE wakeup after a release store or atomic RMW:
+    /// checks `wfe_waiters_ptr != 0 && *wfe_waiters_ptr != 0` (~0.7 ns when idle) and only then
+    /// bumps `sev_epoch` and executes `memory.atomic.notify` directly in Wasm.
+    pub(crate) fn emit_smp_wake_wfe_waiters(&mut self) {
+        if !self.opts.smp {
+            return;
+        }
+        self.fb.local_get(self.l_cpu);
+        self.fb.i32_load(2, OFF_WFE_WAITERS_PTR);
+        self.fb.local_tee(self.l_t32_a);
+        self.push_if(BlockType::Void);
+        self.fb.local_get(self.l_t32_a);
+        self.fb.i32_atomic_load(0);
+        self.push_if(BlockType::Void);
+        self.fb.local_get(self.l_cpu);
+        self.fb.i32_load(2, OFF_SEV_EPOCH_PTR);
+        self.fb.local_tee(self.l_t32_b);
+        self.push_if(BlockType::Void);
+        self.fb.local_get(self.l_t32_b);
+        self.fb.i32_const(1);
+        self.fb.i32_atomic_rmw_add(0);
+        self.fb.drop();
+        self.fb.local_get(self.l_t32_b);
+        self.fb.i32_const(-1);
+        self.fb.memory_atomic_notify(0);
+        self.fb.drop();
+        self.pop_end();
+        self.pop_end();
+        self.pop_end();
+    }
+
     /// Flush state for a cold slow-load/store helper call at `pc`.
     /// Commits `pending_insns + 1` (this faulting/slow instruction counts as executed) and keeps `lazy_flags` intact
     /// for the fast path!
@@ -5407,6 +5483,8 @@ impl<'a> CompilerCtx<'a> {
                         }
                         _ => self.fb.i64_atomic_store(0),
                     }
+                    // Wake any vCPU parked in `smp_wfe` (ticket-lock handoff!) via 1-cycle predictable check.
+                    self.emit_smp_wake_wfe_waiters();
                 }
                 self.fb.else_();
                 self.emit_interp_fallback_inline(pc);
@@ -5427,14 +5505,81 @@ impl<'a> CompilerCtx<'a> {
         }
 
         // CAS / CASA / CASL / CASAL: o2 == 1, o1 == 1
-        // In SMP mode, delegate to `jit_interp_one` for true Wasm atomic CAS on SharedArrayBuffer!
         if o2 == 1 && o1 == 1 {
-            if self.opts.smp {
-                return false;
-            }
             let bytes = 1u32 << size;
             let slot = Self::base_slot_for_reg(rn);
             let l_host = self.l_host_addr.unwrap();
+            if self.opts.smp {
+                if self.opts.shared_memory_max_pages.is_none() {
+                    return false;
+                }
+                self.emit_read_gpr_sp(rn);
+                self.fb.local_set(self.l_va.unwrap());
+                self.emit_materialize_lazy_flags();
+                self.emit_fast_tlb_lookup(slot, true, bytes);
+                if bytes > 1 {
+                    self.fb.local_get(l_host);
+                    self.fb.i32_const((bytes - 1) as i32);
+                    self.fb.i32_and();
+                    self.fb.i32_eqz();
+                    self.fb.i32_and();
+                }
+                self.push_if(BlockType::Void);
+                // expected (masked for subword comparison) -> l_t64_b
+                self.emit_read_gpr(rs);
+                if bytes < 8 {
+                    let mask = (1u64 << (bytes * 8)) - 1;
+                    self.fb.i64_const(mask as i64);
+                    self.fb.i64_and();
+                }
+                self.fb.local_set(self.l_t64_b);
+
+                self.fb.local_get(l_host);
+                match bytes {
+                    1 => {
+                        self.fb.local_get(self.l_t64_b);
+                        self.fb.i32_wrap_i64();
+                        self.emit_read_gpr(rt);
+                        self.fb.i32_wrap_i64();
+                        self.fb.i32_atomic_rmw8_cmpxchg_u(0);
+                        self.fb.i64_extend_i32_u();
+                    }
+                    2 => {
+                        self.fb.local_get(self.l_t64_b);
+                        self.fb.i32_wrap_i64();
+                        self.emit_read_gpr(rt);
+                        self.fb.i32_wrap_i64();
+                        self.fb.i32_atomic_rmw16_cmpxchg_u(0);
+                        self.fb.i64_extend_i32_u();
+                    }
+                    4 => {
+                        self.fb.local_get(self.l_t64_b);
+                        self.fb.i32_wrap_i64();
+                        self.emit_read_gpr(rt);
+                        self.fb.i32_wrap_i64();
+                        self.fb.i32_atomic_rmw_cmpxchg(0);
+                        self.fb.i64_extend_i32_u();
+                    }
+                    _ => {
+                        self.fb.local_get(self.l_t64_b);
+                        self.emit_read_gpr(rt);
+                        self.fb.i64_atomic_rmw_cmpxchg(0);
+                    }
+                }
+                self.fb.local_tee(self.l_t64_a); // old
+                self.emit_write_gpr(rs);
+                // Wake WFE lock waiters only when CAS actually wrote the replacement value.
+                self.fb.local_get(self.l_t64_a);
+                self.fb.local_get(self.l_t64_b);
+                self.fb.i64_eq();
+                self.push_if(BlockType::Void);
+                self.emit_smp_wake_wfe_waiters();
+                self.pop_end();
+                self.fb.else_();
+                self.emit_interp_fallback_inline(pc);
+                self.pop_end();
+                return true;
+            }
             self.emit_read_gpr_sp(rn);
             self.fb.local_set(self.l_va.unwrap());
 
@@ -6053,9 +6198,6 @@ impl<'a> CompilerCtx<'a> {
 
         // LSE Atomics (`SWP`, `LDADD`, `LDCLR`, `LDEOR`, `LDSET`, `LDSMAX`, `LDSMIN`, `LDUMAX`, `LDUMIN`)
         if !is_simd && !is_uimm && ((insn >> 21) & 1) != 0 && ((insn >> 10) & 3) == 0 {
-            if self.opts.smp {
-                return false;
-            }
             return self.compile_lse_atomic(insn, pc);
         }
 
@@ -6212,6 +6354,68 @@ impl<'a> CompilerCtx<'a> {
         let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
         let slot = Self::base_slot_for_reg(rn);
         let l_host = self.l_host_addr.unwrap();
+
+        if self.opts.smp {
+            if self.opts.shared_memory_max_pages.is_none() {
+                return false;
+            }
+            // In SMP mode inline SWP and LDADD/LDCLR/LDEOR/LDSET via native Wasm atomic RMW;
+            // keep signed/unsigned min/max (`opc = 4..=7`) on the exact interpreter slow path.
+            if o3 == 0 && opc > 3 {
+                return false;
+            }
+            self.emit_read_gpr_sp(rn);
+            self.fb.local_set(self.l_va.unwrap());
+            self.emit_materialize_lazy_flags();
+            self.emit_fast_tlb_lookup(slot, true, bytes);
+            if bytes > 1 {
+                self.fb.local_get(l_host);
+                self.fb.i32_const((bytes - 1) as i32);
+                self.fb.i32_and();
+                self.fb.i32_eqz();
+                self.fb.i32_and();
+            }
+            self.push_if(BlockType::Void);
+            self.fb.local_get(l_host);
+            self.emit_read_gpr(rs);
+            if o3 == 0 && opc == 1 {
+                // LDCLR: old & !rs
+                self.fb.i64_const(-1);
+                self.fb.i64_xor();
+            }
+            if bytes <= 4 {
+                self.fb.i32_wrap_i64();
+            }
+            match (o3, opc, bytes) {
+                (1, 0, 1) => { self.fb.i32_atomic_rmw8_xchg_u(0); self.fb.i64_extend_i32_u(); }
+                (1, 0, 2) => { self.fb.i32_atomic_rmw16_xchg_u(0); self.fb.i64_extend_i32_u(); }
+                (1, 0, 4) => { self.fb.i32_atomic_rmw_xchg(0); self.fb.i64_extend_i32_u(); }
+                (1, 0, _) => self.fb.i64_atomic_rmw_xchg(0),
+                (0, 0, 1) => { self.fb.i32_atomic_rmw8_add_u(0); self.fb.i64_extend_i32_u(); }
+                (0, 0, 2) => { self.fb.i32_atomic_rmw16_add_u(0); self.fb.i64_extend_i32_u(); }
+                (0, 0, 4) => { self.fb.i32_atomic_rmw_add(0); self.fb.i64_extend_i32_u(); }
+                (0, 0, _) => self.fb.i64_atomic_rmw_add(0),
+                (0, 1, 1) => { self.fb.i32_atomic_rmw8_and_u(0); self.fb.i64_extend_i32_u(); }
+                (0, 1, 2) => { self.fb.i32_atomic_rmw16_and_u(0); self.fb.i64_extend_i32_u(); }
+                (0, 1, 4) => { self.fb.i32_atomic_rmw_and(0); self.fb.i64_extend_i32_u(); }
+                (0, 1, _) => self.fb.i64_atomic_rmw_and(0),
+                (0, 2, 1) => { self.fb.i32_atomic_rmw8_xor_u(0); self.fb.i64_extend_i32_u(); }
+                (0, 2, 2) => { self.fb.i32_atomic_rmw16_xor_u(0); self.fb.i64_extend_i32_u(); }
+                (0, 2, 4) => { self.fb.i32_atomic_rmw_xor(0); self.fb.i64_extend_i32_u(); }
+                (0, 2, _) => self.fb.i64_atomic_rmw_xor(0),
+                (0, 3, 1) => { self.fb.i32_atomic_rmw8_or_u(0); self.fb.i64_extend_i32_u(); }
+                (0, 3, 2) => { self.fb.i32_atomic_rmw16_or_u(0); self.fb.i64_extend_i32_u(); }
+                (0, 3, 4) => { self.fb.i32_atomic_rmw_or(0); self.fb.i64_extend_i32_u(); }
+                (0, 3, _) => self.fb.i64_atomic_rmw_or(0),
+                _ => unreachable!(),
+            }
+            self.emit_write_gpr(rt);
+            self.emit_smp_wake_wfe_waiters();
+            self.fb.else_();
+            self.emit_interp_fallback_inline(pc);
+            self.pop_end();
+            return true;
+        }
 
         self.emit_read_gpr_sp(rn);
         self.fb.local_set(self.l_va.unwrap());

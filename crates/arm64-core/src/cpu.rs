@@ -84,7 +84,8 @@ const MAX_SAVED_ASID_BANKS: usize = 6;
 const JIT_ENTRY_HEAT_SIZE: usize = 65_536;
 const JIT_ENTRY_HEAT_MASK: usize = JIT_ENTRY_HEAT_SIZE - 1;
 
-/// Cached inactive address-space TLB + `jit_chain` bank keyed by `(asid, baddr)`.
+/// Cached inactive address-space TLB bank keyed by `(asid, baddr)`.
+/// Each bank retains its own globally unique `jit_epoch` so entries coexist in `Cpu::jit_chain`.
 pub struct AsidTlbBank {
     pub asid: u16,
     pub baddr: u64,
@@ -93,7 +94,6 @@ pub struct AsidTlbBank {
     pub fast_tlb: Box<[FastTlbEntry; TLB_SIZE]>,
     pub tlb_aux: Box<[TlbAux; TLB_SIZE]>,
     pub non_global_tlb_mask: [u64; TLB_SIZE / 64],
-    pub jit_chain: Box<[JitChainEntry; JIT_CHAIN_SIZE]>,
 }
 
 /// Complete serializable architectural CPU state (excluding software TLB / fetch caches).
@@ -193,7 +193,7 @@ pub struct Cpu {
 
     // --- JIT runtime bridge state (stable heap addresses for Wasm linear memory sharing) ---
     pub jit_state: Box<JitCpuState>,
-    pub jit_chain: Box<[JitChainEntry; JIT_CHAIN_SIZE]>,
+    pub jit_chain: Box<[JitChainEntry]>,
     pub jit_enabled: bool,
     /// When true, skip profiling/enqueueing new cold pages while still running compiled JIT code.
     pub jit_compile_paused: bool,
@@ -312,7 +312,7 @@ impl Cpu {
             unknown_sysregs: Vec::new(),
             undef_log: Vec::new(),
             jit_state: Box::new(JitCpuState::new()),
-            jit_chain: Box::new([JitChainEntry::empty(); JIT_CHAIN_SIZE]),
+            jit_chain: vec![JitChainEntry::empty(); JIT_CHAIN_SIZE].into_boxed_slice(),
             jit_enabled: false,
             jit_compile_paused: false,
             jit_epoch: 1,
@@ -558,9 +558,6 @@ impl Cpu {
             }
             let mut next = 1u32;
             for bank in self.asid_banks.iter_mut() {
-                for e in bank.jit_chain.iter_mut() {
-                    *e = JitChainEntry::empty();
-                }
                 bank.jit_epoch = next;
                 next += 1;
             }
@@ -712,6 +709,42 @@ impl Cpu {
         }
     }
 
+    /// Apply a granular cross-vCPU TLB / IC shootdown operation locally.
+    pub fn apply_tlb_shootdown_op(&mut self, op: crate::TlbShootdownOp, ram_base: u64) {
+        match op {
+            crate::TlbShootdownOp::All => self.flush_tlb_all(),
+            crate::TlbShootdownOp::Asid(asid) => self.flush_tlb_asid(asid),
+            crate::TlbShootdownOp::Va { va, asid } => self.flush_tlb_va(va, asid),
+            crate::TlbShootdownOp::IcSync => self.invalidate_fetch_cache(),
+            crate::TlbShootdownOp::ProtectPa(pa_4k) => self.protect_pa_in_fast_tlb(pa_4k, ram_base),
+        }
+    }
+
+    /// Mark any active or banked Fast-TLB entry covering 4 KiB physical page `pa_4k` with
+    /// `FAST_TLB_FLAG_HAS_JIT_CODE` so subsequent stores trap to SMC invalidation.
+    pub fn protect_pa_in_fast_tlb(&mut self, pa_4k: u64, ram_base: u64) {
+        let Some(off) = pa_4k.checked_sub(ram_base) else {
+            return;
+        };
+        let pa_tlb_page = pa_4k & !self.tlb_page_mask;
+        let target_ram_off = (pa_tlb_page - ram_base) as usize;
+        let _ = off;
+        for idx in 0..TLB_SIZE {
+            let aux = self.tlb_aux[idx];
+            if aux.gen == self.tlb_gen && aux.ram_off == target_ram_off {
+                self.fast_tlb[idx].meta |= FAST_TLB_FLAG_HAS_JIT_CODE;
+            }
+        }
+        for bank in self.asid_banks.iter_mut() {
+            for idx in 0..TLB_SIZE {
+                let aux = bank.tlb_aux[idx];
+                if aux.gen == bank.tlb_gen && aux.ram_off == target_ram_off {
+                    bank.fast_tlb[idx].meta |= FAST_TLB_FLAG_HAS_JIT_CODE;
+                }
+            }
+        }
+    }
+
     /// Targeted ASID invalidation (`TLBI ASIDE1*`).
     /// Invalidates ONLY non-global entries matching `target_asid`, leaving global kernel entries hot.
     pub fn flush_tlb_asid(&mut self, target_asid: u16) {
@@ -775,7 +808,6 @@ impl Cpu {
             core::mem::swap(&mut self.tlb_aux, &mut bank.tlb_aux);
             core::mem::swap(&mut self.non_global_tlb_mask, &mut bank.non_global_tlb_mask);
             core::mem::swap(&mut self.tlb_gen, &mut bank.tlb_gen);
-            core::mem::swap(&mut self.jit_chain, &mut bank.jit_chain);
             core::mem::swap(&mut self.jit_epoch, &mut bank.jit_epoch);
             self.tlb_gen_shifted = self.tlb_gen << 8;
             bank.asid = old_asid;
@@ -816,7 +848,6 @@ impl Cpu {
             core::mem::swap(&mut self.tlb_aux, &mut bank.tlb_aux);
             core::mem::swap(&mut self.non_global_tlb_mask, &mut bank.non_global_tlb_mask);
             core::mem::swap(&mut self.tlb_gen, &mut bank.tlb_gen);
-            core::mem::swap(&mut self.jit_chain, &mut bank.jit_chain);
             core::mem::swap(&mut self.jit_epoch, &mut bank.jit_epoch);
             self.tlb_gen_shifted = self.tlb_gen << 8;
             bank.asid = old_asid;
@@ -832,13 +863,11 @@ impl Cpu {
                 fast_tlb: Box::new([FastTlbEntry::empty(); TLB_SIZE]),
                 tlb_aux: Box::new([TlbAux::empty(); TLB_SIZE]),
                 non_global_tlb_mask: [0; TLB_SIZE / 64],
-                jit_chain: Box::new([JitChainEntry::empty(); JIT_CHAIN_SIZE]),
             };
             core::mem::swap(&mut self.fast_tlb, &mut bank.fast_tlb);
             core::mem::swap(&mut self.tlb_aux, &mut bank.tlb_aux);
             core::mem::swap(&mut self.non_global_tlb_mask, &mut bank.non_global_tlb_mask);
             core::mem::swap(&mut self.tlb_gen, &mut bank.tlb_gen);
-            core::mem::swap(&mut self.jit_chain, &mut bank.jit_chain);
             core::mem::swap(&mut self.jit_epoch, &mut bank.jit_epoch);
             self.tlb_gen_shifted = self.tlb_gen << 8;
             self.asid_banks.push(bank);
@@ -911,9 +940,6 @@ impl Cpu {
             e.meta &= !FAST_TLB_FLAG_HAS_JIT_CODE;
         }
         for bank in self.asid_banks.iter_mut() {
-            for e in bank.jit_chain.iter_mut() {
-                *e = JitChainEntry::empty();
-            }
             for e in bank.fast_tlb.iter_mut() {
                 e.meta &= !FAST_TLB_FLAG_HAS_JIT_CODE;
             }
@@ -1165,15 +1191,24 @@ impl Cpu {
     #[inline]
     pub fn invalidate_jit_code_pa_with_bus<B: SystemBus>(&mut self, bus: &B, pa: u64) -> bool {
         let ram_base = bus.ram_base();
-        let local = self.invalidate_jit_code_pa_inner(pa, ram_base, bus.smp_shared().is_none());
-        let shared = bus
-            .smp_shared()
-            .is_some_and(|s| s.invalidate_jit_pa(pa, ram_base));
-        if shared && !local {
-            self.bump_jit_epoch();
-            self.invalidate_fetch_cache();
+        if let Some(s) = bus.smp_shared() {
+            // In SMP mode, aligned 16 KiB granules may contain multi-subpage regions spanning
+            // sibling 4 KiB subpages inside the same 16 KiB XNU page; cascade across all 4 subpages.
+            let pa_16k = pa & !0x3FFF;
+            let mut any_local = false;
+            let mut any_shared = false;
+            for sub in 0..4u64 {
+                let sub_pa = pa_16k + (sub << JIT_CODE_PAGE_SHIFT);
+                any_local |= self.invalidate_jit_code_pa_inner(sub_pa, ram_base, false);
+                any_shared |= s.invalidate_jit_pa(sub_pa, ram_base);
+            }
+            if any_shared && !any_local {
+                self.bump_jit_epoch();
+                self.invalidate_fetch_cache();
+            }
+            return any_local || any_shared;
         }
-        local || shared
+        self.invalidate_jit_code_pa_inner(pa, ram_base, true)
     }
 
     /// Invalidate compiled JIT code for the single 4 KiB physical page containing `pa`.
@@ -1425,6 +1460,23 @@ impl Cpu {
         }
     }
 
+    /// Compute the 64-bit content hash of an aligned 16 KiB guest RAM granule directly via `SystemBus`.
+    #[inline]
+    pub fn hash_code_page_16k_bus<B: SystemBus>(bus: &B, ram_off_16k: usize) -> u64 {
+        let mut h: u64 = FNV1A_OFFSET;
+        let mut off = ram_off_16k;
+        for _ in 0..2048 {
+            let w = bus.ram_read_u64(off);
+            h = (h ^ w).wrapping_mul(FNV1A_PRIME);
+            off += 8;
+        }
+        if h == 0 {
+            1
+        } else {
+            h
+        }
+    }
+
     /// Record the verified 64-bit content hash for a compiled 4 KiB physical page.
     #[inline]
     pub fn set_jit_page_hash(&mut self, pa: u64, hash: u64, ram_base: u64) {
@@ -1479,17 +1531,71 @@ impl Cpu {
         if dma_gen != u64::MAX && dma_gen == self.last_ic_verified_dma_gen {
             return;
         }
+        let is_smp = bus.is_smp();
+        if is_smp {
+            if let Some(new_gen) =
+                bus.collect_dma_dirty_4k_since(self.last_ic_verified_dma_gen, &mut dma_dirty_p4ks)
+            {
+                let mut checked_16k: usize = usize::MAX;
+                for p4k in dma_dirty_p4ks {
+                    let base_p4k = p4k & !3;
+                    if base_p4k == checked_16k {
+                        continue;
+                    }
+                    checked_16k = base_p4k;
+                    let mut compiled_sub = None;
+                    for sub in 0..4usize {
+                        let idx = base_p4k + sub;
+                        if idx < self.jit_page_slots.len() && self.jit_page_slots[idx] != 0 {
+                            compiled_sub = Some(idx);
+                            break;
+                        }
+                    }
+                    if let Some(idx) = compiled_sub {
+                        let stored = self.jit_page_hashes.get(idx).copied().unwrap_or(0);
+                        let off_16k = base_p4k << JIT_CODE_PAGE_SHIFT;
+                        let unchanged = stored != 0
+                            && off_16k + 0x4000 <= ram_len
+                            && Self::hash_code_page_16k_bus(bus, off_16k) == stored;
+                        if !unchanged {
+                            self.invalidate_jit_code_pa_with_bus(
+                                bus,
+                                ram_base.wrapping_add(off_16k as u64),
+                            );
+                        }
+                    }
+                }
+                self.last_ic_verified_dma_gen = new_gen;
+                return;
+            }
+        }
         let mut stale: Vec<u64> = Vec::new();
         let mut kept: Vec<usize> = Vec::with_capacity(self.jit_compiled_p4ks.len());
+        let mut last_16k_off: usize = usize::MAX;
+        let mut last_16k_hash: u64 = 0;
         for &p4k in &self.jit_compiled_p4ks {
             if p4k >= self.jit_page_slots.len() || self.jit_page_slots[p4k] == 0 {
                 continue;
             }
             let stored = self.jit_page_hashes.get(p4k).copied().unwrap_or(0);
             let ram_off = p4k << JIT_CODE_PAGE_SHIFT;
-            let unchanged = stored != 0
-                && ram_off + JIT_CODE_PAGE_SIZE <= ram_len
-                && Self::hash_code_page_bus(bus, ram_off) == stored;
+            let unchanged = if stored == 0 {
+                false
+            } else if is_smp && (ram_off & !0x3FFF) + 0x4000 <= ram_len {
+                let off_16k = ram_off & !0x3FFF;
+                let h = if off_16k == last_16k_off {
+                    last_16k_hash
+                } else {
+                    let computed = Self::hash_code_page_16k_bus(bus, off_16k);
+                    last_16k_off = off_16k;
+                    last_16k_hash = computed;
+                    computed
+                };
+                h == stored
+            } else {
+                ram_off + JIT_CODE_PAGE_SIZE <= ram_len
+                    && Self::hash_code_page_bus(bus, ram_off) == stored
+            };
             if unchanged {
                 kept.push(p4k);
             } else {
@@ -1557,6 +1663,15 @@ impl Cpu {
         } else {
             (self.timer.wfi_offset(), 0u64, 1u32)
         };
+        let (wfe_waiters_ptr, sev_epoch_ptr, smp_cnt_ptr) = if let Some(shared) = bus.smp_shared() {
+            (
+                (&shared.wfe_waiters as *const std::sync::atomic::AtomicU32) as usize as u32,
+                (&shared.sev_epoch as *const std::sync::atomic::AtomicU32) as usize as u32,
+                shared.clock.virtual_ticks_ptr() as usize as u32,
+            )
+        } else {
+            (0u32, 0u32, 0u32)
+        };
         let st = &mut *self.jit_state;
         st.x = self.x;
         st.sp_el0 = self.sp_el0;
@@ -1587,6 +1702,9 @@ impl Cpu {
         st.cnt_base = cnt_base;
         st.cnt_start_insn = cnt_start_insn;
         st.cnt_shift = cnt_shift;
+        st.wfe_waiters_ptr = wfe_waiters_ptr;
+        st.sev_epoch_ptr = sev_epoch_ptr;
+        st.smp_cnt_ptr = smp_cnt_ptr;
     }
 
     /// Copy modified architectural state from `self.jit_state` back into `Cpu`

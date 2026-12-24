@@ -276,6 +276,8 @@ fn classify_nzcv(insn: u32, enable_simd: bool, fp_trapped: bool) -> (bool, bool)
                             || is_mrs_tpidr_el1(insn)
                             || is_mrs_tpidrro_el0(insn)
                             || is_mrs_cntvct_or_cntpct(insn)
+                            || is_mrs_fpcr(insn)
+                            || is_mrs_fpsr(insn)
                         {
                             (false, false)
                         } else {
@@ -397,6 +399,16 @@ pub fn is_mrs_daif(insn: u32) -> bool {
 pub fn is_mrs_cntvct_or_cntpct(insn: u32) -> bool {
     let masked = insn & 0xFFFF_FFE0;
     masked == 0xD53B_E040 || masked == 0xD53B_E020
+}
+
+#[inline]
+pub fn is_mrs_fpcr(insn: u32) -> bool {
+    (insn & 0xFFFF_FFE0) == 0xD53B_4400
+}
+
+#[inline]
+pub fn is_mrs_fpsr(insn: u32) -> bool {
+    (insn & 0xFFFF_FFE0) == 0xD53B_4420
 }
 
 #[inline]
@@ -635,7 +647,9 @@ fn scan_insn_usage(
                         && (is_mrs_tpidr_el1(insn)
                             || is_mrs_tpidrro_el0(insn)
                             || is_mrs_daif(insn)
-                            || is_mrs_cntvct_or_cntpct(insn))
+                            || is_mrs_cntvct_or_cntpct(insn)
+                            || is_mrs_fpcr(insn)
+                            || is_mrs_fpsr(insn))
                     {
                         let rt = insn & 0x1F;
                         wr_gpr(rt, used_gprs, written_gprs);

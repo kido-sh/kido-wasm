@@ -34,7 +34,7 @@ pub use jit_abi::{
 };
 pub use smp::{
     GicCpuInterface, GicDistSnapshot, GicRedistCpu, GicRedistCpuSnapshot, SharedGic, SmpClock,
-    SmpShared, GICR_VCPU_STRIDE, MAX_VCPUS, VCPU_STATE_BOOTING, VCPU_STATE_HALTED,
+    SmpShared, TlbShootdownOp, GICR_VCPU_STRIDE, MAX_VCPUS, VCPU_STATE_BOOTING, VCPU_STATE_HALTED,
     VCPU_STATE_OFF, VCPU_STATE_RUNNING, VCPU_STATE_WFI,
 };
 pub use sysreg::SysRegs;
@@ -100,6 +100,14 @@ pub trait SystemBus {
     #[inline(always)]
     fn drain_dma_dirty_4k(&self, _out: &mut Vec<usize>) -> bool {
         false
+    }
+
+    /// Non-destructively collect 4 KiB physical page indices dirtied by DMA after `since_gen`
+    /// (safe for concurrent multi-vCPU readers). Returns `Some(latest_gen)` if all dirty pages
+    /// since `since_gen` fit in the ring, or `None` if unsupported or overflowed.
+    #[inline(always)]
+    fn collect_dma_dirty_4k_since(&self, _since_gen: u64, _out: &mut Vec<usize>) -> Option<u64> {
+        None
     }
 
     /// Guest RAM byte length (override in SMP mode to avoid creating `&[u8]` over shared RAM).
@@ -355,6 +363,17 @@ pub trait SystemBus {
     #[inline(always)]
     fn smp_tlbi_broadcast(&mut self, cpu: &mut Cpu) {
         cpu.flush_tlb_all();
+    }
+
+    #[inline(always)]
+    fn smp_tlbi_broadcast_op(&mut self, cpu: &mut Cpu, op: TlbShootdownOp) {
+        match op {
+            TlbShootdownOp::All => self.smp_tlbi_broadcast(cpu),
+            TlbShootdownOp::Asid(asid) => cpu.flush_tlb_asid(asid),
+            TlbShootdownOp::Va { va, asid } => cpu.flush_tlb_va(va, asid),
+            TlbShootdownOp::IcSync => cpu.invalidate_fetch_cache(),
+            TlbShootdownOp::ProtectPa(_) => {}
+        }
     }
 
     #[inline(always)]

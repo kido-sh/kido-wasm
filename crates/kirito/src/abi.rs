@@ -10,7 +10,7 @@ pub const FAST_TLB_SIZE: usize = 2048;
 pub const FAST_TLB_MASK: u32 = (FAST_TLB_SIZE as u32) - 1;
 
 /// Direct-mapped cross-page chaining hash table slot count (must be a power of two).
-pub const JIT_CHAIN_SIZE: usize = 4096;
+pub const JIT_CHAIN_SIZE: usize = 32768;
 pub const JIT_CHAIN_MASK: u32 = (JIT_CHAIN_SIZE as u32) - 1;
 
 // Exit reasons returned by `run(cpu_ptr, entry_pc_off) -> i32` and stored in `JitCpuState.exit_reason`.
@@ -74,6 +74,9 @@ pub const OFF_TPIDRRO_EL0: u32 = 888;
 pub const OFF_CNT_BASE: u32 = 896;
 pub const OFF_CNT_START_INSN: u32 = 904;
 pub const OFF_CNT_SHIFT: u32 = 912;
+pub const OFF_WFE_WAITERS_PTR: u32 = 916;
+pub const OFF_SEV_EPOCH_PTR: u32 = 920;
+pub const OFF_SMP_CNT_PTR: u32 = 924;
 pub const JIT_CPU_STATE_SIZE: usize = 928;
 
 // Fixed byte offsets within `FastTlbEntry` (16 bytes).
@@ -122,8 +125,9 @@ pub struct JitCpuState {
     pub cnt_base: u64,
     pub cnt_start_insn: u64,
     pub cnt_shift: u32,
-    pub _pad_916: u32,
-    pub _pad_920: u64,
+    pub wfe_waiters_ptr: u32,
+    pub sev_epoch_ptr: u32,
+    pub smp_cnt_ptr: u32,
 }
 
 impl Default for JitCpuState {
@@ -159,8 +163,9 @@ impl Default for JitCpuState {
             cnt_base: 0,
             cnt_start_insn: 0,
             cnt_shift: u32::MAX,
-            _pad_916: 0,
-            _pad_920: 0,
+            wfe_waiters_ptr: 0,
+            sev_epoch_ptr: 0,
+            smp_cnt_ptr: 0,
         }
     }
 }
@@ -217,10 +222,10 @@ impl JitChainEntry {
 }
 
 /// Direct-mapped index into `[JitChainEntry; JIT_CHAIN_SIZE]` for exact-PC chaining.
-/// Mixes 16 KiB page number (`va >> 14`) with prime stride `131` so nearby 16 KiB pages never collide.
+/// Mixes 16 KiB page number (`va >> 14`) with 16-bit golden-ratio multiplier `40503` across all 15 bits.
 #[inline(always)]
 pub const fn jit_chain_index_pc(va: u64) -> usize {
-    (((va >> 2) as u32).wrapping_add(((va >> 14) as u32).wrapping_mul(131)) as usize)
+    (((va >> 2) as u32).wrapping_add(((va >> 14) as u32).wrapping_mul(40503)) as usize)
         & (JIT_CHAIN_SIZE - 1)
 }
 
@@ -273,6 +278,9 @@ const _: () = {
     assert!(offset_of!(JitCpuState, cnt_base) == OFF_CNT_BASE as usize);
     assert!(offset_of!(JitCpuState, cnt_start_insn) == OFF_CNT_START_INSN as usize);
     assert!(offset_of!(JitCpuState, cnt_shift) == OFF_CNT_SHIFT as usize);
+    assert!(offset_of!(JitCpuState, wfe_waiters_ptr) == OFF_WFE_WAITERS_PTR as usize);
+    assert!(offset_of!(JitCpuState, sev_epoch_ptr) == OFF_SEV_EPOCH_PTR as usize);
+    assert!(offset_of!(JitCpuState, smp_cnt_ptr) == OFF_SMP_CNT_PTR as usize);
 
     assert!(size_of::<FastTlbEntry>() == FAST_TLB_ENTRY_SIZE as usize);
     assert!(offset_of!(FastTlbEntry, va_page) == TLB_OFF_VA_PAGE as usize);

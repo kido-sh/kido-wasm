@@ -253,6 +253,7 @@ impl VirtioBlk {
             if self.backend.read_at(off, dst).is_err() {
                 return (VIRTIO_BLK_S_IOERR, written);
             }
+            mem.commit_dma_write(d.addr, len);
             off = end;
             written = written.saturating_add(d.len);
         }

@@ -41,11 +41,13 @@ if (pumpChannel) {
 function cleanupAndReportStopped() {
   stopped = true;
   if (wasmTable && installedSlots.size > 0) {
-    for (const slot of installedSlots.values()) {
-      try {
-        wasmTable.set(slot, null);
-      } catch {
-        // Ignore clear errors during teardown.
+    for (const slotSet of installedSlots.values()) {
+      for (const slot of slotSet) {
+        try {
+          wasmTable.set(slot, null);
+        } catch {
+          // Ignore clear errors during teardown.
+        }
       }
     }
     installedSlots.clear();
@@ -164,21 +166,22 @@ function scheduleNext() {
 }
 
 async function installKiritoPage(msg) {
-  if (
-    stopped ||
-    !wasmExports ||
-    !wasmMemory ||
-    !wasmTable ||
-    !jitEnvImports ||
-    !jitEntriesPtr ||
-    (msg.generation >>> 0) !== generation
-  ) {
-    return;
-  }
-  const slot = msg.slot >>> 0;
-  if (slot < jitTableBase || slot >= jitTableBase + jitTableCapacity) return;
-
+  const installSeq = msg.installSeq >>> 0;
   try {
+    if (
+      stopped ||
+      !wasmExports ||
+      !wasmMemory ||
+      !wasmTable ||
+      !jitEnvImports ||
+      !jitEntriesPtr ||
+      (msg.generation >>> 0) !== generation
+    ) {
+      return;
+    }
+    const slot = msg.slot >>> 0;
+    if (slot < jitTableBase || slot >= jitTableBase + jitTableCapacity) return;
+
     let inst = null;
     if (msg.module instanceof WebAssembly.Module) {
       // Synchronous instantiation of a pre-compiled Module takes ~15 us in Workers
@@ -226,6 +229,10 @@ async function installKiritoPage(msg) {
     }
   } catch {
     // Non-fatal: secondary vCPU seamlessly continues in interpreter for this page.
+  } finally {
+    if (installSeq > 0 && wasmExports?.vm_smp_jit_mark_installed) {
+      wasmExports.vm_smp_jit_mark_installed(vcpuId >>> 0, generation >>> 0, installSeq);
+    }
   }
 }
 
@@ -297,6 +304,9 @@ function runSlice() {
             ? Math.max(currentBatchInsns * 2, Math.round(currentBatchInsns * 0.5 + ideal * 0.5))
             : Math.round(currentBatchInsns * 0.7 + ideal * 0.3);
         currentBatchInsns = Math.max(BATCH_INSNS_MIN, Math.min(cap, smoothed));
+      } else {
+        // Yielded early (e.g. pending Kirito module install, pause, or WFI); return to event loop immediately.
+        break;
       }
       if (dt >= TARGET_SLICE_MS * 2) {
         break;
@@ -417,6 +427,7 @@ self.onmessage = async (event) => {
                 jit_slow_store_v128: wasmExports.jit_slow_store_v128,
                 jit_interp_one: wasmExports.jit_interp_one,
                 jit_dc_zva: wasmExports.jit_dc_zva,
+                jit_tlb_refill: wasmExports.jit_tlb_refill || (() => 0),
               },
             };
           }

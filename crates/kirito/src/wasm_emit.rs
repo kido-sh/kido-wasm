@@ -827,6 +827,7 @@ impl FuncBuilder {
         write_u32_leb(&mut self.code, align);
         write_u32_leb(&mut self.code, offset);
     }
+    #[inline] pub fn memory_atomic_notify(&mut self, offset: u32) { self.atomic_mem(0x00, 2, offset); }
     #[inline] pub fn i32_atomic_load(&mut self, offset: u32) { self.atomic_mem(0x10, 2, offset); }
     #[inline] pub fn i64_atomic_load(&mut self, offset: u32) { self.atomic_mem(0x11, 3, offset); }
     #[inline] pub fn i32_atomic_load8_u(&mut self, offset: u32) { self.atomic_mem(0x12, 0, offset); }
@@ -835,6 +836,30 @@ impl FuncBuilder {
     #[inline] pub fn i64_atomic_store(&mut self, offset: u32) { self.atomic_mem(0x18, 3, offset); }
     #[inline] pub fn i32_atomic_store8(&mut self, offset: u32) { self.atomic_mem(0x19, 0, offset); }
     #[inline] pub fn i32_atomic_store16(&mut self, offset: u32) { self.atomic_mem(0x1A, 1, offset); }
+    #[inline] pub fn i32_atomic_rmw_add(&mut self, offset: u32) { self.atomic_mem(0x1E, 2, offset); }
+    #[inline] pub fn i64_atomic_rmw_add(&mut self, offset: u32) { self.atomic_mem(0x1F, 3, offset); }
+    #[inline] pub fn i32_atomic_rmw8_add_u(&mut self, offset: u32) { self.atomic_mem(0x20, 0, offset); }
+    #[inline] pub fn i32_atomic_rmw16_add_u(&mut self, offset: u32) { self.atomic_mem(0x21, 1, offset); }
+    #[inline] pub fn i32_atomic_rmw_and(&mut self, offset: u32) { self.atomic_mem(0x2C, 2, offset); }
+    #[inline] pub fn i64_atomic_rmw_and(&mut self, offset: u32) { self.atomic_mem(0x2D, 3, offset); }
+    #[inline] pub fn i32_atomic_rmw8_and_u(&mut self, offset: u32) { self.atomic_mem(0x2E, 0, offset); }
+    #[inline] pub fn i32_atomic_rmw16_and_u(&mut self, offset: u32) { self.atomic_mem(0x2F, 1, offset); }
+    #[inline] pub fn i32_atomic_rmw_or(&mut self, offset: u32) { self.atomic_mem(0x33, 2, offset); }
+    #[inline] pub fn i64_atomic_rmw_or(&mut self, offset: u32) { self.atomic_mem(0x34, 3, offset); }
+    #[inline] pub fn i32_atomic_rmw8_or_u(&mut self, offset: u32) { self.atomic_mem(0x35, 0, offset); }
+    #[inline] pub fn i32_atomic_rmw16_or_u(&mut self, offset: u32) { self.atomic_mem(0x36, 1, offset); }
+    #[inline] pub fn i32_atomic_rmw_xor(&mut self, offset: u32) { self.atomic_mem(0x3A, 2, offset); }
+    #[inline] pub fn i64_atomic_rmw_xor(&mut self, offset: u32) { self.atomic_mem(0x3B, 3, offset); }
+    #[inline] pub fn i32_atomic_rmw8_xor_u(&mut self, offset: u32) { self.atomic_mem(0x3C, 0, offset); }
+    #[inline] pub fn i32_atomic_rmw16_xor_u(&mut self, offset: u32) { self.atomic_mem(0x3D, 1, offset); }
+    #[inline] pub fn i32_atomic_rmw_xchg(&mut self, offset: u32) { self.atomic_mem(0x41, 2, offset); }
+    #[inline] pub fn i64_atomic_rmw_xchg(&mut self, offset: u32) { self.atomic_mem(0x42, 3, offset); }
+    #[inline] pub fn i32_atomic_rmw8_xchg_u(&mut self, offset: u32) { self.atomic_mem(0x43, 0, offset); }
+    #[inline] pub fn i32_atomic_rmw16_xchg_u(&mut self, offset: u32) { self.atomic_mem(0x44, 1, offset); }
+    #[inline] pub fn i32_atomic_rmw_cmpxchg(&mut self, offset: u32) { self.atomic_mem(0x48, 2, offset); }
+    #[inline] pub fn i64_atomic_rmw_cmpxchg(&mut self, offset: u32) { self.atomic_mem(0x49, 3, offset); }
+    #[inline] pub fn i32_atomic_rmw8_cmpxchg_u(&mut self, offset: u32) { self.atomic_mem(0x4A, 0, offset); }
+    #[inline] pub fn i32_atomic_rmw16_cmpxchg_u(&mut self, offset: u32) { self.atomic_mem(0x4B, 1, offset); }
 }
 
 /// Complete WebAssembly binary module builder.
