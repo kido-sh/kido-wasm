@@ -5,8 +5,9 @@
 
 use crate::abi::*;
 use crate::cfg::{
-    build_page_cfg, is_clrex, is_dc_zva, is_dmb, is_dsb, is_mrs_tpidr_el1, is_mrs_tpidrro_el0,
-    is_pure_nop_sys_for, is_sev, BasicBlock, BlockTerm, PageCfg,
+    build_page_cfg, build_region_cfg, is_clrex, is_dc_zva, is_dmb, is_dsb, is_mrs_cntvct_or_cntpct,
+    is_mrs_daif, is_mrs_tpidr_el1, is_mrs_tpidrro_el0, is_msr_daifset, is_pure_nop_sys_for, is_sev,
+    BasicBlock, BlockTerm, PageCfg,
 };
 use crate::decode::{decode_bitmasks, sign_extend};
 use crate::wasm_emit::{BlockType, FuncBuilder, ModuleBuilder, ValType};
@@ -49,6 +50,9 @@ pub struct CompileOptions {
     pub enable_base_cache: bool,
     /// Enable direct structured Wasm `loop` emission for self-loops and natural loops.
     pub enable_structured_loops: bool,
+    /// Emit Fast-TLB miss / slow memory paths as compact side exits (`EXIT_INTERP_ONE`) instead
+    /// of inline `call jit_slow_*`, eliminating call-clobber register spills in hot loops.
+    pub side_exit_slow_mem: bool,
     /// Enable multi-vCPU SharedArrayBuffer SMP memory model (atomic loads/stores, `atomic.fence`,
     /// and safe `jit_interp_one` delegation for `DSB`/`SEV`/LSE/`CAS`).
     pub smp: bool,
@@ -73,6 +77,7 @@ impl Default for CompileOptions {
             fp_trapped: false,
             enable_base_cache: true,
             enable_structured_loops: true,
+            side_exit_slow_mem: false,
             smp: false,
             shared_memory_max_pages: None,
             max_wasm_bytes: 0,
@@ -124,6 +129,10 @@ pub(crate) const FN_DC_ZVA: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LabelKind {
+    SlowMemExit,
+    FaultExit,
+    BudgetExit,
+    TailCallExit,
     DispatchLoop,
     BlockCase(usize),
     NaturalLoop(usize),
@@ -176,15 +185,19 @@ pub(crate) struct CompilerCtx<'a> {
     pub ty_run: u32,
     pub fn_fma_f32: Option<u32>,
     pub fn_fma_f64: Option<u32>,
+    pub fn_crc32: Option<u32>,
+    pub fn_lookup_bid: Option<u32>,
     pub g_fma_fallback: Option<u32>,
     pub pic_globals: Vec<PicGlobals>,
 
     // Fixed parameter locals
     pub l_cpu: u32,
     pub l_entry_off: u32,
+    pub l_base: u32,
 
     // Core control locals
     pub l_bid: u32,
+    pub l_loop_entry: Option<u32>,
     pub l_budget: u32,
     pub l_budget_start: u32,
 
@@ -243,8 +256,123 @@ pub(crate) struct CompilerCtx<'a> {
     // Top-level dispatchable blocks `(block_id -> dispatch_idx)`
     pub dispatch_map: HashMap<usize, u32>,
     pub dispatch_blocks: Vec<usize>,
+    // Interior entries of multi-entry NaturalLoops `(interior_bid -> (header_d_idx, sub_idx >= 1))`
+    pub loop_entry_map: HashMap<usize, (u32, u32)>,
+    // Sorted `(start_off, packed_dispatch_code)` where `code = (sub_idx << 16) | d_idx`
+    pub all_entries: Vec<(i32, u32)>,
+    // Primary entry `(offset, dispatch_code)` for 1-compare fast-path dispatch before `fn_lookup_bid`
+    pub primary_entry: Option<(i32, u32)>,
+    // Return-site entries `(rel_off, dispatch_code)` for intra-region `BL`/`BLR` calls (fast `RET`!)
+    pub ret_entries: Vec<(i32, u32)>,
     // Uncommitted instruction count inside current basic block
     pub pending_insns: u32,
+}
+
+/// Emit a compact internal ARMv8 CRC32 / CRC32C helper `(acc: i32, data: i64, nbits: i32, poly: i32) -> i32`.
+fn build_crc32_helper() -> Vec<u8> {
+    let mut fb = FuncBuilder::new(4);
+    // params: 0=acc(i32), 1=data(i64), 2=nbits(i32), 3=poly(i32)
+    let l_bit = fb.add_local(ValType::I32);
+    fb.loop_(BlockType::Void);
+    // l_bit = (acc ^ (data as i32)) & 1
+    fb.local_get(0);
+    fb.local_get(1);
+    fb.i32_wrap_i64();
+    fb.i32_xor();
+    fb.i32_const(1);
+    fb.i32_and();
+    fb.local_set(l_bit);
+    // acc = (acc >>u 1) ^ (if l_bit != 0 { poly } else { 0 })
+    fb.local_get(0);
+    fb.i32_const(1);
+    fb.i32_shr_u();
+    fb.local_get(3);
+    fb.i32_const(0);
+    fb.local_get(l_bit);
+    fb.select();
+    fb.i32_xor();
+    fb.local_set(0);
+    // data >>= 1
+    fb.local_get(1);
+    fb.i64_const(1);
+    fb.i64_shr_u();
+    fb.local_set(1);
+    // nbits -= 1; br_if 0 (nbits > 0)
+    fb.local_get(2);
+    fb.i32_const(1);
+    fb.i32_sub();
+    fb.local_tee(2);
+    fb.br_if(0);
+    fb.end();
+    fb.local_get(0);
+    fb.finish_body()
+}
+
+/// Evaluate ARM64 condition `cond` (`0..15`) against a compile-time 4-bit `nzcv_imm` (`N=bit3, Z=bit2, C=bit1, V=bit0`).
+#[inline]
+fn eval_const_nzcv(cond: u32, nzcv_imm: u32) -> bool {
+    let n = ((nzcv_imm >> 3) & 1) != 0;
+    let z = ((nzcv_imm >> 2) & 1) != 0;
+    let c = ((nzcv_imm >> 1) & 1) != 0;
+    let v = (nzcv_imm & 1) != 0;
+    match cond & 0xF {
+        0 => z,
+        1 => !z,
+        2 => c,
+        3 => !c,
+        4 => n,
+        5 => !n,
+        6 => v,
+        7 => !v,
+        8 => c && !z,
+        9 => !c || z,
+        10 => n == v,
+        11 => n != v,
+        12 => !z && (n == v),
+        13 => z || (n != v),
+        _ => true,
+    }
+}
+
+/// Emit a compact balanced binary-search helper `(entry_off: i32) -> i32` returning the packed
+/// dispatch code `>= 0` (`(sub_idx << 16) | d_idx`) or `-1` on miss.
+fn build_lookup_bid_helper(entries: &[(i32, u32)]) -> Vec<u8> {
+    fn emit_search(fb: &mut FuncBuilder, entries: &[(i32, u32)]) {
+        if entries.len() <= 4 {
+            for &(off, code) in entries {
+                fb.local_get(0);
+                fb.i32_const(off);
+                fb.i32_eq();
+                fb.if_(BlockType::Void);
+                fb.i32_const(code as i32);
+                fb.return_();
+                fb.end();
+            }
+            return;
+        }
+        let mid = entries.len() / 2;
+        let (mid_off, mid_code) = entries[mid];
+        fb.local_get(0);
+        fb.i32_const(mid_off);
+        fb.i32_lt_s();
+        fb.if_(BlockType::Void);
+        emit_search(fb, &entries[..mid]);
+        fb.else_();
+        fb.local_get(0);
+        fb.i32_const(mid_off);
+        fb.i32_eq();
+        fb.if_(BlockType::Void);
+        fb.i32_const(mid_code as i32);
+        fb.return_();
+        fb.end();
+        emit_search(fb, &entries[mid + 1..]);
+        fb.end();
+    }
+
+    let mut fb = FuncBuilder::new(1);
+    emit_search(&mut fb, entries);
+    fb.i32_const(-1);
+    fb.finish_body()
 }
 
 /// Compile a 4 KiB or 16 KiB guest ARM64 code page into a WebAssembly binary module.
@@ -267,6 +395,34 @@ pub fn compile_page(code: &[u8], opts: &CompileOptions) -> Result<CompiledPage, 
         opts.fp_trapped,
         opts.enable_structured_loops,
     );
+
+    compile_from_cfg(cfg, opts)
+}
+
+/// Compile a position-independent single-page or multi-page guest ARM64 region into a WebAssembly
+/// binary module using `fetch_insn(va)` to read instructions across mapped pages.
+pub fn compile_region<F: FnMut(u64) -> Option<u32>>(
+    opts: &CompileOptions,
+    fetch_insn: F,
+) -> Result<CompiledPage, CompileError> {
+    if opts.page_size == 0 || !opts.page_size.is_power_of_two() || opts.page_size < 4096 || opts.page_size > 65536 {
+        return Err(CompileError::InvalidPageSize(opts.page_size));
+    }
+    let cfg = build_region_cfg(
+        opts.base_va,
+        opts.page_size,
+        &opts.entry_offsets,
+        opts.max_blocks.max(1),
+        opts.max_insns_per_block.max(1),
+        opts.enable_simd,
+        opts.fp_trapped,
+        opts.enable_structured_loops,
+        fetch_insn,
+    );
+    compile_from_cfg(cfg, opts)
+}
+
+fn compile_from_cfg(cfg: PageCfg, opts: &CompileOptions) -> Result<CompiledPage, CompileError> {
 
     if cfg.blocks.is_empty() {
         return Err(CompileError::NoReachableBlocks);
@@ -344,8 +500,66 @@ pub fn compile_page(code: &[u8], opts: &CompileOptions) -> Result<CompiledPage, 
         None
     };
 
+    let fn_crc32 = if cfg.uses_crc32 {
+        let ty = mb.add_type(&[ValType::I32, ValType::I64, ValType::I32, ValType::I32], &[ValType::I32]);
+        let body = build_crc32_helper();
+        Some(mb.add_func(ty, body))
+    } else {
+        None
+    };
+
+    // Build dispatch tables (top-level blocks + multi-entry NaturalLoop interior entries).
+    let mut dispatch_blocks = Vec::new();
+    let mut dispatch_map = HashMap::new();
+    for blk in &cfg.blocks {
+        if !cfg.interior_blocks[blk.id] {
+            let d_idx = dispatch_blocks.len() as u32;
+            dispatch_map.insert(blk.id, d_idx);
+            dispatch_blocks.push(blk.id);
+        }
+    }
+    let mut loop_entry_map: HashMap<usize, (u32, u32)> = HashMap::new();
+    for (&h, entries) in &cfg.loop_interior_entries {
+        let d_h = dispatch_map[&h];
+        for (idx, &k) in entries.iter().enumerate() {
+            loop_entry_map.insert(k, (d_h, (idx + 1) as u32));
+        }
+    }
+    let mut all_entries: Vec<(i32, u32)> =
+        Vec::with_capacity(dispatch_blocks.len() + loop_entry_map.len());
+    for (d_idx, &bid) in dispatch_blocks.iter().enumerate() {
+        all_entries.push((cfg.blocks[bid].start_off, d_idx as u32));
+    }
+    for (&k, &(d_h, sub_idx)) in &loop_entry_map {
+        all_entries.push((cfg.blocks[k].start_off, (sub_idx << 16) | d_h));
+    }
+    all_entries.sort_unstable_by_key(|&(off, _)| off);
+
+    // Emit ONE shared entry lookup helper per module (eliminates O(blocks * indirect_branches) bloat!).
+    let fn_lookup_bid = if all_entries.len() > 2 {
+        let ty = mb.add_type(&[ValType::I32], &[ValType::I32]);
+        let body = build_lookup_bid_helper(&all_entries);
+        Some(mb.add_func(ty, body))
+    } else {
+        None
+    };
+
     // Build `run(cpu_ptr: i32, entry_pc_off: i32) -> i32`.
-    let mut ctx = CompilerCtx::new(&cfg, opts, ty_run, fn_fma_f32, fn_fma_f64, g_fma_fallback, pic_globals);
+    let mut ctx = CompilerCtx::new(
+        &cfg,
+        opts,
+        ty_run,
+        fn_fma_f32,
+        fn_fma_f64,
+        fn_crc32,
+        fn_lookup_bid,
+        g_fma_fallback,
+        pic_globals,
+        dispatch_blocks,
+        dispatch_map,
+        loop_entry_map,
+        all_entries,
+    );
     ctx.compile_run_function();
 
     let run_body = ctx.fb.finish_body();
@@ -366,11 +580,17 @@ pub fn compile_page(code: &[u8], opts: &CompileOptions) -> Result<CompiledPage, 
     stats.num_pic_sites = ctx.pic_globals.len();
     stats.wasm_bytes_len = wasm_bytes.len();
 
+    // External entry points returned to the runtime cover ONLY the root page (`0..page_size`).
     let block_entries: Vec<(u32, u32)> = ctx
-        .dispatch_blocks
-        .iter()
-        .enumerate()
-        .map(|(d_idx, &bid)| (cfg.blocks[bid].start_off, d_idx as u32))
+        .all_entries
+        .into_iter()
+        .filter_map(|(off, code)| {
+            if off >= 0 && (off as u32) < opts.page_size {
+                Some((off as u32, code))
+            } else {
+                None
+            }
+        })
         .collect();
 
     Ok(CompiledPage {
@@ -383,20 +603,33 @@ pub fn compile_page(code: &[u8], opts: &CompileOptions) -> Result<CompiledPage, 
 }
 
 impl<'a> CompilerCtx<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cfg: &'a PageCfg,
         opts: &'a CompileOptions,
         ty_run: u32,
         fn_fma_f32: Option<u32>,
         fn_fma_f64: Option<u32>,
+        fn_crc32: Option<u32>,
+        fn_lookup_bid: Option<u32>,
         g_fma_fallback: Option<u32>,
         pic_globals: Vec<PicGlobals>,
+        dispatch_blocks: Vec<usize>,
+        dispatch_map: HashMap<usize, u32>,
+        loop_entry_map: HashMap<usize, (u32, u32)>,
+        all_entries: Vec<(i32, u32)>,
     ) -> Self {
         let mut fb = FuncBuilder::new(2);
         let l_cpu = 0;
         let l_entry_off = 1;
+        let l_base = fb.add_local(ValType::I64);
 
         let l_bid = fb.add_local(ValType::I32);
+        let l_loop_entry = if loop_entry_map.is_empty() {
+            None
+        } else {
+            Some(fb.add_local(ValType::I32))
+        };
         let l_budget = fb.add_local(ValType::I32);
         let l_budget_start = fb.add_local(ValType::I32);
 
@@ -494,15 +727,23 @@ impl<'a> CompilerCtx<'a> {
             )
         };
 
+        let has_loop =
+            !cfg.natural_loops.is_empty() || cfg.blocks.iter().any(|b| b.is_self_loop);
+        // Loop units amortize full register promotion over many iterations. Non-loop units only
+        // promote GPRs referenced >= 3 times (plus SP when used as memory base), cutting cold-reg
+        // prologue/epilogue traffic on call-heavy functions while keeping hot BEAM/awk/ABI regs fast!
         let mut gpr_locals = [None; 32];
         for r in 0..32u32 {
-            if (cfg.used_gprs & (1u32 << r)) != 0 {
+            let hot = has_loop
+                || cfg.gpr_use_counts[r as usize] >= 3
+                || (r == 31 && cfg.uses_sp_mem);
+            if hot && (cfg.used_gprs & (1u32 << r)) != 0 {
                 gpr_locals[r as usize] = Some(fb.add_local(ValType::I64));
             }
         }
 
         let mut vreg_locals = [None; 32];
-        if opts.enable_simd {
+        if opts.enable_simd && has_loop {
             for r in 0..32u32 {
                 if (cfg.used_vregs & (1u32 << r)) != 0 {
                     vreg_locals[r as usize] = Some(fb.add_local(ValType::V128));
@@ -510,13 +751,27 @@ impl<'a> CompilerCtx<'a> {
             }
         }
 
-        let mut dispatch_blocks = Vec::new();
-        let mut dispatch_map = HashMap::new();
+        let primary_entry = opts
+            .entry_offsets
+            .first()
+            .and_then(|&off| all_entries.iter().find(|&&(o, _)| o == off as i32).copied())
+            .or_else(|| all_entries.first().copied());
+
+        // Collect all intra-region `BL`/`BLR` return sites (`pc + 4`) for zero-call `RET` dispatch!
+        let mut ret_entries: Vec<(i32, u32)> = Vec::new();
         for blk in &cfg.blocks {
-            if !cfg.interior_blocks[blk.id] {
-                let d_idx = dispatch_blocks.len() as u32;
-                dispatch_map.insert(blk.id, d_idx);
-                dispatch_blocks.push(blk.id);
+            let is_call = matches!(
+                blk.term,
+                BlockTerm::BranchImm { is_bl: true, .. } | BlockTerm::Indirect { is_link: true, .. }
+            );
+            if is_call {
+                let ret_off = blk.start_off.wrapping_add((blk.insns.len() as i32) * 4);
+                if let Ok(idx) = all_entries.binary_search_by_key(&ret_off, |&(o, _)| o) {
+                    let pair = all_entries[idx];
+                    if !ret_entries.contains(&pair) {
+                        ret_entries.push(pair);
+                    }
+                }
             }
         }
 
@@ -528,11 +783,15 @@ impl<'a> CompilerCtx<'a> {
             ty_run,
             fn_fma_f32,
             fn_fma_f64,
+            fn_crc32,
+            fn_lookup_bid,
             g_fma_fallback,
             pic_globals,
             l_cpu,
             l_entry_off,
+            l_base,
             l_bid,
+            l_loop_entry,
             l_budget,
             l_budget_start,
             l_nzcv,
@@ -578,6 +837,10 @@ impl<'a> CompilerCtx<'a> {
             labels: Vec::new(),
             dispatch_map,
             dispatch_blocks,
+            loop_entry_map,
+            all_entries,
+            primary_entry,
+            ret_entries,
             pending_insns: 0,
         }
     }
@@ -716,6 +979,17 @@ impl<'a> CompilerCtx<'a> {
             self.fb.local_get(self.l_cpu);
             self.fb.local_get(self.l_t64_d);
             self.fb.i64_store(3, if r == 31 { OFF_SP_ACTIVE } else { off_x(r) });
+        }
+    }
+
+    /// Emit position-independent guest virtual address `l_base + (va - cfg.base_va)`.
+    #[inline]
+    pub(crate) fn emit_va(&mut self, va: u64) {
+        self.fb.local_get(self.l_base);
+        let delta = va.wrapping_sub(self.cfg.base_va) as i64;
+        if delta != 0 {
+            self.fb.i64_const(delta);
+            self.fb.i64_add();
         }
     }
 
@@ -907,22 +1181,6 @@ impl<'a> CompilerCtx<'a> {
         self.fb.i32_store(2, OFF_INSN_BUDGET);
     }
 
-    /// Flush state, store `pc` (top-of-stack `i64` or immediate), `exit_reason`, `exit_arg`, and `return`.
-    pub(crate) fn emit_exit_const_pc(&mut self, next_pc: u64, reason: u32, exit_arg: u64, keep_lazy: bool) {
-        self.emit_flush_state(keep_lazy);
-        self.fb.local_get(self.l_cpu);
-        self.fb.i64_const(next_pc as i64);
-        self.fb.i64_store(3, OFF_PC);
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_const(reason as i32);
-        self.fb.i32_store(2, OFF_EXIT_REASON);
-        self.fb.local_get(self.l_cpu);
-        self.fb.i64_const(exit_arg as i64);
-        self.fb.i64_store(3, OFF_EXIT_ARG);
-        self.fb.i32_const(reason as i32);
-        self.fb.return_();
-    }
-
     /// Flush state, store `pc` from `target_loc: i64`, `exit_reason`, `exit_arg` = `target_loc`, and `return`.
     pub(crate) fn emit_exit_dynamic_pc(&mut self, target_loc: u32, reason: u32, keep_lazy: bool) {
         self.emit_flush_state(keep_lazy);
@@ -939,62 +1197,126 @@ impl<'a> CompilerCtx<'a> {
         self.fb.return_();
     }
 
-    // ---- Entry dispatch binary search (`entry_pc_off -> l_bid`) ----
-    fn emit_entry_dispatch_search(&mut self, entries: &[(u32, u32)]) {
-        if entries.len() <= 4 {
-            for &(off, d_idx) in entries {
+    /// Unpack a non-negative `dispatch_code` in `l_t32_a` into `l_bid` (and `l_loop_entry` if present).
+    fn emit_unpack_dispatch_code(&mut self) {
+        if let Some(l_le) = self.l_loop_entry {
+            self.fb.local_get(self.l_t32_a);
+            self.fb.i32_const(0xFFFF);
+            self.fb.i32_and();
+            self.fb.local_set(self.l_bid);
+            self.fb.local_get(self.l_t32_a);
+            self.fb.i32_const(16);
+            self.fb.i32_shr_u();
+            self.fb.local_set(l_le);
+        } else {
+            self.fb.local_get(self.l_t32_a);
+            self.fb.local_set(self.l_bid);
+        }
+    }
+
+    /// Emit compact `l_entry_off` lookup leaving `l_t32_a >= 0` on hit or `-1` on miss.
+    fn emit_lookup_entry_off(&mut self) {
+        if let Some((p_off, p_code)) = self.primary_entry {
+            self.fb.local_get(self.l_entry_off);
+            self.fb.i32_const(p_off);
+            self.fb.i32_eq();
+            self.push_if(BlockType::Void);
+            self.fb.i32_const(p_code as i32);
+            self.fb.local_set(self.l_t32_a);
+            self.fb.else_();
+            if self.all_entries.len() <= 1 {
+                self.fb.i32_const(-1);
+                self.fb.local_set(self.l_t32_a);
+            } else if let Some(f) = self.fn_lookup_bid {
                 self.fb.local_get(self.l_entry_off);
-                self.fb.i32_const(off as i32);
-                self.fb.i32_eq();
-                self.push_if(BlockType::Void);
-                self.fb.i32_const(d_idx as i32);
-                self.fb.local_set(self.l_bid);
-                let found_depth = self.depth_of(LabelKind::Temp).unwrap();
-                // Jump out of the enclosing `$found` block (2 levels up: inside `if`, inside `search_block`).
-                // We use a dedicated label for search_block via `self.labels`!
-                let _ = found_depth;
-                let outer_depth = (self.labels.len() - 1) as u32;
-                self.fb.br(outer_depth);
-                self.pop_end();
+                self.fb.call(f);
+                self.fb.local_set(self.l_t32_a);
+            } else {
+                self.fb.i32_const(-1);
+                self.fb.local_set(self.l_t32_a);
+                let entries = self.all_entries.clone();
+                for &(off, code) in &entries {
+                    if off == p_off {
+                        continue;
+                    }
+                    self.fb.local_get(self.l_entry_off);
+                    self.fb.i32_const(off);
+                    self.fb.i32_eq();
+                    self.push_if(BlockType::Void);
+                    self.fb.i32_const(code as i32);
+                    self.fb.local_set(self.l_t32_a);
+                    self.pop_end();
+                }
             }
+            self.pop_end();
             return;
         }
-        let mid = entries.len() / 2;
-        let (mid_off, mid_d) = entries[mid];
-        self.fb.local_get(self.l_entry_off);
-        self.fb.i32_const(mid_off as i32);
-        self.fb.i32_lt_u();
-        self.push_if(BlockType::Void);
-        self.emit_entry_dispatch_search(&entries[..mid]);
-        self.fb.else_();
-        self.fb.local_get(self.l_entry_off);
-        self.fb.i32_const(mid_off as i32);
-        self.fb.i32_eq();
-        self.push_if(BlockType::Void);
-        self.fb.i32_const(mid_d as i32);
-        self.fb.local_set(self.l_bid);
-        let outer_depth = (self.labels.len() - 1) as u32;
-        self.fb.br(outer_depth);
-        self.pop_end();
-        self.emit_entry_dispatch_search(&entries[mid + 1..]);
-        self.pop_end();
+        if let Some(f) = self.fn_lookup_bid {
+            self.fb.local_get(self.l_entry_off);
+            self.fb.call(f);
+            self.fb.local_set(self.l_t32_a);
+        } else {
+            self.fb.i32_const(-1);
+            self.fb.local_set(self.l_t32_a);
+            let entries = self.all_entries.clone();
+            for &(off, code) in &entries {
+                self.fb.local_get(self.l_entry_off);
+                self.fb.i32_const(off);
+                self.fb.i32_eq();
+                self.push_if(BlockType::Void);
+                self.fb.i32_const(code as i32);
+                self.fb.local_set(self.l_t32_a);
+                self.pop_end();
+            }
+        }
+    }
+
+    /// Emit branch to shared `$BudgetExit` epilogue (materializing NZCV while optionally keeping lazy_flags).
+    fn emit_br_budget_exit_const(&mut self, next_pc: u64, keep_lazy: bool) {
+        let saved_lazy = self.lazy_flags;
+        self.emit_materialize_lazy_flags();
+        if keep_lazy {
+            self.lazy_flags = saved_lazy;
+        }
+        self.emit_va(next_pc);
+        self.fb.local_set(self.l_t64_a);
+        let depth = self.depth_of(LabelKind::BudgetExit).unwrap();
+        self.fb.br(depth);
+    }
+
+    fn emit_br_budget_exit_dynamic(&mut self, target_loc: u32, keep_lazy: bool) {
+        let saved_lazy = self.lazy_flags;
+        self.emit_materialize_lazy_flags();
+        if keep_lazy {
+            self.lazy_flags = saved_lazy;
+        }
+        if target_loc != self.l_t64_a {
+            self.fb.local_get(target_loc);
+            self.fb.local_set(self.l_t64_a);
+        }
+        let depth = self.depth_of(LabelKind::BudgetExit).unwrap();
+        self.fb.br(depth);
     }
 
     /// Emit the complete `run(cpu_ptr, entry_pc_off) -> i32` function body.
     fn compile_run_function(&mut self) {
-        let entries: Vec<(u32, u32)> = self
-            .dispatch_blocks
-            .iter()
-            .enumerate()
-            .map(|(d_idx, &bid)| (self.cfg.blocks[bid].start_off, d_idx as u32))
-            .collect();
+        // 0. Derive position-independent page base VA from live `JitCpuState.pc` so compiled
+        // physical code pages survive ASLR slides across `fork`/`execve` with zero recompiles.
+        self.fb.local_get(self.l_cpu);
+        self.fb.i64_load(3, OFF_PC);
+        self.fb.i64_const(!((self.opts.page_size as i64) - 1));
+        self.fb.i64_and();
+        self.fb.local_set(self.l_base);
 
         // 1. Fast entry offset lookup BEFORE loading GPRs (zero overhead on miss!).
-        self.push_block(LabelKind::Temp, BlockType::Void);
-        self.emit_entry_dispatch_search(&entries);
+        self.emit_lookup_entry_off();
+        self.fb.local_get(self.l_t32_a);
+        self.fb.i32_const(0);
+        self.fb.i32_lt_s();
+        self.push_if(BlockType::Void);
         // Miss: write BranchMiss without clobbering any GPRs!
         self.fb.local_get(self.l_cpu);
-        self.fb.i64_const(self.cfg.base_va as i64);
+        self.emit_va(self.cfg.base_va);
         self.fb.local_get(self.l_entry_off);
         self.fb.i64_extend_i32_u();
         self.fb.i64_add();
@@ -1012,6 +1334,7 @@ impl<'a> CompilerCtx<'a> {
         self.fb.i32_const(EXIT_BRANCH_MISS as i32);
         self.fb.return_();
         self.pop_end();
+        self.emit_unpack_dispatch_code();
 
         // 2. Prologue: load budget, promoted GPRs, Vregs, NZCV, and TLB state.
         self.fb.local_get(self.l_cpu);
@@ -1022,10 +1345,20 @@ impl<'a> CompilerCtx<'a> {
         self.emit_load_promoted_state();
         self.emit_load_tlb_state();
 
-        // 3. Superblock dispatcher loop with nested `BlockCase`s + structured loops!
+        // 3. Shared exit blocks (`SlowMemExit` -> `FaultExit` -> `BudgetExit` -> `TailCallExit`) enclosing `DispatchLoop`.
         let dispatch_blocks = self.dispatch_blocks.clone();
         let num_d = dispatch_blocks.len();
+        let has_mem = self.cfg.uses_memory;
+        let has_side_exit = self.opts.side_exit_slow_mem;
 
+        if has_side_exit {
+            self.push_block(LabelKind::SlowMemExit, BlockType::Void);
+        }
+        if has_mem && !has_side_exit {
+            self.push_block(LabelKind::FaultExit, BlockType::Void);
+        }
+        self.push_block(LabelKind::BudgetExit, BlockType::Void);
+        self.push_block(LabelKind::TailCallExit, BlockType::Void);
         self.push_loop(LabelKind::DispatchLoop, BlockType::Void);
 
         // Open nested blocks from last dispatch block down to 0 so ending BlockCase(bid) enters `bid`.
@@ -1048,10 +1381,38 @@ impl<'a> CompilerCtx<'a> {
             let next_top_bid = dispatch_blocks.get(d_idx + 1).copied();
 
             if let Some(&tail_bid) = self.cfg.natural_loops.get(&bid) {
-                // Multi-block reducible natural loop `[bid..=tail_bid]` (supports nested SelfLoops inside!)
+                // Multi-block reducible natural loop `[bid..=tail_bid]` (supports nested SelfLoops
+                // and multi-entry interior dispatch with zero overhead on back-edges!).
                 self.push_loop(LabelKind::NaturalLoop(bid), BlockType::Void);
                 for inner_bid in ((bid + 1)..=tail_bid).rev() {
                     self.push_block(LabelKind::InnerBlock(inner_bid), BlockType::Void);
+                }
+                if let Some(int_entries) = self.cfg.loop_interior_entries.get(&bid) {
+                    if let Some(l_le) = self.l_loop_entry {
+                        self.fb.local_get(l_le);
+                        self.push_if(BlockType::Void);
+                        self.fb.local_get(l_le);
+                        self.fb.i32_const(1);
+                        self.fb.i32_sub();
+                        self.fb.local_set(self.l_t32_a);
+                        self.fb.i32_const(0);
+                        self.fb.local_set(l_le);
+                        if int_entries.len() == 1 {
+                            let target_depth = self
+                                .depth_of(LabelKind::InnerBlock(int_entries[0]))
+                                .unwrap();
+                            self.fb.br(target_depth);
+                        } else {
+                            self.fb.local_get(self.l_t32_a);
+                            let targets: Vec<u32> = int_entries
+                                .iter()
+                                .map(|&k| self.depth_of(LabelKind::InnerBlock(k)).unwrap())
+                                .collect();
+                            let default_target = *targets.last().unwrap();
+                            self.fb.br_table(&targets, default_target);
+                        }
+                        self.pop_end();
+                    }
                 }
                 for cur_bid in bid..=tail_bid {
                     if cur_bid > bid {
@@ -1083,6 +1444,105 @@ impl<'a> CompilerCtx<'a> {
 
         self.pop_end(); // closes DispatchLoop
         self.fb.i32_const(EXIT_BUDGET_EXPIRED as i32);
+        self.fb.return_();
+
+        // Shared `$TailCallExit`: `l_t64_a` holds target VA, NZCV is materialized, pending_insns committed.
+        self.pop_end(); // closes TailCallExit
+        self.lazy_flags = LazyFlags::Materialized;
+        self.emit_cross_page_tail_call(self.l_t64_a, None, true);
+
+        // Shared `$BudgetExit`: `l_t64_a` holds next PC, NZCV is materialized, pending_insns committed.
+        self.pop_end(); // closes BudgetExit
+        self.lazy_flags = LazyFlags::Materialized;
+        self.emit_exit_dynamic_pc(self.l_t64_a, EXIT_BUDGET_EXPIRED, false);
+
+        // Shared `$FaultExit`: `l_t32_c` holds `extra` insn count; helper already updated PC/PSTATE/SP_ACTIVE!
+        if has_mem && !has_side_exit {
+            self.pop_end(); // closes FaultExit
+            self.lazy_flags = LazyFlags::Materialized;
+            self.emit_shared_fault_epilogue();
+        }
+
+        // Shared `$SlowMemExit`: `l_t64_a` holds faulting/missing `pc`, `l_t32_c` holds `pending_insns`
+        // (instructions completed BEFORE `pc`), NZCV already materialized!
+        if has_side_exit {
+            self.pop_end(); // closes SlowMemExit
+            self.lazy_flags = LazyFlags::Materialized;
+            self.fb.local_get(self.l_budget);
+            self.fb.local_get(self.l_t32_c);
+            self.fb.i32_sub();
+            self.fb.local_set(self.l_budget);
+            self.emit_exit_dynamic_pc(self.l_t64_a, EXIT_INTERP_ONE, false);
+        }
+    }
+
+    /// Branch to the shared `$SlowMemExit` epilogue BEFORE executing `pc` (zero call in hot loop!).
+    fn emit_br_slow_mem_exit(&mut self, pc: u64) {
+        let saved_lazy = self.lazy_flags;
+        self.emit_materialize_lazy_flags();
+        self.lazy_flags = saved_lazy;
+        self.emit_va(pc);
+        self.fb.local_set(self.l_t64_a);
+        self.fb.i32_const(self.pending_insns as i32);
+        self.fb.local_set(self.l_t32_c);
+        let depth = self.depth_of(LabelKind::SlowMemExit).unwrap();
+        self.fb.br(depth);
+    }
+
+    /// Emit the single shared `$FaultExit` epilogue per module:
+    /// commits `OFF_INSN_COUNT` & `OFF_INSN_BUDGET` using `l_t32_c` (`extra`), flushes `x[0..30]`
+    /// and `v[0..31]` WITHOUT clobbering exception-updated `OFF_SP_ACTIVE`, `OFF_PC`, or `OFF_PSTATE`,
+    /// and returns `OFF_EXIT_REASON` (or `EXIT_FAULT_OR_TRAP` if zero).
+    fn emit_shared_fault_epilogue(&mut self) {
+        self.fb.local_get(self.l_cpu);
+        self.fb.local_get(self.l_cpu);
+        self.fb.i64_load(3, OFF_INSN_COUNT);
+        self.fb.local_get(self.l_budget_start);
+        self.fb.local_get(self.l_budget);
+        self.fb.i32_sub();
+        self.fb.local_get(self.l_t32_c);
+        self.fb.i32_add();
+        self.fb.i64_extend_i32_u();
+        self.fb.i64_add();
+        self.fb.i64_store(3, OFF_INSN_COUNT);
+
+        self.fb.local_get(self.l_cpu);
+        self.fb.local_get(self.l_budget);
+        self.fb.local_get(self.l_t32_c);
+        self.fb.i32_sub();
+        self.fb.i32_store(2, OFF_INSN_BUDGET);
+
+        // Flush only GPRs x0..x30 (NOT r==31 SP_ACTIVE, which was stored before helper & switched to SP_EL1 on fault!)
+        for r in 0..31u32 {
+            if (self.cfg.written_gprs & (1u32 << r)) != 0 {
+                if let Some(loc) = self.gpr_locals[r as usize] {
+                    self.fb.local_get(self.l_cpu);
+                    self.fb.local_get(loc);
+                    self.fb.i64_store(3, off_x(r));
+                }
+            }
+        }
+        if self.opts.enable_simd {
+            for r in 0..32u32 {
+                if (self.cfg.written_vregs & (1u32 << r)) != 0 {
+                    if let Some(loc) = self.vreg_locals[r as usize] {
+                        self.fb.local_get(self.l_cpu);
+                        self.fb.local_get(loc);
+                        self.fb.v128_store(4, off_v(r));
+                    }
+                }
+            }
+        }
+        self.fb.local_get(self.l_cpu);
+        self.fb.i32_load(2, OFF_EXIT_REASON);
+        self.fb.local_tee(self.l_t32_a);
+        self.fb.i32_eqz();
+        self.push_if(BlockType::Void);
+        self.fb.i32_const(EXIT_FAULT_OR_TRAP as i32);
+        self.fb.return_();
+        self.pop_end();
+        self.fb.local_get(self.l_t32_a);
+        self.fb.return_();
     }
 
     fn compile_block(&mut self, bid: usize, physical_next_bid: Option<usize>, enclosing_nat_loop: Option<usize>) {
@@ -1094,9 +1554,41 @@ impl<'a> CompilerCtx<'a> {
         let mut i = 0usize;
         while i < num_insns {
             let insn = blk.insns[i];
-            let pc = self.cfg.base_va.wrapping_add(blk.start_off as u64 + (i as u64) * 4);
+            let pc = self
+                .cfg
+                .base_va
+                .wrapping_add((blk.start_off as i64).wrapping_add((i as i64) * 4) as u64);
             let is_last = i + 1 == num_insns;
             self.stats.num_insns += 1;
+
+            // Zero-branch `CCMP`/`CCMN` + `B.cond` fusion when NZCV is dead on both outgoing edges!
+            if i + 2 == num_insns {
+                if let BlockTerm::BranchCond {
+                    taken_va,
+                    fallthrough_va,
+                } = blk.term
+                {
+                    let br_insn = blk.insns[i + 1];
+                    let is_b_cond = ((br_insn >> 24) & 0xFF) == 0x54 && ((br_insn >> 4) & 1) == 0;
+                    if is_b_cond
+                        && !self.edge_nzcv_live(taken_va)
+                        && !self.edge_nzcv_live(fallthrough_va)
+                        && self.try_emit_fused_ccmp_bcond(
+                            bid,
+                            insn,
+                            br_insn,
+                            taken_va,
+                            fallthrough_va,
+                            physical_next_bid,
+                            enclosing_nat_loop,
+                        )
+                    {
+                        self.stats.num_insns += 1;
+                        self.stats.num_native_insns += 2;
+                        return;
+                    }
+                }
+            }
 
             if is_last {
                 // Check if this last instruction is a branch/trap terminator.
@@ -1107,7 +1599,7 @@ impl<'a> CompilerCtx<'a> {
                         self.pending_insns += 1;
                         self.stats.num_native_insns += 1;
                         if is_bl {
-                            self.fb.i64_const(pc.wrapping_add(4) as i64);
+                            self.emit_va(pc.wrapping_add(4));
                             self.emit_write_gpr(30);
                         }
                         self.emit_commit_pending_insns();
@@ -1162,39 +1654,164 @@ impl<'a> CompilerCtx<'a> {
         }
     }
 
+    /// Resolve `target_va` to an intra-region block ID if compiled inside this unit.
+    #[inline]
+    fn region_target_bid(&self, target_va: u64) -> Option<usize> {
+        if (target_va & 3) != 0 {
+            return None;
+        }
+        let rel = target_va.wrapping_sub(self.cfg.base_va) as i64;
+        let rel_i32 = i32::try_from(rel).ok()?;
+        self.cfg.off_to_block.get(&rel_i32).copied()
+    }
+
+    /// Returns true if NZCV may be read along the edge targeting `target_va`.
+    #[inline]
+    fn edge_nzcv_live(&self, target_va: u64) -> bool {
+        if let Some(tbid) = self.region_target_bid(target_va) {
+            return self.cfg.nzcv_live_in[tbid];
+        }
+        true
+    }
+
+    /// Try to fuse `CCMP`/`CCMN` + `B.cond` into a single zero-branch predicate (`c1 & c2` or `!c1 | c2`)
+    /// when NZCV is dead on both outgoing edges of `B.cond`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_fused_ccmp_bcond(
+        &mut self,
+        from_bid: usize,
+        ccmp_insn: u32,
+        br_insn: u32,
+        taken_va: u64,
+        fallthrough_va: u64,
+        physical_next_bid: Option<usize>,
+        enclosing_nat_loop: Option<usize>,
+    ) -> bool {
+        let top = (ccmp_insn >> 25) & 0xF;
+        if top != 0b0101 && top != 0b1101 {
+            return false;
+        }
+        let op1 = (ccmp_insn >> 28) & 1;
+        let op2 = (ccmp_insn >> 21) & 0xF;
+        let s = ((ccmp_insn >> 29) & 1) != 0;
+        let o2 = (ccmp_insn >> 10) & 1;
+        let o3 = (ccmp_insn >> 4) & 1;
+        if op1 != 1 || op2 != 0b0010 || !s || o2 != 0 || o3 != 0 {
+            return false;
+        }
+        let sf = (ccmp_insn >> 31) != 0;
+        let is_sub = ((ccmp_insn >> 30) & 1) != 0; // true = CCMP, false = CCMN
+        let is_imm = ((ccmp_insn >> 11) & 1) != 0;
+        let cond1 = (ccmp_insn >> 12) & 0xF;
+        let nzcv_imm = ccmp_insn & 0xF;
+        let rn = (ccmp_insn >> 5) & 0x1F;
+        let rm_or_imm = (ccmp_insn >> 16) & 0x1F;
+        let cond2 = br_insn & 0xF;
+
+        // For CCMN, only fuse conditions that evaluate directly without materialization (0..=7).
+        if !is_sub && (8..14).contains(&cond2) {
+            return false;
+        }
+
+        self.stats.num_fused_conds += 1;
+        self.pending_insns += 2;
+
+        if (cond2 & 0xE) == 0xE {
+            self.fb.i32_const(1);
+            self.fb.local_set(self.l_t32_a);
+        } else {
+            let c2_false = eval_const_nzcv(cond2, nzcv_imm);
+            // Evaluate `cond1` (0/1) -> `l_t32_b`
+            self.emit_eval_cond(cond1);
+            self.fb.local_set(self.l_t32_b);
+
+            // Evaluate `cond2` on `rn - rhs` (CCMP) or `rn + rhs` (CCMN) -> stack (0/1)
+            let fl_lhs = self.l_fl_lhs.unwrap();
+            self.emit_read_gpr(rn);
+            self.fb.local_set(fl_lhs);
+
+            if is_sub {
+                if is_imm {
+                    self.emit_eval_sub_cond(sf, cond2, Some(fl_lhs), None, Some(rm_or_imm as u64), None);
+                } else {
+                    let fl_rhs = self.l_fl_rhs.unwrap();
+                    self.emit_read_gpr(rm_or_imm);
+                    self.fb.local_set(fl_rhs);
+                    self.emit_eval_sub_cond(sf, cond2, Some(fl_lhs), Some(fl_rhs), None, None);
+                }
+            } else {
+                let fl_rhs = self.l_fl_rhs.unwrap();
+                let fl_res = self.l_fl_res.unwrap();
+                if is_imm {
+                    self.fb.i64_const(rm_or_imm as i64);
+                } else {
+                    self.emit_read_gpr(rm_or_imm);
+                }
+                self.fb.local_set(fl_rhs);
+                self.fb.local_get(fl_lhs);
+                self.fb.local_get(fl_rhs);
+                self.fb.i64_add();
+                self.fb.local_set(fl_res);
+                if cond2 <= 5 {
+                    self.emit_eval_add_fast_cond(sf, cond2, fl_lhs, fl_res);
+                } else {
+                    self.emit_eval_add_overflow_cond(sf, cond2, fl_lhs, fl_rhs, fl_res);
+                }
+            }
+
+            if c2_false {
+                // (!c1) | c2_true
+                self.fb.local_get(self.l_t32_b);
+                self.fb.i32_eqz();
+                self.fb.i32_or();
+            } else {
+                // c1 & c2_true
+                self.fb.local_get(self.l_t32_b);
+                self.fb.i32_and();
+            }
+            self.fb.local_set(self.l_t32_a);
+        }
+
+        self.lazy_flags = LazyFlags::Materialized;
+        self.emit_commit_pending_insns();
+        self.emit_cond_branch_dispatch(
+            from_bid,
+            taken_va,
+            fallthrough_va,
+            false,
+            false,
+            physical_next_bid,
+            enclosing_nat_loop,
+        );
+        true
+    }
+
     // ---- Intra-page & cross-page control transfer ----
     fn emit_branch_to_const(
         &mut self,
         from_bid: usize,
         target_va: u64,
-        nzcv_live_out: bool,
+        _nzcv_live_out: bool,
         physical_next_bid: Option<usize>,
         enclosing_nat_loop: Option<usize>,
     ) {
-        let target_bid = if target_va >= self.cfg.base_va
-            && target_va < self.cfg.base_va.wrapping_add(self.cfg.page_size as u64)
-            && (target_va & 3) == 0
-        {
-            let off = (target_va - self.cfg.base_va) as u32;
-            self.cfg.off_to_block.get(&off).copied()
-        } else {
-            None
-        };
+        let target_bid = self.region_target_bid(target_va);
 
         if let Some(tbid) = target_bid {
+            let edge_live = self.cfg.nzcv_live_in[tbid];
             // Check whether this is a back-edge (needs budget check!).
             let is_back_edge = tbid <= from_bid;
             if is_back_edge {
-                // Check budget <= 0 -> cold BudgetExpired exit (materializes exact NZCV!).
+                // Check budget <= 0 -> shared `$BudgetExit` (materializes exact NZCV!).
                 self.fb.local_get(self.l_budget);
                 self.fb.i32_const(0);
                 self.fb.i32_le_s();
                 self.push_if(BlockType::Void);
-                self.emit_exit_const_pc(target_va, EXIT_BUDGET_EXPIRED, 0, true);
+                self.emit_br_budget_exit_const(target_va, true);
                 self.pop_end();
             }
 
-            if nzcv_live_out {
+            if edge_live {
                 self.emit_materialize_lazy_flags();
             } else {
                 self.lazy_flags = LazyFlags::Materialized;
@@ -1238,12 +1855,25 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.br(depth);
                 return;
             }
+            if let Some(&(d_h, sub_idx)) = self.loop_entry_map.get(&tbid) {
+                self.fb.i32_const(d_h as i32);
+                self.fb.local_set(self.l_bid);
+                if let Some(l_le) = self.l_loop_entry {
+                    self.fb.i32_const(sub_idx as i32);
+                    self.fb.local_set(l_le);
+                }
+                let depth = self.depth_of(LabelKind::DispatchLoop).unwrap();
+                self.fb.br(depth);
+                return;
+            }
         }
 
-        // Cross-page branch: check budget, then try `return_call_indirect` chain table!
-        self.fb.i64_const(target_va as i64);
+        // Cross-page branch: jump to single shared `$TailCallExit` epilogue!
+        self.emit_materialize_lazy_flags();
+        self.emit_va(target_va);
         self.fb.local_set(self.l_t64_a);
-        self.emit_cross_page_tail_call(self.l_t64_a, None, true);
+        let depth = self.depth_of(LabelKind::TailCallExit).unwrap();
+        self.fb.br(depth);
     }
 
     /// Emit conditional branch (`B.cond`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`) with direct hot-loop `br_if`!
@@ -1254,7 +1884,7 @@ impl<'a> CompilerCtx<'a> {
         insn: u32,
         taken_va: u64,
         fallthrough_va: u64,
-        nzcv_live_out: bool,
+        _nzcv_live_out: bool,
         physical_next_bid: Option<usize>,
         enclosing_nat_loop: Option<usize>,
     ) {
@@ -1314,16 +1944,32 @@ impl<'a> CompilerCtx<'a> {
         }
 
         self.emit_commit_pending_insns();
+        let taken_live = self.edge_nzcv_live(taken_va);
+        let fall_live = self.edge_nzcv_live(fallthrough_va);
+        self.emit_cond_branch_dispatch(
+            from_bid,
+            taken_va,
+            fallthrough_va,
+            taken_live,
+            fall_live,
+            physical_next_bid,
+            enclosing_nat_loop,
+        );
+    }
 
-        // Check if `taken_va` is a direct hot loop back-edge (SelfLoop or NaturalLoop) AND NZCV is dead inside loop!
-        let taken_bid = if taken_va >= self.cfg.base_va
-            && taken_va < self.cfg.base_va.wrapping_add(self.cfg.page_size as u64)
-            && (taken_va & 3) == 0
-        {
-            self.cfg.off_to_block.get(&((taken_va - self.cfg.base_va) as u32)).copied()
-        } else {
-            None
-        };
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cond_branch_dispatch(
+        &mut self,
+        from_bid: usize,
+        taken_va: u64,
+        fallthrough_va: u64,
+        taken_live: bool,
+        fall_live: bool,
+        physical_next_bid: Option<usize>,
+        enclosing_nat_loop: Option<usize>,
+    ) {
+        // Check if `taken_va` is a direct hot loop back-edge (SelfLoop or NaturalLoop) AND NZCV is dead on taken edge!
+        let taken_bid = self.region_target_bid(taken_va);
 
         let direct_loop_depth = taken_bid.and_then(|tbid| {
             if tbid == from_bid {
@@ -1336,7 +1982,7 @@ impl<'a> CompilerCtx<'a> {
         });
 
         if let Some(loop_depth) = direct_loop_depth {
-            if !nzcv_live_out {
+            if !taken_live {
                 // Ultra-hot structured loop back-edge!
                 // If (cond) { br_if $loop (budget > 0); cold exit_budget; } -> compiles to `cbz; subs; b.gt`!
                 self.fb.local_get(self.l_t32_a);
@@ -1345,17 +1991,17 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.i32_const(0);
                 self.fb.i32_gt_s();
                 self.fb.br_if(loop_depth + 1);
-                self.emit_exit_const_pc(taken_va, EXIT_BUDGET_EXPIRED, 0, true);
+                self.emit_br_budget_exit_const(taken_va, true);
                 self.pop_end();
 
                 // Fallthrough (loop exited).
-                self.emit_branch_to_const(from_bid, fallthrough_va, nzcv_live_out, physical_next_bid, enclosing_nat_loop);
+                self.emit_branch_to_const(from_bid, fallthrough_va, fall_live, physical_next_bid, enclosing_nat_loop);
                 return;
             }
         }
 
-        // Direct forward `br_if` optimization when taken target is a forward block!
-        if !nzcv_live_out {
+        // Direct forward `br_if` optimization when taken target is a forward block and NZCV is dead on taken edge!
+        if !taken_live {
             if let Some(tbid) = taken_bid {
                 if tbid > from_bid {
                     let fwd_depth = self
@@ -1367,7 +2013,7 @@ impl<'a> CompilerCtx<'a> {
                         self.emit_branch_to_const(
                             from_bid,
                             fallthrough_va,
-                            nzcv_live_out,
+                            fall_live,
                             physical_next_bid,
                             enclosing_nat_loop,
                         );
@@ -1381,13 +2027,13 @@ impl<'a> CompilerCtx<'a> {
         let saved_lazy = self.lazy_flags;
         self.fb.local_get(self.l_t32_a);
         self.push_if(BlockType::Void);
-        self.emit_branch_to_const(from_bid, taken_va, nzcv_live_out, None, enclosing_nat_loop);
+        self.emit_branch_to_const(from_bid, taken_va, taken_live, None, enclosing_nat_loop);
         self.pop_end();
         self.lazy_flags = saved_lazy;
         self.emit_branch_to_const(
             from_bid,
             fallthrough_va,
-            nzcv_live_out,
+            fall_live,
             physical_next_bid,
             enclosing_nat_loop,
         );
@@ -1417,7 +2063,7 @@ impl<'a> CompilerCtx<'a> {
         self.fb.local_set(self.l_t64_a);
 
         if is_link {
-            self.fb.i64_const(pc.wrapping_add(4) as i64);
+            self.emit_va(pc.wrapping_add(4));
             self.emit_write_gpr(30);
         }
 
@@ -1428,80 +2074,72 @@ impl<'a> CompilerCtx<'a> {
         self.fb.i32_const(0);
         self.fb.i32_le_s();
         self.push_if(BlockType::Void);
-        self.emit_exit_dynamic_pc(self.l_t64_a, EXIT_BUDGET_EXPIRED, true);
+        self.emit_br_budget_exit_dynamic(self.l_t64_a, true);
         self.pop_end();
 
-        // Check if target is intra-page (`(target - base_va) < page_size && (target & 3) == 0`).
-        let entries: Vec<(u32, u32)> = self
-            .dispatch_blocks
-            .iter()
-            .enumerate()
-            .map(|(d_idx, &bid)| (self.cfg.blocks[bid].start_off, d_idx as u32))
-            .collect();
-
-        self.fb.local_get(self.l_t64_a);
-        self.fb.i64_const(self.cfg.base_va as i64);
-        self.fb.i64_sub();
-        self.fb.local_tee(self.l_t64_b);
-        self.fb.i64_const(self.cfg.page_size as i64);
-        self.fb.i64_lt_u();
-        self.push_if(BlockType::Void);
-        // Materialize NZCV before intra-page indirect jump.
-        let saved_lazy = self.lazy_flags;
-        self.emit_materialize_lazy_flags();
-        // Search compiled entries using `l_entry_off` as search key!
-        self.fb.local_get(self.l_t64_b);
-        self.fb.i32_wrap_i64();
-        self.fb.local_set(self.l_entry_off);
-
-        let dispatch_depth_before = self.depth_of(LabelKind::DispatchLoop).unwrap();
-        self.emit_intra_indirect_search(&entries, dispatch_depth_before);
-        // Intra-page target not compiled yet -> exit with BranchMiss.
-        self.emit_exit_dynamic_pc(self.l_t64_a, EXIT_BRANCH_MISS, true);
-        self.pop_end();
-        self.lazy_flags = saved_lazy;
-
-        // Cross-page indirect branch: 2-way inline PIC + `jit_chain_ptr` + `return_call_indirect`!
-        let pic = pic_site.and_then(|s| self.pic_globals.get(s).copied());
-        self.emit_cross_page_tail_call(self.l_t64_a, pic, false);
-    }
-
-    fn emit_intra_indirect_search(&mut self, entries: &[(u32, u32)], base_dispatch_depth: u32) {
-        let extra = (self.labels.len() as u32) - (base_dispatch_depth + 1);
-        let _ = extra;
-        if entries.len() <= 4 {
-            for &(off, d_idx) in entries {
-                self.fb.local_get(self.l_entry_off);
-                self.fb.i32_const(off as i32);
-                self.fb.i32_eq();
-                self.push_if(BlockType::Void);
-                self.fb.i32_const(d_idx as i32);
-                self.fb.local_set(self.l_bid);
-                let d = self.depth_of(LabelKind::DispatchLoop).unwrap();
-                self.fb.br(d);
-                self.pop_end();
+        // Check if target lies within this unit's region VA span (`(target - (l_base + min_rel_off)) < region_span`).
+        // Leaf units with zero intra-region `BL`/`BLR` return sites skip intra-region lookup on `RET`!
+        let is_ret = opc == 2;
+        if !(is_ret && self.ret_entries.is_empty()) {
+            self.fb.local_get(self.l_t64_a);
+            self.emit_va(self.cfg.base_va);
+            self.fb.i64_sub();
+            self.fb.local_tee(self.l_t64_b);
+            if self.cfg.min_rel_off != 0 {
+                self.fb.i64_const(self.cfg.min_rel_off as i64);
+                self.fb.i64_sub();
             }
-            return;
+            self.fb.i64_const(self.cfg.region_span as i64);
+            self.fb.i64_lt_u();
+            self.push_if(BlockType::Void);
+            // Materialize NZCV before intra-region indirect jump (`RET` / `BR` / `BLR`).
+            let saved_lazy = self.lazy_flags;
+            self.emit_materialize_lazy_flags();
+            self.fb.local_get(self.l_t64_b);
+            self.fb.i32_wrap_i64();
+            self.fb.local_set(self.l_entry_off);
+
+            if is_ret && self.ret_entries.len() <= 6 {
+                // Fast inline return-site dispatch (zero call to `fn_lookup_bid`!).
+                let rets = self.ret_entries.clone();
+                self.fb.i32_const(-1);
+                self.fb.local_set(self.l_t32_a);
+                for &(off, code) in &rets {
+                    self.fb.local_get(self.l_entry_off);
+                    self.fb.i32_const(off);
+                    self.fb.i32_eq();
+                    self.push_if(BlockType::Void);
+                    self.fb.i32_const(code as i32);
+                    self.fb.local_set(self.l_t32_a);
+                    self.pop_end();
+                }
+            } else {
+                self.emit_lookup_entry_off();
+            }
+            self.fb.local_get(self.l_t32_a);
+            self.fb.i32_const(0);
+            self.fb.i32_ge_s();
+            self.push_if(BlockType::Void);
+            self.emit_unpack_dispatch_code();
+            let d = self.depth_of(LabelKind::DispatchLoop).unwrap();
+            self.fb.br(d);
+            self.pop_end();
+            // Target is within the VA span but in a sibling unit: probe `jit_chain` via `$TailCallExit`!
+            let depth = self.depth_of(LabelKind::TailCallExit).unwrap();
+            self.fb.br(depth);
+            self.pop_end();
+            self.lazy_flags = saved_lazy;
         }
-        let mid = entries.len() / 2;
-        let (mid_off, mid_d) = entries[mid];
-        self.fb.local_get(self.l_entry_off);
-        self.fb.i32_const(mid_off as i32);
-        self.fb.i32_lt_u();
-        self.push_if(BlockType::Void);
-        self.emit_intra_indirect_search(&entries[..mid], base_dispatch_depth);
-        self.fb.else_();
-        self.fb.local_get(self.l_entry_off);
-        self.fb.i32_const(mid_off as i32);
-        self.fb.i32_eq();
-        self.push_if(BlockType::Void);
-        self.fb.i32_const(mid_d as i32);
-        self.fb.local_set(self.l_bid);
-        let d = self.depth_of(LabelKind::DispatchLoop).unwrap();
-        self.fb.br(d);
-        self.pop_end();
-        self.emit_intra_indirect_search(&entries[mid + 1..], base_dispatch_depth);
-        self.pop_end();
+
+        // Cross-page indirect branch: 2-way inline PIC (if allocated) or shared `$TailCallExit`!
+        let pic = pic_site.and_then(|s| self.pic_globals.get(s).copied());
+        if pic.is_some() {
+            self.emit_cross_page_tail_call(self.l_t64_a, pic, false);
+        } else {
+            self.emit_materialize_lazy_flags();
+            let depth = self.depth_of(LabelKind::TailCallExit).unwrap();
+            self.fb.br(depth);
+        }
     }
 
     /// Emit cross-page `return_call_indirect` lookup via optional 2-way inline PIC + `jit_chain_ptr`.
@@ -1697,11 +2335,11 @@ impl<'a> CompilerCtx<'a> {
         self.emit_commit_pending_insns();
         self.emit_flush_state(false);
         self.fb.local_get(self.l_cpu);
-        self.fb.i64_const(pc as i64);
+        self.emit_va(pc);
         self.fb.i64_store(3, OFF_PC);
 
         self.fb.local_get(self.l_cpu);
-        self.fb.i64_const(pc as i64);
+        self.emit_va(pc);
         self.fb.call(FN_INTERP_ONE);
         self.push_if(BlockType::Void);
         self.fb.local_get(self.l_cpu);
@@ -1726,7 +2364,7 @@ impl<'a> CompilerCtx<'a> {
         // Reload budget, promoted GPRs, Vregs, NZCV, and TLB state (and verify PC == pc + 4!).
         self.fb.local_get(self.l_cpu);
         self.fb.i64_load(3, OFF_PC);
-        self.fb.i64_const(pc.wrapping_add(4) as i64);
+        self.emit_va(pc.wrapping_add(4));
         self.fb.i64_ne();
         self.push_if(BlockType::Void);
         self.fb.local_get(self.l_cpu);
@@ -1803,6 +2441,26 @@ impl<'a> CompilerCtx<'a> {
                         if is_64 { self.fb.i64_const(0); self.fb.i64_ge_s(); }
                         else { self.fb.i32_wrap_i64(); self.fb.i32_const(0); self.fb.i32_ge_s(); }
                     }
+                    6 | 7 if imm > 0 && (if is_64 { (imm as i64) > 0 } else { (imm as u32 as i32) > 0 }) => {
+                        // Fast constant-sub overflow: `lhs - imm` overflows signed iff
+                        // `res in [INT_MIN - imm, INT_MIN - 1]` <=> `(res - (INT_MIN - imm)) <u imm`!
+                        self.fb.local_get(res_local);
+                        if is_64 {
+                            let lo = (i64::MIN as u64).wrapping_sub(imm);
+                            self.fb.i64_const(lo as i64);
+                            self.fb.i64_sub();
+                            self.fb.i64_const(imm as i64);
+                            if cond == 6 { self.fb.i64_lt_u(); } else { self.fb.i64_ge_u(); }
+                        } else {
+                            let imm32 = imm as u32;
+                            let lo = (i32::MIN as u32).wrapping_sub(imm32);
+                            self.fb.i32_wrap_i64();
+                            self.fb.i32_const(lo as i32);
+                            self.fb.i32_sub();
+                            self.fb.i32_const(imm32 as i32);
+                            if cond == 6 { self.fb.i32_lt_u(); } else { self.fb.i32_ge_u(); }
+                        }
+                    }
                     _ => {
                         // Reconstruct lhs = res + imm into l_t64_c
                         self.fb.local_get(res_local);
@@ -1857,10 +2515,15 @@ impl<'a> CompilerCtx<'a> {
             LazyFlags::Add { is_64 } => {
                 let res_local = self.l_fl_res.unwrap();
                 let lhs_local = self.l_fl_lhs.unwrap();
+                let rhs_local = self.l_fl_rhs.unwrap();
                 match cond {
                     0..=5 => {
                         self.stats.num_fused_conds += 1;
                         self.emit_eval_add_fast_cond(is_64, cond, lhs_local, res_local);
+                    }
+                    6 | 7 => {
+                        self.stats.num_fused_conds += 1;
+                        self.emit_eval_add_overflow_cond(is_64, cond, lhs_local, rhs_local, res_local);
                     }
                     _ => {
                         self.emit_materialize_lazy_flags();
@@ -1882,12 +2545,59 @@ impl<'a> CompilerCtx<'a> {
                         self.fb.local_set(self.l_t64_c);
                         self.emit_eval_add_fast_cond(is_64, cond, self.l_t64_c, res_local);
                     }
+                    6 | 7 if imm > 0 && (if is_64 { (imm as i64) > 0 } else { (imm as u32 as i32) > 0 }) => {
+                        // Fast constant-add overflow: `lhs + imm` overflows signed iff
+                        // `res in [INT_MIN, INT_MIN + imm - 1]` <=> `(res - INT_MIN) <u imm`!
+                        self.stats.num_fused_conds += 1;
+                        self.fb.local_get(res_local);
+                        if is_64 {
+                            self.fb.i64_const(i64::MIN);
+                            self.fb.i64_sub();
+                            self.fb.i64_const(imm as i64);
+                            if cond == 6 { self.fb.i64_lt_u(); } else { self.fb.i64_ge_u(); }
+                        } else {
+                            self.fb.i32_wrap_i64();
+                            self.fb.i32_const(i32::MIN);
+                            self.fb.i32_sub();
+                            self.fb.i32_const(imm as u32 as i32);
+                            if cond == 6 { self.fb.i32_lt_u(); } else { self.fb.i32_ge_u(); }
+                        }
+                    }
                     _ => {
                         self.emit_materialize_lazy_flags();
                         self.emit_eval_cond_from_nzcv(cond);
                     }
                 }
             }
+        }
+    }
+
+    /// Evaluate `VS` (6) or `VC` (7) directly for `res = lhs + rhs`: `V = ((lhs ^ res) & (rhs ^ res)) <s 0`.
+    fn emit_eval_add_overflow_cond(&mut self, is_64: bool, cond: u32, lhs_loc: u32, rhs_loc: u32, res_loc: u32) {
+        if is_64 {
+            self.fb.local_get(lhs_loc);
+            self.fb.local_get(res_loc);
+            self.fb.i64_xor();
+            self.fb.local_get(rhs_loc);
+            self.fb.local_get(res_loc);
+            self.fb.i64_xor();
+            self.fb.i64_and();
+            self.fb.i64_const(0);
+            if cond == 6 { self.fb.i64_lt_s(); } else { self.fb.i64_ge_s(); }
+        } else {
+            self.fb.local_get(lhs_loc);
+            self.fb.i32_wrap_i64();
+            self.fb.local_get(res_loc);
+            self.fb.i32_wrap_i64();
+            self.fb.i32_xor();
+            self.fb.local_get(rhs_loc);
+            self.fb.i32_wrap_i64();
+            self.fb.local_get(res_loc);
+            self.fb.i32_wrap_i64();
+            self.fb.i32_xor();
+            self.fb.i32_and();
+            self.fb.i32_const(0);
+            if cond == 6 { self.fb.i32_lt_s(); } else { self.fb.i32_ge_s(); }
         }
     }
 
@@ -2442,7 +3152,7 @@ impl<'a> CompilerCtx<'a> {
                     sign_extend(imm21, 21)
                 };
                 let base = if is_adrp { pc & !0xFFF } else { pc };
-                self.fb.i64_const(base.wrapping_add(offset) as i64);
+                self.emit_va(base.wrapping_add(offset));
                 self.emit_write_gpr(rd);
                 true
             }
@@ -2918,6 +3628,100 @@ impl<'a> CompilerCtx<'a> {
             self.fb.local_get(self.l_cpu);
             self.fb.i64_load(3, OFF_TPIDR_EL1);
             self.emit_write_gpr(rt);
+            return true;
+        }
+        // Inline `MRS Xt, DAIF` for kernel TTBR1 pages (EL1 guaranteed; XNU ml_set_interrupts_enabled!)
+        if is_mrs_daif(insn) && (self.cfg.base_va >> 55) != 0 {
+            let rt = insn & 0x1F;
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_PSTATE);
+            self.fb.i32_const(0x3C0);
+            self.fb.i32_and();
+            self.fb.i64_extend_i32_u();
+            self.emit_write_gpr(rt);
+            return true;
+        }
+        // Inline `MSR DAIFSet, #imm4` for kernel TTBR1 pages (setting mask bits can never wake an IRQ/FIQ!)
+        if is_msr_daifset(insn) && (self.cfg.base_va >> 55) != 0 {
+            let imm4 = (insn >> 8) & 0xF;
+            if imm4 != 0 {
+                self.fb.local_get(self.l_cpu);
+                self.fb.local_get(self.l_cpu);
+                self.fb.i32_load(2, OFF_PSTATE);
+                self.fb.i32_const((imm4 << 6) as i32);
+                self.fb.i32_or();
+                self.fb.i32_store(2, OFF_PSTATE);
+            }
+            return true;
+        }
+        // Inline `MRS Xt, CNTVCT_EL0` / `CNTPCT_EL0` in single-core mode (BEAM scheduler / rtclock hotpath!).
+        if is_mrs_cntvct_or_cntpct(insn) && !self.opts.smp {
+            let rt = insn & 0x1F;
+            self.emit_materialize_lazy_flags();
+            // Load cnt_shift -> l_t32_a (`6` = wall-clock, `1` = synthetic, `-1` = fallback)
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_CNT_SHIFT);
+            self.fb.local_tee(self.l_t32_a);
+            self.fb.i32_const(-1);
+            self.fb.i32_eq();
+            self.push_if(BlockType::Void);
+            self.emit_interp_fallback_inline(pc);
+            self.fb.else_();
+            // cur_insn = OFF_INSN_COUNT + (l_budget_start - l_budget) + (pending_insns + 1) -> l_t64_a
+            // (matches the interpreter, which increments `insn_count` before executing the instruction).
+            self.fb.local_get(self.l_cpu);
+            self.fb.i64_load(3, OFF_INSN_COUNT);
+            self.fb.local_get(self.l_budget_start);
+            self.fb.local_get(self.l_budget);
+            self.fb.i32_sub();
+            self.fb.i32_const((self.pending_insns + 1) as i32);
+            self.fb.i32_add();
+            self.fb.i64_extend_i32_u();
+            self.fb.i64_add();
+            self.fb.local_set(self.l_t64_a);
+
+            self.fb.local_get(self.l_t32_a);
+            self.fb.i32_const(6);
+            self.fb.i32_eq();
+            self.push_if(BlockType::I64);
+            // Wall-clock mode: cnt_base + min(saturating_sub(cur_insn, cnt_start_insn) >> 6, 24000)
+            self.fb.local_get(self.l_cpu);
+            self.fb.i64_load(3, OFF_CNT_START_INSN);
+            self.fb.local_set(self.l_t64_b);
+            self.fb.local_get(self.l_t64_a);
+            self.fb.local_get(self.l_t64_b);
+            self.fb.i64_ge_u();
+            self.push_if(BlockType::I64);
+            self.fb.local_get(self.l_t64_a);
+            self.fb.local_get(self.l_t64_b);
+            self.fb.i64_sub();
+            self.fb.i64_const(6);
+            self.fb.i64_shr_u();
+            self.fb.local_tee(self.l_t64_c);
+            self.fb.i64_const(24_000);
+            self.fb.i64_gt_u();
+            self.push_if(BlockType::I64);
+            self.fb.i64_const(24_000);
+            self.fb.else_();
+            self.fb.local_get(self.l_t64_c);
+            self.pop_end();
+            self.fb.else_();
+            self.fb.i64_const(0);
+            self.pop_end();
+            self.fb.local_get(self.l_cpu);
+            self.fb.i64_load(3, OFF_CNT_BASE);
+            self.fb.i64_add();
+            self.fb.else_();
+            // Synthetic mode: cnt_base + (cur_insn >> 1)
+            self.fb.local_get(self.l_cpu);
+            self.fb.i64_load(3, OFF_CNT_BASE);
+            self.fb.local_get(self.l_t64_a);
+            self.fb.i64_const(1);
+            self.fb.i64_shr_u();
+            self.fb.i64_add();
+            self.pop_end();
+            self.emit_write_gpr(rt);
+            self.pop_end();
             return true;
         }
         false
@@ -3636,6 +4440,31 @@ impl<'a> CompilerCtx<'a> {
                             self.emit_write_gpr(rd);
                             true
                         }
+                        0b010000..=0b010111 => {
+                            // CRC32{B,H,W,X} & CRC32C{B,H,W,X}
+                            let is_x = (opcode & 3) == 3;
+                            if sf != is_x {
+                                return false;
+                            }
+                            let Some(fn_crc) = self.fn_crc32 else {
+                                return false;
+                            };
+                            let nbits: i32 = 8 << (opcode & 3);
+                            let poly: i32 = if (opcode & 4) != 0 {
+                                0x82F6_3B78u32 as i32
+                            } else {
+                                0xEDB8_8320u32 as i32
+                            };
+                            self.emit_read_gpr(rn);
+                            self.fb.i32_wrap_i64();
+                            self.emit_read_gpr(rm);
+                            self.fb.i32_const(nbits);
+                            self.fb.i32_const(poly);
+                            self.fb.call(fn_crc);
+                            self.fb.i64_extend_i32_u();
+                            self.emit_write_gpr(rd);
+                            true
+                        }
                         _ => false,
                     }
                 } else {
@@ -3940,6 +4769,16 @@ impl<'a> CompilerCtx<'a> {
     /// Translate guest VA in `l_va` for an access of `access_bytes` bytes (`1, 2, 4, 8, 16, 32, 64`).
     /// Leaves `i32` (`1` = fastpath hit with `l_host_addr` populated, `0` = slowpath needed) on stack!
     pub(crate) fn emit_fast_tlb_lookup(&mut self, slot: BaseCacheSlot, is_write: bool, access_bytes: u32) {
+        self.emit_fast_tlb_lookup_inner(slot, is_write, access_bytes, true);
+    }
+
+    fn emit_fast_tlb_lookup_inner(
+        &mut self,
+        slot: BaseCacheSlot,
+        is_write: bool,
+        access_bytes: u32,
+        check_excl: bool,
+    ) {
         let l_va = self.l_va.unwrap();
         let l_va_page = self.l_va_page.unwrap();
         let l_page_off = self.l_page_off.unwrap();
@@ -3969,7 +4808,7 @@ impl<'a> CompilerCtx<'a> {
         self.push_block(LabelKind::Temp, BlockType::I32);
 
         // If write and excl_valid != 0 -> bail to slow path (0)!
-        if is_write {
+        if is_write && check_excl {
             self.fb.local_get(self.l_excl_valid.unwrap());
             self.push_if(BlockType::Void);
             self.fb.i32_const(0);
@@ -4142,35 +4981,90 @@ impl<'a> CompilerCtx<'a> {
         self.fb.i32_store(2, OFF_INSN_BUDGET);
 
         self.fb.local_get(self.l_cpu);
-        self.fb.i64_const(pc as i64);
+        self.emit_va(pc);
         self.fb.i64_store(3, OFF_PC);
     }
 
-    pub(crate) fn emit_finish_slow_mem_ok(&mut self) {
-        // Restore original insn_count so end-of-block accounting never double counts, and refresh TLB/caches.
+    /// Lightweight pre-call sync for pure memory helpers (`jit_slow_load*`, `jit_slow_store*`, `jit_dc_zva`).
+    /// Those helpers ONLY read `OFF_PC`, `OFF_PSTATE` (NZCV), `OFF_SP_ACTIVE`, and `OFF_EXCL_VALID`,
+    /// never `x[0..30]` or other `v[0..31]`. On an actual fault, we branch to the single shared
+    /// `$FaultExit` block at the end of `run()` which flushes `x[0..30]`, `v[0..31]`, and `insn_count` ONCE!
+    pub(crate) fn emit_prepare_slow_mem_call_light(&mut self, pc: u64) {
+        if self.l_nzcv.is_some() {
+            let saved_lazy = self.lazy_flags;
+            self.emit_materialize_lazy_flags();
+            self.lazy_flags = saved_lazy;
+            let l_nzcv = self.l_nzcv.unwrap();
+            self.fb.local_get(self.l_cpu);
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_PSTATE);
+            self.fb.i32_const(0x0FFF_FFFF);
+            self.fb.i32_and();
+            self.fb.local_get(l_nzcv);
+            self.fb.i32_or();
+            self.fb.i32_store(2, OFF_PSTATE);
+        }
+        if (self.cfg.written_gprs & (1u32 << 31)) != 0 {
+            if let Some(sp_loc) = self.gpr_locals[31] {
+                self.fb.local_get(self.l_cpu);
+                self.fb.local_get(sp_loc);
+                self.fb.i64_store(3, OFF_SP_ACTIVE);
+            }
+        }
         self.fb.local_get(self.l_cpu);
-        self.fb.local_get(self.l_t64_d);
-        self.fb.i64_store(3, OFF_INSN_COUNT);
-        self.emit_load_tlb_state();
+        self.emit_va(pc);
+        self.fb.i64_store(3, OFF_PC);
     }
 
-    /// Perform scalar integer load of `size` bytes (`1, 2, 4, 8`) from `l_va` into stack (`i64`, unsigned!).
-    pub(crate) fn emit_load_scalar_u(&mut self, slot: BaseCacheSlot, size: u32, pc: u64) {
-        let l_host = self.l_host_addr.unwrap();
-        let l_va = self.l_va.unwrap();
+    /// Jump to the single shared `$FaultExit` block with `extra = pending_insns + 1`.
+    fn emit_br_fault_exit(&mut self) {
+        let extra = self.pending_insns + 1;
+        self.fb.i32_const(extra as i32);
+        self.fb.local_set(self.l_t32_c);
+        let depth = self.depth_of(LabelKind::FaultExit).unwrap();
+        self.fb.br(depth);
+    }
 
-        self.emit_fast_tlb_lookup(slot, false, size);
-        self.push_if(BlockType::I64);
-        self.fb.local_get(l_host);
-        match size {
-            1 => self.fb.i64_load8_u(0),
-            2 => self.fb.i64_load16_u(0, 0),
-            4 => self.fb.i64_load32_u(0, 0),
-            _ => self.fb.i64_load(0, 0),
-        }
-        self.fb.else_();
-        self.emit_prepare_slow_mem_call(pc);
-        // Clear exit_reason before calling jit_slow_load so we can reliably detect FaultOrTrap!
+    /// Lightweight post-call refresh after a successful `jit_slow_load*`/`jit_slow_store*`/`jit_dc_zva`.
+    /// Avoids emitting 150B of full `emit_load_tlb_state` at every memory instruction!
+    pub(crate) fn emit_finish_slow_mem_ok_light(&mut self) {
+        let l_read_exp = self.l_read_exp.unwrap();
+        let l_write_exp = self.l_write_exp.unwrap();
+        let l_excl_valid = self.l_excl_valid.unwrap();
+
+        // Reload `excl_valid` (1 load) and invalidate base caches.
+        self.fb.local_get(self.l_cpu);
+        self.fb.i32_load(2, OFF_EXCL_VALID);
+        self.fb.local_set(l_excl_valid);
+        self.emit_invalidate_base_caches();
+
+        // Refresh `l_read_exp`/`l_write_exp` ONLY if `tlb_gen_shifted` wrapped (1 in 16M flushes!).
+        self.fb.local_get(self.l_cpu);
+        self.fb.i32_load(2, OFF_TLB_GEN_SHIFTED);
+        self.fb.local_tee(self.l_t32_a);
+        self.fb.local_get(l_read_exp);
+        self.fb.i32_const(TLB_META_GEN_MASK as i32);
+        self.fb.i32_and();
+        self.fb.i32_ne();
+        self.push_if(BlockType::Void);
+        self.fb.local_get(self.l_t32_a);
+        self.fb.local_get(self.l_cpu);
+        self.fb.i32_load(2, OFF_EL_PERM_READ);
+        self.fb.i32_or();
+        self.fb.local_set(l_read_exp);
+
+        self.fb.local_get(self.l_t32_a);
+        self.fb.local_get(self.l_cpu);
+        self.fb.i32_load(2, OFF_EL_PERM_WRITE);
+        self.fb.i32_or();
+        self.fb.local_set(l_write_exp);
+        self.pop_end();
+    }
+
+    /// Direct slow scalar load (skips FastTLB probe, used by `emit_load_scalar_u` and `LDP` slow path).
+    fn emit_slow_load_scalar_u_direct(&mut self, size: u32, pc: u64) {
+        let l_va = self.l_va.unwrap();
+        self.emit_prepare_slow_mem_call_light(pc);
         self.fb.local_get(self.l_cpu);
         self.fb.i32_const(0);
         self.fb.i32_store(2, OFF_EXIT_REASON);
@@ -4184,33 +5078,17 @@ impl<'a> CompilerCtx<'a> {
         self.fb.local_get(self.l_cpu);
         self.fb.i32_load(2, OFF_EXIT_REASON);
         self.push_if(BlockType::Void);
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_load(2, OFF_EXIT_REASON);
-        self.fb.return_();
+        self.emit_br_fault_exit();
         self.pop_end();
 
-        self.emit_finish_slow_mem_ok();
+        self.emit_finish_slow_mem_ok_light();
         self.fb.local_get(self.l_t64_c);
-        self.pop_end();
     }
 
-    /// Perform scalar integer store of `size` bytes (`1, 2, 4, 8`) of `val_loc: i64` to `l_va`.
-    pub(crate) fn emit_store_scalar(&mut self, slot: BaseCacheSlot, size: u32, val_loc: u32, pc: u64) {
-        let l_host = self.l_host_addr.unwrap();
+    /// Direct slow scalar store (skips FastTLB probe, used by `emit_store_scalar` and `STP` slow path).
+    fn emit_slow_store_scalar_direct(&mut self, size: u32, val_loc: u32, pc: u64) {
         let l_va = self.l_va.unwrap();
-
-        self.emit_fast_tlb_lookup(slot, true, size);
-        self.push_if(BlockType::Void);
-        self.fb.local_get(l_host);
-        self.fb.local_get(val_loc);
-        match size {
-            1 => self.fb.i64_store8(0),
-            2 => self.fb.i64_store16(0, 0),
-            4 => self.fb.i64_store32(0, 0),
-            _ => self.fb.i64_store(0, 0),
-        }
-        self.fb.else_();
-        self.emit_prepare_slow_mem_call(pc);
+        self.emit_prepare_slow_mem_call_light(pc);
         self.fb.local_get(self.l_cpu);
         self.fb.local_get(l_va);
         self.fb.local_get(val_loc);
@@ -4224,18 +5102,53 @@ impl<'a> CompilerCtx<'a> {
         self.fb.i32_ne();
         self.fb.i32_and();
         self.push_if(BlockType::Void);
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_load(2, OFF_EXIT_REASON);
-        self.fb.local_tee(self.l_t32_a);
-        self.fb.i32_eqz();
+        self.emit_br_fault_exit();
+        self.pop_end();
+        self.emit_finish_slow_mem_ok_light();
+    }
+
+    /// Perform scalar integer load of `size` bytes (`1, 2, 4, 8`) from `l_va` into stack (`i64`, unsigned!).
+    pub(crate) fn emit_load_scalar_u(&mut self, slot: BaseCacheSlot, size: u32, pc: u64) {
+        let l_host = self.l_host_addr.unwrap();
+
+        self.emit_fast_tlb_lookup(slot, false, size);
+        self.push_if(BlockType::I64);
+        self.fb.local_get(l_host);
+        match size {
+            1 => self.fb.i64_load8_u(0),
+            2 => self.fb.i64_load16_u(0, 0),
+            4 => self.fb.i64_load32_u(0, 0),
+            _ => self.fb.i64_load(0, 0),
+        }
+        self.fb.else_();
+        if self.opts.side_exit_slow_mem {
+            self.emit_br_slow_mem_exit(pc);
+        } else {
+            self.emit_slow_load_scalar_u_direct(size, pc);
+        }
+        self.pop_end();
+    }
+
+    /// Perform scalar integer store of `size` bytes (`1, 2, 4, 8`) of `val_loc: i64` to `l_va`.
+    pub(crate) fn emit_store_scalar(&mut self, slot: BaseCacheSlot, size: u32, val_loc: u32, pc: u64) {
+        let l_host = self.l_host_addr.unwrap();
+
+        self.emit_fast_tlb_lookup(slot, true, size);
         self.push_if(BlockType::Void);
-        self.fb.i32_const(EXIT_FAULT_OR_TRAP as i32);
-        self.fb.return_();
-        self.pop_end();
-        self.fb.local_get(self.l_t32_a);
-        self.fb.return_();
-        self.pop_end();
-        self.emit_finish_slow_mem_ok();
+        self.fb.local_get(l_host);
+        self.fb.local_get(val_loc);
+        match size {
+            1 => self.fb.i64_store8(0),
+            2 => self.fb.i64_store16(0, 0),
+            4 => self.fb.i64_store32(0, 0),
+            _ => self.fb.i64_store(0, 0),
+        }
+        self.fb.else_();
+        if self.opts.side_exit_slow_mem {
+            self.emit_br_slow_mem_exit(pc);
+        } else {
+            self.emit_slow_store_scalar_direct(size, val_loc, pc);
+        }
         self.pop_end();
     }
 
@@ -4256,30 +5169,25 @@ impl<'a> CompilerCtx<'a> {
         self.fb.i32_const(64);
         self.fb.memory_fill();
         self.fb.else_();
-        self.emit_prepare_slow_mem_call(pc);
-        self.fb.local_get(self.l_cpu);
-        self.fb.local_get(l_va);
-        self.fb.call(FN_DC_ZVA);
-        self.fb.local_tee(self.l_t32_a);
-        self.fb.i32_const(0);
-        self.fb.i32_ne();
-        self.fb.local_get(self.l_t32_a);
-        self.fb.i32_const(EXIT_SMC_WRITE as i32);
-        self.fb.i32_ne();
-        self.fb.i32_and();
-        self.push_if(BlockType::Void);
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_load(2, OFF_EXIT_REASON);
-        self.fb.local_tee(self.l_t32_a);
-        self.fb.i32_eqz();
-        self.push_if(BlockType::Void);
-        self.fb.i32_const(EXIT_FAULT_OR_TRAP as i32);
-        self.fb.return_();
-        self.pop_end();
-        self.fb.local_get(self.l_t32_a);
-        self.fb.return_();
-        self.pop_end();
-        self.emit_finish_slow_mem_ok();
+        if self.opts.side_exit_slow_mem {
+            self.emit_br_slow_mem_exit(pc);
+        } else {
+            self.emit_prepare_slow_mem_call_light(pc);
+            self.fb.local_get(self.l_cpu);
+            self.fb.local_get(l_va);
+            self.fb.call(FN_DC_ZVA);
+            self.fb.local_tee(self.l_t32_a);
+            self.fb.i32_const(0);
+            self.fb.i32_ne();
+            self.fb.local_get(self.l_t32_a);
+            self.fb.i32_const(EXIT_SMC_WRITE as i32);
+            self.fb.i32_ne();
+            self.fb.i32_and();
+            self.push_if(BlockType::Void);
+            self.emit_br_fault_exit();
+            self.pop_end();
+            self.emit_finish_slow_mem_ok_light();
+        }
         self.pop_end();
     }
 
@@ -4295,29 +5203,24 @@ impl<'a> CompilerCtx<'a> {
             self.fb.v128_load(0, 0);
             self.emit_write_v128(rt);
             self.fb.else_();
-            self.emit_prepare_slow_mem_call(pc);
-            self.fb.local_get(self.l_cpu);
-            self.fb.local_get(l_va);
-            self.fb.i32_const(rt as i32);
-            self.fb.call(FN_SLOW_LOAD_V128);
-            self.push_if(BlockType::Void);
-            self.fb.local_get(self.l_cpu);
-            self.fb.i32_load(2, OFF_EXIT_REASON);
-            self.fb.local_tee(self.l_t32_a);
-            self.fb.i32_eqz();
-            self.push_if(BlockType::Void);
-            self.fb.i32_const(EXIT_FAULT_OR_TRAP as i32);
-            self.fb.return_();
-            self.pop_end();
-            self.fb.local_get(self.l_t32_a);
-            self.fb.return_();
-            self.pop_end();
-            self.emit_finish_slow_mem_ok();
-            // Reload V[rt] from JitCpuState.v[rt] into promoted v128 local!
-            if let Some(vloc) = self.vreg_locals[rt as usize] {
+            if self.opts.side_exit_slow_mem {
+                self.emit_br_slow_mem_exit(pc);
+            } else {
+                self.emit_prepare_slow_mem_call_light(pc);
                 self.fb.local_get(self.l_cpu);
-                self.fb.v128_load(4, off_v(rt));
-                self.fb.local_set(vloc);
+                self.fb.local_get(l_va);
+                self.fb.i32_const(rt as i32);
+                self.fb.call(FN_SLOW_LOAD_V128);
+                self.push_if(BlockType::Void);
+                self.emit_br_fault_exit();
+                self.pop_end();
+                self.emit_finish_slow_mem_ok_light();
+                // Reload V[rt] from JitCpuState.v[rt] into promoted v128 local!
+                if let Some(vloc) = self.vreg_locals[rt as usize] {
+                    self.fb.local_get(self.l_cpu);
+                    self.fb.v128_load(4, off_v(rt));
+                    self.fb.local_set(vloc);
+                }
             }
             self.pop_end();
         } else {
@@ -4352,37 +5255,32 @@ impl<'a> CompilerCtx<'a> {
             self.emit_read_v128(rt);
             self.fb.v128_store(0, 0);
             self.fb.else_();
-            // Ensure JitCpuState.v[rt] has the latest value before jit_slow_store_v128!
-            if let Some(vloc) = self.vreg_locals[rt as usize] {
+            if self.opts.side_exit_slow_mem {
+                self.emit_br_slow_mem_exit(pc);
+            } else {
+                // Ensure JitCpuState.v[rt] has the latest value before jit_slow_store_v128!
+                if let Some(vloc) = self.vreg_locals[rt as usize] {
+                    self.fb.local_get(self.l_cpu);
+                    self.fb.local_get(vloc);
+                    self.fb.v128_store(4, off_v(rt));
+                }
+                self.emit_prepare_slow_mem_call_light(pc);
                 self.fb.local_get(self.l_cpu);
-                self.fb.local_get(vloc);
-                self.fb.v128_store(4, off_v(rt));
+                self.fb.local_get(l_va);
+                self.fb.i32_const(rt as i32);
+                self.fb.call(FN_SLOW_STORE_V128);
+                self.fb.local_tee(self.l_t32_a);
+                self.fb.i32_const(0);
+                self.fb.i32_ne();
+                self.fb.local_get(self.l_t32_a);
+                self.fb.i32_const(EXIT_SMC_WRITE as i32);
+                self.fb.i32_ne();
+                self.fb.i32_and();
+                self.push_if(BlockType::Void);
+                self.emit_br_fault_exit();
+                self.pop_end();
+                self.emit_finish_slow_mem_ok_light();
             }
-            self.emit_prepare_slow_mem_call(pc);
-            self.fb.local_get(self.l_cpu);
-            self.fb.local_get(l_va);
-            self.fb.i32_const(rt as i32);
-            self.fb.call(FN_SLOW_STORE_V128);
-            self.fb.local_tee(self.l_t32_a);
-            self.fb.i32_const(0);
-            self.fb.i32_ne();
-            self.fb.local_get(self.l_t32_a);
-            self.fb.i32_const(EXIT_SMC_WRITE as i32);
-            self.fb.i32_ne();
-            self.fb.i32_and();
-            self.push_if(BlockType::Void);
-            self.fb.local_get(self.l_cpu);
-            self.fb.i32_load(2, OFF_EXIT_REASON);
-            self.fb.local_tee(self.l_t32_a);
-            self.fb.i32_eqz();
-            self.push_if(BlockType::Void);
-            self.fb.i32_const(EXIT_FAULT_OR_TRAP as i32);
-            self.fb.return_();
-            self.pop_end();
-            self.fb.local_get(self.l_t32_a);
-            self.fb.return_();
-            self.pop_end();
-            self.emit_finish_slow_mem_ok();
             self.pop_end();
         } else {
             self.fb.local_get(self.l_cpu);
@@ -4576,13 +5474,90 @@ impl<'a> CompilerCtx<'a> {
             return true;
         }
 
-        // LDXR / STXR / LDXP / STXP / CASP -> jit_interp_one
+        // Single-core Load/Store Exclusive (`LDXR`/`LDAXR`/`STXR`/`STLXR`): o2 == 0, o1 == 0
+        if o2 == 0 && o1 == 0 && !self.opts.smp {
+            let bytes = 1u32 << size;
+            let slot = Self::base_slot_for_reg(rn);
+            let l_host = self.l_host_addr.unwrap();
+            let l_excl = self.l_excl_valid.unwrap();
+            self.emit_read_gpr_sp(rn);
+            self.fb.local_set(self.l_va.unwrap());
+            self.emit_materialize_lazy_flags();
+
+            if l == 1 {
+                self.emit_fast_tlb_lookup_inner(slot, false, bytes, false);
+                self.push_if(BlockType::Void);
+                self.fb.local_get(l_host);
+                match bytes {
+                    1 => self.fb.i64_load8_u(0),
+                    2 => self.fb.i64_load16_u(0, 0),
+                    4 => self.fb.i64_load32_u(0, 0),
+                    _ => self.fb.i64_load(0, 0),
+                }
+                self.emit_write_gpr(rt);
+                self.fb.i32_const(1);
+                self.fb.local_set(l_excl);
+                self.fb.local_get(self.l_cpu);
+                self.fb.i32_const(1);
+                self.fb.i32_store(2, OFF_EXCL_VALID);
+                self.fb.local_get(self.l_cpu);
+                self.fb.local_get(l_host);
+                self.fb.i32_const(!63i32);
+                self.fb.i32_and();
+                self.fb.i32_store(2, OFF_EXCL_HOST_GRANULE);
+                self.fb.else_();
+                self.emit_interp_fallback_inline(pc);
+                self.pop_end();
+            } else {
+                // `STXR`/`STLXR`: check write permissions & !SMC (skipping `excl_valid != 0` guard!).
+                self.emit_fast_tlb_lookup_inner(slot, true, bytes, false);
+                self.push_if(BlockType::Void);
+                self.fb.local_get(l_excl);
+                self.fb.local_get(l_host);
+                self.fb.i32_const(!63i32);
+                self.fb.i32_and();
+                self.fb.local_get(self.l_cpu);
+                self.fb.i32_load(2, OFF_EXCL_HOST_GRANULE);
+                self.fb.i32_eq();
+                self.fb.i32_and();
+                self.push_if(BlockType::Void);
+                self.fb.local_get(l_host);
+                self.emit_read_gpr(rt);
+                match bytes {
+                    1 => self.fb.i64_store8(0),
+                    2 => self.fb.i64_store16(0, 0),
+                    4 => self.fb.i64_store32(0, 0),
+                    _ => self.fb.i64_store(0, 0),
+                }
+                self.fb.i64_const(0);
+                self.emit_write_gpr(rs);
+                self.fb.else_();
+                self.fb.i64_const(1);
+                self.emit_write_gpr(rs);
+                self.pop_end();
+                self.fb.i32_const(0);
+                self.fb.local_set(l_excl);
+                self.fb.local_get(self.l_cpu);
+                self.fb.i32_const(0);
+                self.fb.i32_store(2, OFF_EXCL_VALID);
+                self.fb.else_();
+                self.emit_interp_fallback_inline(pc);
+                self.pop_end();
+            }
+            return true;
+        }
+
+        // SMP exclusives / LDXP / STXP / CASP -> jit_interp_one
         false
     }
 
     /// Cold-branch inline fallback to `jit_interp_one` inside an `else` of an instruction (keeps `pending_insns` accurate!).
     /// Callers MUST materialize lazy flags BEFORE the enclosing `if/else` so fast and slow paths agree on `l_nzcv`!
     fn emit_interp_fallback_inline(&mut self, pc: u64) {
+        if self.opts.side_exit_slow_mem {
+            self.emit_br_slow_mem_exit(pc);
+            return;
+        }
         debug_assert_eq!(
             self.lazy_flags,
             LazyFlags::Materialized,
@@ -4598,7 +5573,7 @@ impl<'a> CompilerCtx<'a> {
         self.fb.i64_store(3, OFF_INSN_COUNT);
 
         self.fb.local_get(self.l_cpu);
-        self.fb.i64_const(pc as i64);
+        self.emit_va(pc);
         self.fb.call(FN_INTERP_ONE);
         self.push_if(BlockType::Void);
         self.fb.local_get(self.l_cpu);
@@ -4724,7 +5699,7 @@ impl<'a> CompilerCtx<'a> {
             if self.opts.fp_trapped || opc == 3 {
                 return false;
             }
-            self.fb.i64_const(addr as i64);
+            self.emit_va(addr);
             self.fb.local_set(self.l_va.unwrap());
             match opc {
                 0 => {
@@ -4746,7 +5721,7 @@ impl<'a> CompilerCtx<'a> {
         if opc == 3 {
             return true; // PRFM literal -> NOP
         }
-        self.fb.i64_const(addr as i64);
+        self.emit_va(addr);
         self.fb.local_set(self.l_va.unwrap());
         match opc {
             0 => {
@@ -4947,22 +5922,26 @@ impl<'a> CompilerCtx<'a> {
             }
             self.fb.local_set(self.l_t64_c);
             self.fb.else_();
-            // Slow path (TLB miss, MMIO, or pair straddling a page boundary):
-            // Load both halves via jit_slow_load; writeback only after both succeed!
-            self.emit_load_scalar_u(slot, dbytes, pc);
-            if scale == 2 && opc == 1 {
-                self.fb.i64_extend32_s();
+            if self.opts.side_exit_slow_mem {
+                self.emit_br_slow_mem_exit(pc);
+            } else {
+                // Slow path (TLB miss, MMIO, or pair straddling a page boundary):
+                // Load both halves directly via jit_slow_load; writeback only after both succeed!
+                self.emit_slow_load_scalar_u_direct(dbytes, pc);
+                if scale == 2 && opc == 1 {
+                    self.fb.i64_extend32_s();
+                }
+                self.fb.local_set(self.l_t64_b);
+                self.fb.local_get(l_va);
+                self.fb.i64_const(dbytes as i64);
+                self.fb.i64_add();
+                self.fb.local_set(l_va);
+                self.emit_slow_load_scalar_u_direct(dbytes, pc);
+                if scale == 2 && opc == 1 {
+                    self.fb.i64_extend32_s();
+                }
+                self.fb.local_set(self.l_t64_c);
             }
-            self.fb.local_set(self.l_t64_b);
-            self.fb.local_get(l_va);
-            self.fb.i64_const(dbytes as i64);
-            self.fb.i64_add();
-            self.fb.local_set(l_va);
-            self.emit_load_scalar_u(slot, dbytes, pc);
-            if scale == 2 && opc == 1 {
-                self.fb.i64_extend32_s();
-            }
-            self.fb.local_set(self.l_t64_c);
             self.pop_end();
             // Emit register writes AFTER the join so `detach_lazy_if_uses` runs unconditionally on both paths!
             // Exact arm64-core order: wb first, then rt, then rt2.
@@ -4992,12 +5971,16 @@ impl<'a> CompilerCtx<'a> {
             self.fb.local_get(self.l_t64_c);
             if scale == 2 { self.fb.i64_store32(0, 4); } else { self.fb.i64_store(0, 8); }
             self.fb.else_();
-            self.emit_store_scalar(slot, dbytes, self.l_t64_b, pc);
-            self.fb.local_get(l_va);
-            self.fb.i64_const(dbytes as i64);
-            self.fb.i64_add();
-            self.fb.local_set(l_va);
-            self.emit_store_scalar(slot, dbytes, self.l_t64_c, pc);
+            if self.opts.side_exit_slow_mem {
+                self.emit_br_slow_mem_exit(pc);
+            } else {
+                self.emit_slow_store_scalar_direct(dbytes, self.l_t64_b, pc);
+                self.fb.local_get(l_va);
+                self.fb.i64_const(dbytes as i64);
+                self.fb.i64_add();
+                self.fb.local_set(l_va);
+                self.emit_slow_store_scalar_direct(dbytes, self.l_t64_c, pc);
+            }
             self.pop_end();
             if wb {
                 self.fb.local_get(self.l_t64_a);

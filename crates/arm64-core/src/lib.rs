@@ -87,6 +87,21 @@ pub trait SystemBus {
     #[inline(always)]
     fn mark_ram_dirty(&self, _off: usize, _len: usize) {}
 
+    /// Monotonic counter incremented on any DMA / non-CPU write to guest RAM (`write_slice`,
+    /// `slice_mut`, `zero_range`). Defaults to `u64::MAX` (always verify) for SMP or test buses.
+    #[inline(always)]
+    fn dma_write_gen(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// Drain 4 KiB physical page indices dirtied by DMA since the last check.
+    /// Returns `true` if exact per-page DMA dirty tracking is supported (single-core `MachineBus`),
+    /// or `false` if the caller must fall back to scanning all compiled pages (SMP or test buses).
+    #[inline(always)]
+    fn drain_dma_dirty_4k(&self, _out: &mut Vec<usize>) -> bool {
+        false
+    }
+
     /// Guest RAM byte length (override in SMP mode to avoid creating `&[u8]` over shared RAM).
     #[inline(always)]
     fn ram_len(&self) -> usize {

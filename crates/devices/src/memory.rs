@@ -3,7 +3,7 @@ use std::fmt;
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const MIN_RAM_SIZE: usize = 64 * 1024 * 1024;
@@ -280,6 +280,9 @@ struct RamBacking {
     layout: Layout,
     dirty_chunks: Box<[AtomicU8]>,
     known_hashes: RwLock<Option<Vec<[u8; 16]>>>,
+    dma_write_gen: AtomicU64,
+    dma_dirty_4k_bitmap: Box<[AtomicU64]>,
+    dma_dirty_4k_list: Mutex<Vec<usize>>,
 }
 
 // SAFETY: Concurrent guest accesses synchronize through ARM64 atomics / memory barriers,
@@ -303,12 +306,18 @@ impl RamBacking {
         };
         let num_chunks = size.div_ceil(RAM_CHUNK_SIZE);
         let dirty_chunks: Vec<AtomicU8> = (0..num_chunks).map(|_| AtomicU8::new(0)).collect();
+        let num_4k_words = size.div_ceil(4096).div_ceil(64);
+        let dma_dirty_4k_bitmap: Vec<AtomicU64> =
+            (0..num_4k_words).map(|_| AtomicU64::new(0)).collect();
         Ok(Self {
             ptr,
             len: size,
             layout,
             dirty_chunks: dirty_chunks.into_boxed_slice(),
             known_hashes: RwLock::new(Some(vec![[0u8; 16]; num_chunks])),
+            dma_write_gen: AtomicU64::new(0),
+            dma_dirty_4k_bitmap: dma_dirty_4k_bitmap.into_boxed_slice(),
+            dma_dirty_4k_list: Mutex::new(Vec::new()),
         })
     }
 }
@@ -527,6 +536,61 @@ impl GuestRam {
 
     /// Page-aligned raw base pointer to guest RAM.
     #[inline(always)]
+    pub fn dma_write_gen(&self) -> u64 {
+        self.backing.dma_write_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn mark_dma_dirty_4k(&self, off: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.backing.dma_write_gen.fetch_add(1, Ordering::Release);
+        let first_p4k = off >> 12;
+        let last_p4k = off.saturating_add(len - 1) >> 12;
+        let mut newly_dirty: Vec<usize> = Vec::new();
+        for p4k in first_p4k..=last_p4k {
+            let word = p4k >> 6;
+            if word < self.backing.dma_dirty_4k_bitmap.len() {
+                let bit = 1u64 << (p4k & 63);
+                if (self.backing.dma_dirty_4k_bitmap[word].fetch_or(bit, Ordering::AcqRel) & bit)
+                    == 0
+                {
+                    newly_dirty.push(p4k);
+                }
+            }
+        }
+        if !newly_dirty.is_empty() {
+            let mut list = self
+                .backing
+                .dma_dirty_4k_list
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            list.extend(newly_dirty);
+        }
+    }
+
+    #[inline]
+    pub fn drain_dma_dirty_4k(&self, out: &mut Vec<usize>) {
+        let mut list = self
+            .backing
+            .dma_dirty_4k_list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if list.is_empty() {
+            return;
+        }
+        out.extend(list.drain(..));
+        for &p4k in out.iter() {
+            let word = p4k >> 6;
+            if word < self.backing.dma_dirty_4k_bitmap.len() {
+                let bit = 1u64 << (p4k & 63);
+                self.backing.dma_dirty_4k_bitmap[word].fetch_and(!bit, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline(always)]
     pub fn raw_ptr(&self) -> *mut u8 {
         self.backing.ptr.as_ptr()
     }
@@ -597,6 +661,7 @@ impl GuestRam {
         let off = self.offset_of(gpa, len)?;
         self.ensure_range_present(off, len);
         self.mark_range_dirty(off, len);
+        self.mark_dma_dirty_4k(off, len);
         Ok(&mut self.as_mut_slice()[off..off + len])
     }
 
@@ -605,6 +670,7 @@ impl GuestRam {
         if !src.is_empty() {
             self.ensure_range_present(off, src.len());
             self.mark_range_dirty(off, src.len());
+            self.mark_dma_dirty_4k(off, src.len());
             // SAFETY: `off + src.len() <= self.backing.len`, `src` does not overlap guest RAM.
             unsafe {
                 ptr::copy_nonoverlapping(src.as_ptr(), self.backing.ptr.as_ptr().add(off), src.len());
@@ -630,6 +696,7 @@ impl GuestRam {
         if len > 0 {
             self.ensure_range_present(off, len);
             self.mark_range_dirty(off, len);
+            self.mark_dma_dirty_4k(off, len);
             // SAFETY: `off + len <= self.backing.len`.
             unsafe {
                 ptr::write_bytes(self.backing.ptr.as_ptr().add(off), 0, len);

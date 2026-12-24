@@ -200,7 +200,12 @@ async function installKiritoPage(msg) {
 
     // Install into THIS worker's local table FIRST before exposing `slot` to this vCPU's Cpu!
     wasmTable.set(slot, runFn);
-    installedSlots.set(msg.pa, slot);
+    let slotSet = installedSlots.get(msg.pa);
+    if (!slotSet) {
+      slotSet = new Set();
+      installedSlots.set(msg.pa, slotSet);
+    }
+    slotSet.add(slot);
 
     const entries = msg.entries instanceof Uint32Array ? msg.entries : new Uint32Array(msg.entries || []);
     const copyLen = Math.min(entries.length, JIT_MAX_ENTRIES_PER_PAGE);
@@ -227,23 +232,38 @@ async function installKiritoPage(msg) {
 function invalidateKiritoPage(msg) {
   if (!wasmTable || (msg.generation >>> 0) !== generation) return;
   if (msg.pa === 0xffffffffffffffffn) {
-    for (const slot of installedSlots.values()) {
-      try {
-        wasmTable.set(slot, null);
-      } catch {
-        // Ignore clear errors.
+    for (const slotSet of installedSlots.values()) {
+      for (const slot of slotSet) {
+        try {
+          wasmTable.set(slot, null);
+        } catch {
+          // Ignore clear errors.
+        }
       }
     }
     installedSlots.clear();
     return;
   }
-  const slot = installedSlots.get(msg.pa) ?? (msg.slot >>> 0);
+  const slotSet = installedSlots.get(msg.pa);
   installedSlots.delete(msg.pa);
-  if (slot >= jitTableBase && slot < jitTableBase + jitTableCapacity) {
-    try {
-      wasmTable.set(slot, null);
-    } catch {
-      // Ignore clear errors.
+  if (slotSet) {
+    for (const slot of slotSet) {
+      if (slot >= jitTableBase && slot < jitTableBase + jitTableCapacity) {
+        try {
+          wasmTable.set(slot, null);
+        } catch {
+          // Ignore clear errors.
+        }
+      }
+    }
+  } else {
+    const slot = msg.slot >>> 0;
+    if (slot >= jitTableBase && slot < jitTableBase + jitTableCapacity) {
+      try {
+        wasmTable.set(slot, null);
+      } catch {
+        // Ignore clear errors.
+      }
     }
   }
 }

@@ -8,7 +8,7 @@ use kido_arm64_core::{
     JIT_EXIT_FAULT, JIT_EXIT_INTERP_ONE, JIT_EXIT_SMC, JIT_EXIT_WFI, JIT_EXIT_YIELD, JIT_HELPER_OK,
 };
 use kido_devices::{MachineBus, SmpVcpuBus};
-use kido_kirito::{compile_page, ChainMode, CompileOptions};
+use kido_kirito::{compile_page, compile_region, ChainMode, CompileOptions};
 
 use crate::smp::{get_smp_machine_for_gen, ActiveMachine};
 use crate::{try_with_state, RuntimeState};
@@ -18,14 +18,18 @@ use std::cell::RefCell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 
-/// Per-page Kirito Wasm output cap (256 KiB) and max block cap (512) to keep compile latency <0.5 ms.
+/// Per-entry Kirito Wasm output cap (256 KiB), multi-page region cap (32 KiB / 40 blocks / 4 pages).
 const KIRITO_MAX_WASM_BYTES: usize = 256 * 1024;
-const KIRITO_MAX_BLOCKS: usize = 512;
+const KIRITO_REGION_MAX_WASM_BYTES: usize = 32 * 1024;
+const KIRITO_REGION_MAX_BLOCKS: usize = 40;
+const KIRITO_REGION_MAX_PAGES: usize = 4;
+const KIRITO_REGION_MAX_SPAN: i64 = 256 * 1024;
+const KIRITO_MAX_BLOCKS: usize = 40;
 const MAX_EXTRA_ENTRIES: usize = 64;
 const CPACR_FPEN_SHIFT: u32 = 20;
 const JIT_PAGE_MASK: u64 = (JIT_CODE_PAGE_SIZE as u64) - 1;
 const JIT_INSN_MASK: u32 = ((JIT_CODE_PAGE_SIZE as u32) - 1) & !3;
-const JIT_RETRY_BLOCKS: usize = 128;
+const JIT_RETRY_BLOCKS: usize = 24;
 
 #[derive(Clone, Copy)]
 enum ActiveJitBus {
@@ -171,14 +175,29 @@ fn sync_tlb_meta_to_jit_state<B: SystemBus>(cpu: &mut Cpu, bus: &B) {
     } else {
         0
     };
+    let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
+    let ram_base = bus.ram_base();
+    let ram_len = bus.ram_len() as u64;
+    let excl_host_granule = if !bus.is_smp()
+        && cpu.excl.valid
+        && cpu.excl.pa_granule >= ram_base
+        && (cpu.excl.pa_granule - ram_base) < ram_len
+    {
+        ram_base_ptr.wrapping_add((cpu.excl.pa_granule - ram_base) as u32)
+    } else {
+        u32::MAX
+    };
     let st = &mut *cpu.jit_state;
     st.tlb_gen_shifted = tlb_gen_shifted;
+    st.tlb_ptr = cpu.fast_tlb.as_ptr() as usize as u32;
     st.tlb_page_shift = cpu.tlb_page_shift;
-    st.ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
+    st.ram_base_ptr = ram_base_ptr;
     st.el_perm_read = mmu::fast_tlb_req_perm(el, mmu::AccessType::Read, pan_active);
     st.el_perm_write = mmu::fast_tlb_req_perm(el, mmu::AccessType::Write, pan_active);
+    st.jit_chain_ptr = cpu.jit_chain.as_ptr() as usize as u32;
     st.jit_epoch = cpu.jit_epoch;
     st.excl_valid = u32::from(cpu.excl.valid);
+    st.excl_host_granule = excl_host_granule;
 }
 
 fn sync_exception_to_jit_state<B: SystemBus>(cpu: &mut Cpu, bus: &B, fault_va: u64) {
@@ -535,10 +554,8 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
             return 0;
         }
 
-        // Demand-driven entry list: compile ONLY the actually-executed entry points
-        // (`trigger_off` + accumulated `extra_entries`) plus all blocks & BL/BLR return sites
-        // reachable from them. Keeps modules compact (~6-20 KiB), eliminates cold register
-        // spills, and prevents 192 KiB cap rejections on dense 4 KiB library pages!
+        // Demand-driven entry list: compile ONLY observed entry points (`trigger_off` +
+        // `extra_entries`) plus all blocks & BL/BLR return sites reachable from them.
         let mut entry_offsets: Vec<u32> = Vec::with_capacity(extra_entries.len() + 1);
         entry_offsets.push(trigger_off);
         for &off in extra_entries {
@@ -555,29 +572,130 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
             enable_simd: true,
             enable_tail_call_chaining: true,
             chain_mode: ChainMode::ExactPc,
-            max_blocks: KIRITO_MAX_BLOCKS,
+            max_blocks: KIRITO_REGION_MAX_BLOCKS,
             max_insns_per_block: 128,
             fp_trapped,
             enable_base_cache: true,
             enable_structured_loops: true,
+            side_exit_slow_mem: true,
             smp: smp != 0,
             shared_memory_max_pages: if shared_memory_max_pages > 0 {
                 Some(shared_memory_max_pages)
             } else {
                 None
             },
-            max_wasm_bytes: KIRITO_MAX_WASM_BYTES,
+            max_wasm_bytes: KIRITO_REGION_MAX_WASM_BYTES,
         };
 
-        let compiled = match compile_page(&code_buf, &opts) {
-            Ok(c) => Ok(c),
-            Err(kido_kirito::CompileError::OutputTooLarge { .. }) if extra_entries.len() <= 1 => {
-                // Retry fresh compile with smaller block cap so dense pages still JIT cleanly.
-                opts.entry_offsets = vec![trigger_off];
+        // In single-core mode, allow multi-page region discovery across up to 8 mapped executable
+        // 4 KiB pages within +/- 256 KiB of `va_4k` so hot direct `BL`/`RET` call trees execute
+        // intra-module with zero register flush/reload and zero `return_call_indirect`.
+        let mut dep_pages: Vec<(i32, u64, u64)> = Vec::new();
+        let compiled = if smp == 0 {
+            if let Some(ActiveMachine::Single(ref mut m)) = st.machine {
+                let ram_base = m.bus.ram_base();
+                let ram_len = m.bus.ram_len() as u64;
+                let mut page_cache: Vec<(u64, u64, [u8; JIT_CODE_PAGE_SIZE])> =
+                    Vec::with_capacity(KIRITO_REGION_MAX_PAGES);
+                page_cache.push((va_4k, pa_4k, code_buf));
+                let mut failed_vas: Vec<u64> = Vec::new();
+
+                let region_res = compile_region(&opts, |target_va| {
+                    if (target_va & 3) != 0 {
+                        return None;
+                    }
+                    let target_va_4k = target_va & !JIT_PAGE_MASK;
+                    let off = (target_va & JIT_PAGE_MASK) as usize;
+                    if let Some((_, _, bytes)) =
+                        page_cache.iter().find(|&&(v, _, _)| v == target_va_4k)
+                    {
+                        return Some(u32::from_le_bytes([
+                            bytes[off],
+                            bytes[off + 1],
+                            bytes[off + 2],
+                            bytes[off + 3],
+                        ]));
+                    }
+                    if page_cache.len() >= KIRITO_REGION_MAX_PAGES
+                        || failed_vas.contains(&target_va_4k)
+                    {
+                        return None;
+                    }
+                    // Restrict to same address-space half and +/- 256 KiB Mach-O segment span.
+                    if ((target_va_4k ^ va_4k) >> 55) != 0 {
+                        failed_vas.push(target_va_4k);
+                        return None;
+                    }
+                    let delta = target_va_4k.wrapping_sub(va_4k) as i64;
+                    if !(-KIRITO_REGION_MAX_SPAN..=KIRITO_REGION_MAX_SPAN).contains(&delta) {
+                        failed_vas.push(target_va_4k);
+                        return None;
+                    }
+                    let Some(dep_pa) =
+                        mmu::translate_va_to_pa_exec_nofault(&m.cpu, &mut m.bus, target_va_4k)
+                    else {
+                        failed_vas.push(target_va_4k);
+                        return None;
+                    };
+                    let dep_pa_4k = dep_pa & !JIT_PAGE_MASK;
+                    let Some(ram_off) = dep_pa_4k.checked_sub(ram_base) else {
+                        failed_vas.push(target_va_4k);
+                        return None;
+                    };
+                    if ram_off + (JIT_CODE_PAGE_SIZE as u64) > ram_len {
+                        failed_vas.push(target_va_4k);
+                        return None;
+                    }
+                    let dep_p4k = (ram_off >> JIT_CODE_PAGE_SHIFT) as usize;
+                    if dep_p4k < m.cpu.jit_hot_counts.len()
+                        && m.cpu.jit_hot_counts[dep_p4k] == u16::MAX
+                    {
+                        // Never pull an SMC-thrashing `no_jit` page into a multi-page region.
+                        failed_vas.push(target_va_4k);
+                        return None;
+                    }
+                    let mut buf = [0u8; JIT_CODE_PAGE_SIZE];
+                    if m.bus.ram.read_slice(dep_pa_4k, &mut buf).is_err() {
+                        failed_vas.push(target_va_4k);
+                        return None;
+                    }
+                    let dep_hash = Cpu::hash_code_page_bytes(&buf);
+                    dep_pages.push((delta as i32, dep_pa_4k, dep_hash));
+                    page_cache.push((target_va_4k, dep_pa_4k, buf));
+                    Some(u32::from_le_bytes([
+                        buf[off],
+                        buf[off + 1],
+                        buf[off + 2],
+                        buf[off + 3],
+                    ]))
+                });
+
+                match region_res {
+                    Ok(c) => Ok(c),
+                    Err(kido_kirito::CompileError::OutputTooLarge { .. }) => {
+                        dep_pages.clear();
+                        opts.max_blocks = JIT_RETRY_BLOCKS;
+                        opts.max_wasm_bytes = KIRITO_MAX_WASM_BYTES;
+                        compile_page(&code_buf, &opts)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
                 opts.max_blocks = JIT_RETRY_BLOCKS;
+                opts.max_wasm_bytes = KIRITO_MAX_WASM_BYTES;
                 compile_page(&code_buf, &opts)
             }
-            Err(e) => Err(e),
+        } else {
+            opts.max_blocks = JIT_RETRY_BLOCKS;
+            opts.max_wasm_bytes = KIRITO_MAX_WASM_BYTES;
+            match compile_page(&code_buf, &opts) {
+                Ok(c) => Ok(c),
+                Err(kido_kirito::CompileError::OutputTooLarge { .. }) => {
+                    opts.max_blocks = 16;
+                    compile_page(&code_buf, &opts)
+                }
+                Err(e) => Err(e),
+            }
         };
 
         let compiled_hash = Cpu::hash_code_page_bytes(&code_buf);
@@ -586,6 +704,13 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
                 let Ok(len_i32) = i32::try_from(compiled.wasm_bytes.len()) else {
                     return 0;
                 };
+                if !dep_pages.is_empty() {
+                    if st.kirito_pending_deps.len() >= 256 {
+                        st.kirito_pending_deps.clear();
+                    }
+                    st.kirito_pending_deps
+                        .insert((pa_4k, compiled_hash), dep_pages);
+                }
                 st.kirito_wasm_out = compiled.wasm_bytes;
                 st.kirito_entries_out = compiled.block_entries.iter().map(|&(off, _)| off).collect();
                 st.kirito_page_hash = compiled_hash;
@@ -830,12 +955,31 @@ pub unsafe extern "C" fn vm_jit_register_compiled_page_entries(
                 if expected_hash != 0 && page_hash != expected_hash {
                     return -2;
                 }
+                let pending_deps = if expected_hash != 0 {
+                    st.kirito_pending_deps.remove(&(pa_4k, expected_hash))
+                } else {
+                    None
+                };
+                if let Some(ref deps) = pending_deps {
+                    for &(_, dep_pa, dep_hash) in deps {
+                        if machine.bus.ram.read_slice(dep_pa, &mut page_buf).is_err()
+                            || Cpu::hash_code_page_bytes(&page_buf) != dep_hash
+                        {
+                            return -2;
+                        }
+                    }
+                }
                 match machine
                     .cpu
                     .register_jit_page_entries(pa, va, table_slot, entries, ram_base)
                 {
                     Ok(()) => {
                         machine.cpu.set_jit_page_hash(pa, page_hash, ram_base);
+                        if let Some(ref deps) = pending_deps {
+                            machine
+                                .cpu
+                                .register_jit_region_deps(pa_4k, va, deps, ram_base);
+                        }
                         0
                     }
                     Err(e) => st.set_error(e.to_string()),

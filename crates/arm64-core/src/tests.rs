@@ -1052,7 +1052,7 @@ fn jit_cpu_state_and_fast_tlb_abi_offsets() {
     use crate::jit_abi::{FastTlbEntry, JitChainEntry, JitCpuState};
     use core::mem::{align_of, offset_of, size_of};
 
-    assert_eq!(size_of::<JitCpuState>(), 896);
+    assert_eq!(size_of::<JitCpuState>(), 928);
     assert_eq!(align_of::<JitCpuState>(), 16);
     assert_eq!(offset_of!(JitCpuState, x), 0);
     assert_eq!(offset_of!(JitCpuState, sp_el0), 248);
@@ -1267,6 +1267,24 @@ fn wall_clock_timer_true_wfi_idle_and_zero_ms_rx_wake() {
     assert_eq!(out3.reason, ExitReason::SystemOff);
     assert_eq!(cpu.x[20], 1, "0 ms RX wakeup must deliver timer FIQ immediately");
     assert_eq!(cpu.x[19], TIMER_PPI_VIRT as u64);
+
+    // 4. Sub-millisecond (5 us) WFI deadline in wall-clock mode fast-forwards inline without
+    // yielding WfiIdle to browser setTimeout clamping.
+    bus.pending_console_rx = false;
+    let wfi_before = cpu.wfi_idle_count;
+    cpu.reset_boot(entry, 0);
+    cpu.sys.vbar_el1 = vbar;
+    cpu.pstate &= !PSTATE_F;
+    let short_ticks = (TIMER_FREQ_HZ * 5) / 1_000_000;
+    cpu.timer.write_virt_cval(short_ticks);
+    cpu.timer.write_virt_ctl(1);
+    let out4 = cpu.step_batch_with_time(&mut bus, 1000, 2_000_000_000);
+    assert_eq!(out4.reason, ExitReason::SystemOff);
+    assert_eq!(cpu.x[20], 1, "5 us WFI deadline must fire inline inside the batch");
+    assert_eq!(
+        cpu.wfi_idle_count, wfi_before,
+        "sub-ms WFI must not increment WfiIdle exits"
+    );
 }
 
 #[test]
@@ -1451,7 +1469,7 @@ fn smp_clock_wall_clock_caps_high_mips_and_stalls() {
 }
 
 #[test]
-fn jit_aslr_va_mismatch_queues_rebind_and_bumps_epoch() {
+fn jit_aslr_pic_reuse_and_cross_half_rebind() {
     use crate::jit_abi::{jit_chain_index_pc, JIT_EXIT_BUDGET};
 
     let mut bus = TestBus::new(256 * 1024);
@@ -1466,7 +1484,7 @@ fn jit_aslr_va_mismatch_queues_rebind_and_bumps_epoch() {
     bus.write_insns(page_a, &[0x9100_0421, 0x1400_03FF]);
     bus.write_insns(page_b, &[0x17FF_FC00]);
 
-    // Simulate Run 1: physical page `page_a` was compiled & cached at `old_aslr_va`.
+    // Run 1: physical page `page_a` was compiled & cached at `old_aslr_va` (user half).
     cpu.register_jit_page(page_a, old_aslr_va, 77, TEST_RAM_BASE)
         .unwrap();
     let p4k = ((page_a - TEST_RAM_BASE) >> 12) as usize;
@@ -1474,29 +1492,10 @@ fn jit_aslr_va_mismatch_queues_rebind_and_bumps_epoch() {
     let old_cidx = jit_chain_index_pc(old_aslr_va);
     assert_eq!(cpu.jit_chain[old_cidx].va, old_aslr_va);
     assert_eq!(cpu.jit_chain[old_cidx].epoch, epoch_run1);
-    cpu.jit_page_recompiles[p4k] = 5;
 
-    // Simulate Run 2: same physical page `page_a` executed at a new ASLR VA (`page_a != old_aslr_va`).
+    // Run 2: same physical page executed at a new ASLR VA in the same user half (`page_a`):
+    // position-independent code dispatches immediately to slot 77 with zero recompiles!
     cpu.jit_compile_queue.clear();
-    let out1 = cpu.step_batch(&mut bus, 20);
-    assert_eq!(out1.reason, ExitReason::StepLimit);
-    assert!(
-        cpu.jit_compile_queue
-            .iter()
-            .any(|&(pa, va, _)| pa == page_a && va == page_a),
-        "ASLR VA mismatch on cached physical page must enqueue recompile for new VA"
-    );
-    assert_eq!(cpu.jit_va_rebinds[p4k], 1);
-
-    // Re-register the reused slot 77 for the new VA (`page_a`): must bump jit_epoch and reset recompiles.
-    cpu.register_jit_page(page_a, page_a, 77, TEST_RAM_BASE).unwrap();
-    assert_eq!(cpu.jit_page_vas[p4k], page_a);
-    assert_eq!(cpu.jit_page_recompiles[p4k], 0);
-    assert_ne!(cpu.jit_epoch, epoch_run1, "VA rebind must bump jit_epoch to invalidate old-VA jit_chain");
-    assert_ne!(cpu.jit_chain[old_cidx].epoch, cpu.jit_epoch);
-
-    // Verify Run 2 immediately dispatches straight to JIT slot 77 at the new VA!
-    cpu.pc = page_a;
     let mut dispatched = Vec::new();
     let _ = cpu.step_batch_with_time_and_jit(&mut bus, 100, None, &mut |c, _b, slot, pc_off| {
         dispatched.push((slot, pc_off));
@@ -1508,6 +1507,79 @@ fn jit_aslr_va_mismatch_queues_rebind_and_bumps_epoch() {
     });
     assert_eq!(dispatched.first().copied(), Some((77, 0)));
     assert!(cpu.jit_insns_executed >= 40);
+    assert!(cpu.jit_compile_queue.is_empty());
+
+    // Immutable per-entry slots: registering a second entry on the same page preserves slot 77 at off=0.
+    cpu.register_jit_page_entries(page_a, page_a + 0x40, 88, &[0, 0x40], TEST_RAM_BASE)
+        .unwrap();
+    let es = cpu.jit_entry_slots[p4k].as_ref().unwrap();
+    assert_eq!(es[0], 77, "existing compiled entry slot must stay immutable");
+    assert_eq!(es[0x40 >> 2], 88, "new entry slot must map to its own compiled unit");
+
+    // Cross-half remap (user half -> kernel TTBR1 half): must bump jit_epoch and replace slots.
+    let kern_va = 0xFFFF_FE00_0020_5000u64;
+    cpu.register_jit_page(page_a, kern_va, 99, TEST_RAM_BASE)
+        .unwrap();
+    assert_eq!(cpu.jit_page_vas[p4k], kern_va);
+    assert_ne!(
+        cpu.jit_epoch, epoch_run1,
+        "cross-half VA rebind must bump jit_epoch to invalidate old-half jit_chain"
+    );
+    assert_ne!(cpu.jit_chain[old_cidx].epoch, cpu.jit_epoch);
+    assert_eq!(cpu.jit_entry_slots[p4k].as_ref().unwrap()[0], 99);
+}
+
+#[test]
+fn asid_banks_preserve_tlb_chain_and_region_smc_cascades() {
+    use crate::jit_abi::{jit_chain_index_pc, FastTlbEntry, FAST_TLB_FLAG_HAS_JIT_CODE};
+
+    let bus = TestBus::new(256 * 1024);
+    let mut cpu = Cpu::new();
+    let root_pa = TEST_RAM_BASE + 0x1000;
+    let dep_pa = TEST_RAM_BASE + 0x3000;
+    let root_va = 0x0000_0001_0000_1000u64;
+    cpu.reset_boot(root_va, 0);
+    cpu.init_jit_for_ram(bus.ram.len(), 4);
+
+    // Populate ASID 7 with a FastTlb entry and a compiled multi-page region spanning `root_pa` + `dep_pa`.
+    let ttbr0_asid7 = (7u64 << 48) | 0x4001_0000;
+    let ttbr0_asid0 = 0x4002_0000u64;
+    cpu.sys.ttbr0_el1 = ttbr0_asid7;
+    cpu.register_jit_page(root_pa, root_va, 42, TEST_RAM_BASE)
+        .unwrap();
+    cpu.register_jit_region_deps(root_pa, root_va, &[(0x2000, dep_pa, 0x1234)], TEST_RAM_BASE);
+    let idx = ((root_va >> cpu.tlb_page_shift) as usize) & crate::mmu::TLB_MASK;
+    cpu.fast_tlb[idx] = FastTlbEntry {
+        va_page: root_va >> cpu.tlb_page_shift,
+        host_ram_ptr: 0x1000,
+        meta: (cpu.tlb_gen << 8) | 0x3F | FAST_TLB_FLAG_HAS_JIT_CODE,
+    };
+    let ep_asid7 = cpu.jit_epoch;
+    let cidx = jit_chain_index_pc(root_va);
+    assert_eq!(cpu.jit_chain[cidx].epoch, ep_asid7);
+
+    // KPTI round-trip: ASID 7 -> ASID 0 -> ASID 7 must preserve TLB entry, jit_chain, and epoch!
+    cpu.sys.ttbr0_el1 = ttbr0_asid0;
+    cpu.switch_ttbr0(ttbr0_asid7, ttbr0_asid0);
+    assert_ne!(cpu.jit_epoch, ep_asid7);
+    cpu.sys.ttbr0_el1 = ttbr0_asid7;
+    cpu.switch_ttbr0(ttbr0_asid0, ttbr0_asid7);
+    assert_eq!(cpu.jit_epoch, ep_asid7, "returning to ASID 7 must restore its exact jit_epoch");
+    assert_eq!(cpu.jit_chain[cidx].slot, 42);
+    assert_eq!(cpu.fast_tlb[idx].host_ram_ptr, 0x1000);
+
+    // Targeted TLBI VA on an unrelated data VA must NOT bump ASID 7's jit_epoch!
+    cpu.flush_tlb_va(0x0000_0001_0080_0000, Some(7));
+    assert_eq!(cpu.jit_epoch, ep_asid7);
+
+    // SMC write to dependency page `dep_pa` must cascade invalidation to `root_pa`!
+    let root_p4k = ((root_pa - TEST_RAM_BASE) >> 12) as usize;
+    assert_eq!(cpu.jit_page_slots[root_p4k], 42);
+    assert!(cpu.invalidate_jit_code_pa(dep_pa, TEST_RAM_BASE));
+    assert_eq!(
+        cpu.jit_page_slots[root_p4k], 0,
+        "invalidating a multi-page region dependency page must cascade to root page"
+    );
 }
 
 #[test]

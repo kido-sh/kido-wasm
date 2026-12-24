@@ -2243,12 +2243,17 @@ fn exec_advsimd_across_lanes(cpu: &mut Cpu, insn: u32) {
             sum
         }
         (false, 0b00011) => {
-            // SADDLV
+            // SADDLV (result is 2*esize bits zero-extended in V[d])
             let mut sum = 0i64;
             for i in 0..lanes {
                 sum = sum.wrapping_add(sign_ext_lane(get_lane(vn, esize, i), esize));
             }
-            sum as u64
+            let out_bits = esize * 2;
+            if out_bits >= 64 {
+                sum as u64
+            } else {
+                (sum as u64) & ((1u64 << out_bits) - 1)
+            }
         }
         _ => {
             undefined_insn(cpu, insn);

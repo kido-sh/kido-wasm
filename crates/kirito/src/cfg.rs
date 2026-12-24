@@ -18,12 +18,12 @@ pub enum BlockTerm {
     TrapExit,
 }
 
-/// One decoded basic block within a compiled guest code page.
+/// One decoded basic block within a compiled guest code page or multi-page region.
 #[derive(Clone, Debug)]
 pub struct BasicBlock {
     pub id: usize,
-    /// Byte offset from `base_va`.
-    pub start_off: u32,
+    /// Signed byte offset from `base_va` (0..page_size for single-page, signed delta for regions).
+    pub start_off: i32,
     /// Raw 32-bit AArch64 instructions in this block.
     pub insns: Vec<u32>,
     /// Block terminator kind.
@@ -49,20 +49,29 @@ pub struct NaturalLoop {
     pub tail: usize,
 }
 
-/// Complete analyzed CFG and usage summary for one guest code page.
+/// Complete analyzed CFG and usage summary for one guest code page or multi-page region.
 #[derive(Clone, Debug)]
 pub struct PageCfg {
     pub base_va: u64,
     pub page_size: u32,
+    /// Minimum signed relative offset (`start_off`) across all blocks in this region (0 for single-page).
+    pub min_rel_off: i32,
+    /// Total VA span from `base_va + min_rel_off` covering all blocks in this region (`page_size` for single-page).
+    pub region_span: u64,
     pub blocks: Vec<BasicBlock>,
-    /// Map from byte offset within the page to block ID.
-    pub off_to_block: HashMap<u32, usize>,
+    /// Map from signed byte offset relative to `base_va` to block ID.
+    pub off_to_block: HashMap<i32, usize>,
     /// Natural loops keyed by header block ID (`header -> tail`).
     pub natural_loops: HashMap<usize, usize>,
+    /// Interior blocks `(h+1)..=tail` of a natural loop that can be entered from outside `h..=tail`
+    /// (e.g. `trigger_off`, `BL` return sites, or external branches).
+    pub loop_interior_entries: HashMap<usize, Vec<usize>>,
     /// Set of blocks that are private interiors of a natural loop (`header+1..=tail`).
     pub interior_blocks: Vec<bool>,
     /// GPR usage bitmask (bits 0..30 = X0..X30, bit 31 = SP).
     pub used_gprs: u32,
+    /// Per-GPR static instruction reference count across all blocks in this unit.
+    pub gpr_use_counts: [u16; 32],
     /// GPR write bitmask (bits 0..30 = X0..X30, bit 31 = SP).
     pub written_gprs: u32,
     /// SIMD/FP V-register usage bitmask (bits 0..31 = V0..V31).
@@ -77,10 +86,14 @@ pub struct PageCfg {
     /// Whether the page uses scalar/vector `f32` or `f64` fused multiply-add.
     pub uses_fma_f32: bool,
     pub uses_fma_f64: bool,
+    /// Whether the page uses ARMv8 `CRC32*` / `CRC32C*` instructions.
+    pub uses_crc32: bool,
     /// Number of indirect branch PIC sites allocated (capped at `MAX_PIC_SITES`).
     pub num_pic_sites: usize,
     /// Whether any instruction reads or writes NZCV.
     pub uses_nzcv: bool,
+    /// Per-block NZCV live-in flag (for exact per-edge dead-flag elimination!).
+    pub nzcv_live_in: Vec<bool>,
 }
 
 pub const MAX_PIC_SITES: usize = 16;
@@ -95,6 +108,22 @@ fn read_insn(code: &[u8], off: u32) -> u32 {
 fn in_page(va: u64, base_va: u64, page_size: u32) -> Option<u32> {
     if va >= base_va && va < base_va.wrapping_add(page_size as u64) && (va & 3) == 0 {
         Some((va - base_va) as u32)
+    } else {
+        None
+    }
+}
+
+/// Maximum signed VA distance (`+/- 2 MiB`) allowed within a position-independent multi-page region.
+const MAX_REGION_REL_OFF: i64 = 2 * 1024 * 1024;
+
+#[inline]
+fn rel_off_checked(va: u64, base_va: u64) -> Option<i32> {
+    if (va & 3) != 0 {
+        return None;
+    }
+    let delta = va.wrapping_sub(base_va) as i64;
+    if (-MAX_REGION_REL_OFF..=MAX_REGION_REL_OFF).contains(&delta) {
+        Some(delta as i32)
     } else {
         None
     }
@@ -246,6 +275,7 @@ fn classify_nzcv(insn: u32, enable_simd: bool, fp_trapped: bool) -> (bool, bool)
                             || is_clrex(insn)
                             || is_mrs_tpidr_el1(insn)
                             || is_mrs_tpidrro_el0(insn)
+                            || is_mrs_cntvct_or_cntpct(insn)
                         {
                             (false, false)
                         } else {
@@ -356,6 +386,45 @@ pub fn is_mrs_tpidr_el1(insn: u32) -> bool {
 #[inline]
 pub fn is_mrs_tpidrro_el0(insn: u32) -> bool {
     (insn & 0xFFFF_FFE0) == 0xD53B_D060
+}
+
+#[inline]
+pub fn is_mrs_daif(insn: u32) -> bool {
+    (insn & 0xFFFF_FFE0) == 0xD53B_4220
+}
+
+#[inline]
+pub fn is_mrs_cntvct_or_cntpct(insn: u32) -> bool {
+    let masked = insn & 0xFFFF_FFE0;
+    masked == 0xD53B_E040 || masked == 0xD53B_E020
+}
+
+#[inline]
+pub fn is_msr_daifset(insn: u32) -> bool {
+    (insn & 0xFFFF_F0FF) == 0xD503_40DF
+}
+
+#[inline]
+pub fn is_crc32_insn(insn: u32) -> bool {
+    // Data processing (2 source): op0=0, op1=1, op2=0b0110, s=0, opcode=0b010000..=0b010111
+    let top = (insn >> 25) & 0xF;
+    if top != 0b0101 && top != 0b1101 {
+        return false;
+    }
+    let sf = (insn >> 31) != 0;
+    let op0 = (insn >> 30) & 1;
+    let s = (insn >> 29) & 1;
+    let op1 = (insn >> 28) & 1;
+    let op2 = (insn >> 21) & 0xF;
+    let opcode = (insn >> 10) & 0x3F;
+    if op0 != 0 || s != 0 || op1 != 1 || op2 != 0b0110 {
+        return false;
+    }
+    match opcode {
+        0b010000 | 0b010001 | 0b010010 | 0b010100 | 0b010101 | 0b010110 => !sf,
+        0b010011 | 0b010111 => sf,
+        _ => false,
+    }
 }
 
 #[inline]
@@ -562,7 +631,12 @@ fn scan_insn_usage(
                         let rt = insn & 0x1F;
                         rd_gpr(rt, used_gprs);
                         note_mem_base(rt, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
-                    } else if bit24 == 1 && (is_mrs_tpidr_el1(insn) || is_mrs_tpidrro_el0(insn)) {
+                    } else if bit24 == 1
+                        && (is_mrs_tpidr_el1(insn)
+                            || is_mrs_tpidrro_el0(insn)
+                            || is_mrs_daif(insn)
+                            || is_mrs_cntvct_or_cntpct(insn))
+                    {
                         let rt = insn & 0x1F;
                         wr_gpr(rt, used_gprs, written_gprs);
                     }
@@ -807,7 +881,7 @@ fn scan_insn_usage(
     }
 }
 
-/// Build the complete analyzed `PageCfg` from a guest code page slice.
+/// Build the complete analyzed `PageCfg` from a single guest code page slice.
 #[allow(clippy::too_many_arguments)]
 pub fn build_page_cfg(
     code: &[u8],
@@ -821,53 +895,103 @@ pub fn build_page_cfg(
     enable_structured_loops: bool,
 ) -> PageCfg {
     let limit = (code.len() as u32).min(page_size) & !3;
-    let mut starts: BTreeSet<u32> = BTreeSet::new();
-    let mut external_entries: BTreeSet<u32> = BTreeSet::new();
-    let mut worklist: VecDeque<u32> = VecDeque::new();
-    let mut visited_starts: BTreeSet<u32> = BTreeSet::new();
+    let mut cfg = build_region_cfg(
+        base_va,
+        page_size,
+        entry_offsets,
+        max_blocks,
+        max_insns_per_block,
+        enable_simd,
+        fp_trapped,
+        enable_structured_loops,
+        |va| in_page(va, base_va, limit).map(|off| read_insn(code, off)),
+    );
+    cfg.min_rel_off = 0;
+    cfg.region_span = page_size as u64;
+    cfg
+}
+
+/// Build an analyzed `PageCfg` over a single page or multi-page region using `fetch_insn(va)`.
+/// Follows direct `B`, `B.cond`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, and `BL` across page boundaries
+/// whenever `fetch_insn(target_va)` returns `Some(insn)`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
+    base_va: u64,
+    page_size: u32,
+    entry_offsets: &[u32],
+    max_blocks: usize,
+    max_insns_per_block: usize,
+    enable_simd: bool,
+    fp_trapped: bool,
+    enable_structured_loops: bool,
+    mut fetch_insn: F,
+) -> PageCfg {
+    let mut starts: BTreeSet<i32> = BTreeSet::new();
+    let mut external_entries: BTreeSet<i32> = BTreeSet::new();
+    let mut worklist: VecDeque<i32> = VecDeque::new();
+    let mut visited_starts: BTreeSet<i32> = BTreeSet::new();
 
     if entry_offsets.is_empty() {
-        if limit >= 4 {
+        if fetch_insn(base_va).is_some() {
             starts.insert(0);
             external_entries.insert(0);
             worklist.push_back(0);
         }
     } else {
         for &off in entry_offsets {
-            if off < limit && (off & 3) == 0 && starts.len() < max_blocks {
-                starts.insert(off);
-                external_entries.insert(off);
-                worklist.push_back(off);
+            if off < page_size && (off & 3) == 0 && starts.len() < max_blocks {
+                let va = base_va.wrapping_add(off as u64);
+                if fetch_insn(va).is_some() {
+                    let roff = off as i32;
+                    starts.insert(roff);
+                    external_entries.insert(roff);
+                    worklist.push_back(roff);
+                }
             }
         }
     }
 
-    // Pass 1: Discover all reachable basic block start offsets inside the page.
+    // Pass 1: Discover all reachable basic block start offsets across the region.
     while let Some(start_off) = worklist.pop_front() {
         if !visited_starts.insert(start_off) {
             continue;
         }
         let mut off = start_off;
         let mut count = 0usize;
-        while off < limit && count < max_insns_per_block {
-            let insn = read_insn(code, off);
-            let pc = base_va.wrapping_add(off as u64);
+        while count < max_insns_per_block {
+            let pc = base_va.wrapping_add(off as i64 as u64);
+            let Some(insn) = fetch_insn(pc) else {
+                break;
+            };
             count += 1;
             match classify_cf(insn, pc) {
                 CfKind::None => {
-                    off += 4;
+                    let Some(next_off) = off.checked_add(4) else {
+                        break;
+                    };
+                    if (next_off as i64) > MAX_REGION_REL_OFF {
+                        break;
+                    }
+                    off = next_off;
                 }
                 CfKind::BranchImm { target_va, is_bl } => {
-                    if let Some(t_off) = in_page(target_va, base_va, limit) {
-                        if starts.len() < max_blocks && starts.insert(t_off) {
+                    if let Some(t_off) = rel_off_checked(target_va, base_va) {
+                        if fetch_insn(target_va).is_some()
+                            && starts.len() < max_blocks
+                            && starts.insert(t_off)
+                        {
                             worklist.push_back(t_off);
                         }
                     }
-                    if is_bl && off + 4 < limit {
-                        let ret_off = off + 4;
-                        external_entries.insert(ret_off);
-                        if starts.len() < max_blocks && starts.insert(ret_off) {
-                            worklist.push_back(ret_off);
+                    if is_bl {
+                        let ret_va = pc.wrapping_add(4);
+                        if let Some(ret_off) = rel_off_checked(ret_va, base_va) {
+                            if fetch_insn(ret_va).is_some() {
+                                external_entries.insert(ret_off);
+                                if starts.len() < max_blocks && starts.insert(ret_off) {
+                                    worklist.push_back(ret_off);
+                                }
+                            }
                         }
                     }
                     break;
@@ -876,34 +1000,44 @@ pub fn build_page_cfg(
                     taken_va,
                     fallthrough_va,
                 } => {
-                    if let Some(t_off) = in_page(taken_va, base_va, limit) {
-                        if starts.len() < max_blocks && starts.insert(t_off) {
-                            worklist.push_back(t_off);
-                        }
-                    }
-                    if let Some(f_off) = in_page(fallthrough_va, base_va, limit) {
-                        if starts.len() < max_blocks && starts.insert(f_off) {
-                            worklist.push_back(f_off);
+                    for va in [taken_va, fallthrough_va] {
+                        if let Some(t_off) = rel_off_checked(va, base_va) {
+                            if fetch_insn(va).is_some()
+                                && starts.len() < max_blocks
+                                && starts.insert(t_off)
+                            {
+                                worklist.push_back(t_off);
+                            }
                         }
                     }
                     break;
                 }
                 CfKind::Indirect { is_link } => {
-                    if is_link && off + 4 < limit {
-                        let ret_off = off + 4;
-                        external_entries.insert(ret_off);
-                        if starts.len() < max_blocks && starts.insert(ret_off) {
-                            worklist.push_back(ret_off);
+                    if is_link {
+                        let ret_va = pc.wrapping_add(4);
+                        if let Some(ret_off) = rel_off_checked(ret_va, base_va) {
+                            if fetch_insn(ret_va).is_some() {
+                                external_entries.insert(ret_off);
+                                if starts.len() < max_blocks && starts.insert(ret_off) {
+                                    worklist.push_back(ret_off);
+                                }
+                            }
                         }
                     }
                     break;
                 }
                 CfKind::TrapExit { seed_next } => {
-                    if seed_next && off + 4 < limit && read_insn(code, off + 4) != 0 {
-                        let next_off = off + 4;
-                        external_entries.insert(next_off);
-                        if starts.len() < max_blocks && starts.insert(next_off) {
-                            worklist.push_back(next_off);
+                    if seed_next {
+                        let next_va = pc.wrapping_add(4);
+                        if let Some(next_off) = rel_off_checked(next_va, base_va) {
+                            if let Some(w) = fetch_insn(next_va) {
+                                if w != 0 {
+                                    external_entries.insert(next_off);
+                                    if starts.len() < max_blocks && starts.insert(next_off) {
+                                        worklist.push_back(next_off);
+                                    }
+                                }
+                            }
                         }
                     }
                     break;
@@ -911,24 +1045,27 @@ pub fn build_page_cfg(
             }
         }
         // If we hit max_insns_per_block without a terminator, split a continuation block.
-        if count == max_insns_per_block
-            && off < limit
-            && starts.len() < max_blocks
-            && starts.insert(off)
-        {
-            worklist.push_back(off);
+        if count == max_insns_per_block {
+            let cont_va = base_va.wrapping_add(off as i64 as u64);
+            if fetch_insn(cont_va).is_some()
+                && starts.len() < max_blocks
+                && starts.insert(off)
+            {
+                worklist.push_back(off);
+            }
         }
     }
 
     // Pass 2: Materialize sorted maximal basic blocks.
-    let sorted_starts: Vec<u32> = starts.iter().copied().collect();
-    let mut off_to_block: HashMap<u32, usize> = HashMap::with_capacity(sorted_starts.len());
+    let sorted_starts: Vec<i32> = starts.iter().copied().collect();
+    let mut off_to_block: HashMap<i32, usize> = HashMap::with_capacity(sorted_starts.len());
     for (id, &off) in sorted_starts.iter().enumerate() {
         off_to_block.insert(off, id);
     }
 
     let mut blocks: Vec<BasicBlock> = Vec::with_capacity(sorted_starts.len());
     let mut used_gprs = 0u32;
+    let mut gpr_use_counts = [0u16; 32];
     let mut written_gprs = 0u32;
     let mut used_vregs = 0u32;
     let mut written_vregs = 0u32;
@@ -938,29 +1075,37 @@ pub fn build_page_cfg(
     let mut uses_other_mem = false;
     let mut uses_fma_f32 = false;
     let mut uses_fma_f64 = false;
+    let mut uses_crc32 = false;
     let mut num_pic_sites = 0usize;
     let mut uses_nzcv = false;
+    let mut min_rel_off = i32::MAX;
+    let mut max_rel_end = i32::MIN;
 
     for (id, &start_off) in sorted_starts.iter().enumerate() {
+        if start_off < min_rel_off {
+            min_rel_off = start_off;
+        }
         let mut insns = Vec::new();
         let mut off = start_off;
         let term = loop {
-            if off >= limit || insns.len() >= max_insns_per_block {
-                break BlockTerm::Fallthrough {
-                    next_va: base_va.wrapping_add(off as u64),
-                };
+            let pc = base_va.wrapping_add(off as i64 as u64);
+            if insns.len() >= max_insns_per_block {
+                break BlockTerm::Fallthrough { next_va: pc };
             }
             if off != start_off && starts.contains(&off) {
-                break BlockTerm::Fallthrough {
-                    next_va: base_va.wrapping_add(off as u64),
-                };
+                break BlockTerm::Fallthrough { next_va: pc };
             }
-            let insn = read_insn(code, off);
-            let pc = base_va.wrapping_add(off as u64);
+            let Some(insn) = fetch_insn(pc) else {
+                break BlockTerm::Fallthrough { next_va: pc };
+            };
             insns.push(insn);
+            if is_crc32_insn(insn) {
+                uses_crc32 = true;
+            }
+            let mut insn_used_gprs = 0u32;
             scan_insn_usage(
                 insn,
-                &mut used_gprs,
+                &mut insn_used_gprs,
                 &mut written_gprs,
                 &mut used_vregs,
                 &mut written_vregs,
@@ -971,7 +1116,17 @@ pub fn build_page_cfg(
                 &mut uses_fma_f32,
                 &mut uses_fma_f64,
             );
-            off += 4;
+            used_gprs |= insn_used_gprs;
+            let mut m = insn_used_gprs;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                gpr_use_counts[r] = gpr_use_counts[r].saturating_add(1);
+                m &= m - 1;
+            }
+            off = off.wrapping_add(4);
+            if off > max_rel_end {
+                max_rel_end = off;
+            }
             match classify_cf(insn, pc) {
                 CfKind::None => {}
                 CfKind::BranchImm { target_va, is_bl } => {
@@ -1006,7 +1161,7 @@ pub fn build_page_cfg(
         let mut can_exit_page = false;
         match &term {
             BlockTerm::Fallthrough { next_va } => {
-                if let Some(o) = in_page(*next_va, base_va, limit) {
+                if let Some(o) = rel_off_checked(*next_va, base_va) {
                     if let Some(&bid) = off_to_block.get(&o) {
                         succ_blocks.push(bid);
                     } else {
@@ -1017,7 +1172,7 @@ pub fn build_page_cfg(
                 }
             }
             BlockTerm::BranchImm { target_va, .. } => {
-                if let Some(o) = in_page(*target_va, base_va, limit) {
+                if let Some(o) = rel_off_checked(*target_va, base_va) {
                     if let Some(&bid) = off_to_block.get(&o) {
                         succ_blocks.push(bid);
                     } else {
@@ -1032,7 +1187,7 @@ pub fn build_page_cfg(
                 fallthrough_va,
             } => {
                 for &va in &[taken_va, fallthrough_va] {
-                    if let Some(o) = in_page(*va, base_va, limit) {
+                    if let Some(o) = rel_off_checked(*va, base_va) {
                         if let Some(&bid) = off_to_block.get(&o) {
                             if !succ_blocks.contains(&bid) {
                                 succ_blocks.push(bid);
@@ -1128,8 +1283,10 @@ pub fn build_page_cfg(
         }
     }
 
-    // Pass 4: Detect reducible single-entry natural loops `[h..=tail]` (for direct structured Wasm `loop`!).
+    // Pass 4: Detect reducible natural loops `[h..=tail]` (including multi-entry loops with
+    // interior external entries such as `trigger_off` or `BL` return sites, and nested SelfLoops!).
     let mut natural_loops: HashMap<usize, usize> = HashMap::new();
+    let mut loop_interior_entries: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut interior_blocks = vec![false; n];
 
     if enable_structured_loops && n >= 2 {
@@ -1154,13 +1311,12 @@ pub fn build_page_cfg(
                 }
             }
             let Some(tail) = max_tail else { continue };
-            // Verify single-entry invariant:
-            // - No block in `h..=tail` is already claimed.
-            // - No block in `(h+1)..=tail` is an external entry.
-            // - Every predecessor of every block in `(h+1)..=tail` is in `h..=tail`.
+            // Structural invariants for Wasm structured `loop`:
+            // - No block in `h..=tail` is already claimed by another natural loop.
             // - No block `k` in `h..=tail` has a back-edge to a DIFFERENT interior block `v` (`h < v < k`),
-            //   so every intra-loop edge targets either `h` (NaturalLoop), `k` (SelfLoop), or forward `v > k`!
+            //   so every intra-loop edge targets either `h` (NaturalLoop), `k` (SelfLoop), or forward `v > k`.
             let mut valid = true;
+            let mut int_entries: Vec<usize> = Vec::new();
             for k in h..=tail {
                 if claimed[k] {
                     valid = false;
@@ -1171,20 +1327,21 @@ pub fn build_page_cfg(
                     break;
                 }
                 if k > h {
-                    if blocks[k].is_external_entry || blocks[k].is_self_loop || preds[k].is_empty() {
-                        valid = false;
-                        break;
-                    }
-                    if preds[k].iter().any(|&p| p < h || p > tail) {
-                        valid = false;
-                        break;
+                    let has_external_pred = preds[k].is_empty()
+                        || preds[k].iter().any(|&p| p < h || p > tail);
+                    if blocks[k].is_external_entry
+                        || blocks[k].is_self_loop
+                        || has_external_pred
+                    {
+                        int_entries.push(k);
                     }
                 }
             }
-            // Also require that no indirect branch inside `h..=tail` could expect to dispatch to `(h+1)..=tail`.
-            // (If `RET`/`BR` jumps to an un-exported interior offset, it safely hits `BranchMiss` and recompiles.)
             if valid {
                 natural_loops.insert(h, tail);
+                if !int_entries.is_empty() {
+                    loop_interior_entries.insert(h, int_entries);
+                }
                 for k in h..=tail {
                     claimed[k] = true;
                     if k > h {
@@ -1201,15 +1358,30 @@ pub fn build_page_cfg(
             blk.is_external_entry = true;
         }
     }
+    for entries in loop_interior_entries.values() {
+        for &k in entries {
+            blocks[k].is_external_entry = true;
+        }
+    }
+
+    let (min_rel_off, region_span) = if min_rel_off <= max_rel_end {
+        (min_rel_off, (max_rel_end as i64 - min_rel_off as i64) as u64)
+    } else {
+        (0, page_size as u64)
+    };
 
     PageCfg {
         base_va,
         page_size,
+        min_rel_off,
+        region_span,
         blocks,
         off_to_block,
         natural_loops,
+        loop_interior_entries,
         interior_blocks,
         used_gprs,
+        gpr_use_counts,
         written_gprs,
         used_vregs,
         written_vregs,
@@ -1219,7 +1391,9 @@ pub fn build_page_cfg(
         uses_other_mem,
         uses_fma_f32,
         uses_fma_f64,
+        uses_crc32,
         num_pic_sites,
         uses_nzcv,
+        nzcv_live_in: live_in,
     }
 }

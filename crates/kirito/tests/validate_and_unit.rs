@@ -109,7 +109,7 @@ fn pack_insns(insns: &[u32]) -> Vec<u8> {
 
 #[test]
 fn test_abi_layout_constants() {
-    assert_eq!(core::mem::size_of::<JitCpuState>(), 896);
+    assert_eq!(core::mem::size_of::<JitCpuState>(), 928);
     assert_eq!(core::mem::align_of::<JitCpuState>(), 16);
     assert_eq!(core::mem::size_of::<FastTlbEntry>(), 16);
     assert_eq!(core::mem::size_of::<JitChainEntry>(), 16);

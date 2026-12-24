@@ -180,7 +180,7 @@ let smpWasmModulePromise = null;
 let ghosttyWasmModule = null;
 const sabAvailable = canUseSharedMemory(window);
 const hostCoreCount = Math.max(1, Math.floor(Number(navigator.hardwareConcurrency) || 4));
-const enableKiritoJit = new URLSearchParams(window.location.search).get("jit") === "1";
+const enableKiritoJit = new URLSearchParams(window.location.search).get("jit") !== "0";
 let cpuPlan = parseCpuParam(window.location.search, hostCoreCount, sabAvailable);
 let selectedRamMib = parseRamParam(window.location.search);
 let maxGuestRamMib = 2046;

@@ -129,18 +129,16 @@ const BATCH_INSNS_MIN = 25_000;
 const BATCH_INSNS_MAX = 32_000_000;
 const TARGET_BATCH_MS = 4.0;
 const INTERACTIVE_BURST_BATCHES = 8;
-const JIT_TABLE_GROW_PRIMARY = 16_384;
-const JIT_TABLE_GROW_FALLBACK = 4_096;
-const JIT_DEFAULT_HOT_THRESHOLD = 64;
+const JIT_TABLE_GROW_PRIMARY = 65_536;
+const JIT_TABLE_GROW_FALLBACK = 16_384;
+const JIT_DEFAULT_HOT_THRESHOLD = 256;
 const IDLE_JIT_QUIET_MS = 2_000;
 const JIT_RESUME_INSNS = 2_000_000;
 const SMP_IDLE_MIPS = 2.5;
 const SMP_RESUME_MIPS = 8.0;
 const JIT_MAX_ENTRIES_PER_PAGE = 512;
-const JIT_MAX_INFLIGHT_COMPILES = 8;
-const JIT_MAX_COMPILES_PER_SLICE = 4;
-const JIT_RECOMPILE_COOLDOWN_MS = 1_500;
-const JIT_MAX_RECOMPILES_PER_PA = 2;
+const JIT_MAX_INFLIGHT_COMPILES = 16;
+const JIT_MAX_COMPILES_PER_SLICE = 8;
 const OPFS_DISK_CACHE_MAGIC = 0x4b444331; // "KDC1"
 const OPFS_DISK_CACHE_VERSION = 1;
 const OPFS_DISK_CACHE_HEADER_BYTES = 32;
@@ -1084,11 +1082,13 @@ function broadcastKiritoInvalidate(pa, slot) {
 
 function resetJitPoolForNewVm() {
   if (wasmTable) {
-    for (const entry of jitCompiledPages.values()) {
-      try {
-        wasmTable.set(entry.slot, null);
-      } catch {
-        // Ignore clear errors.
+    for (const pageRec of jitCompiledPages.values()) {
+      for (const rec of pageRec.records) {
+        try {
+          wasmTable.set(rec.slot, null);
+        } catch {
+          // Ignore clear errors.
+        }
       }
     }
   }
@@ -1105,7 +1105,8 @@ function resetJitPoolForNewVm() {
   }
 }
 
-async function compileAndInstallJitPage(pa, va, expectedBootGen, extraOffsets = []) {
+async function compileAndInstallJitEntry(pa, va, triggerOff, expectedBootGen) {
+  const flightKey = `${pa}:${triggerOff}`;
   try {
     if (
       !wasmExports?.vm_kirito_compile_page ||
@@ -1117,21 +1118,15 @@ async function compileAndInstallJitPage(pa, va, expectedBootGen, extraOffsets = 
       return;
     }
 
-    const extraLen = Math.min(extraOffsets.length, 64);
-    if (extraLen > 0) {
-      const extraView = new Uint32Array(wasmMemory.buffer, jitEntriesPtr, extraLen);
-      for (let i = 0; i < extraLen; i++) {
-        extraView[i] = extraOffsets[i] >>> 0;
-      }
-    }
+    new Uint32Array(wasmMemory.buffer, jitEntriesPtr, 1)[0] = triggerOff >>> 0;
 
     const useSmp = wasmIsSmp && activeVcpus > 1;
     const wasmLen =
       wasmExports.vm_kirito_compile_page(
         pa,
         va,
-        extraLen > 0 ? jitEntriesPtr : 0,
-        extraLen >>> 0,
+        jitEntriesPtr,
+        1,
         useSmp ? 1 : 0,
         wasmIsSmp ? activeSmpMaxMemoryPages : 0,
       ) | 0;
@@ -1155,17 +1150,17 @@ async function compileAndInstallJitPage(pa, va, expectedBootGen, extraOffsets = 
 
     const mod = await WebAssembly.compile(wasmBytes);
     if (!running || expectedBootGen !== metalBootGen || !wasmExports) return;
-    if (!jitInFlightPages.has(pa)) return;
+    if (!jitInFlightPages.has(flightKey)) return;
 
     const inst = await WebAssembly.instantiate(mod, jitEnvImports);
     if (!running || expectedBootGen !== metalBootGen || !wasmExports) return;
-    if (!jitInFlightPages.has(pa)) return;
+    if (!jitInFlightPages.has(flightKey)) return;
 
     const entryFn = inst.exports.run;
     if (typeof entryFn !== "function") return;
 
-    const prev = jitCompiledPages.get(pa);
-    const slot = prev ? prev.slot : allocJitSlot();
+    // Immutable per-entry unit: always allocate a fresh permanent table slot so hot code never resets to Liftoff!
+    const slot = allocJitSlot();
     if (slot === 0) return;
 
     wasmTable.set(slot, entryFn);
@@ -1184,44 +1179,56 @@ async function compileAndInstallJitPage(pa, va, expectedBootGen, extraOffsets = 
         ) | 0
       : wasmExports.vm_jit_register_compiled_page(pa, va, slot >>> 0) | 0;
     if (rc !== 0) {
-      if (!prev) freeJitSlot(slot);
+      freeJitSlot(slot);
       return;
     }
 
-    const sameVa = prev && (prev.va & ~0xfffn) === (va & ~0xfffn);
-    const mergedOffsets = sameVa
-      ? Array.from(new Set([...prev.extraOffsets, ...extraOffsets]))
-      : extraOffsets;
-    const record = {
-      pa,
-      va,
-      slot,
-      entries: entries.subarray(0, copyLen),
-      pageHash,
-      module: mod,
-      wasmBytes,
-      extraOffsets: mergedOffsets,
-      recompiles: sameVa ? (prev.recompiles || 0) + 1 : 0,
-      compiledAt: performance.now(),
-    };
-    jitCompiledPages.set(pa, record);
-    broadcastKiritoInstall(record);
+    let pageRec = jitCompiledPages.get(pa);
+    const sameHalf = pageRec && ((pageRec.va ^ va) >> 55n) === 0n;
+    if (!sameHalf) {
+      if (pageRec) {
+        for (const oldRec of pageRec.records) freeJitSlot(oldRec.slot);
+      }
+      pageRec = { va, compiledOffsets: new Set(), records: [] };
+      jitCompiledPages.set(pa, pageRec);
+    }
+    pageRec.va = va;
+    pageRec.compiledOffsets.add(triggerOff);
+    for (let i = 0; i < copyLen; i++) {
+      pageRec.compiledOffsets.add(entries[i] >>> 0);
+    }
+
+    const record = wasmIsSmp
+      ? {
+          pa,
+          va,
+          slot,
+          entries: entries.subarray(0, copyLen),
+          pageHash,
+          module: mod,
+          wasmBytes,
+        }
+      : {
+          pa,
+          va,
+          slot,
+        };
+    pageRec.records.push(record);
+    if (wasmIsSmp) {
+      broadcastKiritoInstall(record);
+    }
   } catch {
     jitCompileErrors++;
     // Non-fatal: interpreter seamlessly continues executing the page.
   } finally {
-    jitInFlightPages.delete(pa);
-    const cur = jitCompiledPages.get(pa);
-    if (cur && (cur.recompiles || 0) >= JIT_MAX_RECOMPILES_PER_PA) {
-      jitDeferredOffsets.delete(pa);
-    }
+    jitInFlightPages.delete(flightKey);
   }
 }
 
 function pollJitRuntime(deferCompile = false) {
   if (!jitEnabledByConfig || !wasmExports || !wasmMemory || jitTableCapacity === 0) return;
 
-  // 1. Drain SMC / IC IVAU invalidated PAs and recycle their Wasm table slots.
+  // 1. Drain SMC / IC IVAU invalidated PAs and recycle all immutable table slots on each PA.
   if (wasmExports.vm_jit_poll_invalidations && jitInvPtr) {
     const count = wasmExports.vm_jit_poll_invalidations(jitInvPtr, 64) | 0;
     if (count > 0) {
@@ -1229,21 +1236,23 @@ function pollJitRuntime(deferCompile = false) {
       for (let i = 0; i < count; i++) {
         const pa = invView[i];
         if (pa === 0xffffffffffffffffn) {
-          for (const entry of jitCompiledPages.values()) {
-            freeJitSlot(entry.slot);
+          for (const pageRec of jitCompiledPages.values()) {
+            for (const rec of pageRec.records) freeJitSlot(rec.slot);
           }
           jitCompiledPages.clear();
           jitInFlightPages.clear();
           jitDeferredOffsets.clear();
           broadcastKiritoInvalidate(0xffffffffffffffffn, 0);
         } else {
-          jitInFlightPages.delete(pa);
-          jitDeferredOffsets.delete(pa);
+          const prefix = `${pa}:`;
+          for (const key of jitInFlightPages) {
+            if (key.startsWith(prefix)) jitInFlightPages.delete(key);
+          }
           const existing = jitCompiledPages.get(pa);
           if (existing) {
             jitCompiledPages.delete(pa);
-            freeJitSlot(existing.slot);
-            broadcastKiritoInvalidate(pa, existing.slot);
+            for (const rec of existing.records) freeJitSlot(rec.slot);
+            broadcastKiritoInvalidate(pa, 0);
           }
         }
       }
@@ -1252,13 +1261,13 @@ function pollJitRuntime(deferCompile = false) {
 
   if (deferCompile) return;
 
-  // 2. Drain hot 4 KiB page compile requests (batching multiple offsets per PA across SMP cores!).
+  // 2. Drain hot per-entry compile requests and compile immutable position-independent units.
   if (wasmExports.vm_jit_poll_compile_request && wasmExports.vm_kirito_compile_page && jitPollPtr) {
     const myGen = metalBootGen;
-    const nowMs = performance.now();
-    const batch = new Map();
+    let launched = 0;
     for (let i = 0; i < 32; i++) {
-      if (jitInFlightPages.size + batch.size >= JIT_MAX_INFLIGHT_COMPILES) break;
+      if (launched >= JIT_MAX_COMPILES_PER_SLICE) break;
+      if (jitInFlightPages.size >= JIT_MAX_INFLIGHT_COMPILES) break;
       const got =
         wasmExports.vm_jit_poll_compile_request(
           jitPollPtr,
@@ -1278,80 +1287,16 @@ function pollJitRuntime(deferCompile = false) {
       }
       const triggerOff = Number(va & 0xffcn) >>> 0;
       const existing = jitCompiledPages.get(pa);
-      if (existing && (existing.va & ~0xfffn) === (va & ~0xfffn)) {
-        if ((existing.recompiles || 0) >= JIT_MAX_RECOMPILES_PER_PA) {
-          continue;
-        }
-        if (existing.extraOffsets.includes(triggerOff)) {
-          continue;
-        }
-        if (jitInFlightPages.has(pa) || nowMs - (existing.compiledAt || 0) < JIT_RECOMPILE_COOLDOWN_MS) {
-          let def = jitDeferredOffsets.get(pa);
-          if (!def || (def.va & ~0xfffn) !== (va & ~0xfffn)) {
-            def = { va, offsets: new Set() };
-            jitDeferredOffsets.set(pa, def);
-          }
-          def.offsets.add(triggerOff);
-          continue;
-        }
-      } else if (jitInFlightPages.has(pa)) {
-        let def = jitDeferredOffsets.get(pa);
-        if (!def || (def.va & ~0xfffn) !== (va & ~0xfffn)) {
-          def = { va, offsets: new Set() };
-          jitDeferredOffsets.set(pa, def);
-        }
-        def.offsets.add(triggerOff);
+      if (existing && ((existing.va ^ va) >> 55n) === 0n && existing.compiledOffsets.has(triggerOff)) {
         continue;
       }
-      let item = batch.get(pa);
-      if (!item || (item.va & ~0xfffn) !== (va & ~0xfffn)) {
-        item = { va, offsets: new Set() };
-        batch.set(pa, item);
+      const flightKey = `${pa}:${triggerOff}`;
+      if (jitInFlightPages.has(flightKey)) {
+        continue;
       }
-      item.offsets.add(triggerOff);
-    }
-
-    // Flush any cooldown-expired deferred recompile batches when slots are free.
-    if (jitDeferredOffsets.size > 0 && jitInFlightPages.size + batch.size < JIT_MAX_INFLIGHT_COMPILES) {
-      for (const [pa, def] of jitDeferredOffsets.entries()) {
-        if (jitInFlightPages.size + batch.size >= JIT_MAX_INFLIGHT_COMPILES) break;
-        if (jitInFlightPages.has(pa) || batch.has(pa)) continue;
-        const existing = jitCompiledPages.get(pa);
-        if (
-          existing &&
-          (existing.va & ~0xfffn) === (def.va & ~0xfffn) &&
-          ((existing.recompiles || 0) >= JIT_MAX_RECOMPILES_PER_PA ||
-            nowMs - (existing.compiledAt || 0) < JIT_RECOMPILE_COOLDOWN_MS)
-        ) {
-          continue;
-        }
-        batch.set(pa, { va: def.va, offsets: new Set(def.offsets) });
-        jitDeferredOffsets.delete(pa);
-      }
-    }
-
-    let launched = 0;
-    for (const [pa, item] of batch.entries()) {
-      if (launched >= JIT_MAX_COMPILES_PER_SLICE) break;
-      const existing = jitCompiledPages.get(pa);
-      let extraOffsets = [...item.offsets];
-      if (existing && (existing.va & ~0xfffn) === (item.va & ~0xfffn)) {
-        if ((existing.recompiles || 0) >= JIT_MAX_RECOMPILES_PER_PA) continue;
-        const curSet = new Set(existing.extraOffsets);
-        let anyNew = false;
-        for (const off of item.offsets) {
-          if (!curSet.has(off)) {
-            curSet.add(off);
-            anyNew = true;
-          }
-        }
-        if (!anyNew) continue;
-        extraOffsets = [...curSet];
-      }
-      jitDeferredOffsets.delete(pa);
-      jitInFlightPages.add(pa);
+      jitInFlightPages.add(flightKey);
       launched++;
-      void compileAndInstallJitPage(pa, item.va, myGen, extraOffsets);
+      void compileAndInstallJitEntry(pa, va, triggerOff, myGen);
     }
   }
 }
@@ -2057,9 +2002,11 @@ async function spawnSecondaryWorkers(numVcpus, expectedBootGen = metalBootGen) {
     });
   }
 
-  // Replay any already-compiled Kirito pages to newly spawned secondary workers.
-  for (const entry of jitCompiledPages.values()) {
-    broadcastKiritoInstall(entry);
+  // Replay any already-compiled Kirito units to newly spawned secondary workers.
+  for (const pageRec of jitCompiledPages.values()) {
+    for (const rec of pageRec.records) {
+      broadcastKiritoInstall(rec);
+    }
   }
 }
 

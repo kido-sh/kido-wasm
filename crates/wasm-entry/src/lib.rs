@@ -194,7 +194,11 @@ pub(crate) struct RuntimeState {
     pub(crate) kirito_wasm_out: Vec<u8>,
     pub(crate) kirito_entries_out: Vec<u32>,
     pub(crate) kirito_page_hash: u64,
+    pub(crate) kirito_pending_deps: PendingRegionDepsMap,
 }
+
+pub(crate) type RegionDepSpec = (i32, u64, u64);
+pub(crate) type PendingRegionDepsMap = std::collections::HashMap<(u64, u64), Vec<RegionDepSpec>>;
 
 impl RuntimeState {
     fn new() -> Self {
@@ -226,6 +230,7 @@ impl RuntimeState {
             kirito_wasm_out: Vec::new(),
             kirito_entries_out: Vec::new(),
             kirito_page_hash: 0,
+            kirito_pending_deps: std::collections::HashMap::new(),
         }
     }
 
@@ -3660,7 +3665,7 @@ mod tests {
         assert_eq!(jstats[0], 1, "jit_blocks");
         assert!(jstats[2] >= 20, "interp_insns");
         assert_eq!(jstats[5], 1, "jit_invalidations");
-        assert_eq!(core::mem::size_of::<JitCpuState>(), 896);
+        assert_eq!(core::mem::size_of::<JitCpuState>(), 928);
 
         jit_bridge::clear_native_jit_fns();
         vm_destroy();

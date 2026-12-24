@@ -371,6 +371,40 @@ pub fn translate_va_to_pa_nofault<B: SystemBus>(
         .map(|r| r.pa)
 }
 
+/// Translate `raw_va` to a physical address WITHOUT faulting, requiring executable permission
+/// for the address-space half (`EL0` for TTBR0 user VAs, `EL1` for TTBR1 kernel VAs).
+pub fn translate_va_to_pa_exec_nofault<B: SystemBus>(
+    cpu: &Cpu,
+    bus: &mut B,
+    raw_va: u64,
+) -> Option<u64> {
+    if !cpu.mmu_enabled() {
+        return Some(raw_va & 0x0000_FFFF_FFFF_FFFF);
+    }
+    let va = untag_va(cpu.sys.tcr_el1, raw_va, true);
+    let el = if ((va >> 55) & 1) != 0 { 1 } else { 0 };
+    let page_shift = cpu.tlb_page_shift;
+    let page_mask = (1u64 << page_shift) - 1;
+    let va_vpn = va >> page_shift;
+    let idx = (va_vpn as usize) & TLB_MASK;
+    let entry = cpu.fast_tlb[idx];
+    let exec_perm = fast_tlb_req_perm(el, AccessType::Exec, false);
+    if entry.va_page == va_vpn
+        && (entry.meta & (FAST_TLB_GEN_MASK | exec_perm)) == ((cpu.tlb_gen << 8) | exec_perm)
+    {
+        let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
+        let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
+        return Some(
+            bus.ram_base()
+                .wrapping_add(ram_off as u64)
+                .wrapping_add(va & page_mask),
+        );
+    }
+    walk_stage1(cpu, bus, raw_va, el, AccessType::Exec)
+        .ok()
+        .map(|r| r.pa)
+}
+
 /// Evaluate `AT S1E1R/W` and `AT S1E0R/W`, returning the architectural `PAR_EL1` value.
 pub fn address_translate_par<B: SystemBus>(
     cpu: &Cpu,

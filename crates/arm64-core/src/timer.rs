@@ -137,6 +137,26 @@ impl GenericTimer {
         self.wall_clock_enabled
     }
 
+    #[inline(always)]
+    pub fn is_wall_clock_anchored(&self) -> bool {
+        self.wall_clock_anchored
+    }
+
+    #[inline(always)]
+    pub fn wfi_offset(&self) -> u64 {
+        self.wfi_offset
+    }
+
+    #[inline(always)]
+    pub fn wall_batch_base_counter(&self) -> u64 {
+        self.wall_batch_base_counter
+    }
+
+    #[inline(always)]
+    pub fn wall_batch_start_insn(&self) -> u64 {
+        self.wall_batch_start_insn
+    }
+
     #[inline]
     pub fn set_wall_clock_enabled(&mut self, enabled: bool) {
         self.wall_clock_enabled = enabled;

@@ -497,15 +497,7 @@ pub fn msr<B: SystemBus>(
             let old = cpu.sys.ttbr0_el1;
             cpu.sys.ttbr0_el1 = val;
             if old != val {
-                // If BADDR changed while keeping same ASID, flush all; if ASID changed,
-                // flush only non-global entries so global kernel TTBR1 entries stay hot
-                // while FastTlbEntry (which carries no ASID tag) stays strictly coherent.
-                if (old >> 48) == (val >> 48) {
-                    cpu.flush_tlb_all();
-                } else {
-                    cpu.flush_tlb_non_global();
-                    cpu.invalidate_fetch_cache();
-                }
+                cpu.switch_ttbr0(old, val);
             }
         }
         TTBR1_EL1 => {

@@ -173,6 +173,10 @@ dv.setUint32(CPU_PTR + 860, input.jit_epoch, true);
 dv.setUint32(CPU_PTR + 864, 0, true);
 dv.setUint32(CPU_PTR + 868, 0, true);
 dv.setUint32(CPU_PTR + 872, input.excl_valid || 0, true);
+dv.setUint32(CPU_PTR + 876, 0xFFFFFFFF, true);
+dv.setBigUint64(CPU_PTR + 896, 0n, true);
+dv.setBigUint64(CPU_PTR + 904, 0n, true);
+dv.setUint32(CPU_PTR + 912, 1, true);
 
 let slowLoads = 0, slowStores = 0, interpCalls = 0, dcZvaCalls = 0;
 
@@ -1601,5 +1605,220 @@ fn diff_lazy_flags_across_simd_stp_and_int_ldp() {
             prepopulate_tlb,
         );
         assert_eq!(jit2.x[12], 2);
+    }
+}
+
+#[test]
+fn diff_across_lanes_xtn_crc32_and_fused_ccmp() {
+    // 1. AdvSIMD across-lanes (UADDLV/SADDLV/UMAXV/UMINV/SMAXV/SMINV/ADDV) + XTN/XTN2 + CRC32*
+    let simd_crc_insns = [
+        0x2E30_3801, // uaddlv h1, v0.8b
+        0x6E30_3802, // uaddlv h2, v0.16b
+        0x0E30_3803, // saddlv h3, v0.8b
+        0x4E30_3804, // saddlv h4, v0.16b
+        0x2E70_3805, // uaddlv s5, v0.4h
+        0x6E70_3806, // uaddlv s6, v0.8h
+        0x6EB0_3807, // uaddlv d7, v0.4s
+        0x4EB0_3808, // saddlv d8, v0.4s
+        0x2E70_A809, // umaxv  h9, v0.4h
+        0x6E30_A80A, // umaxv  b10, v0.16b
+        0x2E31_A80B, // uminv  b11, v0.8b
+        0x0E70_A80C, // smaxv  h12, v0.4h
+        0x4EB1_A80D, // sminv  s13, v0.4s
+        0x4E71_B80E, // addv   h14, v0.8h
+        0x0E61_280F, // xtn    v15.4h, v0.4s
+        0x4E61_2810, // xtn2   v16.8h, v0.4s
+        0x0E21_2811, // xtn    v17.8b, v0.8h
+        0x1AC1_4002, // crc32b w2, w0, w1
+        0x1AC1_4443, // crc32h w3, w2, w1
+        0x1AC1_4864, // crc32w w4, w3, w1
+        0x9AC1_4C85, // crc32x w5, w4, x1
+        0x1AC1_50A6, // crc32cb w6, w5, w1
+        0x1AC1_54C7, // crc32ch w7, w6, w1
+        0x1AC1_58E8, // crc32cw w8, w7, w1
+        0x9AC1_5D09, // crc32cx w9, w8, x1
+        0xD503_201F, // nop
+    ];
+    let jit = assert_diff_exact(
+        "across_lanes_xtn_crc32",
+        &simd_crc_insns,
+        |cpu, _| {
+            cpu.v[0] = 0x817F_FF01_8002_00FE_7FFF_8000_0001_FFFFu128;
+            cpu.v[16] = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128;
+            cpu.x[0] = 0xFFFF_FFFF;
+            cpu.x[1] = 0x0123_4567_89AB_CDEF;
+        },
+        |_| {},
+        0x1_8000,
+        16,
+        true,
+    );
+    assert_eq!(
+        jit.interp_calls, 1,
+        "only the trailing HVC #0 halt sentinel may invoke jit_interp_one"
+    );
+
+    // 2. Fused CCMP + B.cond across both overflow and non-overflow SubImm & Add cases!
+    let ccmp_insns = [
+        0xF100_4020, // subs x0, x1, #16
+        0x9240_0C28, // and  x8, x1, #0xf
+        0xFA4F_7900, // ccmp x8, #15, #0, vc
+        0x5400_0060, // b.eq +12 (off 24)
+        0xD280_002A, // mov  x10, #1 (slow path)
+        0x1400_0002, // b    +8 (off 28)
+        0xD280_004A, // mov  x10, #2 (fast path)
+        0xAB03_0044, // adds x4, x2, x3
+        0xFA4F_7900, // ccmp x8, #15, #0, vc
+        0x5400_0060, // b.eq +12 (off 48)
+        0xD280_006B, // mov  x11, #3 (slow path)
+        0x1400_0002, // b    +8 (off 52)
+        0xD280_008B, // mov  x11, #4 (fast path)
+        0xD503_201F, // nop
+    ];
+    for &(x1, x2, x3) in &[
+        (0x0000_0000_0000_010Fu64, 100u64, 200u64),          // no overflow, tag==15
+        (0x0000_0000_0000_010Eu64, 100u64, 200u64),          // no overflow, tag!=15
+        (0x8000_0000_0000_000Fu64, i64::MAX as u64, 16u64),  // SubImm overflow + Add overflow!
+        (0x8000_0000_0000_0010u64, i64::MIN as u64, (-16i64) as u64), // SubImm edge + Add neg overflow
+    ] {
+        assert_diff_exact(
+            "fused_ccmp_bcond",
+            &ccmp_insns,
+            |cpu, _| {
+                cpu.x[1] = x1;
+                cpu.x[2] = x2;
+                cpu.x[3] = x3;
+            },
+            |_| {},
+            0x1_8000,
+            16,
+            true,
+        );
+    }
+}
+
+#[test]
+fn diff_multipage_region_pic_exclusives_and_cntvct() {
+    // 1. Single-core LDAXR/STXR (hit, mismatch, CLREX) + inline MRS CNTVCT_EL0 (synthetic mode).
+    let excl_cnt_insns = [
+        0xC85F_FC22, // ldaxr x2, [x1]
+        0x9100_1442, // add   x2, x2, #5
+        0xC803_FC22, // stlxr w3, x2, [x1]  (must succeed: w3 == 0)
+        0xC804_FC22, // stlxr w4, x2, [x1]  (monitor cleared: must fail with w4 == 1)
+        0xC85F_7C25, // ldxr  x5, [x1]
+        0xD503_3F5F, // clrex
+        0xC806_7C25, // stxr  w6, x5, [x1]  (clrex cleared: must fail with w6 == 1)
+        0xD53B_E047, // mrs   x7, cntvct_el0
+        0xD53B_E028, // mrs   x8, cntpct_el0
+        0xD503_201F, // nop
+    ];
+    let data_va = GUEST_RAM_BASE + 0x2_0000;
+    let jit = assert_diff_exact(
+        "single_core_exclusives_and_cntvct",
+        &excl_cnt_insns,
+        |cpu, bus| {
+            cpu.x[1] = data_va;
+            bus.ram_write_u64(0x2_0000, 42);
+        },
+        |_| {},
+        0x2_0000,
+        16,
+        true,
+    );
+    assert_eq!(
+        jit.interp_calls, 1,
+        "LDAXR/STLXR/CLREX and MRS CNTVCT_EL0/CNTPCT_EL0 must run inline with zero fallback"
+    );
+
+    // 2. Multi-page region (`compile_region`) spanning root page + callee at +0x2000 + helper at -0x1000!
+    // Root page (`base_va = 0x4001_0000`):
+    //   0x00: bl +0x2000        -> calls callee at 0x4001_2000
+    //   0x04: add x0, x0, #100
+    //   0x08: bl -0x1008        -> calls helper at 0x4000_F000
+    //   0x0C: hvc #0            -> halt
+    // Callee page (`0x4001_2000`):
+    //   0x00: add x0, x0, #7
+    //   0x04: ret
+    // Helper page (`0x4000_F000`):
+    //   0x00: add x0, x0, #33
+    //   0x04: ret
+    let root_va = GUEST_RAM_BASE + 0x1_0000;
+    let callee_va = GUEST_RAM_BASE + 0x1_2000;
+    let helper_va = GUEST_RAM_BASE + 0x0_F000;
+    let root_insns: [u32; 4] = [
+        0x9400_0800, // bl +0x2000
+        0x9101_9000, // add x0, x0, #100
+        0x97FF_FBFE, // bl -0x1008
+        0xD400_0002, // hvc #0
+    ];
+    let callee_insns: [u32; 2] = [
+        0x9100_1C00, // add x0, x0, #7
+        0xD65F_03C0, // ret
+    ];
+    let helper_insns: [u32; 2] = [
+        0x9100_8400, // add x0, x0, #33
+        0xD65F_03C0, // ret
+    ];
+
+    let opts = CompileOptions {
+        base_va: root_va,
+        page_size: 4096,
+        entry_offsets: vec![0],
+        max_blocks: 32,
+        side_exit_slow_mem: true,
+        ..Default::default()
+    };
+    let compiled = kido_kirito::compile_region(&opts, |va| {
+        if va >= root_va && va < root_va + 16 {
+            Some(root_insns[((va - root_va) >> 2) as usize])
+        } else if va >= callee_va && va < callee_va + 8 {
+            Some(callee_insns[((va - callee_va) >> 2) as usize])
+        } else if va >= helper_va && va < helper_va + 8 {
+            Some(helper_insns[((va - helper_va) >> 2) as usize])
+        } else {
+            None
+        }
+    })
+    .expect("compile_region must succeed across +0x2000 and -0x1000 pages");
+    // Must have discovered blocks across all 3 pages while returning only root-page entries!
+    assert!(compiled.stats.num_blocks >= 4);
+    assert!(compiled.block_entries.iter().all(|&(off, _)| off < 4096));
+
+    // Execute the SAME compiled Wasm module BOTH at `root_va` AND slid by `+0x0010_0000` (ASLR PIC)!
+    for slide in [0u64, 0x0010_0000u64] {
+        let run_va = root_va + slide;
+        let halt_va = run_va + 12;
+        let mut init_cpu = Cpu::new();
+        init_cpu.reset_boot(run_va, 0);
+        init_cpu.x[0] = 10;
+        init_cpu.sp_el1 = GUEST_RAM_BASE + 0x3_0000;
+        let pages = [PageSpec {
+            base_va: run_va,
+            wasm_bytes: compiled.wasm_bytes.clone(),
+            entry_offsets: compiled.block_entries.iter().map(|&(o, _)| o).collect(),
+            is_smc_protected: false,
+        }];
+        let out = run_in_v8(
+            &pages,
+            &init_cpu,
+            &[0u8; 4096],
+            halt_va,
+            12,
+            1000,
+            false,
+            false,
+            ChainMode::ExactPc,
+            &[],
+            &[],
+            0,
+            0,
+        );
+        assert_eq!(
+            out.x[0], 150,
+            "slide=0x{:x}: 10 + 7 + 100 + 33 must equal 150",
+            slide
+        );
+        assert_eq!(out.pc, halt_va, "slide=0x{:x}: must reach slid halt PC", slide);
+        assert_eq!(out.interp_calls, 1, "cross-page BL/RET must stay 100% intra-region");
     }
 }

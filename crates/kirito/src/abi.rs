@@ -68,9 +68,13 @@ pub const OFF_JIT_EPOCH: u32 = 860;
 pub const OFF_FPCR: u32 = 864;
 pub const OFF_FPSR: u32 = 868;
 pub const OFF_EXCL_VALID: u32 = 872;
+pub const OFF_EXCL_HOST_GRANULE: u32 = 876;
 pub const OFF_TPIDR_EL1: u32 = 880;
 pub const OFF_TPIDRRO_EL0: u32 = 888;
-pub const JIT_CPU_STATE_SIZE: usize = 896;
+pub const OFF_CNT_BASE: u32 = 896;
+pub const OFF_CNT_START_INSN: u32 = 904;
+pub const OFF_CNT_SHIFT: u32 = 912;
+pub const JIT_CPU_STATE_SIZE: usize = 928;
 
 // Fixed byte offsets within `FastTlbEntry` (16 bytes).
 pub const TLB_OFF_VA_PAGE: u32 = 0;
@@ -112,9 +116,14 @@ pub struct JitCpuState {
     pub fpcr: u32,
     pub fpsr: u32,
     pub excl_valid: u32,
-    pub _pad_876: u32,
+    pub excl_host_granule: u32,
     pub tpidr_el1: u64,
     pub tpidrro_el0: u64,
+    pub cnt_base: u64,
+    pub cnt_start_insn: u64,
+    pub cnt_shift: u32,
+    pub _pad_916: u32,
+    pub _pad_920: u64,
 }
 
 impl Default for JitCpuState {
@@ -144,9 +153,14 @@ impl Default for JitCpuState {
             fpcr: 0,
             fpsr: 0,
             excl_valid: 0,
-            _pad_876: 0,
+            excl_host_granule: u32::MAX,
             tpidr_el1: 0,
             tpidrro_el0: 0,
+            cnt_base: 0,
+            cnt_start_insn: 0,
+            cnt_shift: u32::MAX,
+            _pad_916: 0,
+            _pad_920: 0,
         }
     }
 }
@@ -255,6 +269,10 @@ const _: () = {
     assert!(offset_of!(JitCpuState, fpcr) == OFF_FPCR as usize);
     assert!(offset_of!(JitCpuState, fpsr) == OFF_FPSR as usize);
     assert!(offset_of!(JitCpuState, excl_valid) == OFF_EXCL_VALID as usize);
+    assert!(offset_of!(JitCpuState, excl_host_granule) == OFF_EXCL_HOST_GRANULE as usize);
+    assert!(offset_of!(JitCpuState, cnt_base) == OFF_CNT_BASE as usize);
+    assert!(offset_of!(JitCpuState, cnt_start_insn) == OFF_CNT_START_INSN as usize);
+    assert!(offset_of!(JitCpuState, cnt_shift) == OFF_CNT_SHIFT as usize);
 
     assert!(size_of::<FastTlbEntry>() == FAST_TLB_ENTRY_SIZE as usize);
     assert!(offset_of!(FastTlbEntry, va_page) == TLB_OFF_VA_PAGE as usize);

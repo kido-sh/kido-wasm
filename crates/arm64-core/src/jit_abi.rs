@@ -146,9 +146,14 @@ pub struct JitCpuState {
     pub fpcr: u32,
     pub fpsr: u32,
     pub excl_valid: u32,
-    pub _pad1: u32,
+    pub excl_host_granule: u32,
     pub tpidr_el1: u64,
     pub tpidrro_el0: u64,
+    pub cnt_base: u64,
+    pub cnt_start_insn: u64,
+    pub cnt_shift: u32,
+    pub _pad2: u32,
+    pub _pad3: u64,
 }
 
 impl Default for JitCpuState {
@@ -184,9 +189,14 @@ impl JitCpuState {
             fpcr: 0,
             fpsr: 0,
             excl_valid: 0,
-            _pad1: 0,
+            excl_host_granule: u32::MAX,
             tpidr_el1: 0,
             tpidrro_el0: 0,
+            cnt_base: 0,
+            cnt_start_insn: 0,
+            cnt_shift: u32::MAX,
+            _pad2: 0,
+            _pad3: 0,
         }
     }
 }
@@ -205,7 +215,7 @@ const _: () = {
     assert!(offset_of!(JitChainEntry, slot) == 8);
     assert!(offset_of!(JitChainEntry, epoch) == 12);
 
-    assert!(size_of::<JitCpuState>() == 896);
+    assert!(size_of::<JitCpuState>() == 928);
     assert!(align_of::<JitCpuState>() == 16);
     assert!(offset_of!(JitCpuState, x) == 0);
     assert!(offset_of!(JitCpuState, sp_el0) == 248);
@@ -231,7 +241,10 @@ const _: () = {
     assert!(offset_of!(JitCpuState, fpcr) == 864);
     assert!(offset_of!(JitCpuState, fpsr) == 868);
     assert!(offset_of!(JitCpuState, excl_valid) == 872);
-    assert!(offset_of!(JitCpuState, _pad1) == 876);
+    assert!(offset_of!(JitCpuState, excl_host_granule) == 876);
     assert!(offset_of!(JitCpuState, tpidr_el1) == 880);
     assert!(offset_of!(JitCpuState, tpidrro_el0) == 888);
+    assert!(offset_of!(JitCpuState, cnt_base) == 896);
+    assert!(offset_of!(JitCpuState, cnt_start_insn) == 904);
+    assert!(offset_of!(JitCpuState, cnt_shift) == 912);
 };

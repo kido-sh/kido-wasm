@@ -15,4 +15,7 @@ pub use abi::{
     EXIT_FAULT_OR_TRAP, EXIT_INTERP_ONE, EXIT_SMC_WRITE, EXIT_WFI, EXIT_YIELD, FAST_TLB_MASK,
     FAST_TLB_SIZE, JIT_CHAIN_MASK, JIT_CHAIN_SIZE,
 };
-pub use compile::{compile_page, ChainMode, CompileError, CompileOptions, CompileStats, CompiledPage};
+pub use compile::{
+    compile_page, compile_region, ChainMode, CompileError, CompileOptions, CompileStats,
+    CompiledPage,
+};

@@ -1068,11 +1068,11 @@ impl<'a> CompilerCtx<'a> {
         self.fb.i32_store(2, OFF_INSN_BUDGET);
 
         self.fb.local_get(self.l_cpu);
-        self.fb.i64_const(pc as i64);
+        self.emit_va(pc);
         self.fb.i64_store(3, OFF_PC);
 
         self.fb.local_get(self.l_cpu);
-        self.fb.i64_const(pc as i64);
+        self.emit_va(pc);
         self.fb.call(FN_INTERP_ONE);
         self.push_if(BlockType::Void);
         self.fb.local_get(self.l_cpu);
@@ -1364,17 +1364,211 @@ impl<'a> CompilerCtx<'a> {
             return self.compile_advsimd_three_same(insn, pc);
         }
 
-        // 6. Two-Register Miscellaneous: NOT, CNT, REV64/32/16, ABS, NEG, CMEQ/CMGT/CMGE/CMLE/CMLT #0, FABS/FNEG/FSQRT
+        // 6. Across-Lanes: UADDLV / SADDLV / UMAXV / SMAXV / UMINV / SMINV / ADDV
+        if (insn & 0x9F3E_0C00) == 0x0E30_0800 {
+            return self.compile_advsimd_across_lanes(insn);
+        }
+
+        // 7. Two-Register Miscellaneous: NOT, CNT, REV64/32/16, ABS, NEG, XTN/XTN2, CMEQ/CMGT/CMGE/CMLE/CMLT #0, FABS/FNEG/FSQRT
         if (insn & 0x9F3E_0C00) == 0x0E20_0800 {
             return self.compile_advsimd_two_reg_misc(insn);
         }
 
-        // 7. Shift by Immediate: SHL, USHR, SSHR
+        // 8. Shift by Immediate: SHL, USHR, SSHR
         if (insn & 0x9F80_0400) == 0x0F00_0400 && ((insn >> 19) & 0xF) != 0 {
             return self.compile_advsimd_shift_imm(insn);
         }
 
         false
+    }
+
+    fn compile_advsimd_across_lanes(&mut self, insn: u32) -> bool {
+        let q = ((insn >> 30) & 1) != 0;
+        let u = ((insn >> 29) & 1) != 0;
+        let size = (insn >> 22) & 3;
+        let opcode = (insn >> 12) & 0x1F;
+        let rn = (insn >> 5) & 0x1F;
+        let rd = insn & 0x1F;
+
+        // Valid lane shapes: (size=0: 8B/16B), (size=1: 4H/8H), (size=2 && q: 4S).
+        if size == 3 || (size == 2 && !q) {
+            return false;
+        }
+
+        let va = self.l_v128_a.unwrap();
+        let vb = self.l_v128_b.unwrap();
+
+        match (u, opcode) {
+            // SADDLV (u=0) / UADDLV (u=1)
+            (_, 0b00011) => {
+                self.emit_read_v128(rn);
+                if !q {
+                    self.emit_mask_q(false);
+                }
+                match size {
+                    0 => {
+                        // 8B/16B -> H (result in low 16 bits of Vd, upper bits zeroed)
+                        if u {
+                            self.fb.i16x8_extadd_pairwise_i8x16_u();
+                            self.fb.i32x4_extadd_pairwise_i16x8_u();
+                        } else {
+                            self.fb.i16x8_extadd_pairwise_i8x16_s();
+                            self.fb.i32x4_extadd_pairwise_i16x8_s();
+                        }
+                        self.fb.local_set(va);
+                        self.fb.local_get(va);
+                        self.fb.i32x4_extract_lane(0);
+                        self.fb.local_get(va);
+                        self.fb.i32x4_extract_lane(1);
+                        self.fb.i32_add();
+                        if q {
+                            self.fb.local_get(va);
+                            self.fb.i32x4_extract_lane(2);
+                            self.fb.i32_add();
+                            self.fb.local_get(va);
+                            self.fb.i32x4_extract_lane(3);
+                            self.fb.i32_add();
+                        }
+                        self.fb.local_set(self.l_t32_a);
+                        self.fb.v128_const(0);
+                        self.fb.local_get(self.l_t32_a);
+                        self.fb.i16x8_replace_lane(0);
+                    }
+                    1 => {
+                        // 4H/8H -> S (result in low 32 bits of Vd)
+                        if u {
+                            self.fb.i32x4_extadd_pairwise_i16x8_u();
+                        } else {
+                            self.fb.i32x4_extadd_pairwise_i16x8_s();
+                        }
+                        self.fb.local_set(va);
+                        self.fb.local_get(va);
+                        self.fb.i32x4_extract_lane(0);
+                        self.fb.local_get(va);
+                        self.fb.i32x4_extract_lane(1);
+                        self.fb.i32_add();
+                        if q {
+                            self.fb.local_get(va);
+                            self.fb.i32x4_extract_lane(2);
+                            self.fb.i32_add();
+                            self.fb.local_get(va);
+                            self.fb.i32x4_extract_lane(3);
+                            self.fb.i32_add();
+                        }
+                        self.fb.local_set(self.l_t32_a);
+                        self.fb.v128_const(0);
+                        self.fb.local_get(self.l_t32_a);
+                        self.fb.i32x4_replace_lane(0);
+                    }
+                    2 => {
+                        // 4S -> D (64-bit widening sum in low 64 bits of Vd)
+                        self.fb.local_set(va);
+                        self.fb.local_get(va);
+                        if u { self.fb.i64x2_extend_low_i32x4_u(); } else { self.fb.i64x2_extend_low_i32x4_s(); }
+                        self.fb.local_get(va);
+                        if u { self.fb.i64x2_extend_high_i32x4_u(); } else { self.fb.i64x2_extend_high_i32x4_s(); }
+                        self.fb.i64x2_add();
+                        self.fb.local_set(vb);
+                        self.fb.local_get(vb);
+                        self.fb.i64x2_extract_lane(0);
+                        self.fb.local_get(vb);
+                        self.fb.i64x2_extract_lane(1);
+                        self.fb.i64_add();
+                        self.fb.local_set(self.l_t64_a);
+                        self.fb.v128_const(0);
+                        self.fb.local_get(self.l_t64_a);
+                        self.fb.i64x2_replace_lane(0);
+                    }
+                    _ => unreachable!(),
+                }
+                self.emit_write_v128(rd);
+                true
+            }
+            // SMAXV (0,0x0A) / UMAXV (1,0x0A) / SMINV (0,0x1A) / UMINV (1,0x1A) / ADDV (0,0x1B)
+            (false, 0b01010) | (true, 0b01010) | (false, 0b11010) | (true, 0b11010) | (false, 0b11011) => {
+                let emit_reduce_op = |ctx: &mut Self| match (u, opcode, size) {
+                    (false, 0b01010, 0) => ctx.fb.i8x16_max_s(),
+                    (false, 0b01010, 1) => ctx.fb.i16x8_max_s(),
+                    (false, 0b01010, 2) => ctx.fb.i32x4_max_s(),
+                    (true, 0b01010, 0) => ctx.fb.i8x16_max_u(),
+                    (true, 0b01010, 1) => ctx.fb.i16x8_max_u(),
+                    (true, 0b01010, 2) => ctx.fb.i32x4_max_u(),
+                    (false, 0b11010, 0) => ctx.fb.i8x16_min_s(),
+                    (false, 0b11010, 1) => ctx.fb.i16x8_min_s(),
+                    (false, 0b11010, 2) => ctx.fb.i32x4_min_s(),
+                    (true, 0b11010, 0) => ctx.fb.i8x16_min_u(),
+                    (true, 0b11010, 1) => ctx.fb.i16x8_min_u(),
+                    (true, 0b11010, 2) => ctx.fb.i32x4_min_u(),
+                    (false, 0b11011, 0) => ctx.fb.i8x16_add(),
+                    (false, 0b11011, 1) => ctx.fb.i16x8_add(),
+                    (false, 0b11011, 2) => ctx.fb.i32x4_add(),
+                    _ => unreachable!(),
+                };
+                self.emit_read_v128(rn);
+                self.fb.local_set(va);
+                // Tree-reduce 16B -> 8B (if q), 8B -> 4B, 4B -> 2B (if size <= 1), 2B -> 1B (if size == 0)
+                if q {
+                    self.fb.local_get(va);
+                    self.fb.local_get(va);
+                    self.fb.local_get(va);
+                    self.fb.i8x16_shuffle([8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]);
+                    emit_reduce_op(self);
+                    self.fb.local_set(va);
+                }
+                // 8B -> 4B
+                self.fb.local_get(va);
+                self.fb.local_get(va);
+                self.fb.local_get(va);
+                self.fb.i8x16_shuffle([4, 5, 6, 7, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7]);
+                emit_reduce_op(self);
+                self.fb.local_set(va);
+                if size <= 1 {
+                    // 4B -> 2B
+                    self.fb.local_get(va);
+                    self.fb.local_get(va);
+                    self.fb.local_get(va);
+                    self.fb.i8x16_shuffle([2, 3, 0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7]);
+                    emit_reduce_op(self);
+                    self.fb.local_set(va);
+                }
+                if size == 0 {
+                    // 2B -> 1B
+                    self.fb.local_get(va);
+                    self.fb.local_get(va);
+                    self.fb.local_get(va);
+                    self.fb.i8x16_shuffle([1, 0, 0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7]);
+                    emit_reduce_op(self);
+                    self.fb.local_set(va);
+                }
+                self.fb.local_get(va);
+                match size {
+                    0 => {
+                        self.fb.i8x16_extract_lane_u(0);
+                        self.fb.local_set(self.l_t32_a);
+                        self.fb.v128_const(0);
+                        self.fb.local_get(self.l_t32_a);
+                        self.fb.i8x16_replace_lane(0);
+                    }
+                    1 => {
+                        self.fb.i16x8_extract_lane_u(0);
+                        self.fb.local_set(self.l_t32_a);
+                        self.fb.v128_const(0);
+                        self.fb.local_get(self.l_t32_a);
+                        self.fb.i16x8_replace_lane(0);
+                    }
+                    _ => {
+                        self.fb.i32x4_extract_lane(0);
+                        self.fb.local_set(self.l_t32_a);
+                        self.fb.v128_const(0);
+                        self.fb.local_get(self.l_t32_a);
+                        self.fb.i32x4_replace_lane(0);
+                    }
+                }
+                self.emit_write_v128(rd);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn compile_advsimd_three_same(&mut self, insn: u32, pc: u64) -> bool {
@@ -1848,6 +2042,32 @@ impl<'a> CompilerCtx<'a> {
                 self.emit_read_v128(rn);
                 self.emit_read_v128(rn);
                 self.fb.i8x16_shuffle([1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]);
+            }
+            // XTN (Q=0) / XTN2 (Q=1): extract narrow 8H->8B, 4S->4H, 2D->2S
+            (false, 0..=2, 0b10010) => {
+                let narrow8: [u8; 8] = match size {
+                    0 => [0, 2, 4, 6, 8, 10, 12, 14],
+                    1 => [0, 1, 4, 5, 8, 9, 12, 13],
+                    _ => [0, 1, 2, 3, 8, 9, 10, 11],
+                };
+                if !q {
+                    let mut shuf = [16u8; 16];
+                    shuf[..8].copy_from_slice(&narrow8);
+                    self.emit_read_v128(rn);
+                    self.fb.v128_const(0);
+                    self.fb.i8x16_shuffle(shuf);
+                } else {
+                    let mut shuf = [0u8; 16];
+                    for i in 0..8 {
+                        shuf[i] = i as u8;
+                        shuf[8 + i] = 16 + narrow8[i];
+                    }
+                    self.emit_read_v128(rd);
+                    self.emit_read_v128(rn);
+                    self.fb.i8x16_shuffle(shuf);
+                }
+                self.emit_write_v128(rd);
+                return true;
             }
             // Vector FP: FABS, FNEG, FSQRT
             (false, 2, 0b01111) => { self.emit_read_v128(rn); self.fb.f32x4_abs(); }

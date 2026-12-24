@@ -134,6 +134,17 @@ impl SystemBus for MachineBus {
         self.ram.mark_range_dirty(off, len);
     }
 
+    #[inline(always)]
+    fn dma_write_gen(&self) -> u64 {
+        self.ram.dma_write_gen()
+    }
+
+    #[inline(always)]
+    fn drain_dma_dirty_4k(&self, out: &mut Vec<usize>) -> bool {
+        self.ram.drain_dma_dirty_4k(out);
+        true
+    }
+
     fn mmio_read(&mut self, addr: u64, size: usize) -> u64 {
         if !matches!(size, 1 | 2 | 4 | 8) {
             return 0;
