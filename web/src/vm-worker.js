@@ -1525,10 +1525,8 @@ async function runJitTableSelfTest(requestId) {
 }
 
 function hostNowMs() {
-  const now =
-    (typeof performance.timeOrigin === "number" ? performance.timeOrigin : 0) +
-    performance.now();
-  return Math.max(0, now - smpSharedOriginMs);
+  const now = performance.now();
+  return now > 0 ? now : 0;
 }
 
 async function compileWasmFromUrl(urlStr) {

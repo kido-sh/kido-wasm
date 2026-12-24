@@ -762,6 +762,8 @@ impl FuncBuilder {
     #[inline] pub fn i16x8_min_u(&mut self) { self.simd_op(0x97); }
     #[inline] pub fn i16x8_max_s(&mut self) { self.simd_op(0x98); }
     #[inline] pub fn i16x8_max_u(&mut self) { self.simd_op(0x99); }
+    #[inline] pub fn i16x8_extmul_low_i8x16_s(&mut self) { self.simd_op(0x9C); }
+    #[inline] pub fn i16x8_extmul_high_i8x16_s(&mut self) { self.simd_op(0x9D); }
     #[inline] pub fn i16x8_extmul_low_i8x16_u(&mut self) { self.simd_op(0x9E); }
     #[inline] pub fn i16x8_extmul_high_i8x16_u(&mut self) { self.simd_op(0x9F); }
 
@@ -777,6 +779,10 @@ impl FuncBuilder {
     #[inline] pub fn i32x4_min_u(&mut self) { self.simd_op(0xB7); }
     #[inline] pub fn i32x4_max_s(&mut self) { self.simd_op(0xB8); }
     #[inline] pub fn i32x4_max_u(&mut self) { self.simd_op(0xB9); }
+    #[inline] pub fn i32x4_extmul_low_i16x8_s(&mut self) { self.simd_op(0xBC); }
+    #[inline] pub fn i32x4_extmul_high_i16x8_s(&mut self) { self.simd_op(0xBD); }
+    #[inline] pub fn i32x4_extmul_low_i16x8_u(&mut self) { self.simd_op(0xBE); }
+    #[inline] pub fn i32x4_extmul_high_i16x8_u(&mut self) { self.simd_op(0xBF); }
 
     #[inline] pub fn i64x2_extend_low_i32x4_s(&mut self) { self.simd_op(0xC7); }
     #[inline] pub fn i64x2_extend_high_i32x4_s(&mut self) { self.simd_op(0xC8); }
@@ -791,6 +797,10 @@ impl FuncBuilder {
     #[inline] pub fn i64x2_add(&mut self) { self.simd_op(0xCE); }
     #[inline] pub fn i64x2_sub(&mut self) { self.simd_op(0xD1); }
     #[inline] pub fn i64x2_mul(&mut self) { self.simd_op(0xD5); }
+    #[inline] pub fn i64x2_extmul_low_i32x4_s(&mut self) { self.simd_op(0xDC); }
+    #[inline] pub fn i64x2_extmul_high_i32x4_s(&mut self) { self.simd_op(0xDD); }
+    #[inline] pub fn i64x2_extmul_low_i32x4_u(&mut self) { self.simd_op(0xDE); }
+    #[inline] pub fn i64x2_extmul_high_i32x4_u(&mut self) { self.simd_op(0xDF); }
 
     // SIMD float lanes
     #[inline] pub fn f32x4_abs(&mut self) { self.simd_op(0xE0); }

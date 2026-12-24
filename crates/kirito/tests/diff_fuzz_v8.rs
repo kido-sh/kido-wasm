@@ -1831,3 +1831,83 @@ fn diff_multipage_region_pic_exclusives_and_cntvct() {
         assert_eq!(out.interp_calls, 1, "cross-page BL/RET must stay 100% intra-region");
     }
 }
+
+#[test]
+fn diff_advsimd_widening_pairwise_indexed_scalar_and_fixed_point() {
+    let insns: [u32; 38] = [
+        // Widening multiply & accumulate (Three Different)
+        0x0E21_C004, // smull v4.8h, v0.8b, v1.8b
+        0x4E21_C005, // smull2 v5.8h, v0.16b, v1.16b
+        0x2E61_C006, // umull v6.4s, v0.4h, v1.4h
+        0x6E61_C007, // umull2 v7.4s, v0.8h, v1.8h
+        0x0EA1_C008, // smull v8.2d, v0.2s, v1.2s
+        0x4EA1_C009, // smull2 v9.2d, v0.4s, v1.4s
+        0x0E21_8004, // smlal v4.8h, v0.8b, v1.8b
+        0x4E21_A005, // smlsl2 v5.8h, v0.16b, v1.16b
+        0x2E61_8006, // umlal v6.4s, v0.4h, v1.4h
+        0x6EA1_A007, // umlsl2 v7.2d, v0.4s, v1.4s
+        // Pairwise widening add & accumulate (Two-Register Misc)
+        0x4E20_280A, // saddlp v10.8h, v0.16b
+        0x2E20_280B, // uaddlp v11.4h, v0.8b
+        0x4E60_288C, // saddlp v12.4s, v4.8h
+        0x4E60_68AC, // sadalp v12.4s, v5.8h
+        0x6EA0_68CD, // uadalp v13.2d, v6.4s
+        0x0EA0_28EE, // saddlp v14.1d, v7.2s
+        // AdvSIMD Scalar Copy (DUP element -> scalar)
+        0x5E1C_044F, // mov s15, v2.s[3]
+        0x5E18_0450, // mov d16, v2.d[1]
+        0x5E16_0411, // mov h17, v0.h[5]
+        0x5E17_0412, // mov b18, v0.b[11]
+        // AdvSIMD Scalar Two-Register Misc (SCVTF/UCVTF/FCVT{Z,M}{S,U})
+        0x5E21_D993, // scvtf s19, s12
+        0x7E61_D9B4, // ucvtf d20, d13
+        0x5EA1_B855, // fcvtzs s21, s2
+        0x7EE1_B876, // fcvtzu d22, d3
+        0x5EA1_A857, // fcvtms s23, s2
+        // AdvSIMD Vector x Indexed Element (FMUL/FMLA/FMLS)
+        0x4F83_9858, // fmul v24.4s, v2.4s, v3.s[2]
+        0x0FA3_9059, // fmul v25.2s, v2.2s, v3.s[1]
+        0x4FA3_1858, // fmla v24.4s, v2.4s, v3.s[3]
+        0x0F83_5059, // fmls v25.2s, v2.2s, v3.s[0]
+        0x4FC2_987A, // fmul v26.2d, v3.2d, v2.d[1]
+        0x4FC2_107A, // fmla v26.2d, v3.2d, v2.d[0]
+        // AdvSIMD Scalar x Indexed Element (FMUL/FMLA/FMLS)
+        0x5F83_985B, // fmul s27, s2, v3.s[2]
+        0x5FA3_105B, // fmla s27, s2, v3.s[1]
+        0x5FC2_587C, // fmls d28, d3, v2.d[1]
+        // Scalar FP Fixed-Point conversions (UCVTF/SCVTF/FCVTZS/FCVTZU)
+        0x1E03_A01D, // ucvtf s29, w0, #24
+        0x9E42_C03E, // scvtf d30, x1, #16
+        0x1E18_D3A2, // fcvtzs w2, s29, #12
+        0x9E59_E3C3, // fcvtzu x3, d30, #8
+    ];
+
+    let pack_f32x4 = |a: f32, b: f32, c: f32, d: f32| -> u128 {
+        (a.to_bits() as u128)
+            | ((b.to_bits() as u128) << 32)
+            | ((c.to_bits() as u128) << 64)
+            | ((d.to_bits() as u128) << 96)
+    };
+    let pack_f64x2 = |a: f64, b: f64| -> u128 {
+        (a.to_bits() as u128) | ((b.to_bits() as u128) << 64)
+    };
+
+    assert_diff_exact(
+        "advsimd_widening_pairwise_indexed_scalar_fixed_point",
+        &insns,
+        |cpu, _| {
+            cpu.x[0] = 0x00A5_1234;
+            cpu.x[1] = (-123_456_789i64) as u64;
+            cpu.v[0] = 0x807F_FF01_FE02_7E81_01FE_7F80_00FF_1234u128;
+            cpu.v[1] = 0x03FD_807F_1122_3344_AABB_CCDD_EEFF_05FB_u128;
+            cpu.v[2] = pack_f32x4(-12.75, 3.5, 0.125, -0.0625);
+            cpu.v[3] = pack_f64x2(42.875, -17.25);
+            cpu.v[13] = 0x0000_0001_0000_0002_0000_0003_0000_0004u128;
+            cpu.v[28] = pack_f64x2(10.5, 0.0);
+        },
+        |_| {},
+        0,
+        0,
+        true,
+    );
+}

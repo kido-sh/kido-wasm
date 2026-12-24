@@ -851,12 +851,29 @@ fn scan_insn_usage(
                         *used_vregs |= 1u32 << rn;
                         wr_gpr(rd, used_gprs, written_gprs);
                     }
+                } else if (insn & 0x7F20_0000) == 0x1E00_0000 {
+                    // Conversion between fixed-point and FP
+                    let rmode = (insn >> 19) & 3;
+                    let opcode = (insn >> 16) & 7;
+                    if rmode == 0 && (opcode == 2 || opcode == 3) {
+                        // Fixed-point GP -> FP (SCVTF / UCVTF)
+                        rd_gpr(rn, used_gprs);
+                        *used_vregs |= 1u32 << rd;
+                        *written_vregs |= 1u32 << rd;
+                    } else if rmode == 3 && (opcode == 0 || opcode == 1) {
+                        // FP -> Fixed-point GP (FCVTZS / FCVTZU)
+                        *used_vregs |= 1u32 << rn;
+                        wr_gpr(rd, used_gprs, written_gprs);
+                    } else {
+                        *used_vregs |= (1u32 << rn) | (1u32 << rd);
+                        *written_vregs |= 1u32 << rd;
+                    }
                 } else {
                     *used_vregs |= (1u32 << rn) | (1u32 << rm) | (1u32 << rd);
                     *written_vregs |= 1u32 << rd;
                 }
             } else {
-                // AdvSIMD
+                // AdvSIMD (vector and scalar)
                 if (insn & 0x9FE0_8400) == 0x0E00_0400 {
                     // Copy: DUP/INS/UMOV/SMOV
                     let op = ((insn >> 29) & 1) != 0;
@@ -872,6 +889,12 @@ fn scan_insn_usage(
                         *used_vregs |= (1u32 << rn) | (1u32 << rd);
                         *written_vregs |= 1u32 << rd;
                     }
+                } else if (insn & 0xFFE0_FC00) == 0x5E00_0400
+                    || (insn & 0xDF3E_0C00) == 0x5E20_0800
+                {
+                    // AdvSIMD Scalar Copy (DUP) / Scalar Two-Register Misc
+                    *used_vregs |= (1u32 << rn) | (1u32 << rd);
+                    *written_vregs |= 1u32 << rd;
                 } else {
                     *used_vregs |= (1u32 << rn) | (1u32 << rm) | (1u32 << rd);
                     *written_vregs |= 1u32 << rd;
@@ -884,6 +907,20 @@ fn scan_insn_usage(
                             if (size & 1) == 0 {
                                 *uses_fma_f32 = true;
                             } else {
+                                *uses_fma_f64 = true;
+                            }
+                        }
+                    } else if (insn & 0x9F00_0400) == 0x0F00_0000
+                        || (insn & 0xDF00_0400) == 0x5F00_0000
+                    {
+                        // AdvSIMD vector/scalar by-element FMLA/FMLS (u == 0, opcode == 0b0001 | 0b0101)
+                        let u = ((insn >> 29) & 1) != 0;
+                        let opcode = (insn >> 12) & 0xF;
+                        let size = (insn >> 22) & 3;
+                        if !u && (opcode == 0b0001 || opcode == 0b0101) {
+                            if size == 2 {
+                                *uses_fma_f32 = true;
+                            } else if size == 3 {
                                 *uses_fma_f64 = true;
                             }
                         }

@@ -21,7 +21,9 @@ let jitTableCapacity = 0;
 const installedSlots = new Map();
 let vcpuId = 0;
 let generation = 0;
-let originMs = 0;
+const workerTimeOriginMs =
+  typeof performance.timeOrigin === "number" ? performance.timeOrigin : 0;
+let originDeltaMs = 0;
 let diskBaseUrl = null;
 let chunkPathTemplate = "chunks/{idx}.bin";
 let ramBaseUrl = null;
@@ -152,7 +154,7 @@ function hostFetchRamChunk(rawChunkIdx, rawDstPtr, rawDstCap) {
 }
 
 function hostNowMs() {
-  const now = performance.timeOrigin + performance.now() - originMs;
+  const now = performance.now() + originDeltaMs;
   return now > 0 ? now : 0;
 }
 
@@ -355,7 +357,7 @@ self.onmessage = async (event) => {
     pageHidden = Boolean(msg.hidden);
     vcpuId = msg.vcpuId >>> 0;
     generation = msg.generation >>> 0;
-    originMs = Number(msg.originMs || 0);
+    originDeltaMs = workerTimeOriginMs - Number(msg.originMs || 0);
     currentBatchInsns = BATCH_INSNS_INITIAL;
     wasmMemory = msg.memory;
     installedSlots.clear();

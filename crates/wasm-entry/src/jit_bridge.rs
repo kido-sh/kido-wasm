@@ -18,13 +18,16 @@ use std::cell::RefCell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 
-/// Per-entry Kirito Wasm output cap (256 KiB), multi-page region cap (32 KiB / 40 blocks / 4 pages).
+/// Per-entry Kirito Wasm output cap (256 KiB), 1c multi-page region cap (32 KiB / 40 blocks / 4 pages),
+/// and SMP 16 KiB single-guest-page region cap (64 KiB / 80 blocks).
 const KIRITO_MAX_WASM_BYTES: usize = 256 * 1024;
 const KIRITO_REGION_MAX_WASM_BYTES: usize = 32 * 1024;
 const KIRITO_REGION_MAX_BLOCKS: usize = 40;
+const KIRITO_SMP_REGION_MAX_WASM_BYTES: usize = 64 * 1024;
+const KIRITO_SMP_REGION_MAX_BLOCKS: usize = 80;
 const KIRITO_REGION_MAX_PAGES: usize = 4;
 const KIRITO_REGION_MAX_SPAN: i64 = 256 * 1024;
-const KIRITO_MAX_BLOCKS: usize = 40;
+const KIRITO_MAX_BLOCKS: usize = 80;
 const MAX_EXTRA_ENTRIES: usize = 64;
 const CPACR_FPEN_SHIFT: u32 = 20;
 const JIT_PAGE_MASK: u64 = (JIT_CODE_PAGE_SIZE as u64) - 1;
@@ -365,8 +368,11 @@ fn interp_one_impl<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, pc: u64) -> u32 {
     let prev_mmu = cpu.mmu_enabled();
     let prev_epoch = cpu.jit_epoch;
     let prev_budget = cpu.jit_state.insn_budget;
+    let prev_pstate = cpu.pstate;
+    let mut fetched_insn = 0u32;
 
     if let Some(insn) = mmu::fetch_insn_slow(cpu, bus, pc) {
+        fetched_insn = insn;
         cpu.insn_count += 1;
         exec::execute_insn(cpu, bus, insn);
     } else {
@@ -375,12 +381,17 @@ fn interp_one_impl<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, pc: u64) -> u32 {
 
     // Preserve `prev_budget` verbatim: Kirito decrements `l_budget` by 1 upon return `0`.
     cpu.sync_to_jit_state(bus, prev_budget);
-    // Immediately yield back to `step_batch_inner` whenever a system instruction (such as
-    // `MSR DAIFClr`, `MSR DAIF`, `MSR ICC_PMR_EL1`, or timer/GIC writes) makes a pending
-    // IRQ/FIQ deliverable. Otherwise Kirito JIT can fly past short `DAIFClr..DAIFSet`
-    // windows in XNU's `idle_thread`, causing a WFI wake livelock at 100% host CPU!
-    let irq_ready = ((cpu.pstate & PSTATE_F) == 0 && bus.has_pending_fiq())
-        || ((cpu.pstate & PSTATE_I) == 0 && bus.has_pending_irq());
+    // Immediately yield back to `step_batch_inner` whenever a system/exception/MMIO instruction
+    // (such as `MSR DAIFClr`, `MSR DAIF`, `MSR ICC_PMR_EL1`, or timer/GIC writes) can make a
+    // pending IRQ/FIQ newly deliverable. Pure ALU/FP/SIMD instructions cannot unmask DAIF or
+    // modify GIC/timer state, so skip the GIC lock/poll on those fallback paths.
+    let maybe_irq_changed = fetched_insn == 0
+        || cpu.pstate != prev_pstate
+        || (fetched_insn & 0x1C00_0000) == 0x1400_0000
+        || (fetched_insn & 0x0A00_0000) == 0x0800_0000;
+    let irq_ready = maybe_irq_changed
+        && (((cpu.pstate & PSTATE_F) == 0 && bus.has_pending_fiq())
+            || ((cpu.pstate & PSTATE_I) == 0 && bus.has_pending_irq()));
     let reason = if cpu.wfi_waiting {
         JIT_EXIT_WFI
     } else if irq_ready
@@ -574,6 +585,7 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
             }
         }
 
+        let is_smp = smp != 0;
         let mut opts = CompileOptions {
             base_va: va_4k,
             page_size: JIT_CODE_PAGE_SIZE as u32,
@@ -581,19 +593,27 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
             enable_simd: true,
             enable_tail_call_chaining: true,
             chain_mode: ChainMode::ExactPc,
-            max_blocks: KIRITO_REGION_MAX_BLOCKS,
+            max_blocks: if is_smp {
+                KIRITO_SMP_REGION_MAX_BLOCKS
+            } else {
+                KIRITO_REGION_MAX_BLOCKS
+            },
             max_insns_per_block: 128,
             fp_trapped,
             enable_base_cache: true,
             enable_structured_loops: true,
             side_exit_slow_mem: true,
-            smp: smp != 0,
+            smp: is_smp,
             shared_memory_max_pages: if shared_memory_max_pages > 0 {
                 Some(shared_memory_max_pages)
             } else {
                 None
             },
-            max_wasm_bytes: KIRITO_REGION_MAX_WASM_BYTES,
+            max_wasm_bytes: if is_smp {
+                KIRITO_SMP_REGION_MAX_WASM_BYTES
+            } else {
+                KIRITO_REGION_MAX_WASM_BYTES
+            },
         };
 
         // In single-core mode, allow multi-page region discovery across up to 8 mapped executable
