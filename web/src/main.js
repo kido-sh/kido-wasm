@@ -14,6 +14,7 @@ import {
   canInstantBootCpuSelection,
   canUseSharedMemory,
   parseCpuParam,
+  parseRamParam,
   resolveCpuSelection,
 } from "./mips-hud.js";
 import {
@@ -180,6 +181,10 @@ let ghosttyWasmModule = null;
 const sabAvailable = canUseSharedMemory(window);
 const hostCoreCount = Math.max(1, Math.floor(Number(navigator.hardwareConcurrency) || 4));
 let cpuPlan = parseCpuParam(window.location.search, hostCoreCount, sabAvailable);
+let selectedRamMib = parseRamParam(window.location.search);
+let maxGuestRamMib = 2046;
+let availableRamMibs = [512, 1024, 2046];
+let workerSmpFlavor = null;
 let mipsHud = null;
 
 class TranscriptRing {
@@ -3548,11 +3553,13 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     closeFork({ refitPrimary: false });
   }
 
-  if (worker) {
+  const canReuseWorker = Boolean(worker && workerSmpFlavor === expectedSmp);
+  if (worker && !canReuseWorker) {
     worker.onmessage = null;
     worker.onerror = null;
     worker.terminate();
     worker = null;
+    workerSmpFlavor = null;
   }
 
   elStatMips.textContent = "0.0 MIPS";
@@ -3594,15 +3601,20 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     );
   }
 
-  const [precompiledWasm, precompiledSmpWasm] = await Promise.all([
-    getPrecompiledWasmModule(),
-    wantSmp ? getPrecompiledSmpWasmModule() : Promise.resolve(null),
-  ]);
+  const [precompiledWasm, precompiledSmpWasm] = canReuseWorker
+    ? [null, null]
+    : await Promise.all([
+        getPrecompiledWasmModule(),
+        wantSmp ? getPrecompiledSmpWasmModule() : Promise.resolve(null),
+      ]);
   if (gen !== bootGeneration) return;
 
-  worker = new Worker(new URL("./vm-worker.js", import.meta.url), {
-    type: "module",
-  });
+  if (!canReuseWorker) {
+    worker = new Worker(new URL("./vm-worker.js", import.meta.url), {
+      type: "module",
+    });
+    workerSmpFlavor = expectedSmp;
+  }
 
   worker.onmessage = (event) => {
     if (gen !== bootGeneration) return;
@@ -3696,6 +3708,21 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           : [2];
         latestStats.jitTableCapacity = Number(msg.jitTableCapacity || 0);
         latestStats.ramMib = Number(msg.ramMib || 512);
+        if (Number(msg.maxGuestRamMib) >= 512) {
+          maxGuestRamMib = Number(msg.maxGuestRamMib);
+        }
+        if (Array.isArray(msg.availableRamMibs) && msg.availableRamMibs.length > 0) {
+          availableRamMibs = msg.availableRamMibs;
+        }
+        if (latestStats.ramMib >= 512) {
+          selectedRamMib = latestStats.ramMib >= 2000 ? 2046 : latestStats.ramMib >= 1024 ? 1024 : 512;
+        }
+        mipsHud?.setRamPlan({
+          selectedRamMib,
+          activeRamMib: latestStats.ramMib,
+          maxGuestRamMib,
+          availableRamMibs,
+        });
         if (smpCpusList.length > 0 || typeof msg.smpSnapshotCpus === "number") {
           knownSmpSnapshotCpusByProfile[activeProfile] =
             smpCpusList.length > 0 ? smpCpusList : latestStats.smpSnapshotCpus;
@@ -4006,7 +4033,9 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     showError(err.message || "Web Worker crashed");
   };
 
-  attachFreshOffscreenCanvas(worker);
+  if (!canReuseWorker) {
+    attachFreshOffscreenCanvas(worker);
+  }
   worker.postMessage({ type: "visibility", hidden: document.visibilityState === "hidden" });
 
   worker.postMessage({
@@ -4020,10 +4049,35 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     smpWasmModule: precompiledSmpWasm,
     cpus: targetCpus,
     cpuSelection: cpuPlan.selection,
+    ramMib: selectedRamMib,
     profile: activeProfile,
     resetWorkspace: Boolean(resetWorkspace),
     branchSessionId,
   });
+}
+
+function handleRamSelectionChange(nextRamMib, { updateUrl = true, boot = true } = {}) {
+  const clamped = nextRamMib >= 2000 ? 2046 : nextRamMib >= 1024 ? 1024 : 512;
+  if (clamped > maxGuestRamMib) return;
+  selectedRamMib = clamped;
+  if (updateUrl && typeof window.history?.replaceState === "function") {
+    const url = new URL(window.location.href);
+    if (selectedRamMib === 512) {
+      url.searchParams.delete("ram");
+    } else {
+      url.searchParams.set("ram", String(selectedRamMib));
+    }
+    window.history.replaceState(null, "", url.toString());
+  }
+  mipsHud?.setRamPlan({
+    selectedRamMib,
+    activeRamMib: selectedRamMib,
+    maxGuestRamMib,
+    availableRamMibs,
+  });
+  if (boot) {
+    void spawnBoot("instant");
+  }
 }
 
 function handleCpuSelectionChange(nextSelection, { updateUrl = true, boot = true } = {}) {
@@ -4242,6 +4296,7 @@ async function bootUi() {
     stageEl: elStage,
     appEl: elApp,
     onSelectCpus: (sel) => handleCpuSelectionChange(sel),
+    onSelectRam: (ram) => handleRamSelectionChange(ram),
     onVisibilityChange: () => {
       requestAnimationFrame(() => {
         refitAllTerminals();
@@ -4249,6 +4304,12 @@ async function bootUi() {
     },
   });
   mipsHud.setCpuPlan(cpuPlan, cpuPlan.effectiveVcpus, cpuPlan.effectiveVcpus > 1 && sabAvailable);
+  mipsHud.setRamPlan({
+    selectedRamMib,
+    activeRamMib: selectedRamMib,
+    maxGuestRamMib,
+    availableRamMibs,
+  });
   mipsHud.setVisible(false);
 
   if (btnToggleForkTree) {

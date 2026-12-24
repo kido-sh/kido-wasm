@@ -16,13 +16,13 @@ cp "${REPO_ROOT}/target/wasm32-unknown-unknown/release/kido_wasm_entry.wasm" \
    "${REPO_ROOT}/web/public/kido_wasm_entry.wasm"
 
 # 2. Nightly multi-vCPU SMP Wasm binary (SharedArrayBuffer + Wasm atomics + SIMD128 + tail-call)
-# Keep max-memory at 1 GiB (16384 x 64 KiB pages) for Safari WebKit SharedArrayBuffer safety.
+# Allow up to 4 GiB (65536 x 64 KiB pages) linear memory; JS adaptively reserves 4/2/1 GiB per browser.
 echo "[build-wasm] building multi-vCPU kido_wasm_entry_smp.wasm (nightly +atomics)..."
 SMP_RUSTFLAGS=(
   "-C" "target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128,+tail-call"
   "-C" "link-arg=--shared-memory"
   "-C" "link-arg=--import-memory"
-  "-C" "link-arg=--max-memory=1073741824"
+  "-C" "link-arg=--max-memory=4294967296"
   "-C" "link-arg=--export-table"
   "-C" "link-arg=--growable-table"
   "-C" "link-arg=--export=__wasm_init_tls"

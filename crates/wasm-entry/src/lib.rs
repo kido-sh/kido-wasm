@@ -19,12 +19,18 @@ use air2_naga::{
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use kido_arm64_core::MAX_VCPUS;
 use kido_arm64_core::ExitReason;
-use kido_devices::memory::{GuestRam, PLATFORM_MAX_RAM_SIZE};
+use kido_devices::memory::{
+    GuestRam, MemError, RamChunkFetcher, PLATFORM_MAX_RAM_SIZE, RAM_CHUNK_SIZE,
+};
 use kido_devices::pci::{NullShmBarBackend, SharedMemoryRegion, ShmBarConfig};
 use kido_devices::virtio::blk::{BlockBackend, BlockError};
 use kido_devices::{Machine, SmpMachine};
 use kido_snapshot::disk_pack::{
     validate_chunked_disk_params, ChunkCompression, ChunkFetcher, ChunkedDisk, ChunkedDiskCounters,
+};
+use kido_snapshot::ram_cas::{
+    decompress_ram_chunk_into, inspect_lazy_boot_header, is_lazy_boot_bundle,
+    restore_lazy_snapshot_single, restore_lazy_snapshot_smp, CasChunkEntry, KWSB_CAS_ENTRY_BYTES,
 };
 use kido_snapshot::{
     decompress_gzip_bounded, inspect_snapshot_header, restore_smp_snapshot_with_metal_reusing_ram,
@@ -64,13 +70,21 @@ pub const VM_SNAPSHOT_ERR_METAL_BUSY: i32 = -2;
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "env")]
 extern "C" {
-    /// Synchronously fetch compressed chunk `chunk_idx` into Wasm linear memory.
+    /// Synchronously fetch compressed disk chunk `chunk_idx` into Wasm linear memory.
     /// Returns bytes written (`>= 0`), or negative error code on failure.
     fn host_fetch_disk_chunk(chunk_idx: u32, dst_ptr: *mut u8, dst_cap: u32) -> i32;
+    /// Synchronously fetch deflate-compressed 64 KiB RAM chunk `chunk_idx` into Wasm linear memory.
+    /// Returns compressed bytes written (`>= 0`), or negative error code on failure.
+    fn host_fetch_ram_chunk(chunk_idx: u32, dst_ptr: *mut u8, dst_cap: u32) -> i32;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 unsafe fn host_fetch_disk_chunk(_chunk_idx: u32, _dst_ptr: *mut u8, _dst_cap: u32) -> i32 {
+    -1
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn host_fetch_ram_chunk(_chunk_idx: u32, _dst_ptr: *mut u8, _dst_cap: u32) -> i32 {
     -1
 }
 
@@ -115,6 +129,30 @@ impl ChunkFetcher for WasmChunkFetcher {
     }
 }
 
+struct WasmRamChunkFetcher;
+
+impl RamChunkFetcher for WasmRamChunkFetcher {
+    fn fetch_raw_chunk(&self, chunk_idx: u32, dst: &mut [u8]) -> Result<(), MemError> {
+        let mut comp = vec![0u8; RAM_CHUNK_SIZE + 8192];
+        let n = unsafe { host_fetch_ram_chunk(chunk_idx, comp.as_mut_ptr(), comp.len() as u32) };
+        if n < 0 || (n as usize) > comp.len() {
+            return Err(MemError::FaultIo { chunk_idx });
+        }
+        decompress_ram_chunk_into(&comp[..n as usize], dst)
+            .map_err(|_| MemError::FaultIo { chunk_idx })
+    }
+}
+
+fn serialize_cas_entries(entries: &[CasChunkEntry]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(entries.len() * KWSB_CAS_ENTRY_BYTES);
+    for e in entries {
+        out.extend_from_slice(&e.chunk_idx.to_le_bytes());
+        out.extend_from_slice(&e.hash16);
+        out.extend_from_slice(&e.comp_bytes.to_le_bytes());
+    }
+    out
+}
+
 struct DiskConfig {
     total_bytes: u64,
     chunk_size: usize,
@@ -147,6 +185,9 @@ pub(crate) struct RuntimeState {
     metal_host_checkpoint: Vec<u8>,
     snapshot_staging: ChunkedSnapshotBuf,
     snapshot_flat_cache: Vec<u8>,
+    ram_cas_table: Vec<u8>,
+    ram_missing_table: Vec<u8>,
+    ram_reused_chunks: u32,
     pub(crate) last_error: String,
     pub(crate) jit_table_base: u32,
     pub(crate) jit_table_capacity: u32,
@@ -176,6 +217,9 @@ impl RuntimeState {
             metal_host_checkpoint: Vec::new(),
             snapshot_staging: ChunkedSnapshotBuf::new(),
             snapshot_flat_cache: Vec::new(),
+            ram_cas_table: Vec::new(),
+            ram_missing_table: Vec::new(),
+            ram_reused_chunks: 0,
             last_error: String::new(),
             jit_table_base: 0,
             jit_table_capacity: 0,
@@ -227,6 +271,9 @@ impl RuntimeState {
         self.snapshot_staging.clear();
         self.snapshot_flat_cache.clear();
         self.snapshot_flat_cache.shrink_to_fit();
+        self.ram_cas_table.clear();
+        self.ram_missing_table.clear();
+        self.ram_reused_chunks = 0;
         self.halted = false;
         self.last_exit_code = 0;
     }
@@ -531,9 +578,19 @@ pub unsafe extern "C" fn vm_restore_snapshot(
             Err(e) => return st.set_error(e.to_string()),
         };
 
-        let hdr = match inspect_snapshot_header(bytes) {
-            Ok(h) => h,
-            Err(e) => return st.set_error(e),
+        let is_lazy = is_lazy_boot_bundle(bytes);
+        let use_smp = if is_lazy {
+            let lhdr = match inspect_lazy_boot_header(bytes) {
+                Ok(h) => h,
+                Err(e) => return st.set_error(e),
+            };
+            lhdr.state_version == SNAPSHOT_VERSION_V2 || lhdr.num_vcpus > 1 || st.configured_cpus > 1
+        } else {
+            let hdr = match inspect_snapshot_header(bytes) {
+                Ok(h) => h,
+                Err(e) => return st.set_error(e),
+            };
+            hdr.version == SNAPSHOT_VERSION_V2 || st.configured_cpus > 1
         };
 
         let mut backends = Vec::new();
@@ -554,7 +611,6 @@ pub unsafe extern "C" fn vm_restore_snapshot(
         let mut reusable_ram = st.reusable_ram.take();
         let mut reusable_shm = st.reusable_metal_shm.take();
 
-        let use_smp = hdr.version == SNAPSHOT_VERSION_V2 || st.configured_cpus > 1;
         let mut metal_factory = |metal_snap: &kido_devices::virtio::VirtioMetalSnapshot| {
             if metal_enabled {
                 let shm_len = usize::try_from(metal_snap.shm_size)
@@ -598,7 +654,60 @@ pub unsafe extern "C" fn vm_restore_snapshot(
             }
         };
 
-        if use_smp {
+        if is_lazy {
+            let fetcher: Arc<dyn RamChunkFetcher> = Arc::new(WasmRamChunkFetcher);
+            if use_smp {
+                match restore_lazy_snapshot_smp(
+                    bytes,
+                    st.configured_cpus,
+                    backends,
+                    &mut metal_factory,
+                    &mut reusable_ram,
+                    fetcher,
+                ) {
+                    Ok((smp_machine, res)) => {
+                        smp_machine.shared.clock.set_wall_clock_enabled(true);
+                        let arc = Arc::new(smp_machine);
+                        let _ = register_smp_machine(Arc::clone(&arc));
+                        st.machine = Some(ActiveMachine::Smp(arc));
+                        st.metal_shm = restored_shm;
+                        st.metal_host_checkpoint = restored_host_cp;
+                        st.ram_cas_table = serialize_cas_entries(&res.cas_entries);
+                        st.ram_missing_table = serialize_cas_entries(&res.missing_entries);
+                        st.ram_reused_chunks = res.reused_chunks;
+                        0
+                    }
+                    Err(e) => {
+                        st.reusable_ram = reusable_ram;
+                        st.reusable_metal_shm = reusable_shm;
+                        st.set_error(e)
+                    }
+                }
+            } else {
+                match restore_lazy_snapshot_single(
+                    bytes,
+                    backends,
+                    &mut metal_factory,
+                    &mut reusable_ram,
+                    fetcher,
+                ) {
+                    Ok((machine, res)) => {
+                        st.machine = Some(ActiveMachine::Single(machine));
+                        st.metal_shm = restored_shm;
+                        st.metal_host_checkpoint = restored_host_cp;
+                        st.ram_cas_table = serialize_cas_entries(&res.cas_entries);
+                        st.ram_missing_table = serialize_cas_entries(&res.missing_entries);
+                        st.ram_reused_chunks = res.reused_chunks;
+                        0
+                    }
+                    Err(e) => {
+                        st.reusable_ram = reusable_ram;
+                        st.reusable_metal_shm = reusable_shm;
+                        st.set_error(e)
+                    }
+                }
+            }
+        } else if use_smp {
             match restore_smp_snapshot_with_metal_reusing_ram(
                 bytes,
                 st.configured_cpus,
@@ -830,6 +939,128 @@ pub unsafe extern "C" fn vm_cold_boot(
         }
         st.machine = Some(ActiveMachine::Single(machine));
         st.metal_shm = attached_shm;
+        0
+    })
+}
+
+/// Pointer to the serialized 24-byte-per-entry CAS RAM table from the most recent `KWSB` restore.
+#[no_mangle]
+pub extern "C" fn vm_ram_cas_table_ptr() -> *const u8 {
+    try_with_state(std::ptr::null(), |st| st.ram_cas_table.as_ptr())
+}
+
+/// Byte length of the serialized CAS RAM table (`count * 24`).
+#[no_mangle]
+pub extern "C" fn vm_ram_cas_table_len() -> usize {
+    try_with_state(0, |st| st.ram_cas_table.len())
+}
+
+/// Pointer to the serialized 24-byte-per-entry list of cold RAM chunks still missing after restore.
+#[no_mangle]
+pub extern "C" fn vm_ram_missing_table_ptr() -> *const u8 {
+    try_with_state(std::ptr::null(), |st| st.ram_missing_table.as_ptr())
+}
+
+/// Byte length of the serialized missing cold RAM chunks table (`count * 24`).
+#[no_mangle]
+pub extern "C" fn vm_ram_missing_table_len() -> usize {
+    try_with_state(0, |st| st.ram_missing_table.len())
+}
+
+/// Inject a deflate-compressed 64 KiB cold RAM chunk prefetched in the background.
+/// Returns `1` if injected, `0` if already resident, or `-1` on error.
+///
+/// # Safety
+/// `comp_ptr` must be valid for `comp_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vm_ram_inject_chunk(
+    chunk_idx: u32,
+    comp_ptr: *const u8,
+    comp_len: usize,
+) -> i32 {
+    try_with_state(-1, |st| {
+        let comp = match unsafe { checked_slice(comp_ptr, comp_len, RAM_CHUNK_SIZE + 8192) } {
+            Ok(s) => s,
+            Err(e) => return st.set_error(e.to_string()),
+        };
+        let Some(ref machine) = st.machine else {
+            return 0;
+        };
+        let ram = match machine {
+            ActiveMachine::Single(m) => &m.bus.ram,
+            ActiveMachine::Smp(s) => &s.ram,
+        };
+        let Some(pager) = ram.pager() else {
+            return 0;
+        };
+        if pager.is_chunk_present(chunk_idx as usize) {
+            return 0;
+        }
+        let mut raw = vec![0u8; RAM_CHUNK_SIZE];
+        if let Err(e) = decompress_ram_chunk_into(comp, &mut raw) {
+            return st.set_error(e);
+        }
+        if ram.inject_chunk_raw(chunk_idx as usize, &raw) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Write `[total_chunks, unloaded_chunks, fault_count, reused_chunks]` to `out_ptr` (4 x u64).
+///
+/// # Safety
+/// `out_ptr` must be valid for 4 writable `u64` entries.
+#[no_mangle]
+pub unsafe extern "C" fn vm_ram_pager_stats(out_ptr: *mut u64) -> i32 {
+    if out_ptr.is_null() {
+        return -1;
+    }
+    try_with_state(-1, |st| {
+        let (total, unloaded, faults, reused) = match &st.machine {
+            Some(ActiveMachine::Single(m)) => {
+                if let Some(p) = m.bus.ram.pager() {
+                    (
+                        p.total_chunks() as u64,
+                        p.unloaded_chunks() as u64,
+                        p.fault_count(),
+                        p.reused_chunks() as u64,
+                    )
+                } else {
+                    (
+                        (m.bus.ram.len() / RAM_CHUNK_SIZE) as u64,
+                        0,
+                        0,
+                        st.ram_reused_chunks as u64,
+                    )
+                }
+            }
+            Some(ActiveMachine::Smp(s)) => {
+                if let Some(p) = s.ram.pager() {
+                    (
+                        p.total_chunks() as u64,
+                        p.unloaded_chunks() as u64,
+                        p.fault_count(),
+                        p.reused_chunks() as u64,
+                    )
+                } else {
+                    (
+                        (s.ram.len() / RAM_CHUNK_SIZE) as u64,
+                        0,
+                        0,
+                        st.ram_reused_chunks as u64,
+                    )
+                }
+            }
+            None => (0, 0, 0, 0),
+        };
+        unsafe {
+            *out_ptr.add(0) = total;
+            *out_ptr.add(1) = unloaded;
+            *out_ptr.add(2) = faults;
+            *out_ptr.add(3) = reused;
+        }
         0
     })
 }

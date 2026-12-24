@@ -1,4 +1,5 @@
 pub mod disk_pack;
+pub mod ram_cas;
 pub mod v2;
 
 #[cfg(test)]
@@ -1087,15 +1088,11 @@ pub(crate) fn write_ram_pages<W: Write>(
     Ok(())
 }
 
-fn write_payload<W: Write>(
+pub(crate) fn write_v1_state_only<W: Write>(
     w: &mut CrcCountingWriter<W>,
-    state: MachineStateSnapshot,
-    ram: &[u8],
-    total_pages: usize,
-    present_pages: usize,
-    bitmap: &[u8],
+    state: &MachineStateSnapshot,
     flags: u32,
-) -> Result<(usize, usize, usize), String> {
+) -> Result<usize, String> {
     // Section 1: Machine metadata & CPU
     w.write_u64(state.ecam.base)?;
     w.write_u64(state.ecam.size)?;
@@ -1143,7 +1140,19 @@ fn write_payload<W: Write>(
         w.write_u8(prio)?;
     }
 
-    let dirty_blocks_total = write_devices(w, &state.pl011, &state.pl031, &state.pci, flags)?;
+    write_devices(w, &state.pl011, &state.pl031, &state.pci, flags)
+}
+
+fn write_payload<W: Write>(
+    w: &mut CrcCountingWriter<W>,
+    state: MachineStateSnapshot,
+    ram: &[u8],
+    total_pages: usize,
+    present_pages: usize,
+    bitmap: &[u8],
+    flags: u32,
+) -> Result<(usize, usize, usize), String> {
+    let dirty_blocks_total = write_v1_state_only(w, &state, flags)?;
     // Free cloned device state (BAR4 SHM pages, dirty CoW blocks, host checkpoint)
     // before compressing guest RAM to minimize peak Wasm linear memory usage.
     drop(state);
@@ -1257,13 +1266,10 @@ pub(crate) fn read_cpu_snapshot<R: Read>(r: &mut BoundedCrcReader<R>) -> Result<
     })
 }
 
-pub(crate) fn read_devices_and_ram<R: Read>(
+pub(crate) fn read_devices_only<R: Read>(
     r: &mut BoundedCrcReader<R>,
-    ram_base: u64,
-    ram_size: usize,
     flags: u32,
-    reusable_ram: &mut Option<GuestRam>,
-) -> Result<(Pl011Snapshot, Pl031Snapshot, PciBusSnapshot, GuestRam), String> {
+) -> Result<(Pl011Snapshot, Pl031Snapshot, PciBusSnapshot), String> {
     // Section 3: PL011 + PL031
     let rx_fifo = r.read_vec(MAX_PL011_RX)?;
     let tx_buf = r.read_vec(MAX_PL011_TX)?;
@@ -1460,6 +1466,15 @@ pub(crate) fn read_devices_and_ram<R: Read>(
         slots,
     };
 
+    Ok((pl011, pl031, pci))
+}
+
+pub(crate) fn read_ram_section<R: Read>(
+    r: &mut BoundedCrcReader<R>,
+    ram_base: u64,
+    ram_size: usize,
+    reusable_ram: &mut Option<GuestRam>,
+) -> Result<GuestRam, String> {
     // Section 5: Sparse 4 KiB Guest RAM streamed directly into GuestRam
     let page_size = r.read_u32()? as usize;
     if page_size != PAGE_SIZE {
@@ -1510,6 +1525,8 @@ pub(crate) fn read_devices_and_ram<R: Read>(
     let mut reused = false;
     let mut ram = match reusable_ram.take() {
         Some(mut prev) if prev.len() == ram_size && prev.is_unique() => {
+            prev.set_pager(None);
+            prev.set_access_tracker(None);
             prev.rebind_base(ram_base).map_err(|e| e.to_string())?;
             reused = true;
             prev
@@ -1519,6 +1536,7 @@ pub(crate) fn read_devices_and_ram<R: Read>(
             GuestRam::allocate(ram_base, ram_size).map_err(|e| e.to_string())?
         }
     };
+    ram.invalidate_known_hashes();
     let ram_slice = ram.as_mut_slice();
     for p in 0..total_pages {
         let off = p * PAGE_SIZE;
@@ -1529,16 +1547,13 @@ pub(crate) fn read_devices_and_ram<R: Read>(
         }
     }
 
-    Ok((pl011, pl031, pci, ram))
+    Ok(ram)
 }
 
-pub(crate) fn read_payload<R: Read>(
+pub(crate) fn read_v1_state_only<R: Read>(
     r: &mut BoundedCrcReader<R>,
-    ram_base: u64,
-    ram_size: usize,
     flags: u32,
-    reusable_ram: &mut Option<GuestRam>,
-) -> Result<(MachineStateSnapshot, GuestRam), String> {
+) -> Result<MachineStateSnapshot, String> {
     // Section 1: Machine metadata & CPU
     let ecam = EcamLayout {
         base: r.read_u64()?,
@@ -1622,9 +1637,9 @@ pub(crate) fn read_payload<R: Read>(
         active_prios,
     };
 
-    let (pl011, pl031, pci, ram) = read_devices_and_ram(r, ram_base, ram_size, flags, reusable_ram)?;
+    let (pl011, pl031, pci) = read_devices_only(r, flags)?;
 
-    let state = MachineStateSnapshot {
+    Ok(MachineStateSnapshot {
         cpu,
         gic,
         pl011,
@@ -1633,7 +1648,18 @@ pub(crate) fn read_payload<R: Read>(
         ecam,
         elapsed_secs,
         next_pci_slot,
-    };
+    })
+}
+
+pub(crate) fn read_payload<R: Read>(
+    r: &mut BoundedCrcReader<R>,
+    ram_base: u64,
+    ram_size: usize,
+    flags: u32,
+    reusable_ram: &mut Option<GuestRam>,
+) -> Result<(MachineStateSnapshot, GuestRam), String> {
+    let state = read_v1_state_only(r, flags)?;
+    let ram = read_ram_section(r, ram_base, ram_size, reusable_ram)?;
     Ok((state, ram))
 }
 
@@ -1718,6 +1744,7 @@ pub fn save_snapshot_chunked(
     vm: &Machine,
     compression: SnapshotCompression,
 ) -> Result<(ChunkedSnapshotBuf, SnapshotStats), String> {
+    vm.bus.ram.materialize_all();
     let state = vm.snapshot_state()?;
     let ram = vm.bus.ram.as_slice();
     let ram_base = vm.bus.ram.base();

@@ -50,6 +50,7 @@ jobs:
           node worker/test.mjs
           node web/test/kl-mirror.test.mjs
           node web/test/mips-hud.test.mjs
+          node web/test/opfs-ram-pool.test.mjs
           node web/test/webgpu-metal-bridge.test.mjs
 
       - name: Build release Wasm (1c + SMP) and web bundle

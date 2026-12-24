@@ -1187,7 +1187,18 @@ button:focus-visible {
   border: 1px solid var(--l);
 }
 
-.hud-cpu-btn {
+.hud-ram-selector {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--l);
+}
+
+.hud-cpu-btn,
+.hud-ram-btn {
   appearance: none;
   border: 1px solid transparent;
   border-radius: 4px;
@@ -1201,18 +1212,21 @@ button:focus-visible {
   transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
-.hud-cpu-btn:hover:not(:disabled):not(.is-active) {
+.hud-cpu-btn:hover:not(:disabled):not(.is-active),
+.hud-ram-btn:hover:not(:disabled):not(.is-active) {
   color: var(--fg);
   background: var(--cs);
 }
 
-.hud-cpu-btn.is-active {
+.hud-cpu-btn.is-active,
+.hud-ram-btn.is-active {
   background: var(--as);
   border-color: var(--ab);
   color: var(--a);
 }
 
-.hud-cpu-btn:disabled {
+.hud-cpu-btn:disabled,
+.hud-ram-btn:disabled {
   opacity: 0.32;
   cursor: not-allowed;
 }

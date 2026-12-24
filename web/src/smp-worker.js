@@ -24,6 +24,9 @@ let generation = 0;
 let originMs = 0;
 let diskBaseUrl = null;
 let chunkPathTemplate = "chunks/{idx}.bin";
+let ramBaseUrl = null;
+let ramChunkTemplate = "ram-chunks/{hash}.bin";
+let ramCasHashByChunk = new Map();
 let stopped = false;
 let reportedStopped = false;
 let pageHidden = false;
@@ -96,6 +99,38 @@ function hostFetchDiskChunk(rawChunkIdx, rawDstPtr, rawDstCap) {
     const dstCap = rawDstCap >>> 0;
     const rel = chunkPathTemplate.replace("{idx}", String(chunkIdx));
     const url = safeJoinUrl(diskBaseUrl, rel);
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", url, false);
+    xhr.responseType = "arraybuffer";
+    xhr.send(null);
+    if (xhr.status < 200 || xhr.status >= 300 || !xhr.response) {
+      return -1;
+    }
+    const data = new Uint8Array(xhr.response);
+    if (data.byteLength > dstCap) {
+      return -2;
+    }
+    new Uint8Array(wasmMemory.buffer, dstPtr, data.byteLength).set(data);
+    return data.byteLength;
+  } catch {
+    return -1;
+  }
+}
+
+/**
+ * Synchronous demand-paged 64 KiB RAM chunk fetch fallback if a secondary vCPU
+ * faults a cold chunk before Worker 0's background prefetch completes.
+ */
+function hostFetchRamChunk(rawChunkIdx, rawDstPtr, rawDstCap) {
+  try {
+    if (!ramBaseUrl || !wasmMemory) return -1;
+    const chunkIdx = rawChunkIdx >>> 0;
+    const hashHex = ramCasHashByChunk.get(chunkIdx);
+    if (!hashHex) return -1;
+    const dstPtr = rawDstPtr >>> 0;
+    const dstCap = rawDstCap >>> 0;
+    const rel = ramChunkTemplate.replace("{hash}", hashHex);
+    const url = safeJoinUrl(ramBaseUrl, rel);
     const xhr = new XMLHttpRequest();
     xhr.open("GET", url, false);
     xhr.responseType = "arraybuffer";
@@ -298,12 +333,26 @@ self.onmessage = async (event) => {
     if (typeof msg.chunkPathTemplate === "string" && CHUNK_TEMPLATE_RE.test(msg.chunkPathTemplate)) {
       chunkPathTemplate = msg.chunkPathTemplate;
     }
+    ramBaseUrl = msg.ramBaseUrl ? new URL(msg.ramBaseUrl) : diskBaseUrl;
+    if (
+      typeof msg.ramChunkTemplate === "string" &&
+      /^[a-zA-Z0-9._/-]*\{hash\}[a-zA-Z0-9._/-]*$/.test(msg.ramChunkTemplate)
+    ) {
+      ramChunkTemplate = msg.ramChunkTemplate;
+    }
+    ramCasHashByChunk = new Map();
+    if (Array.isArray(msg.ramCasPairs)) {
+      for (let i = 0; i < msg.ramCasPairs.length; i += 2) {
+        ramCasHashByChunk.set(msg.ramCasPairs[i] >>> 0, msg.ramCasPairs[i + 1]);
+      }
+    }
 
     try {
       const imports = {
         env: {
           memory: wasmMemory,
           host_fetch_disk_chunk: hostFetchDiskChunk,
+          host_fetch_ram_chunk: hostFetchRamChunk,
           host_now_ms: hostNowMs,
         },
       };

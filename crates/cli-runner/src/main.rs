@@ -12,11 +12,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cow_file::CowFileDisk;
 use kido_arm64_core::{ExitReason, GicVersion, MAX_VCPUS};
+use kido_devices::memory::RamAccessTracker;
 use kido_devices::pci::{NullShmBarBackend, SharedMemoryRegion, ShmBarConfig};
 use kido_devices::virtio::blk::BlockBackend;
 use kido_devices::Machine;
 use kido_snapshot::disk_pack::native::{open_packed_disk_dir, pack_disk_file};
 use kido_snapshot::disk_pack::{ChunkCompression, DEFAULT_CHUNK_SIZE};
+use kido_snapshot::ram_cas::pack_lazy_snapshot_from_kwsn;
 use kido_snapshot::{
     decompress_gzip_bounded, inspect_snapshot_header, restore_snapshot_with_metal, save_snapshot,
     SnapshotCompression, SNAPSHOT_VERSION_V2,
@@ -55,6 +57,9 @@ pub(crate) struct CliArgs {
     pub(crate) snapshot_compression: SnapshotCompression,
     pub(crate) restore_snapshot: Option<PathBuf>,
     pub(crate) pack_disk_out: Option<PathBuf>,
+    pub(crate) pack_lazy_out: Option<PathBuf>,
+    pub(crate) lazy_name: Option<String>,
+    pub(crate) hot_trace_insns: u64,
     pub(crate) chunk_size: usize,
     pub(crate) chunk_compression: ChunkCompression,
 }
@@ -105,6 +110,9 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut snapshot_compression = SnapshotCompression::Deflate;
     let mut restore_snapshot_path: Option<PathBuf> = None;
     let mut pack_disk_out: Option<PathBuf> = None;
+    let mut pack_lazy_out: Option<PathBuf> = None;
+    let mut lazy_name: Option<String> = None;
+    let mut hot_trace_insns: u64 = 12_000_000;
     let mut chunk_size: usize = DEFAULT_CHUNK_SIZE;
     let mut chunk_compression = ChunkCompression::Deflate;
 
@@ -201,6 +209,13 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--restore-snapshot" => restore_snapshot_path = Some(PathBuf::from(val)),
             "--pack-disk" => pack_disk_out = Some(PathBuf::from(val)),
+            "--pack-lazy-snapshot" => pack_lazy_out = Some(PathBuf::from(val)),
+            "--lazy-name" => lazy_name = Some(val),
+            "--hot-trace-insns" => {
+                hot_trace_insns = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --hot-trace-insns '{val}'"))?;
+            }
             "--chunk-size" => {
                 chunk_size = val
                     .parse::<usize>()
@@ -217,8 +232,15 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err("cannot specify both --disk and --packed-disk".to_string());
     }
 
-    if pack_disk_out.is_none() && restore_snapshot_path.is_none() && kernel.is_none() {
-        return Err("--kernel, --restore-snapshot, or --pack-disk is required".to_string());
+    if pack_disk_out.is_none()
+        && pack_lazy_out.is_none()
+        && restore_snapshot_path.is_none()
+        && kernel.is_none()
+    {
+        return Err(
+            "--kernel, --restore-snapshot, --pack-disk, or --pack-lazy-snapshot is required"
+                .to_string(),
+        );
     }
     if !(1..=MAX_VCPUS).contains(&cpus) {
         return Err(format!("--cpus {cpus} out of range 1..={MAX_VCPUS}"));
@@ -267,12 +289,22 @@ fn parse_args() -> Result<CliArgs, String> {
         snapshot_compression,
         restore_snapshot: restore_snapshot_path,
         pack_disk_out,
+        pack_lazy_out,
+        lazy_name,
+        hot_trace_insns,
         chunk_size,
         chunk_compression,
     })
 }
 
 pub(crate) fn host_epoch_secs() -> i64 {
+    if let Ok(raw) = std::env::var("KIDO_BAKE_EPOCH") {
+        if let Ok(v) = raw.trim().parse::<i64>() {
+            if v > 0 {
+                return v;
+            }
+        }
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -343,6 +375,73 @@ fn run(cfg: CliArgs) -> Result<(), String> {
             report.compression.as_str(),
             raw_mib,
             packed_mib,
+        );
+        return Ok(());
+    }
+
+    // Mode 1b: 64 KiB Content-Addressed Lazy Boot Snapshot Packer with Hot Working Set Tracing
+    if let Some(ref out_dir) = cfg.pack_lazy_out {
+        let snap_path = cfg
+            .restore_snapshot
+            .as_ref()
+            .ok_or_else(|| "--pack-lazy-snapshot requires --restore-snapshot PATH".to_string())?;
+        let stem = cfg.lazy_name.clone().unwrap_or_else(|| {
+            snap_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("snapshot")
+                .to_string()
+        });
+        let t0 = Instant::now();
+        let snap_bytes = fs::read(snap_path)
+            .map_err(|e| format!("read snapshot '{}': {e}", snap_path.display()))?;
+        let mut backends: Vec<Box<dyn BlockBackend>> = Vec::new();
+        if let Some(backend) = open_disk_backend(&cfg)? {
+            backends.push(backend);
+        }
+        let (mut vm, _hdr) = restore_snapshot_with_metal(&snap_bytes, backends, |metal_snap| {
+            let dev = VirtioMetal::new_unavailable(
+                metal_snap.shm_size,
+                "VirtIO-Metal disabled during hot-set trace",
+            )?;
+            let shm_cfg = ShmBarConfig::new(metal_snap.shm_size, Arc::new(NullShmBarBackend))?;
+            Ok((Box::new(dev), shm_cfg))
+        })?;
+        let tracker = Arc::new(RamAccessTracker::new(vm.bus.ram.len()));
+        vm.bus.ram.set_access_tracker(Some(Arc::clone(&tracker)));
+        let probe_cmd = cfg.input_send.as_deref().unwrap_or("\n");
+        vm.push_console_input(probe_cmd.as_bytes());
+        let mut remaining = cfg.hot_trace_insns;
+        while remaining > 0 {
+            let step = remaining.min(1_000_000);
+            let out = vm.step_batch(step);
+            remaining = remaining.saturating_sub(out.executed.max(1));
+            if !matches!(out.reason, ExitReason::StepLimit | ExitReason::WfiIdle) {
+                break;
+            }
+        }
+        let touched = tracker.touched_chunks();
+        drop(vm);
+        let stats = pack_lazy_snapshot_from_kwsn(&snap_bytes, &touched, out_dir, &stem)?;
+        let secs = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "[kido-wasm] packed lazy snapshot '{}' -> '{}/boot-{}.kwsb' in {:.2}s: \
+             boot={:.2}MiB (state={:.1}KiB hot={:.2}MiB), chunks={}/{} nonzero (hot={} cold={}), \
+             cas_new={} ({:.2}MiB) cas_reused={}",
+            snap_path.display(),
+            out_dir.display(),
+            stem,
+            secs,
+            stats.boot_bundle_bytes as f64 / (1024.0 * 1024.0),
+            stats.state_comp_bytes as f64 / 1024.0,
+            stats.hot_comp_bytes as f64 / (1024.0 * 1024.0),
+            stats.nonzero_chunks,
+            stats.total_chunks,
+            stats.hot_chunks,
+            stats.cold_chunks,
+            stats.new_cas_chunks,
+            stats.new_cas_bytes as f64 / (1024.0 * 1024.0),
+            stats.reused_cas_chunks,
         );
         return Ok(());
     }

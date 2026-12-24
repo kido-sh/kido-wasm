@@ -174,6 +174,29 @@ export function parseCpuParam(search, hwConcurrency = 4, sabAvailable = false) {
  *   smpSnapshotCpus: number,
  * }}
  */
+export const VALID_RAM_MIBS = [512, 1024, 2046];
+
+/**
+ * Parse `?ram=512|1024|2046|1g|2g` URL query parameter cleanly.
+ *
+ * @param {string} search
+ * @returns {number}
+ */
+export function parseRamParam(search) {
+  const params = new URLSearchParams(search || "");
+  const raw = String(params.get("ram") || "").trim().toLowerCase();
+  if (raw === "2g" || raw === "2048" || raw === "2046") return 2046;
+  if (raw === "1g" || raw === "1024") return 1024;
+  return 512;
+}
+
+export function formatRamLabel(ramMib) {
+  const n = Math.floor(Number(ramMib) || 512);
+  if (n >= 2000) return "2 GiB";
+  if (n >= 1024) return "1 GiB";
+  return `${n} MiB`;
+}
+
 export function resolveSmpSnapshot({
   smpSnapshot = null,
   smpSnapshots = null,
@@ -446,6 +469,7 @@ export class MipsHudController {
     this.stageEl = opts.stageEl || null;
     this.appEl = opts.appEl || null;
     this.onSelectCpus = typeof opts.onSelectCpus === "function" ? opts.onSelectCpus : null;
+    this.onSelectRam = typeof opts.onSelectRam === "function" ? opts.onSelectRam : null;
     this.onVisibilityChange =
       typeof opts.onVisibilityChange === "function" ? opts.onVisibilityChange : null;
 
@@ -457,6 +481,9 @@ export class MipsHudController {
     this.cpuPlan = resolveCpuSelection("auto", 4, false);
     this.activeVcpus = 1;
     this.smpMode = false;
+    this.selectedRamMib = 512;
+    this.maxGuestRamMib = 2046;
+    this.availableRamMibs = [512];
     this._lastStats = null;
     this._domCache = Object.create(null);
 
@@ -465,8 +492,12 @@ export class MipsHudController {
     this.elModeBadge = this.root?.querySelector("#hud-mode-badge") || null;
     this.elOnlineLabel = this.root?.querySelector("#hud-online-label") || null;
     this.elHostNote = this.root?.querySelector("#hud-host-note") || null;
+    this.elRamNote = this.root?.querySelector("#hud-ram-note") || null;
     this.elCpuButtons = this.root
       ? Array.from(this.root.querySelectorAll(".hud-cpu-btn"))
+      : [];
+    this.elRamButtons = this.root
+      ? Array.from(this.root.querySelectorAll(".hud-ram-btn"))
       : [];
     this.elCoreList = this.root?.querySelector("#hud-core-list") || null;
     this.elJitBlocks = this.root?.querySelector("#hud-jit-blocks") || null;
@@ -496,6 +527,47 @@ export class MipsHudController {
           this.onSelectCpus(sel);
         }
       });
+    }
+    for (const btn of this.elRamButtons) {
+      btn.addEventListener("click", () => {
+        const val = Number.parseInt(btn.dataset.ram || "", 10);
+        if (!Number.isFinite(val) || val < 512) return;
+        if (this.onSelectRam) {
+          this.onSelectRam(val);
+        }
+      });
+    }
+  }
+
+  setRamPlan({
+    selectedRamMib = this.selectedRamMib,
+    activeRamMib = selectedRamMib,
+    maxGuestRamMib = this.maxGuestRamMib,
+    availableRamMibs = this.availableRamMibs,
+  } = {}) {
+    this.selectedRamMib = Number(selectedRamMib) || 512;
+    this.maxGuestRamMib = Math.max(512, Number(maxGuestRamMib) || 512);
+    if (Array.isArray(availableRamMibs) && availableRamMibs.length > 0) {
+      this.availableRamMibs = availableRamMibs;
+    }
+    const availSet = new Set(this.availableRamMibs);
+    for (const btn of this.elRamButtons) {
+      const val = Number.parseInt(btn.dataset.ram || "512", 10);
+      const supported = val <= this.maxGuestRamMib && availSet.has(val);
+      const isSelected = val === this.selectedRamMib || (val === 2046 && this.selectedRamMib >= 2000);
+      btn.classList.toggle("is-active", isSelected);
+      btn.setAttribute("aria-pressed", String(isSelected));
+      btn.disabled = !supported;
+      if (val > this.maxGuestRamMib) {
+        btn.title = `Exceeds browser Wasm linear memory limit (max ${formatRamLabel(this.maxGuestRamMib)})`;
+      } else if (!availSet.has(val)) {
+        btn.title = `Not available in this profile`;
+      } else {
+        btn.title = `Boot Darwin with ${formatRamLabel(val)} guest RAM`;
+      }
+    }
+    if (this.elRamNote) {
+      this.elRamNote.textContent = formatRamLabel(activeRamMib || this.selectedRamMib);
     }
   }
 

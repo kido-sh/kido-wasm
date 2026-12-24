@@ -124,6 +124,16 @@ impl SystemBus for MachineBus {
         self.ram.as_mut_slice()
     }
 
+    #[inline(always)]
+    fn ensure_ram_present(&self, off: usize, len: usize) {
+        self.ram.ensure_range_present(off, len);
+    }
+
+    #[inline(always)]
+    fn mark_ram_dirty(&self, off: usize, len: usize) {
+        self.ram.mark_range_dirty(off, len);
+    }
+
     fn mmio_read(&mut self, addr: u64, size: usize) -> u64 {
         if !matches!(size, 1 | 2 | 4 | 8) {
             return 0;

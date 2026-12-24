@@ -79,6 +79,14 @@ pub trait SystemBus {
         self.ram().as_ptr() as *mut u8
     }
 
+    /// Ensure demand-paged guest RAM covering `[off, off + len)` is resident before access.
+    #[inline(always)]
+    fn ensure_ram_present(&self, _off: usize, _len: usize) {}
+
+    /// Record that guest RAM covering `[off, off + len)` may be mutated by the guest.
+    #[inline(always)]
+    fn mark_ram_dirty(&self, _off: usize, _len: usize) {}
+
     /// Guest RAM byte length (override in SMP mode to avoid creating `&[u8]` over shared RAM).
     #[inline(always)]
     fn ram_len(&self) -> usize {
@@ -361,6 +369,7 @@ pub trait SystemBus {
         let off_usize = usize::try_from(off).ok()?;
         let end = off_usize.checked_add(size)?;
         if end <= self.ram_len() {
+            self.ensure_ram_present(off_usize, size);
             Some(off_usize)
         } else {
             None

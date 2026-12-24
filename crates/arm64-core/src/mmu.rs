@@ -416,6 +416,7 @@ pub fn translate<B: SystemBus>(
             .ram_offset(pa & !page_mask, page_size)
             .unwrap_or(usize::MAX);
         if access == AccessType::Write && off != usize::MAX {
+            bus.mark_ram_dirty(off, page_size);
             cpu.invalidate_jit_code_pa_with_bus(bus, pa);
         }
         return Ok((pa, off));
@@ -532,7 +533,10 @@ fn translate_slow<B: SystemBus>(
 
     if ram_off != usize::MAX {
         if access == AccessType::Write {
+            bus.mark_ram_dirty(ram_off, page_size);
             cpu.invalidate_jit_code_pa_with_bus(bus, res.pa);
+        } else if (res.perms & (PERM_EL1_W | PERM_EL0_W)) != 0 {
+            bus.mark_ram_dirty(ram_off, page_size);
         }
         let has_jit = cpu.pa_page_has_jit_code_with_bus(bus, pa_page, page_shift);
         let host_ram_ptr = (bus.ram_raw_ptr() as usize).wrapping_add(ram_off) as u32;

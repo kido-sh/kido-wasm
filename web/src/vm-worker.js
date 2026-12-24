@@ -18,6 +18,7 @@ import {
   saveOpfsBranchSnapshot,
   saveOpfsWorkspace,
 } from "./opfs-workspace.js";
+import { OpfsRamCasPool, decodeCasTable } from "./opfs-ram-pool.js";
 import { MTL_FUNCTION_TYPE } from "./webgpu-graphics.js";
 import {
   KMTL_STATUS,
@@ -157,7 +158,30 @@ const textEncoder = new TextEncoder();
 
 const SMP_STATS_U64_COUNT = 36;
 const SMP_WORKER_STACK_BYTES = 512 * 1024;
-const SMP_MAX_MEMORY_PAGES = 16384; // 1 GiB (Safari-safe tight SharedArrayBuffer bound)
+const SMP_MEMORY_TIERS_DESKTOP = [65536, 32768, 16384]; // 4 GiB -> 2 GiB -> 1 GiB adaptive SAB
+const SMP_MEMORY_TIERS_MOBILE = [16384]; // 1 GiB safe cap on iOS/iPadOS Safari
+const RAM_CHUNK_TEMPLATE_RE = /^[a-zA-Z0-9._/-]*\{hash\}[a-zA-Z0-9._/-]*$/;
+
+function isConstrainedMobileUa() {
+  const ua = typeof self !== "undefined" ? String(self.navigator?.userAgent || "") : "";
+  return /iPhone|iPad|iPod/i.test(ua);
+}
+
+function maxGuestRamMibForLinearPages(pages, isSmp) {
+  if (isConstrainedMobileUa()) return 512;
+  if (!isSmp) return 2046;
+  if (pages >= 49152) return 2046;
+  if (pages >= 32768) return 1024;
+  return 512;
+}
+
+let activeSmpMaxMemoryPages = 16384;
+let ramBaseUrl = null;
+let ramChunkTemplate = "ram-chunks/{hash}.bin";
+const ramCasPool = new OpfsRamCasPool();
+let ramCasHashByChunk = new Map();
+let ramCasPairsForWorkers = [];
+let ramPrefetchGeneration = 0;
 
 let wasmModule = null;
 let wasmExports = null;
@@ -1105,7 +1129,7 @@ async function compileAndInstallJitPage(pa, va, expectedBootGen, extraOffsets = 
         extraLen > 0 ? jitEntriesPtr : 0,
         extraLen >>> 0,
         useSmp ? 1 : 0,
-        wasmIsSmp ? SMP_MAX_MEMORY_PAGES : 0,
+        wasmIsSmp ? activeSmpMaxMemoryPages : 0,
       ) | 0;
     if (wasmLen <= 0) {
       return;
@@ -1349,7 +1373,7 @@ function buildSelfTestJitWasmModule(insnCountOff) {
     WASM_OP.FUNC_TYPE, 2, WASM_OP.I32, WASM_OP.I32, 1, WASM_OP.I32,
   ]);
   const memLimits = wasmIsSmp
-    ? [0x03, 0x01, ...encodeUleb128(SMP_MAX_MEMORY_PAGES)]
+    ? [0x03, 0x01, ...encodeUleb128(activeSmpMaxMemoryPages)]
     : [0x00, 0x01];
   const importSection = encodeWasmSection(2, [
     3,
@@ -1550,6 +1574,165 @@ function initWorker0TlsIfNeeded(exportsObj) {
   exportsObj.__wasm_init_tls(alignedPtr);
 }
 
+/**
+ * Synchronous demand-paged 64 KiB RAM chunk fetch for `host_fetch_ram_chunk`.
+ * Hits local OPFS CAS pool (~0.03 ms) first, falling back to synchronous XHR on R2.
+ */
+function hostFetchRamChunk(rawChunkIdx, rawDstPtr, rawDstCap) {
+  try {
+    if (!wasmMemory) return -1;
+    const chunkIdx = rawChunkIdx >>> 0;
+    const hashHex = ramCasHashByChunk.get(chunkIdx);
+    if (!hashHex) return -1;
+    const dstPtr = rawDstPtr >>> 0;
+    const dstCap = rawDstCap >>> 0;
+
+    const cached = ramCasPool.getSync(hashHex);
+    if (cached) {
+      if (cached.byteLength > dstCap) return -2;
+      new Uint8Array(wasmMemory.buffer, dstPtr, cached.byteLength).set(cached);
+      return cached.byteLength;
+    }
+
+    if (!ramBaseUrl) return -1;
+    const rel = ramChunkTemplate.replace("{hash}", hashHex);
+    const url = safeJoinUrl(ramBaseUrl, rel);
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", url, false);
+    xhr.responseType = "arraybuffer";
+    xhr.send(null);
+    if (xhr.status < 200 || xhr.status >= 300 || !xhr.response) {
+      return -1;
+    }
+    const data = new Uint8Array(xhr.response);
+    if (data.byteLength > dstCap) return -2;
+    ramCasPool.putSync(hashHex, data);
+    new Uint8Array(wasmMemory.buffer, dstPtr, data.byteLength).set(data);
+    return data.byteLength;
+  } catch {
+    return -1;
+  }
+}
+
+function readRamCasTablesFromWasm() {
+  ramCasHashByChunk = new Map();
+  ramCasPairsForWorkers = [];
+  if (!wasmExports || !wasmMemory || !wasmExports.vm_ram_cas_table_ptr) {
+    return { allEntries: [], missingEntries: [] };
+  }
+  const allPtr = wasmExports.vm_ram_cas_table_ptr() >>> 0;
+  const allLen = wasmExports.vm_ram_cas_table_len() >>> 0;
+  let allEntries = [];
+  if (allPtr && allLen > 0) {
+    const copy = new Uint8Array(allLen);
+    copy.set(new Uint8Array(wasmMemory.buffer, allPtr, allLen));
+    allEntries = decodeCasTable(copy);
+    for (const e of allEntries) {
+      ramCasHashByChunk.set(e.chunkIdx, e.hashHex);
+      ramCasPairsForWorkers.push(e.chunkIdx, e.hashHex);
+    }
+  }
+  const missPtr = wasmExports.vm_ram_missing_table_ptr() >>> 0;
+  const missLen = wasmExports.vm_ram_missing_table_len() >>> 0;
+  let missingEntries = [];
+  if (missPtr && missLen > 0) {
+    const copy = new Uint8Array(missLen);
+    copy.set(new Uint8Array(wasmMemory.buffer, missPtr, missLen));
+    missingEntries = decodeCasTable(copy);
+  }
+  return { allEntries, missingEntries };
+}
+
+async function startRamPrefetchLoop(missingEntries, baseUrl, expectedBootGen) {
+  if (!Array.isArray(missingEntries) || missingEntries.length === 0) return;
+  if (!wasmExports || !wasmExports.vm_ram_inject_chunk) return;
+  const myPrefetchGen = ++ramPrefetchGeneration;
+  const BATCH = 8;
+
+  const injectOne = (chunkIdx, compBytes) => {
+    if (
+      expectedBootGen !== metalBootGen ||
+      myPrefetchGen !== ramPrefetchGeneration ||
+      !wasmExports ||
+      !wasmMemory
+    ) {
+      return;
+    }
+    const len = compBytes.byteLength;
+    if (len === 0 || len > 80 * 1024) return;
+    const ptr = wasmExports.wasm_alloc(len) >>> 0;
+    if (!ptr) return;
+    try {
+      new Uint8Array(wasmMemory.buffer, ptr, len).set(compBytes);
+      wasmExports.vm_ram_inject_chunk(chunkIdx >>> 0, ptr, len);
+    } finally {
+      wasmExports.wasm_dealloc(ptr, len);
+    }
+  };
+
+  // Phase 1: Drain any chunks already cached in local OPFS CAS pool immediately (zero network!).
+  const netNeeded = [];
+  let opfsInjected = 0;
+  for (let i = 0; i < missingEntries.length; i++) {
+    if (expectedBootGen !== metalBootGen || myPrefetchGen !== ramPrefetchGeneration) return;
+    const e = missingEntries[i];
+    const hit = ramCasPool.getSync(e.hashHex);
+    if (hit) {
+      injectOne(e.chunkIdx, hit);
+      opfsInjected++;
+      if ((opfsInjected & 31) === 0) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    } else {
+      netNeeded.push(e);
+    }
+  }
+
+  // Phase 2: Stream remaining cold chunks over parallel HTTP/2 fetches from Cloudflare R2.
+  for (let i = 0; i < netNeeded.length; i += BATCH) {
+    if (expectedBootGen !== metalBootGen || myPrefetchGen !== ramPrefetchGeneration) return;
+    const slice = netNeeded.slice(i, i + BATCH);
+    const results = await Promise.all(
+      slice.map(async (e) => {
+        try {
+          const url = safeJoinUrl(baseUrl, ramChunkTemplate.replace("{hash}", e.hashHex));
+          const res = await fetch(url);
+          if (!res.ok) return null;
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          ramCasPool.putSync(e.hashHex, bytes);
+          return { chunkIdx: e.chunkIdx, bytes };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    if (expectedBootGen !== metalBootGen || myPrefetchGen !== ramPrefetchGeneration) return;
+    for (const r of results) {
+      if (r) injectOne(r.chunkIdx, r.bytes);
+    }
+  }
+  ramCasPool.flushIndexSync();
+}
+
+function allocateAdaptiveSharedMemory() {
+  const tiers = isConstrainedMobileUa() ? SMP_MEMORY_TIERS_MOBILE : SMP_MEMORY_TIERS_DESKTOP;
+  let lastErr = null;
+  for (const pages of tiers) {
+    try {
+      const mem = new WebAssembly.Memory({
+        initial: 256,
+        maximum: pages,
+        shared: true,
+      });
+      activeSmpMaxMemoryPages = pages;
+      return mem;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("Failed to allocate SharedArrayBuffer Wasm memory");
+}
+
 async function ensureWasm(wasmUrl, precompiledModule, wantSmp = false, smpWasmUrl = null, precompiledSmpModule = null) {
   if (wasmExports) return;
 
@@ -1559,15 +1742,12 @@ async function ensureWasm(wasmUrl, precompiledModule, wantSmp = false, smpWasmUr
         precompiledSmpModule instanceof WebAssembly.Module
           ? precompiledSmpModule
           : await compileWasmFromUrl(smpWasmUrl);
-      const sharedMemory = new WebAssembly.Memory({
-        initial: 256,
-        maximum: SMP_MAX_MEMORY_PAGES,
-        shared: true,
-      });
+      const sharedMemory = allocateAdaptiveSharedMemory();
       const smpImports = {
         env: {
           memory: sharedMemory,
           host_fetch_disk_chunk: hostFetchDiskChunk,
+          host_fetch_ram_chunk: hostFetchRamChunk,
           host_now_ms: hostNowMs,
         },
       };
@@ -1592,6 +1772,7 @@ async function ensureWasm(wasmUrl, precompiledModule, wantSmp = false, smpWasmUr
     const imports = {
       env: {
         host_fetch_disk_chunk: hostFetchDiskChunk,
+        host_fetch_ram_chunk: hostFetchRamChunk,
       },
     };
     let instance = null;
@@ -1818,6 +1999,9 @@ async function spawnSecondaryWorkers(numVcpus, expectedBootGen = metalBootGen) {
       jitEntriesPtr: workerJitEntriesPtr,
       diskBaseUrl: diskBaseUrl ? diskBaseUrl.href : null,
       chunkPathTemplate,
+      ramBaseUrl: ramBaseUrl ? ramBaseUrl.href : null,
+      ramChunkTemplate,
+      ramCasPairs: ramCasPairsForWorkers,
       originMs: smpSharedOriginMs,
       jitTableBase,
       jitTableCapacity,
@@ -3693,7 +3877,9 @@ async function bootVm(
   rawProfile = "minimal",
   resetWorkspace = false,
   branchSessionId = "",
+  rawRamMib = 512,
 ) {
+  ramPrefetchGeneration++;
   const stopPromise = stopLoop();
   const myBootGen = metalBootGen;
   await stopPromise;
@@ -3701,6 +3887,7 @@ async function bootVm(
   bootMode = mode;
   currentProfile = normalizeWsProfile(rawProfile);
   requestedVcpus = Math.max(1, Math.min(16, Math.floor(Number(rawCpus) || 1)));
+  const requestedRamMib = Math.max(512, Math.min(2046, Math.floor(Number(rawRamMib) || 512)));
 
   const baseUrl = assertTrustedAssetsBaseUrl(rawAssetsBase);
   const mirrorBaseUrl = assertTrustedKlMirrorBaseUrl(
@@ -3776,22 +3963,58 @@ async function bootVm(
   if (wasmExports.vm_configure_cpus) {
     wasmExports.vm_configure_cpus(targetCpus >>> 0);
   }
+  const maxGuestRamMib = maxGuestRamMibForLinearPages(activeSmpMaxMemoryPages, wasmIsSmp);
+  ramBaseUrl = baseUrl;
+  if (
+    typeof manifest.ramChunksTemplate === "string" &&
+    RAM_CHUNK_TEMPLATE_RE.test(manifest.ramChunksTemplate)
+  ) {
+    ramChunkTemplate = manifest.ramChunksTemplate;
+  } else {
+    ramChunkTemplate = "ram-chunks/{hash}.bin";
+  }
+
+  // Discover available RAM tiers in manifest (lazySnapshots + legacy default).
+  const lazyMap =
+    manifest.lazySnapshots && typeof manifest.lazySnapshots === "object"
+      ? manifest.lazySnapshots
+      : null;
+  const availRamSet = new Set([Math.floor(Number(manifest.guest?.ramMib || 512))]);
+  if (lazyMap) {
+    for (const entry of Object.values(lazyMap)) {
+      const r = Math.floor(Number(entry?.ramMib || 0));
+      if (r >= 512 && r <= maxGuestRamMib) availRamSet.add(r);
+    }
+  }
+  const availableRamMibs = Array.from(availRamSet).sort((a, b) => a - b);
+  let effectiveRamMib = Math.min(requestedRamMib, maxGuestRamMib);
+  if (!availRamSet.has(effectiveRamMib)) {
+    effectiveRamMib = availableRamMibs[0] || 512;
+  }
+
   const matchedSmpSnap = resolveSmpSnapshot({
     smpSnapshot: manifest.smpSnapshot || null,
     smpSnapshots: manifest.smpSnapshots || null,
     requestedVcpus: targetCpus,
     isAuto: rawCpuSelection === "auto" || rawCpuSelection == null,
   });
-  const selectedSnap =
-    effectiveMode === "instant" && snapshotKind === "smp" && matchedSmpSnap
+  const lazyKey = `${effectiveRamMib}m-${targetCpus}c`;
+  const lazyEntry =
+    effectiveMode === "instant" && lazyMap && lazyMap[lazyKey] && typeof lazyMap[lazyKey].path === "string"
+      ? lazyMap[lazyKey]
+      : null;
+  const selectedSnap = lazyEntry
+    ? lazyEntry
+    : effectiveMode === "instant" && snapshotKind === "smp" && matchedSmpSnap
       ? matchedSmpSnap
       : manifest.snapshot;
+  const usingLazySnap = Boolean(lazyEntry);
   const smpSnapshotCpus = strategy.smpSnapshotCpus;
   const smpSnapshotCpusList = listSmpSnapshotCpus(
     manifest.smpSnapshot || null,
     manifest.smpSnapshots || null,
   );
-  const kindTag = snapshotKind === "smp" ? `smp${smpSnapshotCpus}` : "1c";
+  const kindTag = `${effectiveRamMib}m-${snapshotKind === "smp" ? `smp${targetCpus}` : "1c"}`;
   const wsTagIdentity = [
     baseUrl.pathname,
     kindTag,
@@ -3811,6 +4034,7 @@ async function bootVm(
           manifestTag: currentWorkspaceTag,
         })
       : Promise.resolve(null),
+    ramCasPool.open(),
   ]);
   if (myBootGen !== metalBootGen) return;
   metalLastResetGen = 0n;
@@ -3882,12 +4106,47 @@ async function bootVm(
     let downloadMs = 0;
     let restoreMs = 0;
     let cached = false;
+    let lazyMissingEntries = [];
 
     if (resumedWorkspace) {
       snapBytesLen = resumedWorkspace.bytesLen;
       downloadMs = resumedWorkspace.readMs;
       restoreMs = resumedWorkspace.restoreMs;
       cached = true;
+    } else if (usingLazySnap) {
+      const bootCacheKey = `${baseTag}-${lazyKey}-${verTag}`;
+      const tDl0 = performance.now();
+      let bootBytes = await ramCasPool.readBootBundle(bootCacheKey);
+      if (bootBytes) {
+        cached = true;
+      } else {
+        const progressLabel = `Loading ${targetCpus}c / ${effectiveRamMib >= 2046 ? "2G" : effectiveRamMib >= 1024 ? "1G" : "512M"} Darwin hot-set`;
+        const dl = await fetchBinaryWithProgress(
+          snapUrl,
+          cacheKey,
+          Number(snap.bytes || 0),
+          progressLabel,
+        );
+        if (myBootGen !== metalBootGen) return;
+        bootBytes = dl.bytes;
+        cached = dl.cached;
+        void ramCasPool.writeBootBundle(bootCacheKey, bootBytes);
+      }
+      if (myBootGen !== metalBootGen) return;
+      downloadMs = performance.now() - tDl0;
+      snapBytesLen = bootBytes.byteLength;
+
+      self.postMessage({
+        type: "status",
+        state: "loading",
+        message: `Restoring ${targetCpus}c Darwin hot working set...`,
+      });
+      const tRestore0 = performance.now();
+      await restoreSnapshotBytesInternal(bootBytes, myBootGen);
+      if (myBootGen !== metalBootGen) return;
+      const casTables = readRamCasTablesFromWasm();
+      lazyMissingEntries = casTables.missingEntries;
+      restoreMs = performance.now() - tRestore0;
     } else {
       const progressLabel =
         snapshotKind === "smp"
@@ -3957,6 +4216,10 @@ async function bootVm(
       smpMode: Boolean(wasmIsSmp && activeVcpus > 1),
       smpSnapshotCpus,
       smpSnapshotCpusList,
+      maxGuestRamMib,
+      availableRamMibs,
+      lazyBoot: usingLazySnap,
+      lazyColdChunks: lazyMissingEntries.length,
       onlineMask: initSmp ? initSmp.onlineMask : 1,
       runningMask: initSmp ? initSmp.runningMask : 0,
       perCpuStates: initSmp ? initSmp.perCpuStates : [2],
@@ -3971,6 +4234,9 @@ async function bootVm(
       hasMetal3dDemo,
     });
     startLoop(effectiveWispUrl, mirrorBaseUrl, true);
+    if (usingLazySnap && lazyMissingEntries.length > 0) {
+      void startRamPrefetchLoop(lazyMissingEntries, baseUrl, myBootGen);
+    }
     return;
   }
 
@@ -5327,6 +5593,7 @@ self.onmessage = async (event) => {
         msg.profile,
         Boolean(msg.resetWorkspace),
         typeof msg.branchSessionId === "string" ? msg.branchSessionId : "",
+        msg.ramMib,
       );
     } catch (err) {
       stopLoop();

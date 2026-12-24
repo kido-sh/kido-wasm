@@ -338,6 +338,16 @@ impl SystemBus for SmpVcpuBus {
     }
 
     #[inline(always)]
+    fn ensure_ram_present(&self, off: usize, len: usize) {
+        self.ram.ensure_range_present(off, len);
+    }
+
+    #[inline(always)]
+    fn mark_ram_dirty(&self, off: usize, len: usize) {
+        self.ram.mark_range_dirty(off, len);
+    }
+
+    #[inline(always)]
     fn ram(&self) -> &[u8] {
         self.ram.as_slice()
     }

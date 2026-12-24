@@ -16,23 +16,19 @@ use kido_devices::{SmpMachine, SmpMachineStateSnapshot, VcpuSnapshot};
 use kido_virtio_net::VirtioNet;
 
 use crate::{
-    inspect_snapshot_header, pci_snapshot_flags, read_cpu_snapshot, read_devices_and_ram,
-    read_payload, scan_ram_bitmap, write_cpu_snapshot, write_devices, write_ram_pages,
-    BoundedCrcReader, ChunkedSnapshotBuf, CrcCountingWriter, SnapshotCompression, SnapshotHeader,
-    SnapshotStats, HEADER_LEN, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
+    inspect_snapshot_header, pci_snapshot_flags, read_cpu_snapshot, read_devices_only,
+    read_payload, read_ram_section, scan_ram_bitmap, write_cpu_snapshot, write_devices,
+    write_ram_pages, BoundedCrcReader, ChunkedSnapshotBuf, CrcCountingWriter, SnapshotCompression,
+    SnapshotHeader, SnapshotStats, HEADER_LEN, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
 };
 
 pub const SNAPSHOT_VERSION_V2: u32 = 2;
 
-fn write_v2_payload<W: Write>(
+pub(crate) fn write_v2_state_only<W: Write>(
     w: &mut CrcCountingWriter<W>,
-    state: SmpMachineStateSnapshot,
-    ram: &[u8],
-    total_pages: usize,
-    present_pages: usize,
-    bitmap: &[u8],
+    state: &SmpMachineStateSnapshot,
     flags: u32,
-) -> Result<(usize, usize, usize), String> {
+) -> Result<usize, String> {
     // Section 1: Machine metadata & SMP globals
     w.write_u64(state.ecam.base)?;
     w.write_u64(state.ecam.size)?;
@@ -107,7 +103,19 @@ fn write_v2_payload<W: Write>(
         }
     }
 
-    let dirty_blocks_total = write_devices(w, &state.pl011, &state.pl031, &state.pci, flags)?;
+    write_devices(w, &state.pl011, &state.pl031, &state.pci, flags)
+}
+
+fn write_v2_payload<W: Write>(
+    w: &mut CrcCountingWriter<W>,
+    state: SmpMachineStateSnapshot,
+    ram: &[u8],
+    total_pages: usize,
+    present_pages: usize,
+    bitmap: &[u8],
+    flags: u32,
+) -> Result<(usize, usize, usize), String> {
+    let dirty_blocks_total = write_v2_state_only(w, &state, flags)?;
     // Free cloned SMP + VirtIO-Metal state before compressing guest RAM.
     drop(state);
     write_ram_pages(w, ram, total_pages, present_pages, bitmap)?;
@@ -115,13 +123,10 @@ fn write_v2_payload<W: Write>(
     Ok((total_pages, present_pages, dirty_blocks_total))
 }
 
-fn read_v2_payload<R: Read>(
+pub(crate) fn read_v2_state_only<R: Read>(
     r: &mut BoundedCrcReader<R>,
-    ram_base: u64,
-    ram_size: usize,
     flags: u32,
-    reusable_ram: &mut Option<GuestRam>,
-) -> Result<(SmpMachineStateSnapshot, GuestRam), String> {
+) -> Result<SmpMachineStateSnapshot, String> {
     let ecam = EcamLayout {
         base: r.read_u64()?,
         size: r.read_u64()?,
@@ -252,25 +257,34 @@ fn read_v2_payload<R: Read>(
         });
     }
 
-    let (pl011, pl031, pci, ram) = read_devices_and_ram(r, ram_base, ram_size, flags, reusable_ram)?;
+    let (pl011, pl031, pci) = read_devices_only(r, flags)?;
 
-    Ok((
-        SmpMachineStateSnapshot {
-            num_vcpus,
-            shared_clock_ticks,
-            tlb_global_epoch,
-            vcpus,
-            gic_dist,
-            gic_redists,
-            pl011,
-            pl031,
-            pci,
-            ecam,
-            elapsed_secs,
-            next_pci_slot,
-        },
-        ram,
-    ))
+    Ok(SmpMachineStateSnapshot {
+        num_vcpus,
+        shared_clock_ticks,
+        tlb_global_epoch,
+        vcpus,
+        gic_dist,
+        gic_redists,
+        pl011,
+        pl031,
+        pci,
+        ecam,
+        elapsed_secs,
+        next_pci_slot,
+    })
+}
+
+fn read_v2_payload<R: Read>(
+    r: &mut BoundedCrcReader<R>,
+    ram_base: u64,
+    ram_size: usize,
+    flags: u32,
+    reusable_ram: &mut Option<GuestRam>,
+) -> Result<(SmpMachineStateSnapshot, GuestRam), String> {
+    let state = read_v2_state_only(r, flags)?;
+    let ram = read_ram_section(r, ram_base, ram_size, reusable_ram)?;
+    Ok((state, ram))
 }
 
 pub(crate) fn decompress_v2_payload(
@@ -317,6 +331,7 @@ pub fn save_smp_snapshot_chunked(
     vm: &SmpMachine,
     compression: SnapshotCompression,
 ) -> Result<(ChunkedSnapshotBuf, SnapshotStats), String> {
+    vm.ram.materialize_all();
     let state = vm.snapshot_state()?;
     let ram = vm.ram.as_slice();
     let ram_base = vm.ram.base();
