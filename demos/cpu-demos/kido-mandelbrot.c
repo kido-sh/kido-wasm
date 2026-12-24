@@ -21,6 +21,55 @@
 #define KIDO_HAS_NEON 0
 #endif
 
+/* Persistent lock-free fast-path barrier for frame-to-frame thread reuse */
+typedef struct {
+    _Atomic int arrived;
+    _Atomic int generation;
+    _Atomic int sleepers;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int count;
+} mandel_barrier_t;
+
+static void mbar_init(mandel_barrier_t *b, int count) {
+    atomic_init(&b->arrived, 0);
+    atomic_init(&b->generation, 0);
+    atomic_init(&b->sleepers, 0);
+    pthread_mutex_init(&b->mu, NULL);
+    pthread_cond_init(&b->cv, NULL);
+    b->count = count;
+}
+
+static void mbar_destroy(mandel_barrier_t *b) {
+    pthread_mutex_destroy(&b->mu);
+    pthread_cond_destroy(&b->cv);
+}
+
+static void mbar_wait(mandel_barrier_t *b) {
+    if (b->count <= 1) return;
+    int gen = atomic_load_explicit(&b->generation, memory_order_acquire);
+    if (atomic_fetch_add_explicit(&b->arrived, 1, memory_order_acq_rel) + 1 == b->count) {
+        atomic_store_explicit(&b->arrived, 0, memory_order_relaxed);
+        atomic_store_explicit(&b->generation, gen + 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&b->sleepers, memory_order_seq_cst) > 0) {
+            pthread_mutex_lock(&b->mu);
+            pthread_cond_broadcast(&b->cv);
+            pthread_mutex_unlock(&b->mu);
+        }
+        return;
+    }
+    for (int spin = 0; spin < 65536; spin++) {
+        if (atomic_load_explicit(&b->generation, memory_order_acquire) != gen) return;
+    }
+    atomic_fetch_add_explicit(&b->sleepers, 1, memory_order_seq_cst);
+    pthread_mutex_lock(&b->mu);
+    while (atomic_load_explicit(&b->generation, memory_order_seq_cst) == gen) {
+        pthread_cond_wait(&b->cv, &b->mu);
+    }
+    pthread_mutex_unlock(&b->mu);
+    atomic_fetch_sub_explicit(&b->sleepers, 1, memory_order_seq_cst);
+}
+
 typedef struct {
     int width;
     int height;
@@ -32,6 +81,9 @@ typedef struct {
     uint8_t *rgb;
     _Atomic int next_row;
     _Atomic uint64_t total_iters;
+    int stop;
+    mandel_barrier_t bar_start;
+    mandel_barrier_t bar_done;
 } mandel_job_t;
 
 static inline void palette_rgb(float t, float phase, uint8_t *out) {
@@ -45,8 +97,7 @@ static inline void palette_rgb(float t, float phase, uint8_t *out) {
     out[2] = (uint8_t)(b * 255.0f);
 }
 
-static void *mandel_worker(void *arg) {
-    mandel_job_t *job = (mandel_job_t *)arg;
+static void mandel_render_frame(mandel_job_t *job) {
     const int w = job->width;
     const int h = job->height;
     const int max_iter = job->max_iter;
@@ -135,6 +186,16 @@ static void *mandel_worker(void *arg) {
         }
     }
     atomic_fetch_add_explicit(&job->total_iters, local_iters, memory_order_relaxed);
+}
+
+static void *mandel_worker_main(void *arg) {
+    mandel_job_t *job = (mandel_job_t *)arg;
+    for (;;) {
+        mbar_wait(&job->bar_start);
+        if (job->stop) break;
+        mandel_render_frame(job);
+        mbar_wait(&job->bar_done);
+    }
     return NULL;
 }
 
@@ -181,6 +242,20 @@ int main(int argc, char **argv) {
     job.center_y = 0.131825904205330;
 
     pthread_t tids[64];
+    int spawned = 1;
+    mbar_init(&job.bar_start, threads);
+    mbar_init(&job.bar_done, threads);
+    for (int t = 1; t < threads; t++) {
+        if (pthread_create(&tids[t], NULL, mandel_worker_main, &job) == 0) {
+            spawned++;
+        }
+    }
+    if (spawned < threads) {
+        threads = spawned;
+        job.bar_start.count = threads;
+        job.bar_done.count = threads;
+    }
+
     if (!headless) ansi_fb_begin_screen();
 
     double t_start = demo_now_sec();
@@ -196,12 +271,12 @@ int main(int argc, char **argv) {
         atomic_store_explicit(&job.next_row, 0, memory_order_relaxed);
         atomic_store_explicit(&job.total_iters, 0, memory_order_relaxed);
 
-        for (int t = 1; t < threads; t++) {
-            pthread_create(&tids[t], NULL, mandel_worker, &job);
-        }
-        mandel_worker(&job);
-        for (int t = 1; t < threads; t++) {
-            pthread_join(tids[t], NULL);
+        if (threads > 1) {
+            mbar_wait(&job.bar_start);
+            mandel_render_frame(&job);
+            mbar_wait(&job.bar_done);
+        } else {
+            mandel_render_frame(&job);
         }
 
         uint64_t f_iters = atomic_load_explicit(&job.total_iters, memory_order_relaxed);
@@ -237,6 +312,16 @@ int main(int argc, char **argv) {
            fb.width, fb.height, KIDO_HAS_NEON ? "NEON f64x2" : "scalar",
            threads, rendered, total_sec, (double)rendered / total_sec,
            ((double)total_iters / total_sec) * 1e-6, (double)total_iters * 1e-6);
+
+    if (threads > 1) {
+        job.stop = 1;
+        mbar_wait(&job.bar_start);
+        for (int t = 1; t < threads; t++) {
+            pthread_join(tids[t], NULL);
+        }
+    }
+    mbar_destroy(&job.bar_start);
+    mbar_destroy(&job.bar_done);
 
     ansi_fb_free(&fb);
     return 0;

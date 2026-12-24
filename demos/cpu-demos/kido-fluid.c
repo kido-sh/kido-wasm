@@ -53,7 +53,7 @@ static void barrier_wait(simple_barrier_t *b) {
         return;
     }
     /* User-space spin avoids kernel condvar syscalls across fast Jacobi passes. */
-    for (int spin = 0; spin < 4096; spin++) {
+    for (int spin = 0; spin < 65536; spin++) {
         if (atomic_load_explicit(&b->generation, memory_order_acquire) != gen) return;
     }
     atomic_fetch_add_explicit(&b->sleepers, 1, memory_order_seq_cst);
