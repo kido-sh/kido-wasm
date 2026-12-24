@@ -305,6 +305,11 @@ int main(int argc, char **argv) {
             jacobi_iters = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--headless") == 0) {
             headless = 1;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("usage: %s [--frames N] [--threads N] [--grid W] [--iters N] [--headless]\n"
+                   "  --frames N  Render N frames (0 = continuous until Ctrl-C, default 120)\n",
+                   argv[0]);
+            return 0;
         }
     }
     if (threads < 1) threads = 1;
@@ -352,10 +357,18 @@ int main(int argc, char **argv) {
     barrier_init(&sim.bar, threads);
     pthread_t tids[64];
     fluid_worker_arg_t wargs[64];
+    int spawned = 1;
     for (int t = 1; t < threads; t++) {
-        wargs[t].sim = &sim;
-        wargs[t].tid = t;
-        pthread_create(&tids[t], NULL, fluid_worker_main, &wargs[t]);
+        wargs[spawned].sim = &sim;
+        wargs[spawned].tid = spawned;
+        if (pthread_create(&tids[spawned], NULL, fluid_worker_main, &wargs[spawned]) == 0) {
+            spawned++;
+        }
+    }
+    if (spawned < threads) {
+        threads = spawned;
+        sim.nthreads = threads;
+        sim.bar.count = threads;
     }
 
     if (!headless) ansi_fb_begin_screen();
@@ -393,11 +406,16 @@ int main(int argc, char **argv) {
         double mcells = ((double)cells * (double)rendered / elapsed) * 1e-6;
 
         if (!headless) {
-            char header[192], footer[192];
+            char header[192], footer[192], frame_lbl[40];
+            if (frames > 0) {
+                snprintf(frame_lbl, sizeof(frame_lbl), "frame %d/%d", f + 1, frames);
+            } else {
+                snprintf(frame_lbl, sizeof(frame_lbl), "frame %d (live)", f + 1);
+            }
             snprintf(header, sizeof(header),
                      "\x1b[1;38;2;214;155;255mkido-fluid\x1b[0m  Navier-Stokes %dx%d (%d Jacobi)  "
-                     "\x1b[38;2;110;224;156m%d/%d threads\x1b[0m  frame %d/%d",
-                     sim.nx, sim.ny, jacobi_iters, threads, demo_detect_cpus(), f + 1, frames);
+                     "\x1b[38;2;110;224;156m%d/%d threads\x1b[0m  %s",
+                     sim.nx, sim.ny, jacobi_iters, threads, demo_detect_cpus(), frame_lbl);
             snprintf(footer, sizeof(footer),
                      "FPS: \x1b[1m%5.1f\x1b[0m (avg %4.1f) | Throughput: \x1b[1m%5.2f Mcells/s\x1b[0m | "
                      "Step: %5.1f ms | Ctrl-C to stop",

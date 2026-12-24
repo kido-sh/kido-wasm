@@ -74,6 +74,54 @@ typedef struct {
 #define NUM_SPHERES 10
 
 typedef struct {
+    _Atomic int arrived;
+    _Atomic int generation;
+    _Atomic int sleepers;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int count;
+} rt_barrier_t;
+
+static void rtbar_init(rt_barrier_t *b, int count) {
+    atomic_init(&b->arrived, 0);
+    atomic_init(&b->generation, 0);
+    atomic_init(&b->sleepers, 0);
+    pthread_mutex_init(&b->mu, NULL);
+    pthread_cond_init(&b->cv, NULL);
+    b->count = count;
+}
+
+static void rtbar_destroy(rt_barrier_t *b) {
+    pthread_mutex_destroy(&b->mu);
+    pthread_cond_destroy(&b->cv);
+}
+
+static void rtbar_wait(rt_barrier_t *b) {
+    if (b->count <= 1) return;
+    int gen = atomic_load_explicit(&b->generation, memory_order_acquire);
+    if (atomic_fetch_add_explicit(&b->arrived, 1, memory_order_acq_rel) + 1 == b->count) {
+        atomic_store_explicit(&b->arrived, 0, memory_order_relaxed);
+        atomic_store_explicit(&b->generation, gen + 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&b->sleepers, memory_order_seq_cst) > 0) {
+            pthread_mutex_lock(&b->mu);
+            pthread_cond_broadcast(&b->cv);
+            pthread_mutex_unlock(&b->mu);
+        }
+        return;
+    }
+    for (int spin = 0; spin < 65536; spin++) {
+        if (atomic_load_explicit(&b->generation, memory_order_acquire) != gen) return;
+    }
+    atomic_fetch_add_explicit(&b->sleepers, 1, memory_order_seq_cst);
+    pthread_mutex_lock(&b->mu);
+    while (atomic_load_explicit(&b->generation, memory_order_seq_cst) == gen) {
+        pthread_cond_wait(&b->cv, &b->mu);
+    }
+    pthread_mutex_unlock(&b->mu);
+    atomic_fetch_sub_explicit(&b->sleepers, 1, memory_order_seq_cst);
+}
+
+typedef struct {
     sphere_t spheres[NUM_SPHERES];
     vec3_t cam_pos;
     vec3_t cam_u;
@@ -89,6 +137,9 @@ typedef struct {
     uint8_t *rgb;
     _Atomic int next_row;
     _Atomic uint64_t total_rays;
+    int stop;
+    rt_barrier_t bar_start;
+    rt_barrier_t bar_done;
 } rt_scene_t;
 
 static inline int hit_scene(const rt_scene_t *sc, vec3_t ro, vec3_t rd,
@@ -223,8 +274,7 @@ static inline vec3_t trace_ray(const rt_scene_t *sc, vec3_t ro, vec3_t rd,
     return accum;
 }
 
-static void *rt_worker(void *arg) {
-    rt_scene_t *sc = (rt_scene_t *)arg;
+static void rt_render_frame(rt_scene_t *sc) {
     uint64_t local_rays = 0;
     const int w = sc->width;
     const int h = sc->height;
@@ -261,6 +311,16 @@ static void *rt_worker(void *arg) {
         }
     }
     atomic_fetch_add_explicit(&sc->total_rays, local_rays, memory_order_relaxed);
+}
+
+static void *rt_worker_main(void *arg) {
+    rt_scene_t *sc = (rt_scene_t *)arg;
+    for (;;) {
+        rtbar_wait(&sc->bar_start);
+        if (sc->stop) break;
+        rt_render_frame(sc);
+        rtbar_wait(&sc->bar_done);
+    }
     return NULL;
 }
 
@@ -309,6 +369,11 @@ int main(int argc, char **argv) {
             max_depth = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--headless") == 0) {
             headless = 1;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("usage: %s [--frames N] [--threads N] [--spp N] [--depth N] [--headless]\n"
+                   "  --frames N  Render N frames (0 = continuous until Ctrl-C, default 60)\n",
+                   argv[0]);
+            return 0;
         }
     }
     if (threads < 1) threads = 1;
@@ -337,6 +402,20 @@ int main(int argc, char **argv) {
     sc.rgb = fb.rgb;
 
     pthread_t tids[64];
+    int spawned = 1;
+    rtbar_init(&sc.bar_start, threads);
+    rtbar_init(&sc.bar_done, threads);
+    for (int t = 1; t < threads; t++) {
+        if (pthread_create(&tids[t], NULL, rt_worker_main, &sc) == 0) {
+            spawned++;
+        }
+    }
+    if (spawned < threads) {
+        threads = spawned;
+        sc.bar_start.count = threads;
+        sc.bar_done.count = threads;
+    }
+
     if (!headless) ansi_fb_begin_screen();
 
     double t_start = demo_now_sec();
@@ -350,12 +429,12 @@ int main(int argc, char **argv) {
         atomic_store_explicit(&sc.next_row, 0, memory_order_relaxed);
         atomic_store_explicit(&sc.total_rays, 0, memory_order_relaxed);
 
-        for (int t = 1; t < threads; t++) {
-            pthread_create(&tids[t], NULL, rt_worker, &sc);
-        }
-        rt_worker(&sc);
-        for (int t = 1; t < threads; t++) {
-            pthread_join(tids[t], NULL);
+        if (threads > 1) {
+            rtbar_wait(&sc.bar_start);
+            rt_render_frame(&sc);
+            rtbar_wait(&sc.bar_done);
+        } else {
+            rt_render_frame(&sc);
         }
 
         uint64_t frame_rays = atomic_load_explicit(&sc.total_rays, memory_order_relaxed);
@@ -367,11 +446,16 @@ int main(int argc, char **argv) {
         double elapsed = (ft1 - t_start > 1e-6) ? (ft1 - t_start) : 1e-6;
 
         if (!headless) {
-            char header[192], footer[192];
+            char header[192], footer[192], frame_lbl[40];
+            if (frames > 0) {
+                snprintf(frame_lbl, sizeof(frame_lbl), "frame %d/%d", f + 1, frames);
+            } else {
+                snprintf(frame_lbl, sizeof(frame_lbl), "frame %d (live)", f + 1);
+            }
             snprintf(header, sizeof(header),
                      "\x1b[1;38;2;248;196;70mkido-raytrace\x1b[0m  %dx%d  %d spp  %d bounces  "
-                     "\x1b[38;2;110;224;156m%d/%d threads\x1b[0m  frame %d/%d",
-                     fb.width, fb.height, spp, max_depth, threads, demo_detect_cpus(), f + 1, frames);
+                     "\x1b[38;2;110;224;156m%d/%d threads\x1b[0m  %s",
+                     fb.width, fb.height, spp, max_depth, threads, demo_detect_cpus(), frame_lbl);
             snprintf(footer, sizeof(footer),
                      "FPS: \x1b[1m%5.1f\x1b[0m (avg %4.1f) | Rays: \x1b[1m%6.2f M/s\x1b[0m | "
                      "Frame: %5.1f ms | Ctrl-C to stop",
@@ -380,6 +464,16 @@ int main(int argc, char **argv) {
             ansi_fb_present(&fb, header, footer);
         }
     }
+
+    if (threads > 1) {
+        sc.stop = 1;
+        rtbar_wait(&sc.bar_start);
+        for (int t = 1; t < threads; t++) {
+            pthread_join(tids[t], NULL);
+        }
+    }
+    rtbar_destroy(&sc.bar_start);
+    rtbar_destroy(&sc.bar_done);
 
     double total_sec = demo_now_sec() - t_start;
     if (total_sec < 1e-6) total_sec = 1e-6;

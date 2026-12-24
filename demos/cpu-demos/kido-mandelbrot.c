@@ -214,6 +214,11 @@ int main(int argc, char **argv) {
             max_iter = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--headless") == 0) {
             headless = 1;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("usage: %s [--frames N] [--threads N] [--iter N] [--headless]\n"
+                   "  --frames N  Render N frames (0 = continuous until Ctrl-C, default 120)\n",
+                   argv[0]);
+            return 0;
         }
     }
     if (threads < 1) threads = 1;
@@ -262,11 +267,30 @@ int main(int argc, char **argv) {
     uint64_t total_iters = 0;
     int rendered = 0;
 
+    /* Iconic Mandelbrot deep-zoom landmarks cycled seamlessly in continuous mode */
+    static const double landmarks[3][2] = {
+        { -0.743643887037151,  0.131825904205330 }, /* Seahorse Valley */
+        {  0.281717921930775,  0.577105284148850 }, /* Spiral Galaxy */
+        { -0.101096363845622,  0.956286510809142 }, /* Mini-Mandelbrot Tendril */
+    };
+
     for (int f = 0; (frames <= 0 || f < frames) && !g_demo_stop; f++) {
         double ft0 = demo_now_sec();
-        double zoom_exp = (double)f * 0.145;
+        int eff_f = f;
+        if (frames <= 0) {
+            /* Smoothly zoom in 150 frames then back out 150 frames before hopping landmark */
+            const int half_cycle = 150;
+            const int full_cycle = half_cycle * 2;
+            int cycle_idx = (f / full_cycle) % 3;
+            int pos = f % full_cycle;
+            eff_f = (pos < half_cycle) ? pos : (full_cycle - pos);
+            job.center_x = landmarks[cycle_idx][0];
+            job.center_y = landmarks[cycle_idx][1];
+        }
+        double zoom_exp = (double)eff_f * 0.145;
+        if (zoom_exp > 22.0) zoom_exp = 22.0;
         job.scale = 3.2 * exp(-zoom_exp);
-        job.max_iter = max_iter + f * 4;
+        job.max_iter = max_iter + eff_f * 4;
         job.color_phase = (double)f * 0.015;
         atomic_store_explicit(&job.next_row, 0, memory_order_relaxed);
         atomic_store_explicit(&job.total_iters, 0, memory_order_relaxed);
@@ -288,7 +312,12 @@ int main(int argc, char **argv) {
         double elapsed = (ft1 - t_start > 1e-6) ? (ft1 - t_start) : 1e-6;
 
         if (!headless) {
-            char header[192], footer[192];
+            char header[192], footer[192], frame_lbl[48];
+            if (frames > 0) {
+                snprintf(frame_lbl, sizeof(frame_lbl), "frame %d/%d", f + 1, frames);
+            } else {
+                snprintf(frame_lbl, sizeof(frame_lbl), "frame %d (Ctrl-C to stop)", f + 1);
+            }
             snprintf(header, sizeof(header),
                      "\x1b[1;38;2;111;214;214mkido-mandelbrot\x1b[0m  %dx%d  %s  "
                      "\x1b[38;2;110;224;156m%d/%d threads\x1b[0m  zoom %.1e",
@@ -296,9 +325,9 @@ int main(int argc, char **argv) {
                      threads, demo_detect_cpus(), 3.2 / job.scale);
             snprintf(footer, sizeof(footer),
                      "FPS: \x1b[1m%5.1f\x1b[0m (avg %4.1f) | Speed: \x1b[1m%6.1f Miter/s\x1b[0m | "
-                     "max_iter=%d | frame %d/%d",
+                     "max_iter=%d | %s",
                      1.0 / fdt, (double)rendered / elapsed,
-                     ((double)total_iters / elapsed) * 1e-6, job.max_iter, f + 1, frames);
+                     ((double)total_iters / elapsed) * 1e-6, job.max_iter, frame_lbl);
             ansi_fb_present(&fb, header, footer);
         }
     }

@@ -57,6 +57,54 @@ typedef struct {
 } screen_tri_t;
 
 typedef struct {
+    _Atomic int arrived;
+    _Atomic int generation;
+    _Atomic int sleepers;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int count;
+} s3d_barrier_t;
+
+static void s3dbar_init(s3d_barrier_t *b, int count) {
+    atomic_init(&b->arrived, 0);
+    atomic_init(&b->generation, 0);
+    atomic_init(&b->sleepers, 0);
+    pthread_mutex_init(&b->mu, NULL);
+    pthread_cond_init(&b->cv, NULL);
+    b->count = count;
+}
+
+static void s3dbar_destroy(s3d_barrier_t *b) {
+    pthread_mutex_destroy(&b->mu);
+    pthread_cond_destroy(&b->cv);
+}
+
+static void s3dbar_wait(s3d_barrier_t *b) {
+    if (b->count <= 1) return;
+    int gen = atomic_load_explicit(&b->generation, memory_order_acquire);
+    if (atomic_fetch_add_explicit(&b->arrived, 1, memory_order_acq_rel) + 1 == b->count) {
+        atomic_store_explicit(&b->arrived, 0, memory_order_relaxed);
+        atomic_store_explicit(&b->generation, gen + 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&b->sleepers, memory_order_seq_cst) > 0) {
+            pthread_mutex_lock(&b->mu);
+            pthread_cond_broadcast(&b->cv);
+            pthread_mutex_unlock(&b->mu);
+        }
+        return;
+    }
+    for (int spin = 0; spin < 65536; spin++) {
+        if (atomic_load_explicit(&b->generation, memory_order_acquire) != gen) return;
+    }
+    atomic_fetch_add_explicit(&b->sleepers, 1, memory_order_seq_cst);
+    pthread_mutex_lock(&b->mu);
+    while (atomic_load_explicit(&b->generation, memory_order_seq_cst) == gen) {
+        pthread_cond_wait(&b->cv, &b->mu);
+    }
+    pthread_mutex_unlock(&b->mu);
+    atomic_fetch_sub_explicit(&b->sleepers, 1, memory_order_seq_cst);
+}
+
+typedef struct {
     vert_t *verts;
     tri_t *tris;
     int num_verts;
@@ -75,6 +123,9 @@ typedef struct {
     int tiles_x, tiles_y;
     _Atomic int next_tile;
     _Atomic uint64_t pixels_shaded;
+    int stop;
+    s3d_barrier_t bar_start;
+    s3d_barrier_t bar_done;
 } soft3d_ctx_t;
 
 static void build_torus_knot(soft3d_ctx_t *ctx, int seg_u, int seg_v) {
@@ -316,6 +367,17 @@ static void *raster_tile_worker(void *arg) {
     return NULL;
 }
 
+static void *s3d_worker_main(void *arg) {
+    soft3d_ctx_t *ctx = (soft3d_ctx_t *)arg;
+    for (;;) {
+        s3dbar_wait(&ctx->bar_start);
+        if (ctx->stop) break;
+        raster_tile_worker(ctx);
+        s3dbar_wait(&ctx->bar_done);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     int threads = demo_detect_cpus();
     int frames = 120;
@@ -330,6 +392,11 @@ int main(int argc, char **argv) {
             frames = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--headless") == 0) {
             headless = 1;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            printf("usage: %s [--frames N] [--threads N] [--headless]\n"
+                   "  --frames N  Render N frames (0 = continuous until Ctrl-C, default 120)\n",
+                   argv[0]);
+            return 0;
         }
     }
     if (threads < 1) threads = 1;
@@ -367,6 +434,20 @@ int main(int argc, char **argv) {
     ctx.zbuf = (float *)malloc((size_t)ctx.ss_w * (size_t)ctx.ss_h * sizeof(float));
 
     pthread_t tids[64];
+    int spawned = 1;
+    s3dbar_init(&ctx.bar_start, threads);
+    s3dbar_init(&ctx.bar_done, threads);
+    for (int th = 1; th < threads; th++) {
+        if (pthread_create(&tids[th], NULL, s3d_worker_main, &ctx) == 0) {
+            spawned++;
+        }
+    }
+    if (spawned < threads) {
+        threads = spawned;
+        ctx.bar_start.count = threads;
+        ctx.bar_done.count = threads;
+    }
+
     if (!headless) ansi_fb_begin_screen();
 
     double t_start = demo_now_sec();
@@ -384,12 +465,12 @@ int main(int argc, char **argv) {
         atomic_store_explicit(&ctx.next_tile, 0, memory_order_relaxed);
         atomic_store_explicit(&ctx.pixels_shaded, 0, memory_order_relaxed);
 
-        for (int th = 1; th < threads; th++) {
-            pthread_create(&tids[th], NULL, raster_tile_worker, &ctx);
-        }
-        raster_tile_worker(&ctx);
-        for (int th = 1; th < threads; th++) {
-            pthread_join(tids[th], NULL);
+        if (threads > 1) {
+            s3dbar_wait(&ctx.bar_start);
+            raster_tile_worker(&ctx);
+            s3dbar_wait(&ctx.bar_done);
+        } else {
+            raster_tile_worker(&ctx);
         }
 
         total_tris_drawn += (uint64_t)ctx.num_tris;
@@ -401,20 +482,35 @@ int main(int argc, char **argv) {
         double elapsed = (ft1 - t_start > 1e-6) ? (ft1 - t_start) : 1e-6;
 
         if (!headless) {
-            char header[192], footer[192];
+            char header[192], footer[192], frame_lbl[48];
+            if (frames > 0) {
+                snprintf(frame_lbl, sizeof(frame_lbl), "frame %d/%d", f + 1, frames);
+            } else {
+                snprintf(frame_lbl, sizeof(frame_lbl), "frame %d (Ctrl-C to stop)", f + 1);
+            }
             snprintf(header, sizeof(header),
                      "\x1b[1;38;2;248;196;70mkido-soft3d\x1b[0m  CPU Rasterizer (2xSSAA %dx%d, %d tris)  "
                      "\x1b[38;2;110;224;156m%d/%d threads\x1b[0m",
                      ctx.ss_w, ctx.ss_h, ctx.num_tris, threads, demo_detect_cpus());
             snprintf(footer, sizeof(footer),
                      "FPS: \x1b[1m%5.1f\x1b[0m (avg %4.1f) | \x1b[1m%.2f Mtri/s\x1b[0m | "
-                     "%.2f Mpix/s | frame %d/%d",
+                     "%.2f Mpix/s | %s",
                      1.0 / fdt, (double)rendered / elapsed,
                      ((double)total_tris_drawn / elapsed) * 1e-6,
-                     ((double)total_pixels / elapsed) * 1e-6, f + 1, frames);
+                     ((double)total_pixels / elapsed) * 1e-6, frame_lbl);
             ansi_fb_present(&fb, header, footer);
         }
     }
+
+    if (threads > 1) {
+        ctx.stop = 1;
+        s3dbar_wait(&ctx.bar_start);
+        for (int th = 1; th < threads; th++) {
+            pthread_join(tids[th], NULL);
+        }
+    }
+    s3dbar_destroy(&ctx.bar_start);
+    s3dbar_destroy(&ctx.bar_done);
 
     double total_sec = demo_now_sec() - t_start;
     if (total_sec < 1e-6) total_sec = 1e-6;
