@@ -4553,7 +4553,10 @@ async function bootVm(
     message: targetCpus > 1 ? `Cold booting ${targetCpus}-vCPU Apple XNU...` : "Cold booting Apple XNU...",
   });
 
-  const bootArgsBytes = textEncoder.encode(cb.bootArgs || "serial=3 rd=disk0s2 kido_rtc_delay=0 -s");
+  const bootArgsBytes = textEncoder.encode(
+    cb.bootArgs ||
+      "serial=3 rd=disk0s2 kido_rtc_delay=0 kido_ip=10.0.2.15 kido_mask=255.255.255.0 kido_gw=10.0.2.2 kido_dns=10.0.2.3",
+  );
   const rngSeed = new Uint8Array(32);
   crypto.getRandomValues(rngSeed);
 

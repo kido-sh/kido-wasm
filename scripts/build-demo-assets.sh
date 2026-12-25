@@ -9,7 +9,7 @@ OUT_DIR="${REPO_ROOT}/demo-assets"
 MEMORY_MIB=512
 CHUNK_SIZE=262144
 COMPRESSION="deflate"
-BOOT_ARGS="serial=3 rd=disk0s2 kido_rtc_delay=0 -s"
+BOOT_ARGS="serial=3 rd=disk0s2 kido_rtc_delay=0 kido_ip=10.0.2.15 kido_mask=255.255.255.0 kido_gw=10.0.2.2 kido_dns=10.0.2.3"
 ENABLE_GPU=0
 GPU_SHM_MIB=64
 SNAPSHOT_WAIT="# "
