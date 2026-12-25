@@ -1091,10 +1091,16 @@ function measureTerminalGrid(hostEl, fontSize = activeTermFontSize()) {
   if (!probe) return { cols: 80, rows: 24 };
   probe.font = `${fontSize}px ${TERM_FONT_FAMILY}`;
   const m = probe.measureText("M");
-  const cellW = Math.ceil(m.width);
-  const ascent = m.actualBoundingBoxAscent || fontSize * 0.8;
-  const descent = m.actualBoundingBoxDescent || fontSize * 0.22;
-  const cellH = Math.ceil(ascent + descent) + 3;
+  const cellW = Math.max(4, Math.ceil(m.width));
+  const fontAscent =
+    typeof m.fontBoundingBoxAscent === "number" && m.fontBoundingBoxAscent > 0
+      ? m.fontBoundingBoxAscent
+      : Math.max(m.actualBoundingBoxAscent || 0, fontSize * 0.85);
+  const fontDescent =
+    typeof m.fontBoundingBoxDescent === "number" && m.fontBoundingBoxDescent > 0
+      ? m.fontBoundingBoxDescent
+      : fontSize * 0.25;
+  const cellH = Math.max(8, Math.ceil(fontAscent + fontDescent) + 2);
   if (cellW <= 0 || cellH <= 0) return { cols: 80, rows: 24 };
 
   const style = window.getComputedStyle(hostEl);
@@ -3604,8 +3610,14 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           }
           metalInputWriter.setLifecycle(vmGen, surfGen);
           setMetal3dInteractive(false);
-          if (document.activeElement === elGpuCanvasWrap && term) {
-            term.focus();
+          if (
+            term &&
+            (!document.activeElement ||
+              document.activeElement === document.body ||
+              document.activeElement === elGpuCanvasWrap ||
+              elPaneGpuCanvas?.contains(document.activeElement))
+          ) {
+            focusActiveTerminal();
           }
         }
         break;

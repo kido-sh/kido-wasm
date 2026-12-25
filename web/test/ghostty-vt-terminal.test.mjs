@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   GHOSTTY_VT_CONSTANTS as C,
+  GhosttyTerminal,
   GhosttyVtEngine,
   buildDefaultPalette256,
   buildGhosttyMods,
@@ -219,4 +220,37 @@ test("color palette, hex parsing, and DOM modifier helpers handle edge cases", (
     getModifierState: (k) => k === "CapsLock",
   });
   assert.equal(mods, C.MOD_SHIFT | C.MOD_CTRL | C.MOD_SUPER | C.MOD_CAPS_LOCK);
+});
+
+test("GhosttyTerminal computes symmetric cursor metrics from fontBoundingBox", () => {
+  const term = new GhosttyTerminal(wasmModule, { cols: 80, rows: 24, fontSize: 13.5 });
+  try {
+    term._ctx = {
+      font: "",
+      textBaseline: "",
+      measureText: () => ({
+        width: 8.1,
+        actualBoundingBoxAscent: 9.8,
+        actualBoundingBoxDescent: 0,
+        fontBoundingBoxAscent: 13,
+        fontBoundingBoxDescent: 3,
+      }),
+    };
+    term._measureMetrics();
+    assert.equal(term._cellW, 9);
+    assert.equal(term._cellH, 18);
+    assert.equal(term._baselineOffset, 14);
+    assert.equal(term._ctx.textBaseline, "alphabetic");
+    assert.ok(term._cursorTopOffset >= 1, "cursor top must have breathing room from row above");
+    assert.ok(
+      term._cursorTopOffset + term._cursorHeight <= term._cellH - 1,
+      "cursor bottom must stay cleanly inside the cell",
+    );
+    assert.ok(
+      term._cursorHeight >= 13 && term._cursorHeight <= 15,
+      `cursor height (${term._cursorHeight}) must match 13.5px font height`,
+    );
+  } finally {
+    term.dispose();
+  }
 });

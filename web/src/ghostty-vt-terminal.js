@@ -1428,6 +1428,8 @@ export class GhosttyTerminal {
     this._cellW = 8;
     this._cellH = 17;
     this._baselineOffset = 13;
+    this._cursorTopOffset = 2;
+    this._cursorHeight = 14;
     this._fontCache = new Map();
 
     this._dataListeners = new Set();
@@ -1539,13 +1541,32 @@ export class GhosttyTerminal {
     this._fontCache.clear();
     const fs = this.options.fontSize;
     this._ctx.font = this._fontString(false, false);
+    this._ctx.textBaseline = "alphabetic";
     const m = this._ctx.measureText("M");
     const width = m.width > 0 ? m.width : fs * 0.6;
-    const ascent = m.actualBoundingBoxAscent || fs * 0.8;
-    const descent = m.actualBoundingBoxDescent || fs * 0.22;
+    const capAscent =
+      typeof m.actualBoundingBoxAscent === "number" && m.actualBoundingBoxAscent > 0
+        ? m.actualBoundingBoxAscent
+        : fs * 0.72;
+    const fontAscent =
+      typeof m.fontBoundingBoxAscent === "number" && m.fontBoundingBoxAscent > 0
+        ? m.fontBoundingBoxAscent
+        : Math.max(capAscent, fs * 0.85);
+    const fontDescent =
+      typeof m.fontBoundingBoxDescent === "number" && m.fontBoundingBoxDescent > 0
+        ? m.fontBoundingBoxDescent
+        : fs * 0.25;
+    const fontH = fontAscent + fontDescent;
     this._cellW = Math.max(4, Math.ceil(width));
-    this._cellH = Math.max(8, Math.ceil(ascent + descent) + 3);
-    this._baselineOffset = Math.ceil(ascent) + 1;
+    this._cellH = Math.max(8, Math.ceil(fontH) + 2);
+    // Vertically center the font em-box inside cellH so ascenders and descenders align cleanly.
+    this._baselineOffset = Math.round((this._cellH - fontH) / 2 + fontAscent);
+    // Match cursor height symmetrically to the visual glyph height (~capAscent + descender padding)
+    // so the cursor never overhangs far below/above the text line or collides with adjacent rows.
+    const curTop = Math.max(1, Math.floor(this._baselineOffset - capAscent - 2));
+    const curBottom = Math.min(this._cellH - 1, Math.ceil(this._baselineOffset + Math.min(fontDescent, 2.5)));
+    this._cursorTopOffset = curTop;
+    this._cursorHeight = Math.max(4, curBottom - curTop);
   }
 
   _syncCanvasSize() {
@@ -1563,6 +1584,7 @@ export class GhosttyTerminal {
     this._canvas.style.width = `${cssW}px`;
     this._canvas.style.height = `${cssH}px`;
     this._ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this._ctx.textBaseline = "alphabetic";
   }
 
   open(hostEl) {
@@ -1995,7 +2017,7 @@ export class GhosttyTerminal {
         }
         ctx.fillStyle = this._engine.cursorCss;
         lastFill = this._engine.cursorCss;
-        ctx.fillRect(cellX, rowY, drawW, cellH);
+        ctx.fillRect(cellX, rowY + this._cursorTopOffset, drawW, this._cursorHeight);
         fg = this._cursorAccent;
       }
 
@@ -2090,18 +2112,20 @@ export class GhosttyTerminal {
           ctx.globalAlpha = 1;
           lastAlpha = 1;
         }
+        const curY = rowY + this._cursorTopOffset;
+        const curH = this._cursorHeight;
         if (!this._focused || cursor.style === C.CURSOR_STYLE_BLOCK_HOLLOW) {
           ctx.strokeStyle = this._engine.cursorCss;
           ctx.lineWidth = 1;
-          ctx.strokeRect(cellX + 0.5, rowY + 0.5, drawW - 1, cellH - 1);
+          ctx.strokeRect(cellX + 0.5, curY + 0.5, drawW - 1, curH - 1);
         } else if (cursor.style === C.CURSOR_STYLE_BAR) {
           ctx.fillStyle = this._engine.cursorCss;
           lastFill = this._engine.cursorCss;
-          ctx.fillRect(cellX, rowY, 2, cellH);
+          ctx.fillRect(cellX, curY, 2, curH);
         } else if (cursor.style === C.CURSOR_STYLE_UNDERLINE) {
           ctx.fillStyle = this._engine.cursorCss;
           lastFill = this._engine.cursorCss;
-          ctx.fillRect(cellX, rowY + cellH - 2, drawW, 2);
+          ctx.fillRect(cellX, curY + curH - 2, drawW, 2);
         }
       }
     }
@@ -2299,6 +2323,9 @@ export class GhosttyTerminal {
 
     add(host, "mousedown", (ev) => {
       if (ev.button !== 0) return;
+      // Prevent browser default mousedown on the non-focusable canvas from
+      // immediately blurring the hidden input textarea right after focus().
+      ev.preventDefault();
       this.focus();
       const cell = this._clientToCell(ev.clientX, ev.clientY);
       const now = performance.now();
@@ -2330,6 +2357,12 @@ export class GhosttyTerminal {
           this._engine.clearSelection();
           this._scheduleRender(true);
         }
+      }
+    });
+
+    add(host, "click", () => {
+      if (document.activeElement !== ta) {
+        this.focus();
       }
     });
 
