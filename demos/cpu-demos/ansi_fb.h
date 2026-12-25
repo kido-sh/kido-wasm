@@ -9,6 +9,7 @@
 #ifndef KIDO_ANSI_FB_H
 #define KIDO_ANSI_FB_H
 
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,6 +17,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -51,13 +53,64 @@ static inline double demo_now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+static inline int demo_query_ansi_term_size(int *out_cols, int *out_rows) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
+    struct termios saved;
+    if (tcgetattr(STDIN_FILENO, &saved) != 0) return 0;
+    struct termios raw = saved;
+    raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) return 0;
+
+    static const char q18[] = "\x1b[18t";
+    (void)write(STDOUT_FILENO, q18, sizeof(q18) - 1u);
+
+    char buf[64];
+    size_t len = 0;
+    struct pollfd pfd;
+    pfd.fd = STDIN_FILENO;
+    pfd.events = POLLIN;
+    while (len + 1 < sizeof(buf)) {
+        int pr = poll(&pfd, 1, len == 0 ? 40 : 12);
+        if (pr <= 0 || !(pfd.revents & POLLIN)) break;
+        ssize_t n = read(STDIN_FILENO, buf + len, sizeof(buf) - 1u - len);
+        if (n <= 0) break;
+        len += (size_t)n;
+        buf[len] = '\0';
+        if (strchr(buf, 't') != NULL) break;
+    }
+
+    (void)tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+    int r = 0, c = 0;
+    const char *p = strstr(buf, "\x1b[8;");
+    if (p && sscanf(p, "\x1b[8;%d;%dt", &r, &c) == 2 && c >= 24 && r >= 10) {
+        *out_cols = c;
+        *out_rows = r;
+        struct winsize ws;
+        memset(&ws, 0, sizeof(ws));
+        ws.ws_col = (unsigned short)c;
+        ws.ws_row = (unsigned short)r;
+        (void)ioctl(STDOUT_FILENO, TIOCSWINSZ, &ws);
+        return 1;
+    }
+    return 0;
+}
+
 static inline void demo_detect_term_size(int *out_cols, int *out_rows, int max_cols, int max_rows) {
     int cols = 80;
     int rows = 24;
     struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40 && ws.ws_row >= 12) {
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 24 && ws.ws_row >= 10) {
         cols = ws.ws_col;
         rows = ws.ws_row;
+    } else if (!demo_query_ansi_term_size(&cols, &rows)) {
+        const char *env_c = getenv("COLUMNS");
+        const char *env_r = getenv("LINES");
+        int ec = env_c ? atoi(env_c) : 0;
+        int er = env_r ? atoi(env_r) : 0;
+        if (ec >= 24) cols = ec;
+        if (er >= 10) rows = er;
     }
     if (cols > max_cols) cols = max_cols;
     if (rows > max_rows) rows = max_rows;
@@ -145,12 +198,31 @@ static inline void ansi_fb_end_screen(void) {
  * Pure 7-bit output renders cleanly even over XNU's 7-bit /dev/console serial
  * TTY (which strips high bits of UTF-8 block glyphs) and cuts serial TX by 2x.
  */
+static inline char *ansi_append_clipped(char *p, const char *s, int max_cols) {
+    int vis = 0;
+    while (*s) {
+        if (*s == '\x1b' && s[1] == '[') {
+            *p++ = *s++;
+            *p++ = *s++;
+            while (*s && !((*s >= '@' && *s <= '~'))) {
+                *p++ = *s++;
+            }
+            if (*s) *p++ = *s++;
+            continue;
+        }
+        if (vis >= max_cols) break;
+        *p++ = *s++;
+        vis++;
+    }
+    return p;
+}
+
 static inline void ansi_fb_present(const ansi_fb_t *fb, const char *header, const char *footer) {
     char *p = fb->out_buf;
     p = ansi_append_str(p, "\x1b[H\x1b[0m");
     if (header && header[0]) {
-        p = ansi_append_str(p, header);
-        p = ansi_append_str(p, "\x1b[K\r\n");
+        p = ansi_append_clipped(p, header, fb->width);
+        p = ansi_append_str(p, "\x1b[0m\x1b[K\r\n");
     }
 
     const int w = fb->width;
@@ -183,8 +255,8 @@ static inline void ansi_fb_present(const ansi_fb_t *fb, const char *header, cons
 
     if (footer && footer[0]) {
         p = ansi_append_str(p, "\x1b[0m");
-        p = ansi_append_str(p, footer);
-        p = ansi_append_str(p, "\x1b[K");
+        p = ansi_append_clipped(p, footer, fb->width);
+        p = ansi_append_str(p, "\x1b[0m\x1b[K");
     }
     ansi_fb_write_all(fb->out_buf, (size_t)(p - fb->out_buf));
 }

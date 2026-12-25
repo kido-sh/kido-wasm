@@ -148,6 +148,7 @@ const elGpuCanvasFps = document.getElementById("gpu-canvas-fps");
 const elGpuCanvasRes = document.getElementById("gpu-canvas-res");
 const btnHideGpuCanvas = document.getElementById("btn-hide-gpu-canvas");
 const btnShowGpuCanvas = document.getElementById("btn-show-gpu-canvas");
+const btnTermCols = document.getElementById("btn-term-cols");
 const btnMobileKb = document.getElementById("btn-mobile-kb");
 const elMobileActionsWrap = document.getElementById("mobile-actions-wrap");
 const btnMobileFork = document.getElementById("btn-mobile-fork");
@@ -1132,11 +1133,23 @@ function resolveKlMirrorBase() {
   return PROD_KL_MIRROR_BASE;
 }
 
+function syncTermColsBadge() {
+  if (!btnTermCols) return;
+  const scaled = Boolean(term && term.renderScale < 0.999);
+  btnTermCols.hidden = !scaled;
+  if (scaled) {
+    btnTermCols.textContent = `${term.cols}c`;
+  }
+}
+
 function fitTerminalInstance(termInst) {
   if (!termInst || typeof termInst.fit !== "function") {
     return;
   }
   termInst.fit();
+  if (termInst === term) {
+    syncTermColsBadge();
+  }
 }
 
 function refitAllTerminals() {
@@ -4215,6 +4228,14 @@ async function bootUi() {
     syncMobileKbUi(false);
   });
 
+  if (btnTermCols) {
+    btnTermCols.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      term?.setMinCols(0);
+      syncTermColsBadge();
+    });
+  }
+
   if (btnMobileKb) {
     // Prevent pointerdown/mousedown on the keyboard icon from blurring the hidden
     // textarea before click checks whether the keyboard is currently open.
@@ -4388,6 +4409,8 @@ async function bootUi() {
   const handleProfileSwitch = (nextProfile) => {
     const normalized = normalizePlaygroundProfile(nextProfile);
     if (normalized === activeProfile && worker) return;
+    term?.setMinCols(0);
+    syncTermColsBadge();
     applyProfileUi(normalized, { updateUrl: true });
     void spawnBoot("instant");
   };
@@ -4644,9 +4667,23 @@ async function bootUi() {
 
   for (const chip of cmdChips) {
     chip.addEventListener("click", () => {
-      const cmd = chip.dataset.cmd;
+      let cmd = chip.dataset.cmd;
       if (!cmd) return;
       const shouldFocus = !isCoarsePointer();
+      const targetTerm = focusedVmId === 2 && forkOpen && forkReady ? forkTerm : term;
+      const reqMinCols = Number(chip.dataset.minCols || 0);
+      if (targetTerm && typeof targetTerm.setMinCols === "function") {
+        targetTerm.setMinCols(reqMinCols > 0 ? reqMinCols : 0);
+        if (targetTerm === term) {
+          syncTermColsBadge();
+        }
+      }
+      // Adapt EMLX PlayDemo.julia() dimensions directly to narrow terminals.
+      if (cmd === "PlayDemo.julia()" && targetTerm && targetTerm.cols > 0 && targetTerm.cols < 74) {
+        const w = Math.max(32, targetTerm.cols - 2);
+        const h = Math.max(12, Math.min(24, targetTerm.rows - 5));
+        cmd = `PlayDemo.julia(width: ${w}, height: ${h})`;
+      }
       if (focusedVmId === 2 && forkOpen && forkReady) {
         sendForkInput(`${cmd}\r`);
         if (shouldFocus && forkTerm) forkTerm.focus();

@@ -348,3 +348,53 @@ test("GhosttyTerminal touch swipe scrolls history without focusing keyboard whil
     globalThis.document = prevDocument;
   }
 });
+
+test("GhosttyTerminal responds to VT100/xterm size queries and scales minCols cleanly", () => {
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    devicePixelRatio: 3,
+    getComputedStyle: () => ({
+      paddingLeft: "8px",
+      paddingRight: "2px",
+      paddingTop: "6px",
+      paddingBottom: "6px",
+    }),
+    setInterval: () => 1,
+    clearInterval: () => {},
+  };
+
+  const term = new GhosttyTerminal(wasmModule, { cols: 46, rows: 20 });
+  const replies = [];
+  term.onData((s) => replies.push(s));
+  try {
+    // 1. Standard ESC[18t and split-chunk ESC[6n queries return live TTY geometry.
+    term.write("\x1b[18t");
+    assert.equal(replies.shift(), "\x1b[8;20;46t");
+
+    term.write("\x1b[5;12H");
+    term.write("\x1b[");
+    term.write("6n");
+    assert.equal(replies.shift(), "\x1b[5;12R");
+
+    // 2. Narrow 370px mobile host scales down cleanly when minCols=80 is requested.
+    term._isOpen = true;
+    term._cellW = 8;
+    term._cellH = 16;
+    term._hostEl = { clientWidth: 370, clientHeight: 350, replaceChildren() {} };
+    term._canvas = { width: 0, height: 0, style: {} };
+    term._ctx = { setTransform() {}, textBaseline: "" };
+    term._scheduleRender = () => {};
+
+    term.setMinCols(80);
+    assert.equal(term.cols, 80);
+    assert.ok(term.renderScale > 0.5 && term.renderScale < 0.65, `expected scale ~0.56, got ${term.renderScale}`);
+    assert.ok(term.rows >= 24, `expected >= 24 rows at scaled 80c, got ${term.rows}`);
+
+    term.setMinCols(0);
+    assert.equal(term.renderScale, 1);
+    assert.equal(term.cols, 45);
+  } finally {
+    term.dispose();
+    globalThis.window = prevWindow;
+  }
+});

@@ -1425,6 +1425,9 @@ export class GhosttyTerminal {
     this._ctx = null;
     this._textarea = null;
     this._dpr = 1;
+    this._renderScale = 1;
+    this._minCols = Math.max(0, Math.floor(Number(options.minCols) || 0));
+    this._queryTail = "";
     this._cellW = 8;
     this._cellH = 17;
     this._baselineOffset = 13;
@@ -1580,8 +1583,11 @@ export class GhosttyTerminal {
     if (!this._canvas || !this._ctx) return;
     const dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
     this._dpr = dpr;
-    const cssW = Math.max(1, this._engine.cols * this._cellW);
-    const cssH = Math.max(1, this._engine.rows * this._cellH);
+    const scale = this._renderScale > 0 && this._renderScale <= 1 ? this._renderScale : 1;
+    const logicalW = Math.max(1, this._engine.cols * this._cellW);
+    const logicalH = Math.max(1, this._engine.rows * this._cellH);
+    const cssW = Math.max(1, Math.floor(logicalW * scale));
+    const cssH = Math.max(1, Math.floor(logicalH * scale));
     const physW = Math.round(cssW * dpr);
     const physH = Math.round(cssH * dpr);
     if (this._canvas.width !== physW || this._canvas.height !== physH) {
@@ -1590,7 +1596,7 @@ export class GhosttyTerminal {
     }
     this._canvas.style.width = `${cssW}px`;
     this._canvas.style.height = `${cssH}px`;
-    this._ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this._ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
     this._ctx.textBaseline = "alphabetic";
   }
 
@@ -1645,6 +1651,17 @@ export class GhosttyTerminal {
     this._scheduleRender(true);
   }
 
+  setMinCols(minCols) {
+    const next = Math.max(0, Math.floor(Number(minCols) || 0));
+    if (next === this._minCols) return;
+    this._minCols = next;
+    this.fit();
+  }
+
+  get renderScale() {
+    return this._renderScale;
+  }
+
   fit() {
     if (!this._hostEl || !this._isOpen || this._engine.disposed) return;
     const style = window.getComputedStyle(this._hostEl);
@@ -1656,14 +1673,22 @@ export class GhosttyTerminal {
     const availH = this._hostEl.clientHeight - padTop - padBottom;
     if (availW <= 0 || availH <= 0 || this._cellW <= 0 || this._cellH <= 0) return;
 
-    const cols = Math.max(20, Math.floor(availW / this._cellW));
-    const rows = Math.max(8, Math.floor(availH / this._cellH));
+    const naturalCols = Math.max(20, Math.floor(availW / this._cellW));
+    let cols = naturalCols;
+    let scale = 1;
+    if (this._minCols > 0 && naturalCols < this._minCols) {
+      cols = this._minCols;
+      scale = Math.max(0.25, Math.min(1, availW / (cols * this._cellW)));
+    }
+    const rows = Math.max(8, Math.floor(availH / (this._cellH * scale)));
+    const scaleChanged = Math.abs(scale - this._renderScale) > 1e-4;
+    this._renderScale = scale;
     if (cols !== this._engine.cols || rows !== this._engine.rows) {
       this.resize(cols, rows);
     } else {
-      // Ensure canvas DPR stays crisp on display/zoom change.
+      // Ensure canvas DPR and scale stay crisp on display/zoom change.
       const dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
-      if (dpr !== this._dpr) {
+      if (dpr !== this._dpr || scaleChanged) {
         this._syncCanvasSize();
         this._scheduleRender(true);
       }
@@ -1682,9 +1707,49 @@ export class GhosttyTerminal {
     }
   }
 
+  _handleVtQueries(data) {
+    let text = "";
+    if (typeof data === "string") {
+      text = data;
+    } else if (data instanceof Uint8Array && data.byteLength > 0) {
+      // Fast ASCII scan for ESC (0x1b) before decoding.
+      if (data.indexOf(0x1b) < 0 && !this._queryTail) return;
+      text = new TextDecoder("latin1").decode(data);
+    } else {
+      return;
+    }
+    if (!this._queryTail && text.indexOf("\x1b") < 0) return;
+
+    const combined = this._queryTail + text;
+    // Match standard VT100/xterm terminal size and cursor position queries.
+    // ESC [ 18 t -> report text area size in chars (ESC [ 8 ; rows ; cols t)
+    // ESC [ 6 n  -> cursor position report (ESC [ row ; col R)
+    const re = /\x1b\[(18t|6n)/g;
+    let m;
+    while ((m = re.exec(combined)) !== null) {
+      if (m[1] === "18t") {
+        this._emitData(`\x1b[8;${this._engine.rows};${this._engine.cols}t`);
+      } else if (m[1] === "6n") {
+        const st = this._engine.updateRenderState();
+        const curRow = Math.max(1, Math.min(this._engine.rows, (st.cursor?.y ?? 0) + 1));
+        const curCol = Math.max(1, Math.min(this._engine.cols, (st.cursor?.x ?? 0) + 1));
+        this._emitData(`\x1b[${curRow};${curCol}R`);
+      }
+    }
+    // Preserve trailing partial ESC sequence (up to 4 bytes) across split UART chunks.
+    const lastEsc = combined.lastIndexOf("\x1b");
+    if (lastEsc >= 0 && combined.length - lastEsc <= 4) {
+      const tail = combined.slice(lastEsc);
+      this._queryTail = tail === "\x1b" || /^\x1b\[[0-9]{0,2}$/.test(tail) ? tail : "";
+    } else {
+      this._queryTail = "";
+    }
+  }
+
   write(data) {
     if (this._engine.disposed) return;
     this._engine.write(data);
+    this._handleVtQueries(data);
     this._resetBlinkSolid();
     this._scheduleRender(false);
   }
@@ -2147,10 +2212,11 @@ export class GhosttyTerminal {
   _clientToCell(clientX, clientY) {
     if (!this._canvas) return { col: 0, row: 0 };
     const rect = this._canvas.getBoundingClientRect();
+    const scale = this._renderScale > 0 && this._renderScale <= 1 ? this._renderScale : 1;
     const x = Math.max(0, clientX - rect.left);
     const y = Math.max(0, clientY - rect.top);
-    const col = Math.max(0, Math.min(this._engine.cols - 1, Math.floor(x / this._cellW)));
-    const row = Math.max(0, Math.min(this._engine.rows - 1, Math.floor(y / this._cellH)));
+    const col = Math.max(0, Math.min(this._engine.cols - 1, Math.floor(x / (this._cellW * scale))));
+    const row = Math.max(0, Math.min(this._engine.rows - 1, Math.floor(y / (this._cellH * scale))));
     return { col, row };
   }
 
@@ -2370,7 +2436,8 @@ export class GhosttyTerminal {
         const canScrollDown = sb.offset < sb.total - sb.len;
         if (hasScrollback && ((stepY < 0 && canScrollUp) || (stepY > 0 && canScrollDown))) {
           ev.preventDefault();
-          this._touchRemainder += stepY / Math.max(1, this._cellH);
+          const effCellH = Math.max(1, this._cellH * (this._renderScale || 1));
+          this._touchRemainder += stepY / effCellH;
           const whole = Math.trunc(this._touchRemainder);
           if (whole !== 0) {
             this._touchRemainder -= whole;

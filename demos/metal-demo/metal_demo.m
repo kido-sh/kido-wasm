@@ -6,10 +6,63 @@
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 #include <math.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <time.h>
+#include <unistd.h>
+
+static void
+detectTermCols(uint32_t *outWidth, uint32_t *outHeight)
+{
+    int cols = 76;
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 24) {
+        cols = ws.ws_col;
+    } else if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+        struct termios saved;
+        if (tcgetattr(STDIN_FILENO, &saved) == 0) {
+            struct termios raw = saved;
+            raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
+            raw.c_cc[VMIN] = 0;
+            raw.c_cc[VTIME] = 0;
+            if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+                static const char q18[] = "\x1b[18t";
+                (void)write(STDOUT_FILENO, q18, sizeof(q18) - 1u);
+                char buf[64];
+                size_t len = 0;
+                struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
+                while (len + 1 < sizeof(buf)) {
+                    int pr = poll(&pfd, 1, len == 0 ? 40 : 12);
+                    if (pr <= 0 || !(pfd.revents & POLLIN)) break;
+                    ssize_t n = read(STDIN_FILENO, buf + len, sizeof(buf) - 1u - len);
+                    if (n <= 0) break;
+                    len += (size_t)n;
+                    buf[len] = '\0';
+                    if (strchr(buf, 't') != NULL) break;
+                }
+                (void)tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+                int r = 0, c = 0;
+                const char *p = strstr(buf, "\x1b[8;");
+                if (p && sscanf(p, "\x1b[8;%d;%dt", &r, &c) == 2 && c >= 24) {
+                    cols = c;
+                }
+            }
+        }
+    }
+    if (cols > 76) cols = 76;
+    if (cols < 24) cols = 24;
+    uint32_t w = (uint32_t)cols;
+    uint32_t h = (w * 24u + 38u) / 76u;
+    if (h < 12u) h = 12u;
+    if (h > 24u) h = 24u;
+    *outWidth = w;
+    *outHeight = h;
+}
 
 static double
 nowMs(void)
@@ -128,8 +181,9 @@ runMandelbrot(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> li
         return 1;
     }
 
-    const uint32_t width = 76;
-    const uint32_t height = 24;
+    uint32_t width = 76;
+    uint32_t height = 24;
+    detectTermCols(&width, &height);
     const uint32_t maxIter = 96;
     const size_t bytes = (size_t)width * (size_t)height * sizeof(uint32_t);
 

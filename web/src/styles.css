@@ -145,8 +145,8 @@ button:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 26px;
+  width: 34px;
+  height: 32px;
   padding: 0;
 }
 
@@ -211,13 +211,31 @@ button:focus-visible {
   background: var(--l);
 }
 
+.btn-term-cols {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--ab);
+  background: var(--as);
+  color: var(--a);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
 .btn-mobile-kb {
   display: none;
   appearance: none;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 24px;
+  width: 32px;
+  height: 26px;
   padding: 0;
   border-radius: 6px;
   border: 1px solid var(--ls);
@@ -2151,9 +2169,10 @@ button:focus-visible {
     font-size: 11.5px;
   }
   .stats {
-    padding: 3px 8px;
-    font-size: 11px;
-    gap: 5px;
+    height: 32px;
+    padding: 0 10px;
+    font-size: 11.5px;
+    gap: 6px;
     margin-right: auto;
   }
   .stat-mips {
@@ -2175,11 +2194,11 @@ button:focus-visible {
   .btn-hud-toggle {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    height: 26px;
-    padding: 0 7px;
+    gap: 5px;
+    height: 32px;
+    padding: 0 9px;
     font-family: var(--mono);
-    font-size: 11px;
+    font-size: 12px;
   }
   .actions,
   .snap-status,
@@ -2189,6 +2208,7 @@ button:focus-visible {
   }
   .mobile-actions-wrap {
     display: inline-flex;
+    gap: 6px;
   }
   .term-bar {
     padding: 6px 9px;
