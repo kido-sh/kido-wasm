@@ -353,6 +353,7 @@ export class ForkTreeStore {
       lastSavedGpuComputeDispatches: 0,
       dirty: false,
       screenText: "",
+      vtSnapshot: null,
       transcript: "",
       marker: "",
       createdAt: this._nowFn(),
@@ -679,6 +680,9 @@ export class ForkTreeStore {
     if (typeof meta.screenText === "string") {
       node.screenText = meta.screenText;
     }
+    if (meta.vtSnapshot instanceof Uint8Array || meta.vtSnapshot === null) {
+      node.vtSnapshot = meta.vtSnapshot;
+    }
     if (typeof meta.transcript === "string") {
       node.transcript = meta.transcript;
     }
@@ -775,6 +779,9 @@ export class ForkTreeStore {
         parent.lastSavedGpuComputeDispatches = Math.max(0, Math.floor(opts.gpuComputeDispatches));
       }
       if (typeof opts.screenText === "string") parent.screenText = opts.screenText;
+      if (opts.vtSnapshot instanceof Uint8Array || opts.vtSnapshot === null) {
+        parent.vtSnapshot = opts.vtSnapshot;
+      }
       if (typeof opts.transcript === "string") parent.transcript = opts.transcript;
       parent.dirty = false;
     }
@@ -802,6 +809,7 @@ export class ForkTreeStore {
       child.lastSavedGpuComputeDispatches = Math.max(0, Math.floor(opts.gpuComputeDispatches));
     }
     child.screenText = typeof opts.screenText === "string" ? opts.screenText : "";
+    child.vtSnapshot = opts.vtSnapshot instanceof Uint8Array ? opts.vtSnapshot : null;
     child.transcript = typeof opts.transcript === "string" ? opts.transcript : "";
     child.marker = typeof opts.marker === "string" ? opts.marker : "";
     child.dirty = false;

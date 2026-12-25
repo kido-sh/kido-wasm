@@ -4468,6 +4468,7 @@ async function bootVm(
           resumeMs: ws.readMs + wsRestoreOnlyMs,
           savedAt: ws.meta?.savedAt || 0,
           screenText: ws.meta?.screenText || "",
+          vtSnapshot: ws.meta?.vtSnapshot instanceof Uint8Array ? ws.meta.vtSnapshot : null,
           hasGpu: Boolean(gpuSummary),
           fileName: ws.fileName,
         };
@@ -4599,6 +4600,7 @@ async function bootVm(
       workspaceResumeMs: resumedWorkspace ? resumedWorkspace.resumeMs : 0,
       workspaceSavedAt: resumedWorkspace ? resumedWorkspace.savedAt : 0,
       workspaceScreenText: resumedWorkspace ? resumedWorkspace.screenText : "",
+      workspaceVtSnapshot: resumedWorkspace ? resumedWorkspace.vtSnapshot : null,
       workspaceBytes: resumedWorkspace ? resumedWorkspace.bytesLen : 0,
       workspaceHasGpu: resumedWorkspace ? resumedWorkspace.hasGpu : false,
       workspaceAvailable,
@@ -5395,6 +5397,7 @@ async function saveWorkspaceToOpfs(msg) {
         hasGpu,
         prompt: currentPrompt,
         screenText: typeof msg.screenText === "string" ? msg.screenText : "",
+        vtSnapshot: msg.vtSnapshot instanceof Uint8Array ? msg.vtSnapshot : null,
       },
     });
     const totalMs = performance.now() - t0;

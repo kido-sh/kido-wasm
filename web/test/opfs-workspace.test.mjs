@@ -437,6 +437,23 @@ test("OPFS branch snapshots isolate from workspace files and support save, load,
   assert.equal(loadedA.found, true);
   assert.deepEqual(loadedA.bytes, brSnapA);
 
+  // Saving workspace with binary libghostty-vt snapshot round-trips cleanly via meta sidecar.
+  const vtSnap = new Uint8Array([0x47, 0x48, 0x4f, 0x53, 0x54, 0x53, 0x4e, 0x50, 0xde, 0xad, 0xbe, 0xef]);
+  await saveOpfsWorkspace({
+    profile: "minimal",
+    manifestTag: "tag2",
+    snapshotBytes: wsSnap,
+    meta: { screenText: "# ok", vtSnapshot: vtSnap },
+    storage,
+  });
+  const loadedWsVt = await loadOpfsWorkspace({
+    profile: "minimal",
+    manifestTag: "tag2",
+    storage,
+  });
+  assert.equal(loadedWsVt.found, true);
+  assert.deepEqual(loadedWsVt.meta.vtSnapshot, vtSnap);
+
   // Deleting snap-1 leaves snap-2 and workspace file untouched.
   const delA = await deleteOpfsBranchSnapshot({
     profile: "minimal",

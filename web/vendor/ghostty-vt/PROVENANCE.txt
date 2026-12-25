@@ -1,0 +1,9 @@
+Artifact: ghostty-vt.wasm
+Upstream: https://github.com/ghostty-org/ghostty
+Library: libghostty-vt 1.1.1-dev+d898337 (code-identical to commit 44d45fd828)
+Source asset: https://github.com/ghostty-org/ghostty/releases/download/tip/ghostty-vt-small.wasm
+Minisign pubkey: RWQlAjJC23149WL2sEpT/l0QKy7hMIFhYdQOFy0Z7z7PbneUgvlsnYcV
+Minisign verified: true (file signature + global signature)
+SHA-256: f2132644738f9ac65113d3d40e80ec8ea24f5785eacfbf5df1f7a75f35b8d8b6
+Size: 876164 bytes
+License: MIT (see LICENSE in this directory)

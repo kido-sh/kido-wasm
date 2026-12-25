@@ -1,4 +1,4 @@
-import { Ghostty, Terminal, init as initGhostty } from "ghostty-web";
+import { GhosttyTerminal } from "./ghostty-vt-terminal.js";
 import {
   ForkTreeStore,
   ROOT_BRANCH_ID,
@@ -270,7 +270,6 @@ class TranscriptRing {
 }
 
 let term = null;
-let primaryTermRenderCtrl = null;
 let resizeObserver = null;
 let resizeTimer = null;
 let worker = null;
@@ -296,7 +295,6 @@ const pendingPrimaryRequests = new Map();
 const pendingForkRequests = new Map();
 
 let forkTerm = null;
-let forkTermRenderCtrl = null;
 let forkResizeObserver = null;
 let forkResizeTimer = null;
 let forkWorker = null;
@@ -1046,36 +1044,17 @@ function resolveKlMirrorBase() {
   return PROD_KL_MIRROR_BASE;
 }
 
-function fitTerminalInstance(termInst, hostEl) {
-  if (!termInst || !hostEl || !termInst.renderer || typeof termInst.renderer.getMetrics !== "function") {
+function fitTerminalInstance(termInst) {
+  if (!termInst || typeof termInst.fit !== "function") {
     return;
   }
-  const metrics = termInst.renderer.getMetrics();
-  if (!metrics || metrics.width <= 0 || metrics.height <= 0) {
-    return;
-  }
-  const style = window.getComputedStyle(hostEl);
-  const padLeft = Number.parseFloat(style.paddingLeft) || 0;
-  const padRight = Number.parseFloat(style.paddingRight) || 0;
-  const padTop = Number.parseFloat(style.paddingTop) || 0;
-  const padBottom = Number.parseFloat(style.paddingBottom) || 0;
-  const availW = hostEl.clientWidth - padLeft - padRight;
-  const availH = hostEl.clientHeight - padTop - padBottom;
-  if (availW <= 0 || availH <= 0) return;
-
-  // ghostty-web draws its scrollbar inside the canvas, so do not subtract a
-  // bogus 15px external DOM scrollbar width like FitAddon does.
-  const cols = Math.max(20, Math.floor(availW / metrics.width));
-  const rows = Math.max(8, Math.floor(availH / metrics.height));
-  if (cols !== termInst.cols || rows !== termInst.rows) {
-    termInst.resize(cols, rows);
-  }
+  termInst.fit();
 }
 
 function refitAllTerminals() {
-  fitTerminalInstance(term, elTerminal);
+  fitTerminalInstance(term);
   if (forkOpen) {
-    fitTerminalInstance(forkTerm, elTerminalFork);
+    fitTerminalInstance(forkTerm);
   }
 }
 
@@ -1084,39 +1063,22 @@ function resolveGhosttyWasmUrl() {
 }
 
 async function initGhosttyRuntime() {
+  if (ghosttyWasmModule) return;
   const url = resolveGhosttyWasmUrl();
-  try {
-    const res = await fetch(url);
-    if (res.ok) {
-      if (typeof WebAssembly.compileStreaming === "function") {
-        try {
-          ghosttyWasmModule = await WebAssembly.compileStreaming(res.clone());
-        } catch {
-          // Fall through to ArrayBuffer compile.
-        }
-      }
-      if (!ghosttyWasmModule) {
-        const buf = await res.arrayBuffer();
-        ghosttyWasmModule = await WebAssembly.compile(buf);
-      }
-      if (ghosttyWasmModule) {
-        return;
-      }
-    }
-  } catch {
-    // Fall back to ghostty-web default singleton initialization.
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch libghostty-vt Wasm (${res.status} ${res.statusText})`);
   }
-  await initGhostty();
-}
-
-function createFreshGhostty() {
-  if (!ghosttyWasmModule) return undefined;
-  const inst = new WebAssembly.Instance(ghosttyWasmModule, {
-    env: {
-      log: () => {},
-    },
-  });
-  return new Ghostty(inst);
+  if (typeof WebAssembly.compileStreaming === "function") {
+    try {
+      ghosttyWasmModule = await WebAssembly.compileStreaming(res.clone());
+      return;
+    } catch {
+      // Fall through to ArrayBuffer compile.
+    }
+  }
+  const buf = await res.arrayBuffer();
+  ghosttyWasmModule = await WebAssembly.compile(buf);
 }
 
 function activeTermFontSize() {
@@ -1131,8 +1093,8 @@ function measureTerminalGrid(hostEl, fontSize = activeTermFontSize()) {
   const m = probe.measureText("M");
   const cellW = Math.ceil(m.width);
   const ascent = m.actualBoundingBoxAscent || fontSize * 0.8;
-  const descent = m.actualBoundingBoxDescent || fontSize * 0.2;
-  const cellH = Math.ceil(ascent + descent) + 2;
+  const descent = m.actualBoundingBoxDescent || fontSize * 0.22;
+  const cellH = Math.ceil(ascent + descent) + 3;
   if (cellW <= 0 || cellH <= 0) return { cols: 80, rows: 24 };
 
   const style = window.getComputedStyle(hostEl);
@@ -1151,262 +1113,52 @@ function measureTerminalGrid(hostEl, fontSize = activeTermFontSize()) {
 }
 
 function createGhosttyTerminal(hostEl) {
+  if (!ghosttyWasmModule) {
+    throw new Error("libghostty-vt Wasm module not initialized");
+  }
   const fontSize = activeTermFontSize();
   const { cols, rows } = measureTerminalGrid(hostEl, fontSize);
-  const opts = {
+  return new GhosttyTerminal(ghosttyWasmModule, {
     cols,
     rows,
     cursorBlink: true,
     cursorStyle: "block",
+    blinkMs: TERM_BLINK_MS,
     fontSize,
     fontFamily: TERM_FONT_FAMILY,
     scrollback: 5000,
-    convertEol: false,
     theme: KIDO_THEME,
-  };
-  const freshGhostty = createFreshGhostty();
-  if (freshGhostty) {
-    opts.ghostty = freshGhostty;
-  }
-  return new Terminal(opts);
+  });
 }
 
-function serializeTerminalScreen(termInst) {
-  const buf = termInst?.buffer?.active;
-  if (!buf || !termInst) return "";
-  const rows = Math.max(0, termInst.rows || 0);
-  const totalBufLen = Math.max(0, buf.length || 0);
-  const scrollbackLen = Math.max(0, totalBufLen - rows);
-  const cursorRow = Math.max(0, Math.min(rows > 0 ? rows - 1 : 0, buf.cursorY || 0));
-  const lastAbsY = Math.min(totalBufLen - 1, scrollbackLen + cursorRow);
-  if (lastAbsY < 0) return "";
-
-  const logicalLines = [];
-  for (let y = 0; y <= lastAbsY; y++) {
-    const line = buf.getLine(y);
-    if (!line) continue;
-    const isLast = y === lastAbsY;
-    let text;
-    if (isLast) {
-      const cursorX = Math.max(0, buf.cursorX || 0);
-      const trimmed = line.translateToString(true);
-      if (cursorX > trimmed.length) {
-        const rawPrefix = line.translateToString(false, 0, cursorX);
-        text = rawPrefix.length < cursorX ? rawPrefix.padEnd(cursorX, " ") : rawPrefix;
-      } else {
-        text = trimmed;
-      }
-    } else {
-      text = line.translateToString(true);
-    }
-    if (line.isWrapped && logicalLines.length > 0) {
-      logicalLines[logicalLines.length - 1] += text;
-    } else {
-      logicalLines.push(text);
-    }
-  }
-  return logicalLines.join("\r\n");
+function captureTerminalState(termInst, fallbackRing) {
+  const vtSnapshot =
+    termInst && typeof termInst.captureVtSnapshot === "function"
+      ? termInst.captureVtSnapshot()
+      : null;
+  const screenText =
+    (termInst && typeof termInst.serializeScreen === "function" ? termInst.serializeScreen() : "") ||
+    (fallbackRing ? fallbackRing.toString() : "");
+  return { vtSnapshot, screenText };
 }
 
-/**
- * Replace ghostty-web's unconditional 60-120 Hz requestAnimationFrame loop and
- * background blink interval with an event-driven coalesced RAF + visibility-aware
- * 530 ms cursor blink so an idle terminal drives ~0% host GPU/renderer CPU.
- */
-function attachIdleSafeTermRender(termInst, hostEl) {
-  if (!termInst || !termInst.renderer || !termInst.wasmTerm) return null;
-
-  if (termInst.animationFrameId) {
-    cancelAnimationFrame(termInst.animationFrameId);
-    termInst.animationFrameId = undefined;
+function restoreTerminalState(termInst, { vtSnapshot, screenText, transcript, fallbackPrompt }) {
+  if (!termInst) return "";
+  if (vtSnapshot instanceof Uint8Array && vtSnapshot.byteLength > 0) {
+    if (termInst.restoreVtSnapshot(vtSnapshot)) {
+      return screenText || transcript || fallbackPrompt || "";
+    }
   }
-  if (typeof termInst.renderer.stopCursorBlink === "function") {
-    termInst.renderer.stopCursorBlink();
+  const replayText =
+    screenText && screenText.length > 0
+      ? screenText
+      : transcript && transcript.length > 0
+        ? transcript
+        : fallbackPrompt || "";
+  if (replayText) {
+    termInst.write(replayText);
   }
-
-  let disposed = false;
-  let hidden = document.visibilityState === "hidden";
-  let rafId = null;
-  let pendingForceAll = false;
-  let dirtyWhileHidden = false;
-  let blinkTimer = null;
-  let dragActive = false;
-
-  const flushFrame = () => {
-    rafId = null;
-    const force = pendingForceAll;
-    pendingForceAll = false;
-    if (disposed || hidden || termInst.isDisposed || !termInst.isOpen) return;
-    if (!termInst.renderer || !termInst.wasmTerm) return;
-    termInst.renderer.render(
-      termInst.wasmTerm,
-      force,
-      termInst.viewportY,
-      termInst,
-      termInst.scrollbarOpacity,
-    );
-    const cur = termInst.wasmTerm.getCursor();
-    if (cur && cur.y !== termInst.lastCursorY) {
-      termInst.lastCursorY = cur.y;
-      termInst.cursorMoveEmitter?.fire();
-    }
-  };
-
-  const scheduleRender = (forceAll = false) => {
-    if (disposed || termInst.isDisposed || !termInst.isOpen) return;
-    if (forceAll) pendingForceAll = true;
-    if (hidden) {
-      dirtyWhileHidden = true;
-      return;
-    }
-    if (rafId === null) {
-      rafId = requestAnimationFrame(flushFrame);
-    }
-  };
-
-  const stopBlink = () => {
-    if (blinkTimer !== null) {
-      clearInterval(blinkTimer);
-      blinkTimer = null;
-    }
-  };
-
-  const startBlink = () => {
-    stopBlink();
-    if (disposed || hidden || !termInst.options?.cursorBlink) return;
-    blinkTimer = window.setInterval(() => {
-      if (disposed || hidden || termInst.isDisposed || !termInst.renderer) return;
-      termInst.renderer.cursorVisible = !termInst.renderer.cursorVisible;
-      scheduleRender(false);
-    }, TERM_BLINK_MS);
-  };
-
-  const resetBlinkSolid = () => {
-    if (termInst.renderer) {
-      termInst.renderer.cursorVisible = true;
-    }
-    startBlink();
-  };
-
-  const wrapMethod = (name, forceAll, resetCursor) => {
-    const orig = termInst[name];
-    if (typeof orig !== "function") return;
-    termInst[name] = function wrappedTermMethod(...args) {
-      const res = orig.apply(this, args);
-      if (resetCursor) resetBlinkSolid();
-      scheduleRender(forceAll);
-      return res;
-    };
-  };
-
-  wrapMethod("write", false, true);
-  wrapMethod("writeln", false, true);
-  wrapMethod("clear", true, true);
-  wrapMethod("reset", true, true);
-  wrapMethod("resize", true, false);
-  wrapMethod("focus", false, true);
-  wrapMethod("blur", false, false);
-  wrapMethod("select", false, false);
-  wrapMethod("selectAll", false, false);
-  wrapMethod("clearSelection", false, false);
-
-  const disposables = [];
-  if (typeof termInst.onScroll === "function") {
-    disposables.push(termInst.onScroll(() => scheduleRender(false)));
-  }
-  if (typeof termInst.onSelectionChange === "function") {
-    disposables.push(termInst.onSelectionChange(() => scheduleRender(false)));
-  }
-  if (typeof termInst.onResize === "function") {
-    disposables.push(termInst.onResize(() => scheduleRender(true)));
-  }
-
-  const onMouseDown = () => {
-    dragActive = true;
-    scheduleRender(false);
-  };
-  const onMouseMove = () => {
-    if (dragActive) {
-      scheduleRender(false);
-    }
-  };
-  const onMouseUp = () => {
-    if (dragActive) {
-      dragActive = false;
-      scheduleRender(false);
-    }
-  };
-  const onInteraction = () => scheduleRender(false);
-
-  const target = hostEl || termInst.element;
-  if (target) {
-    target.addEventListener("mousedown", onMouseDown);
-    target.addEventListener("mousemove", onMouseMove);
-    target.addEventListener("mouseleave", onInteraction);
-    target.addEventListener("wheel", onInteraction, { passive: true });
-    target.addEventListener("focusin", onInteraction);
-    target.addEventListener("focusout", onInteraction);
-  }
-  document.addEventListener("mouseup", onMouseUp);
-
-  const cleanup = () => {
-    if (disposed) return;
-    disposed = true;
-    stopBlink();
-    if (rafId !== null) {
-      cancelAnimationFrame(rafId);
-      rafId = null;
-    }
-    for (const d of disposables) {
-      try {
-        d?.dispose?.();
-      } catch {
-        // Ignore disposable cleanup errors.
-      }
-    }
-    if (target) {
-      target.removeEventListener("mousedown", onMouseDown);
-      target.removeEventListener("mousemove", onMouseMove);
-      target.removeEventListener("mouseleave", onInteraction);
-      target.removeEventListener("wheel", onInteraction);
-      target.removeEventListener("focusin", onInteraction);
-      target.removeEventListener("focusout", onInteraction);
-    }
-    document.removeEventListener("mouseup", onMouseUp);
-  };
-
-  const origDispose = termInst.dispose;
-  if (typeof origDispose === "function") {
-    termInst.dispose = function wrappedDispose(...args) {
-      cleanup();
-      return origDispose.apply(this, args);
-    };
-  }
-
-  const setHidden = (nextHidden) => {
-    const next = Boolean(nextHidden);
-    if (next === hidden) return;
-    hidden = next;
-    if (hidden) {
-      stopBlink();
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-      if (termInst.renderer) {
-        termInst.renderer.cursorVisible = true;
-      }
-    } else {
-      resetBlinkSolid();
-      const needForce = dirtyWhileHidden || pendingForceAll;
-      dirtyWhileHidden = false;
-      scheduleRender(needForce || true);
-    }
-  };
-
-  startBlink();
-  scheduleRender(true);
-  return { scheduleRender, setHidden, dispose: cleanup };
+  return replayText;
 }
 
 function recreatePrimaryTerminal() {
@@ -1417,10 +1169,6 @@ function recreatePrimaryTerminal() {
   if (resizeObserver) {
     resizeObserver.disconnect();
     resizeObserver = null;
-  }
-  if (primaryTermRenderCtrl) {
-    primaryTermRenderCtrl.dispose();
-    primaryTermRenderCtrl = null;
   }
   if (term) {
     try {
@@ -1434,14 +1182,13 @@ function recreatePrimaryTerminal() {
 
   term = createGhosttyTerminal(elTerminal);
   term.open(elTerminal);
-  primaryTermRenderCtrl = attachIdleSafeTermRender(term, elTerminal);
-  fitTerminalInstance(term, elTerminal);
+  fitTerminalInstance(term);
 
   resizeObserver = new ResizeObserver(() => {
     if (resizeTimer) clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       resizeTimer = null;
-      fitTerminalInstance(term, elTerminal);
+      fitTerminalInstance(term);
     }, 40);
   });
   resizeObserver.observe(elTerminal);
@@ -1461,10 +1208,6 @@ function disposeForkTerminal() {
     forkResizeObserver.disconnect();
     forkResizeObserver = null;
   }
-  if (forkTermRenderCtrl) {
-    forkTermRenderCtrl.dispose();
-    forkTermRenderCtrl = null;
-  }
   if (forkTerm) {
     try {
       forkTerm.dispose();
@@ -1480,14 +1223,13 @@ function recreateForkTerminal() {
   disposeForkTerminal();
   forkTerm = createGhosttyTerminal(elTerminalFork);
   forkTerm.open(elTerminalFork);
-  forkTermRenderCtrl = attachIdleSafeTermRender(forkTerm, elTerminalFork);
-  fitTerminalInstance(forkTerm, elTerminalFork);
+  fitTerminalInstance(forkTerm);
 
   forkResizeObserver = new ResizeObserver(() => {
     if (forkResizeTimer) clearTimeout(forkResizeTimer);
     forkResizeTimer = setTimeout(() => {
       forkResizeTimer = null;
-      fitTerminalInstance(forkTerm, elTerminalFork);
+      fitTerminalInstance(forkTerm);
     }, 40);
   });
   forkResizeObserver.observe(elTerminalFork);
@@ -1791,12 +1533,12 @@ function closeFork({ refitPrimary = true } = {}) {
   elStage.classList.remove("is-split");
   elApp.classList.remove("is-split");
   if (refitPrimary && term && term.options.fontSize !== TERM_FONT_SIZE) {
-    term.options.fontSize = TERM_FONT_SIZE;
+    term.setFontSize(TERM_FONT_SIZE);
   }
   setFocusedVm(1, { focusTerminal: refitPrimary });
   if (refitPrimary) {
     requestAnimationFrame(() => {
-      fitTerminalInstance(term, elTerminal);
+      fitTerminalInstance(term);
       if (term) term.focus();
     });
   }
@@ -1809,9 +1551,9 @@ function openSplitPaneUi() {
   elStage.classList.add("is-split");
   elApp.classList.add("is-split");
   if (term && term.options.fontSize !== TERM_FONT_SIZE_SPLIT) {
-    term.options.fontSize = TERM_FONT_SIZE_SPLIT;
+    term.setFontSize(TERM_FONT_SIZE_SPLIT);
   }
-  fitTerminalInstance(term, elTerminal);
+  fitTerminalInstance(term);
   recreateForkTerminal();
   updateActionButtons();
   requestAnimationFrame(() => {
@@ -1830,10 +1572,11 @@ async function handleSaveWorkspaceClick({ auto = false } = {}) {
     updateActionButtons();
   }
   try {
-    const screenText = serializeTerminalScreen(term) || primaryTranscriptRing.toString();
+    const { vtSnapshot, screenText } = captureTerminalState(term, primaryTranscriptRing);
     const res = await requestPrimaryWorker({
       type: "save-workspace",
       screenText,
+      vtSnapshot,
       auto,
     });
     if (primaryGen !== bootGeneration) return null;
@@ -1928,11 +1671,12 @@ function maybeAutoSaveWorkspace(trigger) {
     // Only fire on idle or modest dirty state; avoid stalling active heavy compute.
     if (!latestStats.idle && !hasNewDirtyBlocks) return;
     lastAutoSaveAt = now;
-    const screenText = serializeTerminalScreen(term) || primaryTranscriptRing.toString();
+    const { vtSnapshot, screenText } = captureTerminalState(term, primaryTranscriptRing);
     worker.postMessage({
       type: "save-workspace",
       requestId: 0,
       screenText,
+      vtSnapshot,
       auto: true,
     });
   }
@@ -1963,7 +1707,10 @@ async function handleSnapshotClick(explicitVmId = null) {
     const filename = formatSnapshotFilename(targetVmId, new Date(createdAt));
     const snapTranscript =
       targetVmId === 2 ? forkTranscriptRing.toString() : primaryTranscriptRing.toString();
-    const snapScreen = serializeTerminalScreen(targetVmId === 2 ? forkTerm : term);
+    const { vtSnapshot: snapVt, screenText: snapScreen } = captureTerminalState(
+      targetVmId === 2 ? forkTerm : term,
+      targetVmId === 2 ? forkTranscriptRing : primaryTranscriptRing,
+    );
     savedSnapshot = {
       bytes: res.data instanceof Uint8Array ? res.data : new Uint8Array(res.data),
       captureMs: res.captureMs,
@@ -1973,6 +1720,7 @@ async function handleSnapshotClick(explicitVmId = null) {
       filename,
       transcript: snapTranscript,
       screenText: snapScreen,
+      vtSnapshot: snapVt,
     };
     if (targetVmId === 2) {
       forkStats.lastSnapshotMs = res.captureMs;
@@ -2044,12 +1792,7 @@ async function handleRestoreClick(explicitVmId = null) {
     if (primaryGen !== bootGeneration) return null;
     if (targetVmId === 2 && myForkGen !== forkGeneration) return null;
 
-    const replayText =
-      snapshotToRestore.screenText && snapshotToRestore.screenText.length > 0
-        ? snapshotToRestore.screenText
-        : snapshotToRestore.transcript && snapshotToRestore.transcript.length > 0
-          ? snapshotToRestore.transcript
-          : sanitizeTerminalText(res.prompt || primaryBootInfo?.prompt || "# ");
+    const fallbackPrompt = sanitizeTerminalText(res.prompt || primaryBootInfo?.prompt || "# ");
 
     if (targetVmId === 2) {
       forkReady = true;
@@ -2066,10 +1809,13 @@ async function handleRestoreClick(explicitVmId = null) {
 
       recreateForkTerminal();
       forkTranscriptRing.clear();
-      if (forkTerm && replayText) {
-        forkTerm.write(replayText);
-        appendForkTranscript(replayText);
-      }
+      const restoredText = restoreTerminalState(forkTerm, {
+        vtSnapshot: snapshotToRestore.vtSnapshot,
+        screenText: snapshotToRestore.screenText,
+        transcript: snapshotToRestore.transcript,
+        fallbackPrompt,
+      });
+      if (restoredText) appendForkTranscript(restoredText);
       setFocusedVm(2);
     } else {
       vmReady = true;
@@ -2093,10 +1839,13 @@ async function handleRestoreClick(explicitVmId = null) {
 
       recreatePrimaryTerminal();
       primaryTranscriptRing.clear();
-      if (term && replayText) {
-        term.write(replayText);
-        appendPrimaryTranscript(replayText);
-      }
+      const restoredText = restoreTerminalState(term, {
+        vtSnapshot: snapshotToRestore.vtSnapshot,
+        screenText: snapshotToRestore.screenText,
+        transcript: snapshotToRestore.transcript,
+        fallbackPrompt,
+      });
+      if (restoredText) appendPrimaryTranscript(restoredText);
       forkTree.markDirty();
       renderForkTree();
       renderTelemetryStrip();
@@ -2159,6 +1908,7 @@ async function handleForkClick() {
   let captureMs = 0;
   let snapshotBytesLen = 0;
   let capturedTranscript = "";
+  let capturedVtSnapshot = null;
 
   const forkReadyPromise = new Promise((resolve, reject) => {
     fw.onmessage = (event) => {
@@ -2194,16 +1944,18 @@ async function handleForkClick() {
           elForkLatency.textContent = `Forked in ${formatMs(totalForkMs)}`;
           elForkMeta.textContent = msg.ramMib ? `${msg.ramMib} MiB` : "";
 
-          // Replay VM 1's exact terminal output buffer up to the fork moment
-          // so VM 2 opens showing identical live state with zero extra banner.
-          const initialOutput =
-            capturedTranscript.length > 0
-              ? capturedTranscript
-              : sanitizeTerminalText(msg.prompt || primaryBootInfo?.prompt || "# ");
-          if (forkTerm && initialOutput) {
-            forkTerm.write(initialOutput);
+          // Restore VM 1's exact binary libghostty-vt state up to the fork moment
+          // so VM 2 opens with identical colors, cursor, modes, and scrollback.
+          const fallbackPrompt = sanitizeTerminalText(msg.prompt || primaryBootInfo?.prompt || "# ");
+          const restoredOutput = restoreTerminalState(forkTerm, {
+            vtSnapshot: capturedVtSnapshot,
+            screenText: capturedTranscript,
+            transcript: "",
+            fallbackPrompt,
+          });
+          if (restoredOutput) {
+            appendForkTranscript(restoredOutput);
           }
-          appendForkTranscript(initialOutput);
           setFocusedVm(2);
           requestAnimationFrame(() => {
             refitAllTerminals();
@@ -2345,9 +2097,10 @@ async function handleForkClick() {
       purpose: "fork",
       compression: FORK_SNAPSHOT_COMPRESSION,
     });
-    // Snapshot VM 1's rendered terminal lines right at the fork instant so VM 2
-    // matches VM 1 cleanly without replaying raw 80-column libedit redraw spaces.
-    capturedTranscript = serializeTerminalScreen(term) || primaryTranscriptRing.toString();
+    // Snapshot VM 1's binary libghostty-vt state right at the fork instant.
+    const capturedTermState = captureTerminalState(term, primaryTranscriptRing);
+    capturedVtSnapshot = capturedTermState.vtSnapshot;
+    capturedTranscript = capturedTermState.screenText;
   } catch (err) {
     if (forkWorker === fw) {
       teardownForkWorkerOnly("Fork capture failed");
@@ -3001,9 +2754,9 @@ async function captureLiveBranchToStorage(storageKey, primaryGen) {
     return null;
   }
 
-  // Capture terminal text AFTER branch-capture resolves so any final guest output
-  // flushed by drainConsole() right before vm_save_snapshot is included.
-  const screenText = serializeTerminalScreen(term) || primaryTranscriptRing.toString();
+  // Capture binary libghostty-vt state AFTER branch-capture resolves so any final
+  // guest output flushed by drainConsole() right before vm_save_snapshot is included.
+  const { vtSnapshot, screenText } = captureTerminalState(term, primaryTranscriptRing);
   const transcript = primaryTranscriptRing.toString();
   if (typeof res.wasmMemoryBytes === "number" && res.wasmMemoryBytes > 0) {
     latestStats.wasmMemoryBytes = res.wasmMemoryBytes;
@@ -3026,6 +2779,7 @@ async function captureLiveBranchToStorage(storageKey, primaryGen) {
 
   return {
     res,
+    vtSnapshot,
     screenText,
     transcript,
   };
@@ -3093,21 +2847,21 @@ async function restoreBranchFromStorage(targetBranch, primaryGen) {
   });
   branchLiveResumed = true;
 
-  const replayText =
-    targetBranch.screenText && targetBranch.screenText.length > 0
-      ? targetBranch.screenText
-      : targetBranch.transcript && targetBranch.transcript.length > 0
-        ? targetBranch.transcript
-        : sanitizeTerminalText(res.prompt || primaryBootInfo?.prompt || "# ");
+  const fallbackPrompt = sanitizeTerminalText(res.prompt || primaryBootInfo?.prompt || "# ");
 
   elPanePrimaryBadge.textContent = `Branch ${targetBranch.name} (${formatMs(res.totalMs || res.restoreMs)})`;
   elPanePrimaryBadge.hidden = false;
 
   recreatePrimaryTerminal();
   primaryTranscriptRing.clear();
-  if (term && replayText) {
-    term.write(replayText);
-    appendPrimaryTranscript(replayText);
+  const restoredText = restoreTerminalState(term, {
+    vtSnapshot: targetBranch.vtSnapshot,
+    screenText: targetBranch.screenText,
+    transcript: targetBranch.transcript,
+    fallbackPrompt,
+  });
+  if (restoredText) {
+    appendPrimaryTranscript(restoredText);
   }
   setFocusedVm(1);
   return res;
@@ -3128,7 +2882,7 @@ async function handleTreeSnapshotClick() {
   try {
     const cap = await captureLiveBranchToStorage(storageKey, primaryGen);
     if (!cap || primaryGen !== bootGeneration) return null;
-    const { res, screenText, transcript } = cap;
+    const { res, vtSnapshot, screenText, transcript } = cap;
 
     const { branch, freedStorageKeys } = forkTree.checkpointBranch(active.id, {
       storageKey,
@@ -3142,6 +2896,7 @@ async function handleTreeSnapshotClick() {
       hasGpuSurfaces: Boolean(res.hasGpuSurfaces),
       insnCount: res.insnCount,
       gpuComputeDispatches: latestStats.gpuComputeDispatches,
+      vtSnapshot,
       screenText,
       transcript,
     });
@@ -3204,7 +2959,7 @@ async function handleTreeForkClick(explicitName = null) {
   try {
     const cap = await captureLiveBranchToStorage(storageKey, primaryGen);
     if (!cap || primaryGen !== bootGeneration) return null;
-    const { res, screenText, transcript } = cap;
+    const { res, vtSnapshot, screenText, transcript } = cap;
 
     const { branch, freedStorageKeys } = forkTree.forkBranch({
       parentId: active.id,
@@ -3221,6 +2976,7 @@ async function handleTreeForkClick(explicitName = null) {
       insnCount: res.insnCount,
       gpuComputeDispatches: latestStats.gpuComputeDispatches,
       forceUpdateParent: branchLiveResumed,
+      vtSnapshot,
       screenText,
       transcript,
     });
@@ -3295,7 +3051,7 @@ async function handleBranchSwitchClick(targetId) {
       autoSaveKey = forkTree.allocateStorageKey();
       const cap = await captureLiveBranchToStorage(autoSaveKey, primaryGen);
       if (!cap || primaryGen !== bootGeneration) return null;
-      const { res: capRes, screenText, transcript } = cap;
+      const { res: capRes, vtSnapshot, screenText, transcript } = cap;
       const { freedStorageKeys } = forkTree.checkpointBranch(current.id, {
         storageKey: autoSaveKey,
         persisted: capRes.persisted,
@@ -3308,6 +3064,7 @@ async function handleBranchSwitchClick(targetId) {
         hasGpuSurfaces: Boolean(capRes.hasGpuSurfaces),
         insnCount: capRes.insnCount,
         gpuComputeDispatches: latestStats.gpuComputeDispatches,
+        vtSnapshot,
         screenText,
         transcript,
       });
@@ -3447,6 +3204,7 @@ async function handleDemoDivergentUniversesClick() {
       insnCount: capBase.res.insnCount,
       gpuComputeDispatches: latestStats.gpuComputeDispatches,
       forceUpdateParent: branchLiveResumed,
+      vtSnapshot: capBase.vtSnapshot,
       screenText: capBase.screenText,
       transcript: capBase.transcript,
       marker: "UNIVERSE=A",
@@ -3495,6 +3253,7 @@ async function handleDemoDivergentUniversesClick() {
       hasGpuSurfaces: Boolean(capA.res.hasGpuSurfaces),
       insnCount: capA.res.insnCount,
       gpuComputeDispatches: latestStats.gpuComputeDispatches,
+      vtSnapshot: capA.vtSnapshot,
       screenText: capA.screenText,
       transcript: capA.transcript,
     });
@@ -3528,6 +3287,7 @@ async function handleDemoDivergentUniversesClick() {
       hasGpu: Boolean(baseBranch.hasGpu),
       hasGpuSurfaces: Boolean(baseBranch.hasGpuSurfaces),
       insnCount: baseBranch.lastSavedInsnCount,
+      vtSnapshot: baseBranch.vtSnapshot,
       screenText: baseBranch.screenText,
       transcript: baseBranch.transcript,
       marker: "UNIVERSE=B",
@@ -3573,6 +3333,7 @@ async function handleDemoDivergentUniversesClick() {
       hasGpuSurfaces: Boolean(capB.res.hasGpuSurfaces),
       insnCount: capB.res.insnCount,
       gpuComputeDispatches: latestStats.gpuComputeDispatches,
+      vtSnapshot: capB.vtSnapshot,
       screenText: capB.screenText,
       transcript: capB.transcript,
     });
@@ -3961,14 +3722,15 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         elTermMeta.textContent = msg.ramMib ? `${cpuMeta}${msg.ramMib} MiB` : "";
         const safePrompt = sanitizeTerminalText(msg.prompt || "# ");
         if (msg.mode === "instant") {
-          const initialText =
-            resumedFromWorkspace &&
-            typeof msg.workspaceScreenText === "string" &&
-            msg.workspaceScreenText.length > 0
-              ? msg.workspaceScreenText
-              : safePrompt;
-          term.write(initialText);
-          appendPrimaryTranscript(initialText);
+          const restoredText = restoreTerminalState(term, {
+            vtSnapshot: resumedFromWorkspace ? msg.workspaceVtSnapshot : null,
+            screenText: resumedFromWorkspace ? msg.workspaceScreenText : "",
+            transcript: "",
+            fallbackPrompt: safePrompt,
+          });
+          if (restoredText) {
+            appendPrimaryTranscript(restoredText);
+          }
         }
         setForkTreeStatus("Live Darwin running on main. Click Fork Branch or run the 2-universe demo.");
         updateActionButtons();
@@ -4376,8 +4138,8 @@ async function bootUi() {
 
   document.addEventListener("visibilitychange", () => {
     const hidden = document.visibilityState === "hidden";
-    primaryTermRenderCtrl?.setHidden(hidden);
-    forkTermRenderCtrl?.setHidden(hidden);
+    term?.setHidden(hidden);
+    forkTerm?.setHidden(hidden);
     worker?.postMessage({ type: "visibility", hidden });
     forkWorker?.postMessage({ type: "visibility", hidden });
     if (hidden) {
@@ -4741,6 +4503,28 @@ async function bootUi() {
     sendForkInput: (text) => sendForkInput(String(text)),
     getTranscript: () => primaryTranscriptRing.toString(),
     getForkTranscript: () => forkTranscriptRing.toString(),
+    getTerminalInfo: () => ({
+      engine: "libghostty-vt",
+      version: term?.vtVersion || null,
+      cols: term?.cols || 0,
+      rows: term?.rows || 0,
+      screenText: term ? term.serializeScreen() : "",
+      selection: term ? term.getSelection() : "",
+    }),
+    getForkTerminalInfo: () =>
+      forkTerm
+        ? {
+            engine: "libghostty-vt",
+            version: forkTerm.vtVersion || null,
+            cols: forkTerm.cols || 0,
+            rows: forkTerm.rows || 0,
+            screenText: forkTerm.serializeScreen(),
+            selection: forkTerm.getSelection(),
+          }
+        : null,
+    writeTerminalLocal: (text) => {
+      if (term) term.write(String(text));
+    },
     runJitTableSelfTest: () => requestPrimaryWorker({ type: "jit-self-test" }),
     getStats: () => ({
       ...latestStats,
@@ -4798,6 +4582,8 @@ async function bootUi() {
           opfsBytes: r.branch.opfsBytes,
           cowDeltaBytes: r.branch.cowDeltaBytes,
           persisted: r.branch.persisted,
+          hasVtSnapshot: Boolean(r.branch.vtSnapshot instanceof Uint8Array && r.branch.vtSnapshot.byteLength > 0),
+          vtSnapshotBytes: r.branch.vtSnapshot instanceof Uint8Array ? r.branch.vtSnapshot.byteLength : 0,
         })),
       };
     },

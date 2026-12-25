@@ -30,8 +30,8 @@ const kidoWasmSmpPublicSrc = path.join(
 );
 const ghosttyWasmSrc = path.join(
   import.meta.dirname,
-  "node_modules",
-  "ghostty-web",
+  "vendor",
+  "ghostty-vt",
   "ghostty-vt.wasm",
 );
 

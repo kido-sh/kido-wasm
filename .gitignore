@@ -1,5 +1,6 @@
 /target
 *.wasm
+!/web/vendor/ghostty-vt/ghostty-vt.wasm
 *.kwsn
 *.log
 .DS_Store

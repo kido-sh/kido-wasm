@@ -531,8 +531,10 @@ test("ForkTreeStore preserves live RAM and GPU execution timelines across nested
     hasGpuSurfaces: true,
     insnCount: 175_000,
     screenText: "frame 70",
+    vtSnapshot: new Uint8Array([0x47, 0x48, 0x4f, 0x53, 0x54, 0x53, 0x4e, 0x50, 1]),
   });
   assert.deepEqual(cpMain.freedStorageKeys, [kFrame30]);
+  assert.equal(tree.getBranch("main").vtSnapshot.byteLength, 9);
   tree.switchBranch(f1a.branch.id, {
     restoreMs: 58,
     dirtyBlocks: 0,

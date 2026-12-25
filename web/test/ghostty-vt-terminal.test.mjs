@@ -1,0 +1,222 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  GHOSTTY_VT_CONSTANTS as C,
+  GhosttyVtEngine,
+  buildDefaultPalette256,
+  buildGhosttyMods,
+  inferUnshiftedCodepoint,
+  isGhosttySnapshotBytes,
+  mapDomCodeToGhosttyKey,
+  parseHexRgb,
+} from "../src/ghostty-vt-terminal.js";
+
+const WASM_PATH = path.resolve(
+  import.meta.dirname,
+  "..",
+  "vendor",
+  "ghostty-vt",
+  "ghostty-vt.wasm",
+);
+
+const wasmBytes = fs.readFileSync(WASM_PATH);
+const wasmModule = new WebAssembly.Module(wasmBytes);
+
+test("GhosttyVtEngine exposes official libghostty-vt 1.1 version and native dirty tracking", () => {
+  const engine = new GhosttyVtEngine(wasmModule, {
+    cols: 80,
+    rows: 24,
+    scrollback: 200,
+    theme: {
+      background: "#050505",
+      foreground: "#f4f2ee",
+      cursor: "#f8c446",
+      green: "#6ee09c",
+    },
+  });
+  try {
+    assert.match(engine.version, /^1\.1\./);
+    assert.equal(engine.cols, 80);
+    assert.equal(engine.rows, 24);
+
+    engine.write("\x1b[1;38;2;110;224;156mKido\x1b[0m \x1b[48;5;196mVT\x1b[0m 日本語 👩‍💻\r\n# ");
+
+    const st1 = engine.updateRenderState();
+    assert.equal(st1.dirty, C.RS_DIRTY_FULL);
+    assert.equal(st1.cursor.x, 2);
+    assert.equal(st1.cursor.y, 1);
+    assert.equal(st1.cursor.visible, true);
+
+    let firstCellStyle = null;
+    let sawGrapheme = "";
+    engine.forEachRenderRow({ dirtyOnly: false }, (y) => {
+      const { cellsPtr, cellsLen } = engine.readCurrentRow();
+      assert.equal(cellsLen, 80);
+      if (y === 0) {
+        firstCellStyle = engine.readCurrentRowCellStyle(0);
+        const dv = engine._dv();
+        for (let x = 0; x < 30; x++) {
+          const lo = dv.getUint32(cellsPtr + x * 8, true);
+          if ((lo & 3) === C.CELL_CONTENT_GRAPHEME) {
+            sawGrapheme = engine.readCurrentRowCellGrapheme(x);
+            break;
+          }
+        }
+      }
+    });
+    assert.equal(firstCellStyle.fgCss, "rgb(110,224,156)");
+    assert.equal((firstCellStyle.flags & C.STYLE_FLAG_BOLD) !== 0, true);
+    assert.ok(sawGrapheme.length > 0, "expected UTF-8 grapheme cluster readout");
+
+    engine.cleanRenderState();
+
+    // Unchanged terminal must report DIRTY_FALSE and visit 0 dirty rows.
+    const st2 = engine.updateRenderState();
+    assert.equal(st2.dirty, C.RS_DIRTY_FALSE);
+    const visitedClean = engine.forEachRenderRow({ dirtyOnly: true }, () => {});
+    assert.equal(visitedClean, 0);
+
+    // Updating a single row marks PARTIAL and visits only the modified row.
+    engine.write("uname");
+    const st3 = engine.updateRenderState();
+    assert.equal(st3.dirty, C.RS_DIRTY_PARTIAL);
+    const dirtyRows = [];
+    engine.forEachRenderRow({ dirtyOnly: true }, (y) => dirtyRows.push(y));
+    assert.deepEqual(dirtyRows, [1]);
+    engine.cleanRenderState();
+  } finally {
+    engine.dispose();
+  }
+});
+
+test("GhosttyVtEngine round-trips binary GHOSTSNP terminal snapshots across reflow", () => {
+  const src = new GhosttyVtEngine(wasmModule, { cols: 60, rows: 16 });
+  const dst = new GhosttyVtEngine(wasmModule, { cols: 80, rows: 24 });
+  try {
+    src.write("\x1b[38;2;248;196;70mUNIVERSE=A\x1b[0m\r\n");
+    for (let i = 1; i <= 25; i++) {
+      src.write(`line-${i} ok\r\n`);
+    }
+    src.write("# prompt-ready");
+
+    const snap = src.exportSnapshot();
+    assert.equal(isGhosttySnapshotBytes(snap), true);
+    assert.ok(snap.byteLength > 64);
+
+    // Corrupt snapshot must be rejected cleanly without corrupting dst.
+    assert.throws(() => dst.restoreSnapshot(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
+
+    const restored = dst.restoreSnapshot(snap);
+    assert.deepEqual(restored, { cols: 80, rows: 24 });
+
+    const plain = dst.formatPlainText({ trim: true, unwrap: true });
+    assert.ok(plain.includes("UNIVERSE=A"), "scrollback line preserved");
+    assert.ok(plain.includes("line-25 ok"), "history lines preserved");
+    assert.ok(plain.includes("# prompt-ready"), "active prompt preserved");
+
+    const st = dst.updateRenderState();
+    assert.equal(st.cursor.x, "# prompt-ready".length);
+    assert.equal(st.cols, 80);
+    assert.equal(st.rows, 24);
+
+    // Scroll up to verify scrollback survives binary snapshot restore.
+    const sbBottom = dst.getScrollbar();
+    assert.ok(sbBottom.total > 24);
+    dst.scrollToTop();
+    const sbTop = dst.getScrollbar();
+    assert.equal(sbTop.offset, 0);
+    dst.scrollToBottom();
+    assert.equal(dst.getScrollbar().offset, sbBottom.offset);
+  } finally {
+    src.dispose();
+    dst.dispose();
+  }
+});
+
+test("GhosttyVtEngine encodes keys, DECCKM arrows, selection copy, and bracketed paste", () => {
+  const engine = new GhosttyVtEngine(wasmModule, { cols: 80, rows: 24 });
+  try {
+    engine.write("alpha beta gamma\r\nsecond line");
+
+    // Key encoding: Ctrl+C, Enter, normal ArrowUp, DECCKM ArrowUp
+    assert.equal(
+      engine.encodeKeyEvent({
+        key: mapDomCodeToGhosttyKey("KeyC"),
+        mods: C.MOD_CTRL,
+        unshiftedCodepoint: inferUnshiftedCodepoint("KeyC", "c"),
+      }),
+      "\x03",
+    );
+    assert.equal(
+      engine.encodeKeyEvent({
+        key: mapDomCodeToGhosttyKey("Enter"),
+        mods: 0,
+      }),
+      "\r",
+    );
+    assert.equal(
+      engine.encodeKeyEvent({
+        key: mapDomCodeToGhosttyKey("ArrowUp"),
+        mods: 0,
+      }),
+      "\x1b[A",
+    );
+
+    // Enable DECCKM application cursor keys (?1h) -> ArrowUp switches to ESC O A.
+    engine.write("\x1b[?1h");
+    assert.equal(
+      engine.encodeKeyEvent({
+        key: mapDomCodeToGhosttyKey("ArrowUp"),
+        mods: 0,
+      }),
+      "\x1bOA",
+    );
+
+    // Selection + word selection + line selection + plain-text extraction
+    assert.equal(engine.selectWordAt(7, 0), true);
+    assert.equal(engine.hasSelection(), true);
+    assert.equal(engine.getSelectionText(), "beta");
+
+    assert.equal(engine.selectLineAt(2, 0), true);
+    assert.equal(engine.getSelectionText(), "alpha beta gamma");
+
+    assert.equal(engine.setSelection(0, 0, 9, 0), true);
+    assert.equal(engine.getSelectionText(), "alpha beta");
+
+    engine.clearSelection();
+    assert.equal(engine.hasSelection(), false);
+    assert.equal(engine.getSelectionText(), "");
+
+    // Paste encoding without and with DEC mode 2004 bracketed paste
+    assert.equal(engine.getMode(C.MODE_BRACKETED_PASTE), false);
+    assert.equal(engine.encodePaste("ls -la"), "ls -la");
+    engine.write("\x1b[?2004h");
+    assert.equal(engine.getMode(C.MODE_BRACKETED_PASTE), true);
+    assert.equal(engine.encodePaste("echo hi\n"), "\x1b[200~echo hi\n\x1b[201~");
+  } finally {
+    engine.dispose();
+  }
+});
+
+test("color palette, hex parsing, and DOM modifier helpers handle edge cases", () => {
+  assert.deepEqual(parseHexRgb("#f8c446"), [248, 196, 70]);
+  assert.deepEqual(parseHexRgb("#0af"), [0, 170, 255]);
+  assert.deepEqual(parseHexRgb("invalid", [1, 2, 3]), [1, 2, 3]);
+
+  const pal = buildDefaultPalette256({ red: "#ff0011", brightWhite: "#eeeeee" });
+  assert.equal(pal.byteLength, 768);
+  assert.deepEqual(Array.from(pal.subarray(3, 6)), [255, 0, 17]);
+  assert.deepEqual(Array.from(pal.subarray(15 * 3, 16 * 3)), [238, 238, 238]);
+  assert.deepEqual(Array.from(pal.subarray(255 * 3, 256 * 3)), [238, 238, 238]);
+
+  const mods = buildGhosttyMods({
+    shiftKey: true,
+    ctrlKey: true,
+    altKey: false,
+    metaKey: true,
+    getModifierState: (k) => k === "CapsLock",
+  });
+  assert.equal(mods, C.MOD_SHIFT | C.MOD_CTRL | C.MOD_SUPER | C.MOD_CAPS_LOCK);
+});

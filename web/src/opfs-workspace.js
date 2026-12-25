@@ -16,11 +16,41 @@ export const OPFS_WS_DIR = "kido-workspace-v1";
 export const KWSN_MAGIC_U32 = 0x4e53574b; // "KWSN" little-endian
 export const KWSN_HEADER_LEN = 56;
 export const WS_META_VERSION = 1;
-const MAX_WS_META_BYTES = 128 * 1024;
+const MAX_WS_META_BYTES = 512 * 1024;
 const MAX_SCREEN_TEXT_CHARS = 32768;
+const MAX_VT_SNAPSHOT_BYTES = 256 * 1024;
 
 const textEnc = new TextEncoder();
 const textDec = new TextDecoder();
+
+function encodeBytesBase64(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return "";
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.byteLength, i + chunk)));
+  }
+  return btoa(bin);
+}
+
+function decodeBytesBase64(b64) {
+  if (typeof b64 !== "string" || b64.length === 0) return null;
+  try {
+    if (typeof Buffer !== "undefined") {
+      const buf = Buffer.from(b64, "base64");
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
+    }
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 export function normalizeWsProfile(raw) {
   const s = String(raw || "minimal")
@@ -278,6 +308,12 @@ export async function saveOpfsWorkspace({
     rawScreen.length > MAX_SCREEN_TEXT_CHARS
       ? rawScreen.slice(rawScreen.length - MAX_SCREEN_TEXT_CHARS)
       : rawScreen;
+  const rawVtSnap =
+    meta.vtSnapshot instanceof Uint8Array &&
+    meta.vtSnapshot.byteLength > 0 &&
+    meta.vtSnapshot.byteLength <= MAX_VT_SNAPSHOT_BYTES
+      ? meta.vtSnapshot
+      : null;
   const metaPayload = {
     version: WS_META_VERSION,
     profile: names.profile,
@@ -288,6 +324,7 @@ export async function saveOpfsWorkspace({
     hasGpu: Boolean(meta.hasGpu),
     prompt: typeof meta.prompt === "string" ? meta.prompt.slice(0, 128) : "# ",
     screenText: trimmedScreen,
+    vtSnapshotB64: rawVtSnap ? encodeBytesBase64(rawVtSnap) : "",
   };
   const metaBytes = textEnc.encode(JSON.stringify(metaPayload));
   try {
@@ -351,6 +388,12 @@ export async function loadOpfsWorkspace({ profile, manifestTag, storage = null }
     if (metaBytes && metaBytes.byteLength > 0 && metaBytes.byteLength <= MAX_WS_META_BYTES) {
       const parsed = JSON.parse(textDec.decode(metaBytes));
       if (parsed && typeof parsed === "object") {
+        if (typeof parsed.vtSnapshotB64 === "string" && parsed.vtSnapshotB64.length > 0) {
+          const decodedVt = decodeBytesBase64(parsed.vtSnapshotB64);
+          if (decodedVt && decodedVt.byteLength > 0 && decodedVt.byteLength <= MAX_VT_SNAPSHOT_BYTES) {
+            parsed.vtSnapshot = decodedVt;
+          }
+        }
         meta = parsed;
       }
     }
