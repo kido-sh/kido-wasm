@@ -18,9 +18,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-OTP_VERSION="29.1.3"
+OTP_VERSION="29.2.1"
 OTP_URL="https://github.com/cocoa-xu/otp-build/releases/download/v${OTP_VERSION}/otp-arm64-apple-darwin.tar.gz"
-OTP_SHA_URL="${OTP_URL}.sha256"
+OTP_SHA256="e080f01cfa5c3542d9141aa8660b54ccde8f1e30721a8281b308182c38d20357"
 
 BASE_IMAGE_DIR=""
 STAGED_IMAGE_DIR=""
@@ -126,15 +126,11 @@ fi
 
 if [[ -z "$STAGED_IMAGE_DIR" ]]; then
 # 1. Fetch and verify relocatable arm64 OTP release from cocoa-xu/otp-build
-OTP_TAR="$WORK_DIR/downloads/otp-arm64-apple-darwin.tar.gz"
-OTP_SHA="$WORK_DIR/downloads/otp-arm64-apple-darwin.tar.gz.sha256"
+OTP_TAR="$WORK_DIR/downloads/otp-arm64-apple-darwin-${OTP_VERSION}.tar.gz"
 if [[ ! -f "$OTP_TAR" ]]; then
   curl -fsSL "$OTP_URL" -o "$OTP_TAR"
 fi
-if [[ ! -f "$OTP_SHA" ]]; then
-  curl -fsSL "$OTP_SHA_URL" -o "$OTP_SHA"
-fi
-(cd "$WORK_DIR/downloads" && shasum -a 256 -c "$(basename "$OTP_SHA")")
+printf '%s  %s\n' "$OTP_SHA256" "$(basename "$OTP_TAR")" | (cd "$WORK_DIR/downloads" && shasum -a 256 -c -)
 
 # 2. Extract and trim OTP strictly to apps needed by iex + Nx + EMLX
 rm -rf "$WORK_DIR/otp-full" "$WORK_DIR/runtime"
