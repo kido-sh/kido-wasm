@@ -178,6 +178,19 @@ function isConstrainedMobileUa() {
   return /iPhone|iPad|iPod/i.test(ua);
 }
 
+function isMobileUa() {
+  const ua = typeof self !== "undefined" ? String(self.navigator?.userAgent || "") : "";
+  return /iPhone|iPad|iPod|Android/i.test(ua);
+}
+
+function canUseRawSnapshotCache() {
+  if (isMobileUa()) return false;
+  // Raw-sparse transcoding holds compressed + uncompressed snapshot chunks inside Wasm
+  // alongside live guest RAM, which exceeds the 1 GiB (16384-page) mobile/low-RAM cap.
+  if (wasmIsSmp && activeSmpMaxMemoryPages <= 16384) return false;
+  return true;
+}
+
 function maxGuestRamMibForLinearPages(pages, isSmp) {
   if (isConstrainedMobileUa()) return 512;
   if (!isSmp) return 2046;
@@ -948,7 +961,8 @@ function sanitizeCacheTag(str) {
   return String(str).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64);
 }
 
-async function fetchBinaryWithProgress(url, cacheKey, expectedBytes, label) {
+async function fetchBinaryWithProgress(url, cacheKey, expectedBytes, label, options = {}) {
+  const awaitCacheWrite = Boolean(options?.awaitCacheWrite);
   if (cacheKey) {
     const cached = await readOpfsAsset(cacheKey, expectedBytes);
     if (cached) {
@@ -980,20 +994,36 @@ async function fetchBinaryWithProgress(url, cacheKey, expectedBytes, label) {
       cached: false,
     });
     if (cacheKey) {
-      void writeOpfsAsset(cacheKey, buf);
+      if (awaitCacheWrite) {
+        await writeOpfsAsset(cacheKey, buf);
+      } else {
+        void writeOpfsAsset(cacheKey, buf);
+      }
     }
     return { bytes: buf, cached: false };
   }
 
   const reader = res.body.getReader();
-  const chunks = [];
+  // Pre-allocate a single buffer when Content-Length is known so large snapshot
+  // downloads do not double peak JS heap (chunks[] + merged Uint8Array).
+  let prealloc = headerLen > 0 ? new Uint8Array(headerLen) : null;
+  let chunks = prealloc ? null : [];
   let loaded = 0;
   let lastEmit = 0;
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    chunks.push(value);
+    if (prealloc) {
+      if (loaded + value.byteLength <= prealloc.byteLength) {
+        prealloc.set(value, loaded);
+      } else {
+        chunks = [prealloc.subarray(0, loaded), value];
+        prealloc = null;
+      }
+    } else {
+      chunks.push(value);
+    }
     loaded += value.byteLength;
     const now = performance.now();
     if (now - lastEmit >= 50 || (total > 0 && loaded >= total)) {
@@ -1008,11 +1038,18 @@ async function fetchBinaryWithProgress(url, cacheKey, expectedBytes, label) {
     }
   }
 
-  const merged = new Uint8Array(loaded);
-  let off = 0;
-  for (const c of chunks) {
-    merged.set(c, off);
-    off += c.byteLength;
+  let merged;
+  if (prealloc) {
+    merged = loaded === prealloc.byteLength ? prealloc : prealloc.slice(0, loaded);
+    prealloc = null;
+  } else {
+    merged = new Uint8Array(loaded);
+    let off = 0;
+    for (const c of chunks) {
+      merged.set(c, off);
+      off += c.byteLength;
+    }
+    chunks.length = 0;
   }
   self.postMessage({
     type: "progress",
@@ -1022,7 +1059,11 @@ async function fetchBinaryWithProgress(url, cacheKey, expectedBytes, label) {
     cached: false,
   });
   if (cacheKey) {
-    void writeOpfsAsset(cacheKey, merged);
+    if (awaitCacheWrite) {
+      await writeOpfsAsset(cacheKey, merged);
+    } else {
+      void writeOpfsAsset(cacheKey, merged);
+    }
   }
   return { bytes: merged, cached: false };
 }
@@ -4530,9 +4571,10 @@ async function bootVm(
       lazyMissingEntries = casTables.missingEntries;
       restoreMs = performance.now() - tRestore0;
     } else {
+      const allowRawCache = canUseRawSnapshotCache();
       const rawCacheKey = `${baseTag}-${kindTag}-${verTag}`;
       const tDl0 = performance.now();
-      const rawHit = await opfsBootCache.readRawSnapshot(rawCacheKey);
+      const rawHit = allowRawCache ? await opfsBootCache.readRawSnapshot(rawCacheKey) : null;
       if (myBootGen !== metalBootGen) return;
       let snapBytes = null;
       if (rawHit && rawHit.bytes) {
@@ -4549,13 +4591,17 @@ async function bootVm(
           cacheKey,
           Number(snap.bytes || 0),
           progressLabel,
+          { awaitCacheWrite: !allowRawCache },
         );
         if (myBootGen !== metalBootGen) return;
         downloadMs = performance.now() - tDl0;
         cached = dl.cached;
         snapBytes = dl.bytes;
-        // Schedule background transactional raw-sparse transcode strictly from immutable download bytes.
-        pendingRawCacheJob = { key: rawCacheKey, compressedBytes: dl.bytes };
+        // Schedule background transactional raw-sparse transcode only when linear memory
+        // and host RAM have sufficient headroom (never on mobile/1 GiB capped browsers).
+        if (allowRawCache) {
+          pendingRawCacheJob = { key: rawCacheKey, compressedBytes: dl.bytes };
+        }
       }
       snapBytesLen = snapBytes.byteLength;
 
@@ -4570,6 +4616,7 @@ async function bootVm(
 
       const tRestore0 = performance.now();
       await restoreSnapshotBytesInternal(snapBytes, myBootGen);
+      snapBytes = null;
       if (myBootGen !== metalBootGen) return;
       restoreMs = performance.now() - tRestore0;
     }

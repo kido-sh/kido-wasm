@@ -78,8 +78,17 @@ const LIVE_SNAPSHOT_COMPRESSION = "lz4";
 const FORK_SNAPSHOT_COMPRESSION = "raw";
 const TERM_FONT_SIZE = 13.5;
 const TERM_FONT_SIZE_SPLIT = 12;
+const TERM_FONT_SIZE_MOBILE = 11.5;
 const TERM_FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
 const TERM_BLINK_MS = 530;
+
+function isCoarsePointer() {
+  return Boolean(
+    typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(pointer: coarse)").matches,
+  );
+}
 
 const elApp = document.getElementById("app");
 const elStage = document.getElementById("stage");
@@ -139,6 +148,7 @@ const elGpuCanvasFps = document.getElementById("gpu-canvas-fps");
 const elGpuCanvasRes = document.getElementById("gpu-canvas-res");
 const btnHideGpuCanvas = document.getElementById("btn-hide-gpu-canvas");
 const btnShowGpuCanvas = document.getElementById("btn-show-gpu-canvas");
+const btnMobileKb = document.getElementById("btn-mobile-kb");
 const elWgslBar = document.getElementById("wgsl-bar");
 const elWgslCount = document.getElementById("wgsl-count");
 const elWgslFeed = document.getElementById("wgsl-feed");
@@ -1052,8 +1062,15 @@ function fitTerminalInstance(termInst) {
 }
 
 function refitAllTerminals() {
+  const targetFont = activeTermFontSize();
+  if (term && term.options.fontSize !== targetFont) {
+    term.setFontSize(targetFont);
+  }
   fitTerminalInstance(term);
   if (forkOpen) {
+    if (forkTerm && forkTerm.options.fontSize !== targetFont) {
+      forkTerm.setFontSize(targetFont);
+    }
     fitTerminalInstance(forkTerm);
   }
 }
@@ -1082,6 +1099,12 @@ async function initGhosttyRuntime() {
 }
 
 function activeTermFontSize() {
+  if (
+    typeof window !== "undefined" &&
+    (window.innerWidth <= 768 || window.innerHeight <= 520)
+  ) {
+    return TERM_FONT_SIZE_MOBILE;
+  }
   return forkOpen ? TERM_FONT_SIZE_SPLIT : TERM_FONT_SIZE;
 }
 
@@ -1259,6 +1282,7 @@ function getUiState() {
 }
 
 function focusActiveTerminal() {
+  if (isCoarsePointer()) return;
   const effectiveVmId = normalizeFocusedVmId(focusedVmId, forkOpen);
   if (effectiveVmId === 2 && forkOpen && forkTerm) {
     forkTerm.focus();
@@ -1538,14 +1562,15 @@ function closeFork({ refitPrimary = true } = {}) {
   elPaneFork.hidden = true;
   elStage.classList.remove("is-split");
   elApp.classList.remove("is-split");
-  if (refitPrimary && term && term.options.fontSize !== TERM_FONT_SIZE) {
-    term.setFontSize(TERM_FONT_SIZE);
+  const nextFont = activeTermFontSize();
+  if (refitPrimary && term && term.options.fontSize !== nextFont) {
+    term.setFontSize(nextFont);
   }
   setFocusedVm(1, { focusTerminal: refitPrimary });
   if (refitPrimary) {
     requestAnimationFrame(() => {
       fitTerminalInstance(term);
-      if (term) term.focus();
+      if (term && !isCoarsePointer()) term.focus();
     });
   }
 }
@@ -4082,21 +4107,63 @@ async function bootUi() {
 
   elPanePrimary.addEventListener(
     "pointerdown",
-    () => {
-      setFocusedVm(1);
+    (ev) => {
+      if (ev.target instanceof Element && ev.target.closest("button, a, input, [role='dialog']")) {
+        return;
+      }
+      setFocusedVm(1, { focusTerminal: ev.pointerType !== "touch" });
     },
     { capture: true },
   );
 
   elPanePrimary.addEventListener("focusin", () => {
     setFocusedVm(1, { focusTerminal: false });
+    if (btnMobileKb) btnMobileKb.textContent = "Hide KB";
   });
+
+  elPanePrimary.addEventListener("focusout", () => {
+    if (btnMobileKb) btnMobileKb.textContent = "Keyboard";
+  });
+
+  if (btnMobileKb) {
+    btnMobileKb.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const targetTerm = focusedVmId === 2 && forkOpen && forkTerm ? forkTerm : term;
+      if (!targetTerm) return;
+      const isFocused = Boolean(
+        targetTerm._textarea && document.activeElement === targetTerm._textarea,
+      );
+      if (isFocused) {
+        targetTerm.blur();
+        btnMobileKb.textContent = "Keyboard";
+      } else {
+        targetTerm.focus();
+        btnMobileKb.textContent = "Hide KB";
+      }
+    });
+  }
+
+  let viewportResizeTimer = null;
+  const scheduleViewportRefit = () => {
+    if (viewportResizeTimer !== null) clearTimeout(viewportResizeTimer);
+    viewportResizeTimer = setTimeout(() => {
+      viewportResizeTimer = null;
+      refitAllTerminals();
+    }, 80);
+  };
+  window.addEventListener("resize", scheduleViewportRefit, { passive: true });
+  window.addEventListener("orientationchange", scheduleViewportRefit, { passive: true });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", scheduleViewportRefit, { passive: true });
+  }
 
   elPaneFork.addEventListener(
     "pointerdown",
     (ev) => {
-      if (ev.target instanceof Element && ev.target.closest("#btn-close-fork")) return;
-      setFocusedVm(2);
+      if (ev.target instanceof Element && ev.target.closest("button, a, input, #btn-close-fork")) {
+        return;
+      }
+      setFocusedVm(2, { focusTerminal: ev.pointerType !== "touch" });
     },
     { capture: true },
   );
@@ -4429,12 +4496,13 @@ async function bootUi() {
     chip.addEventListener("click", () => {
       const cmd = chip.dataset.cmd;
       if (!cmd) return;
+      const shouldFocus = !isCoarsePointer();
       if (focusedVmId === 2 && forkOpen && forkReady) {
         sendForkInput(`${cmd}\r`);
-        if (forkTerm) forkTerm.focus();
+        if (shouldFocus && forkTerm) forkTerm.focus();
       } else {
         sendPrimaryInput(`${cmd}\r`);
-        if (term) term.focus();
+        if (shouldFocus && term) term.focus();
       }
     });
   }

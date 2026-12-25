@@ -254,3 +254,91 @@ test("GhosttyTerminal computes symmetric cursor metrics from fontBoundingBox", (
     term.dispose();
   }
 });
+
+test("GhosttyTerminal touch swipe scrolls history without focusing keyboard while tap focuses", () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const makeTarget = () => {
+    const map = new Map();
+    return {
+      style: {},
+      replaceChildren() {},
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, []);
+        map.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const list = map.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatch(type, ev = {}) {
+        for (const fn of map.get(type) || []) fn(ev);
+      },
+    };
+  };
+
+  const fakeWin = makeTarget();
+  fakeWin.setInterval = () => 1;
+  fakeWin.clearInterval = () => {};
+  const fakeHost = makeTarget();
+  const fakeTa = makeTarget();
+  let focusCalls = 0;
+  fakeTa.focus = () => {
+    focusCalls++;
+    globalThis.document.activeElement = fakeTa;
+  };
+  fakeTa.blur = () => {
+    globalThis.document.activeElement = null;
+  };
+
+  globalThis.window = fakeWin;
+  globalThis.document = { activeElement: null, visibilityState: "visible" };
+
+  const term = new GhosttyTerminal(wasmModule, { cols: 40, rows: 6, scrollback: 200 });
+  try {
+    term._hostEl = fakeHost;
+    term._textarea = fakeTa;
+    term._cellH = 16;
+    term._isOpen = true;
+    term._scheduleRender = () => {};
+    term._bindDomEvents();
+
+    // Populate scrollback (> 6 rows)
+    for (let i = 0; i < 30; i++) {
+      term._engine.writeln(`line ${i}`);
+    }
+    const before = term._engine.getScrollbar();
+    assert.ok(before.total > before.len, "expected scrollback lines");
+    assert.equal(before.offset, before.total - before.len, "starts pinned at bottom");
+
+    // 1. Vertical touch swipe down -> scrolls UP into scrollback, NEVER focuses keyboard.
+    let prevented = false;
+    fakeHost.dispatch("touchstart", { touches: [{ clientX: 50, clientY: 100 }] });
+    fakeHost.dispatch("touchmove", {
+      touches: [{ clientX: 50, clientY: 180 }],
+      preventDefault() {
+        prevented = true;
+      },
+    });
+    fakeHost.dispatch("touchend", {});
+    // Trailing synthetic mouse/click right after touch must also be ignored.
+    fakeHost.dispatch("mousedown", { button: 0, clientX: 50, clientY: 180, preventDefault() {} });
+    fakeHost.dispatch("click", {});
+
+    const afterSwipe = term._engine.getScrollbar();
+    assert.equal(prevented, true, "swipe inside scrollback must prevent page bounce");
+    assert.ok(afterSwipe.offset < before.offset, "swipe down must scroll up into history");
+    assert.equal(focusCalls, 0, "scroll swipe must never pop up mobile keyboard");
+
+    // 2. Stationary clean tap -> focuses textarea cleanly.
+    fakeHost.dispatch("touchstart", { touches: [{ clientX: 60, clientY: 120 }] });
+    fakeHost.dispatch("touchend", {});
+    assert.equal(focusCalls, 1, "stationary tap should focus terminal for typing");
+  } finally {
+    term.dispose();
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
+});

@@ -1457,6 +1457,13 @@ export class GhosttyTerminal {
     this._lastClickCell = null;
     this._composing = false;
     this._wheelRemainder = 0;
+    this._touchActive = false;
+    this._touchMoved = false;
+    this._touchStartX = 0;
+    this._touchStartY = 0;
+    this._touchLastY = 0;
+    this._touchRemainder = 0;
+    this._lastTouchAt = 0;
 
     this._selectionBg = this.options.theme.selectionBackground || "#3b3014";
     this._selectionFg = this.options.theme.selectionForeground || "#f4f2ee";
@@ -1596,6 +1603,7 @@ export class GhosttyTerminal {
 
     const canvas = document.createElement("canvas");
     canvas.setAttribute("aria-label", "Terminal display");
+    canvas.style.touchAction = "pan-y";
     this._canvas = canvas;
     this._ctx = canvas.getContext("2d", { alpha: false });
 
@@ -1610,6 +1618,7 @@ export class GhosttyTerminal {
     ta.style.top = "0";
     ta.style.width = "1px";
     ta.style.height = "1px";
+    ta.style.fontSize = "16px";
     ta.style.padding = "0";
     ta.style.border = "0";
     ta.style.resize = "none";
@@ -2321,8 +2330,90 @@ export class GhosttyTerminal {
       }
     });
 
+    add(
+      host,
+      "touchstart",
+      (ev) => {
+        if (!ev.touches || ev.touches.length !== 1) {
+          this._touchActive = false;
+          return;
+        }
+        const t = ev.touches[0];
+        this._touchActive = true;
+        this._touchMoved = false;
+        this._touchStartX = t.clientX;
+        this._touchStartY = t.clientY;
+        this._touchLastY = t.clientY;
+        this._touchRemainder = 0;
+      },
+      { passive: true },
+    );
+
+    add(
+      host,
+      "touchmove",
+      (ev) => {
+        if (!this._touchActive || !ev.touches || ev.touches.length !== 1) return;
+        const t = ev.touches[0];
+        const dx = t.clientX - this._touchStartX;
+        const dyTotal = t.clientY - this._touchStartY;
+        if (!this._touchMoved && (Math.abs(dx) > 8 || Math.abs(dyTotal) > 8)) {
+          this._touchMoved = true;
+        }
+        const stepY = this._touchLastY - t.clientY;
+        this._touchLastY = t.clientY;
+        if (!this._touchMoved || stepY === 0) return;
+
+        const sb = this._engine.getScrollbar();
+        const hasScrollback = sb.total > sb.len && sb.len > 0;
+        const canScrollUp = sb.offset > 0;
+        const canScrollDown = sb.offset < sb.total - sb.len;
+        if (hasScrollback && ((stepY < 0 && canScrollUp) || (stepY > 0 && canScrollDown))) {
+          ev.preventDefault();
+          this._touchRemainder += stepY / Math.max(1, this._cellH);
+          const whole = Math.trunc(this._touchRemainder);
+          if (whole !== 0) {
+            this._touchRemainder -= whole;
+            this._engine.scrollLines(whole);
+            this._scheduleRender(true);
+          }
+        }
+      },
+      { passive: false },
+    );
+
+    add(
+      host,
+      "touchend",
+      () => {
+        const wasTap = this._touchActive && !this._touchMoved;
+        this._touchActive = false;
+        this._touchMoved = false;
+        this._touchRemainder = 0;
+        this._lastTouchAt = performance.now();
+        // Focus keyboard only on a clean stationary tap, never after a scroll swipe.
+        if (wasTap && document.activeElement !== ta) {
+          this.focus();
+        }
+      },
+      { passive: true },
+    );
+
+    add(
+      host,
+      "touchcancel",
+      () => {
+        this._touchActive = false;
+        this._touchMoved = false;
+        this._touchRemainder = 0;
+        this._lastTouchAt = performance.now();
+      },
+      { passive: true },
+    );
+
     add(host, "mousedown", (ev) => {
       if (ev.button !== 0) return;
+      if (performance.now() - this._lastTouchAt < 550) return;
       // Prevent browser default mousedown on the non-focusable canvas from
       // immediately blurring the hidden input textarea right after focus().
       ev.preventDefault();
@@ -2361,6 +2452,7 @@ export class GhosttyTerminal {
     });
 
     add(host, "click", () => {
+      if (performance.now() - this._lastTouchAt < 550) return;
       if (document.activeElement !== ta) {
         this.focus();
       }

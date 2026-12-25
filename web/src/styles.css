@@ -128,6 +128,17 @@ button:focus-visible {
   }
 }
 
+.btn-mobile-kb {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .btn-mobile-kb {
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
 .brand {
   display: inline-flex;
   align-items: center;
@@ -1945,12 +1956,177 @@ button:focus-visible {
   }
 }
 
-@media (max-width: 720px) {
+@media (max-width: 768px) {
   .app {
-    padding: 10px 12px 12px;
+    padding: 8px 10px 10px;
+    gap: 7px;
   }
-  .ext-links {
+  .app.is-split,
+  .app.has-gpu-canvas,
+  .app.has-mips-hud,
+  .app.has-fork-tree {
+    height: auto;
+    min-height: 100dvh;
+  }
+  .topbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .topbar-left {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .topbar-right {
+    width: 100%;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    gap: 5px;
+    padding-bottom: 1px;
+  }
+  .brand {
+    font-size: 16px;
+    gap: 6px;
+  }
+  .brand-mark {
+    width: 22px;
+    height: 22px;
+  }
+  .mode-btn {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+  .stats {
+    padding: 3px 7px;
+    font-size: 10.5px;
+    gap: 5px;
+  }
+  .stat-mips {
+    min-width: auto;
+  }
+  .btn {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+  .ext-links,
+  .telemetry-strip {
     display: none;
+  }
+  .term-shell {
+    border-radius: 10px;
+    min-height: 260px;
+  }
+  .term-bar {
+    padding: 6px 9px;
+    gap: 6px;
+  }
+  .term-meta {
+    display: none;
+  }
+  .terminal-host {
+    padding: 6px 2px 6px 8px;
+  }
+  .wgsl-bar {
+    padding: 4px 8px;
+    font-size: 10.5px;
+  }
+  .cmdbar {
+    gap: 6px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .cmdbar-label {
+    display: none;
+  }
+  .chip {
+    padding: 4px 9px;
+    font-size: 11.5px;
+  }
+  .pane-gpu-canvas {
+    min-width: 0;
+  }
+}
+
+@media (max-width: 480px) {
+  .term-dots {
+    display: none;
+  }
+}
+
+@media (max-height: 520px) {
+  .app {
+    height: auto;
+    min-height: 100dvh;
+    padding: 6px 10px 8px;
+    gap: 5px;
+  }
+  .topbar {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .topbar-left {
+    width: auto;
+    flex-shrink: 0;
+  }
+  .topbar-right {
+    width: auto;
+    flex: 1 1 auto;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    gap: 5px;
+  }
+  .brand {
+    font-size: 15px;
+    gap: 5px;
+  }
+  .brand-mark {
+    width: 20px;
+    height: 20px;
+  }
+  .btn,
+  .mode-btn {
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+  .stats {
+    padding: 3px 7px;
+    font-size: 10.5px;
+  }
+  .ext-links,
+  .telemetry-strip,
+  .cmdbar-label {
+    display: none;
+  }
+  .stage {
+    flex: 1 0 auto;
+    gap: 8px;
+  }
+  .term-shell {
+    border-radius: 10px;
+    min-height: max(220px, calc(100dvh - 104px));
+  }
+  .term-bar {
+    padding: 4px 9px;
+  }
+  .terminal-host {
+    padding: 5px 2px 5px 8px;
+  }
+  .wgsl-bar {
+    padding: 3px 8px;
+    font-size: 10.5px;
+  }
+  .cmdbar {
+    gap: 6px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .chip {
+    padding: 3px 8px;
+    font-size: 11px;
   }
 }
 
