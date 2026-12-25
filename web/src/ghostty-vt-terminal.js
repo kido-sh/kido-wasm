@@ -2385,18 +2385,25 @@ export class GhosttyTerminal {
     add(
       host,
       "touchend",
-      () => {
+      (ev) => {
         const wasTap = this._touchActive && !this._touchMoved;
         this._touchActive = false;
         this._touchMoved = false;
         this._touchRemainder = 0;
         this._lastTouchAt = performance.now();
         // Focus keyboard only on a clean stationary tap, never after a scroll swipe.
-        if (wasTap && document.activeElement !== ta) {
-          this.focus();
+        // preventDefault() suppresses iOS Safari's delayed synthetic mousedown on <canvas>,
+        // which would otherwise blur the hidden <textarea> 50ms later and close the keyboard.
+        if (wasTap) {
+          if (typeof ev?.preventDefault === "function") {
+            ev.preventDefault();
+          }
+          if (document.activeElement !== ta) {
+            this.focus();
+          }
         }
       },
-      { passive: true },
+      { passive: false },
     );
 
     add(
@@ -2413,7 +2420,12 @@ export class GhosttyTerminal {
 
     add(host, "mousedown", (ev) => {
       if (ev.button !== 0) return;
-      if (performance.now() - this._lastTouchAt < 550) return;
+      if (performance.now() - this._lastTouchAt < 550) {
+        if (this._focused) {
+          ev.preventDefault();
+        }
+        return;
+      }
       // Prevent browser default mousedown on the non-focusable canvas from
       // immediately blurring the hidden input textarea right after focus().
       ev.preventDefault();

@@ -332,9 +332,15 @@ test("GhosttyTerminal touch swipe scrolls history without focusing keyboard whil
     assert.ok(afterSwipe.offset < before.offset, "swipe down must scroll up into history");
     assert.equal(focusCalls, 0, "scroll swipe must never pop up mobile keyboard");
 
-    // 2. Stationary clean tap -> focuses textarea cleanly.
+    // 2. Stationary clean tap -> focuses textarea cleanly and suppresses synthetic mousedown blur.
+    let tapPrevented = false;
     fakeHost.dispatch("touchstart", { touches: [{ clientX: 60, clientY: 120 }] });
-    fakeHost.dispatch("touchend", {});
+    fakeHost.dispatch("touchend", {
+      preventDefault() {
+        tapPrevented = true;
+      },
+    });
+    assert.equal(tapPrevented, true, "stationary tap must suppress delayed synthetic mousedown");
     assert.equal(focusCalls, 1, "stationary tap should focus terminal for typing");
   } finally {
     term.dispose();

@@ -128,14 +128,119 @@ button:focus-visible {
   }
 }
 
+.btn-svg-icon {
+  display: none;
+  flex-shrink: 0;
+}
+
+.mobile-actions-wrap {
+  display: none;
+  position: relative;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.btn-icon-only {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  padding: 0;
+}
+
+.mobile-actions-menu {
+  position: fixed;
+  right: 10px;
+  z-index: 220;
+  min-width: 184px;
+  padding: 5px;
+  border-radius: 11px;
+  background: var(--cs);
+  border: 1px solid var(--ls);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.78);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mobile-menu-item {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.mobile-menu-item:active:not(:disabled),
+.mobile-menu-item:hover:not(:disabled) {
+  background: var(--cb);
+  color: var(--a);
+}
+
+.mobile-menu-item.is-danger {
+  color: var(--er);
+}
+
+.mobile-menu-item.is-danger:active:not(:disabled),
+.mobile-menu-item.is-danger:hover:not(:disabled) {
+  background: var(--es);
+  color: var(--er);
+}
+
+.mobile-menu-item:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.mobile-menu-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--l);
+}
+
 .btn-mobile-kb {
+  display: none;
+  appearance: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--ls);
+  background: var(--c);
+  color: var(--m);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.btn-mobile-kb.is-active {
+  background: var(--as);
+  border-color: var(--ab);
+  color: var(--a);
+}
+
+.gpu-tier-short {
   display: none;
 }
 
 @media (pointer: coarse) {
   .btn-mobile-kb {
     display: inline-flex;
-    align-items: center;
   }
 }
 
@@ -425,9 +530,21 @@ button:focus-visible {
   background: var(--tb);
   border: 1px solid var(--l);
   border-radius: 14px;
-  overflow: hidden;
   box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
   transition: border-color 0.15s ease;
+}
+
+.term-bar {
+  border-radius: 13px 13px 0 0;
+}
+
+.term-body {
+  border-radius: 0 0 13px 13px;
+  overflow: hidden;
+}
+
+.pane-gpu-canvas .gpu-canvas-controls {
+  border-radius: 0 0 13px 13px;
 }
 
 .stage.is-split .term-shell.is-active {
@@ -1941,7 +2058,7 @@ button:focus-visible {
   }
   .app {
     height: auto;
-    min-height: 100dvh;
+    min-height: 100svh;
     padding-top: 10px;
     padding-left: max(12px, env(safe-area-inset-left));
     padding-right: max(12px, env(safe-area-inset-right));
@@ -1955,14 +2072,27 @@ button:focus-visible {
   }
   .term-shell {
     flex: 0 0 auto;
-    height: clamp(320px, 60dvh, 560px);
+    height: clamp(320px, 56svh, 520px);
     min-height: 280px;
     border-radius: 10px;
+  }
+  .term-bar {
+    border-radius: 9px 9px 0 0;
+  }
+  .term-body,
+  .pane-gpu-canvas .gpu-canvas-controls {
+    border-radius: 0 0 9px 9px;
   }
   .pane-gpu-canvas {
     flex: 0 0 auto;
     min-width: 0;
-    height: clamp(280px, 52dvh, 460px);
+    height: auto;
+  }
+  .pane-gpu-canvas .gpu-canvas-body {
+    flex: 0 0 auto;
+    width: 100%;
+    aspect-ratio: 10 / 7;
+    padding: 8px;
   }
   .mips-hud,
   .fork-tree-panel {
@@ -2004,11 +2134,9 @@ button:focus-visible {
   .topbar-right {
     width: 100%;
     flex-wrap: nowrap;
-    justify-content: flex-start;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    gap: 5px;
-    padding-bottom: 1px;
+    justify-content: space-between;
+    overflow: visible;
+    gap: 6px;
   }
   .brand {
     font-size: 16px;
@@ -2023,24 +2151,75 @@ button:focus-visible {
     font-size: 11.5px;
   }
   .stats {
-    padding: 3px 7px;
-    font-size: 10.5px;
+    padding: 3px 8px;
+    font-size: 11px;
     gap: 5px;
+    margin-right: auto;
   }
   .stat-mips {
     min-width: auto;
+    text-align: left;
   }
-  .btn {
-    padding: 4px 8px;
-    font-size: 11.5px;
+  .stat-sep,
+  #stat-chunks,
+  #stat-cache {
+    display: none !important;
   }
+  .btn-svg-icon {
+    display: block;
+  }
+  .btn-label-desktop {
+    display: none;
+  }
+  .btn-tree-toggle,
+  .btn-hud-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 7px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .actions,
+  .snap-status,
   .ext-links,
   .cmdbar-label {
-    display: none;
+    display: none !important;
+  }
+  .mobile-actions-wrap {
+    display: inline-flex;
   }
   .term-bar {
     padding: 6px 9px;
     gap: 6px;
+  }
+  .term-bar-left {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .term-bar-right {
+    flex-shrink: 0;
+    gap: 6px;
+  }
+  #pane-primary-badge {
+    max-width: 145px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .gpu-tier-full {
+    display: none;
+  }
+  .gpu-tier-short {
+    display: inline;
+  }
+  .gpu-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+    z-index: 220;
   }
   .term-meta {
     display: none;
@@ -2051,6 +2230,18 @@ button:focus-visible {
   .wgsl-bar {
     padding: 4px 8px;
     font-size: 10.5px;
+  }
+  .gpu-controls-hint {
+    display: none;
+  }
+  .gpu-canvas-controls {
+    padding: 6px 8px;
+  }
+  .gpu-controls-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    width: 100%;
   }
   .chip {
     padding: 5px 10px;
@@ -2087,8 +2278,7 @@ button:focus-visible {
     flex: 1 1 auto;
     flex-wrap: nowrap;
     justify-content: flex-end;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
+    overflow: visible;
     gap: 5px;
   }
   .brand {
@@ -2108,16 +2298,49 @@ button:focus-visible {
     padding: 3px 7px;
     font-size: 10.5px;
   }
+  .stat-sep,
+  #stat-chunks,
+  #stat-cache,
+  .actions,
   .ext-links,
   .cmdbar-label {
+    display: none !important;
+  }
+  .btn-svg-icon {
+    display: block;
+  }
+  .btn-label-desktop {
     display: none;
   }
+  .btn-tree-toggle,
+  .btn-hud-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 7px;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .mobile-actions-wrap {
+    display: inline-flex;
+  }
+  .gpu-tier-full {
+    display: none;
+  }
+  .gpu-tier-short {
+    display: inline;
+  }
   .term-shell {
-    height: clamp(240px, 76dvh, 420px);
+    height: clamp(240px, 76svh, 420px);
     min-height: 220px;
   }
   .pane-gpu-canvas {
-    height: clamp(240px, 72dvh, 400px);
+    height: auto;
+  }
+  .pane-gpu-canvas .gpu-canvas-body {
+    aspect-ratio: 16 / 10;
+    max-height: 75svh;
   }
   .term-bar {
     padding: 4px 9px;

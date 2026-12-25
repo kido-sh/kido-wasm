@@ -149,6 +149,15 @@ const elGpuCanvasRes = document.getElementById("gpu-canvas-res");
 const btnHideGpuCanvas = document.getElementById("btn-hide-gpu-canvas");
 const btnShowGpuCanvas = document.getElementById("btn-show-gpu-canvas");
 const btnMobileKb = document.getElementById("btn-mobile-kb");
+const elMobileActionsWrap = document.getElementById("mobile-actions-wrap");
+const btnMobileFork = document.getElementById("btn-mobile-fork");
+const btnMobileActions = document.getElementById("btn-mobile-actions");
+const elMobileActionsMenu = document.getElementById("mobile-actions-menu");
+const btnTreeCount = document.getElementById("btn-tree-count");
+const menuSaveWs = document.getElementById("menu-save-ws");
+const menuSnapshot = document.getElementById("menu-snapshot");
+const menuRestore = document.getElementById("menu-restore");
+const menuReset = document.getElementById("menu-reset");
 const elWgslBar = document.getElementById("wgsl-bar");
 const elWgslCount = document.getElementById("wgsl-count");
 const elWgslFeed = document.getElementById("wgsl-feed");
@@ -319,6 +328,8 @@ let activeProfile = PLAYGROUND_PROFILE.MINIMAL;
 const knownSmpSnapshotCpusByProfile = Object.create(null);
 let metalInfo = null;
 let gpuPopoverOpen = false;
+let mobileActionsOpen = false;
+let primaryBadgeTimer = null;
 let gpuCopyResetTimer = null;
 let wgslCompiledCount = 0;
 let wgslRecentKernels = [];
@@ -522,10 +533,66 @@ function resolveAssetsBase(profile = activeProfile) {
   return new URL("./vm/", window.location.href).href;
 }
 
+function hidePrimaryBadge() {
+  if (primaryBadgeTimer !== null) {
+    clearTimeout(primaryBadgeTimer);
+    primaryBadgeTimer = null;
+  }
+  if (elPanePrimaryBadge) {
+    elPanePrimaryBadge.hidden = true;
+    elPanePrimaryBadge.textContent = "";
+  }
+}
+
+function showPrimaryBadge(text, { autoHideMs = 3500 } = {}) {
+  if (!elPanePrimaryBadge) return;
+  if (primaryBadgeTimer !== null) {
+    clearTimeout(primaryBadgeTimer);
+    primaryBadgeTimer = null;
+  }
+  const clean = String(text || "").trim();
+  if (!clean) {
+    elPanePrimaryBadge.hidden = true;
+    elPanePrimaryBadge.textContent = "";
+    return;
+  }
+  elPanePrimaryBadge.textContent = clean;
+  elPanePrimaryBadge.hidden = false;
+  if (autoHideMs > 0) {
+    primaryBadgeTimer = setTimeout(() => {
+      primaryBadgeTimer = null;
+      if (elPanePrimaryBadge) {
+        elPanePrimaryBadge.hidden = true;
+      }
+    }, autoHideMs);
+  }
+}
+
+function setMobileActionsOpen(open) {
+  mobileActionsOpen = Boolean(open);
+  if (elMobileActionsMenu) {
+    elMobileActionsMenu.hidden = !mobileActionsOpen;
+    if (mobileActionsOpen && btnMobileActions) {
+      const rect = btnMobileActions.getBoundingClientRect();
+      elMobileActionsMenu.style.top = `${Math.round(rect.bottom + 6)}px`;
+    }
+  }
+  if (btnMobileActions) {
+    btnMobileActions.setAttribute("aria-expanded", String(mobileActionsOpen));
+    btnMobileActions.classList.toggle("is-active", mobileActionsOpen);
+  }
+}
+
 function setGpuPopoverOpen(open) {
   gpuPopoverOpen = Boolean(open);
   if (elGpuPopover) {
     elGpuPopover.hidden = !gpuPopoverOpen;
+    if (gpuPopoverOpen && btnGpuTier && window.innerWidth <= 768) {
+      const rect = btnGpuTier.getBoundingClientRect();
+      elGpuPopover.style.top = `${Math.round(rect.bottom + 8)}px`;
+    } else {
+      elGpuPopover.style.top = "";
+    }
   }
   if (btnGpuTier) {
     btnGpuTier.setAttribute("aria-expanded", String(gpuPopoverOpen));
@@ -552,7 +619,18 @@ function renderGpuTierBadge() {
   }
   const pop = buildWebGpuTierPopover(metalInfo, browserFamily);
   elGpuTierWrap.hidden = false;
-  btnGpuTier.textContent = pop.pillText;
+  const shortTier = metalInfo.available
+    ? `WebGPU ${metalInfo.tierCode || "T2"}`
+    : "WebGPU OFF";
+  btnGpuTier.replaceChildren();
+  const fullSpan = document.createElement("span");
+  fullSpan.className = "gpu-tier-full";
+  fullSpan.textContent = pop.pillText;
+  const shortSpan = document.createElement("span");
+  shortSpan.className = "gpu-tier-short";
+  shortSpan.textContent = shortTier;
+  btnGpuTier.appendChild(fullSpan);
+  btnGpuTier.appendChild(shortSpan);
   btnGpuTier.classList.remove("tier-0", "tier-1", "tier-2", "tier-off");
   btnGpuTier.classList.add(pop.tierClass);
   btnGpuTier.title = `${pop.headline} | ${pop.body}`;
@@ -871,8 +949,8 @@ function renderWgslFeed() {
     empty.className = "wgsl-empty";
     empty.textContent =
       activeProfile === PLAYGROUND_PROFILE.EMLX
-        ? "Ready for live Apple MLX -> WGSL compilation"
-        : "Ready for live Metal -> WGSL compilation";
+        ? "MLX -> WGSL ready"
+        : "Metal -> WGSL ready";
     elWgslFeed.appendChild(empty);
     return;
   }
@@ -1343,6 +1421,15 @@ function updateActionButtons() {
   btnFork.textContent = ui.fork.label;
   btnFork.title = ui.fork.title;
 
+  if (btnMobileFork) {
+    btnMobileFork.disabled = ui.fork.disabled;
+    btnMobileFork.title = ui.fork.title;
+  }
+  if (menuSaveWs) menuSaveWs.disabled = ui.saveWorkspace.disabled;
+  if (menuSnapshot) menuSnapshot.disabled = ui.snapshot.disabled;
+  if (menuRestore) menuRestore.disabled = ui.restore.disabled;
+  if (menuReset) menuReset.disabled = btnReset.disabled;
+
   btnDownloadSnap.hidden = ui.download.hidden;
   btnDownloadSnap.disabled = ui.download.disabled;
   btnDownloadSnap.title = ui.download.title;
@@ -1625,8 +1712,7 @@ async function handleSaveWorkspaceClick({ auto = false } = {}) {
     lastSavedDirtyBlocks = Number(res.dirtyBlocks) || latestStats.dirtyBlocks || 0;
     lastAutoSaveAt = Date.now();
 
-    elPanePrimaryBadge.textContent = formatOpfsSavedBadge(workspaceBytes, res.totalMs);
-    elPanePrimaryBadge.hidden = false;
+    showPrimaryBadge(formatOpfsSavedBadge(workspaceBytes, res.totalMs));
     elStatCache.hidden = false;
     elStatCache.title = "Private Darwin workspace saved locally in OPFS";
     if (!auto) {
@@ -1865,8 +1951,7 @@ async function handleRestoreClick(explicitVmId = null) {
       }
       syncGpuCanvasAfterRestore(res);
 
-      elPanePrimaryBadge.textContent = `Restored ${formatMs(res.restoreMs)}`;
-      elPanePrimaryBadge.hidden = false;
+      showPrimaryBadge(`Restored ${formatMs(res.restoreMs)}`);
 
       recreatePrimaryTerminal();
       primaryTranscriptRing.clear();
@@ -2547,7 +2632,9 @@ function syncForkTreeControls() {
   if (elTreeBranchCount) {
     elTreeBranchCount.textContent = String(forkTree.size());
   }
-  if (btnToggleForkTree) {
+  if (btnTreeCount) {
+    btnTreeCount.textContent = String(forkTree.size());
+  } else if (btnToggleForkTree) {
     btnToggleForkTree.textContent = `Branches ${forkTree.size()}`;
   }
   if (elTreeStoreBadge) {
@@ -2880,8 +2967,7 @@ async function restoreBranchFromStorage(targetBranch, primaryGen) {
 
   const fallbackPrompt = sanitizeTerminalText(res.prompt || primaryBootInfo?.prompt || "# ");
 
-  elPanePrimaryBadge.textContent = `Branch ${targetBranch.name} (${formatMs(res.totalMs || res.restoreMs)})`;
-  elPanePrimaryBadge.hidden = false;
+  showPrimaryBadge(`Branch ${targetBranch.name} (${formatMs(res.totalMs || res.restoreMs)})`);
 
   recreatePrimaryTerminal();
   primaryTranscriptRing.clear();
@@ -3017,8 +3103,7 @@ async function handleTreeForkClick(explicitName = null) {
     }
     latestStats.lastBranchForkMs = res.totalMs || res.captureMs;
     latestStats.lastForkMs = res.totalMs || res.captureMs;
-    elPanePrimaryBadge.textContent = `Branch ${branch.name}`;
-    elPanePrimaryBadge.hidden = false;
+    showPrimaryBadge(`Branch ${branch.name}`);
     setForkTreeStatus(
       `Forked ${branch.name} from ${active.name} in ${formatLatencyMs(res.totalMs || res.captureMs)}`,
       "ok",
@@ -3375,8 +3460,7 @@ async function handleDemoDivergentUniversesClick() {
     latestStats.lastForkMs = forkBMs;
 
     divergentDemoReady = true;
-    elPanePrimaryBadge.textContent = `Branch ${branchB.name}`;
-    elPanePrimaryBadge.hidden = false;
+    showPrimaryBadge(`Branch ${branchB.name}`);
     setForkTreeStatus(
       `Ready: click ${branchA.name}, ${branchB.name}, or ${baseBranch.name} to toggle live OS state (fork ${formatLatencyMs(forkBMs)}, switch ${formatLatencyMs(restoreBaseMs)})`,
       "ok",
@@ -3519,8 +3603,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
   elStatChunks.textContent = "0 chunks";
   elStatCache.hidden = true;
   elTermMeta.textContent = "";
-  elPanePrimaryBadge.hidden = true;
-  elPanePrimaryBadge.textContent = "";
+  hidePrimaryBadge();
   resetWgslFeed();
   resetGpuCanvasUi();
   renderSavedSnapshotPill();
@@ -3747,8 +3830,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           workspaceSavedAt = Number(msg.workspaceSavedAt || 0);
           workspaceBytes = Number(msg.workspaceBytes || 0);
           lastSavedDirtyBlocks = Number(msg.dirtyBlocks || 0);
-          elPanePrimaryBadge.textContent = formatOpfsResumeBadge(workspaceResumeMs);
-          elPanePrimaryBadge.hidden = false;
+          showPrimaryBadge(formatOpfsResumeBadge(workspaceResumeMs));
           elStatCache.hidden = false;
           elStatCache.title = "Private Darwin workspace resumed locally from OPFS";
         } else {
@@ -4116,16 +4198,34 @@ async function bootUi() {
     { capture: true },
   );
 
+  const syncMobileKbUi = (focused) => {
+    if (!btnMobileKb) return;
+    btnMobileKb.classList.toggle("is-active", Boolean(focused));
+    btnMobileKb.setAttribute("aria-pressed", String(Boolean(focused)));
+    btnMobileKb.setAttribute("aria-label", focused ? "Hide keyboard" : "Show keyboard");
+    btnMobileKb.title = focused ? "Hide keyboard" : "Show keyboard";
+  };
+
   elPanePrimary.addEventListener("focusin", () => {
     setFocusedVm(1, { focusTerminal: false });
-    if (btnMobileKb) btnMobileKb.textContent = "Hide KB";
+    syncMobileKbUi(true);
   });
 
   elPanePrimary.addEventListener("focusout", () => {
-    if (btnMobileKb) btnMobileKb.textContent = "Keyboard";
+    syncMobileKbUi(false);
   });
 
   if (btnMobileKb) {
+    // Prevent pointerdown/mousedown on the keyboard icon from blurring the hidden
+    // textarea before click checks whether the keyboard is currently open.
+    btnMobileKb.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+    btnMobileKb.addEventListener("mousedown", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
     btnMobileKb.addEventListener("click", (ev) => {
       ev.stopPropagation();
       const targetTerm = focusedVmId === 2 && forkOpen && forkTerm ? forkTerm : term;
@@ -4135,10 +4235,48 @@ async function bootUi() {
       );
       if (isFocused) {
         targetTerm.blur();
-        btnMobileKb.textContent = "Keyboard";
+        syncMobileKbUi(false);
       } else {
         targetTerm.focus();
-        btnMobileKb.textContent = "Hide KB";
+        syncMobileKbUi(true);
+      }
+    });
+  }
+
+  if (btnMobileFork) {
+    btnMobileFork.addEventListener("click", () => {
+      setMobileActionsOpen(false);
+      void handleForkClick();
+    });
+  }
+
+  if (btnMobileActions && elMobileActionsMenu) {
+    btnMobileActions.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      setGpuPopoverOpen(false);
+      setMobileActionsOpen(!mobileActionsOpen);
+    });
+    elMobileActionsMenu.addEventListener("click", (ev) => {
+      const item = ev.target instanceof Element ? ev.target.closest("[data-proxy-btn]") : null;
+      if (!item || item.disabled) return;
+      const targetId = item.getAttribute("data-proxy-btn");
+      setMobileActionsOpen(false);
+      if (targetId) {
+        document.getElementById(targetId)?.click();
+      }
+    });
+    document.addEventListener("click", (ev) => {
+      if (
+        mobileActionsOpen &&
+        ev.target instanceof Node &&
+        !elMobileActionsWrap?.contains(ev.target)
+      ) {
+        setMobileActionsOpen(false);
+      }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && mobileActionsOpen) {
+        setMobileActionsOpen(false);
       }
     });
   }
@@ -4426,8 +4564,20 @@ async function bootUi() {
 
     if (typeof ResizeObserver === "function") {
       let resizeDebounce = null;
-      const gpuRo = new ResizeObserver(() => {
+      let lastObservedW = 0;
+      let lastObservedH = 0;
+      const gpuRo = new ResizeObserver((entries) => {
         if (!gpuCanvasVisible) return;
+        const rect = entries?.[0]?.contentRect;
+        if (rect) {
+          const w = Math.round(rect.width);
+          const h = Math.round(rect.height);
+          if (Math.abs(w - lastObservedW) < 4 && Math.abs(h - lastObservedH) < 4) {
+            return;
+          }
+          lastObservedW = w;
+          lastObservedH = h;
+        }
         if (resizeDebounce !== null) clearTimeout(resizeDebounce);
         resizeDebounce = setTimeout(() => {
           resizeDebounce = null;

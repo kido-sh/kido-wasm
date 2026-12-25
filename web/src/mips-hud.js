@@ -643,7 +643,15 @@ export class MipsHudController {
     }
 
     if (this.toggleBtn) {
-      this.toggleBtn.textContent = `CPU ${this.activeVcpus}c`;
+      const countEl =
+        typeof this.toggleBtn.querySelector === "function"
+          ? this.toggleBtn.querySelector("#btn-hud-count")
+          : null;
+      if (countEl) {
+        countEl.textContent = `${this.activeVcpus}c`;
+      } else {
+        this.toggleBtn.textContent = `CPU ${this.activeVcpus}c`;
+      }
     }
 
     this._ensureCoreRows(this.activeVcpus);
