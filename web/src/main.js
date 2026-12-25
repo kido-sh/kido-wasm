@@ -454,7 +454,7 @@ function sanitizeTerminalText(str) {
 
 const PROD_ASSETS_ORIGIN = "https://assets.play.kido.sh";
 const PROD_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/r9/`;
-const PROD_EMLX_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/emlx/`;
+const PROD_EMLX_ASSETS_BASE = `${PROD_ASSETS_ORIGIN}/emlx-r2/`;
 const PROD_WISP_URL = "wss://wisp.play.kido.sh/";
 const PROD_KL_MIRROR_BASE = "https://kl.kido.sh/";
 

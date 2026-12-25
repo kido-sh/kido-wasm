@@ -52,11 +52,12 @@ defmodule PlayDemo do
   @moduledoc """
   Interactive Elixir + Nx + EMLX showcase for play.kido.sh.
 
-  Provides four single-call demos:
+  Provides five single-call demos:
     * PlayDemo.gpt("To be, or ")  - 2-layer character-level Transformer on EMLX
     * PlayDemo.train_spiral()     - Reverse-mode Nx.Defn.grad MLP on 2D spirals
     * PlayDemo.julia()            - True-color ANSI Julia set fractal on EMLX GPU
     * PlayDemo.svd()              - Zero-GPL Accelerate.framework SVD + GPU matmul
+    * PlayDemo.device()           - EMLX.device_info(:gpu) Metal/WebGPU summary
   """
 
   import Nx.Defn
@@ -105,10 +106,60 @@ defmodule PlayDemo do
       #{@cyan}PlayDemo.train_spiral()#{@reset}     #{@dim}Nx.Defn.grad MLP training + boundary map#{@reset}
       #{@cyan}PlayDemo.julia()#{@reset}            #{@dim}EMLX GPU Julia set in true-color ANSI#{@reset}
       #{@cyan}PlayDemo.svd()#{@reset}              #{@dim}Accelerate.framework SVD + GPU matmul#{@reset}
+      #{@cyan}PlayDemo.device()#{@reset}           #{@dim}EMLX.device_info(:gpu) hardware & limits#{@reset}
     """)
 
     :ok
   end
+
+  @doc """
+  Queries `EMLX.device_info(:gpu)`, prints a formatted hardware summary,
+  and returns the raw device info map.
+  """
+  def device do
+    dev = ensure_emlx!()
+    info = EMLX.device_info(:gpu)
+
+    name = Map.get(info, "device_name", "n/a")
+    arch = Map.get(info, "architecture", "n/a")
+    mem = format_bytes(Map.get(info, "memory_size"))
+    workset = format_bytes(Map.get(info, "max_recommended_working_set_size"))
+    max_buf = format_bytes(Map.get(info, "max_buffer_length"))
+
+    IO.puts(
+      "#{@amber}#{@bold}[EMLX Device Info]#{@reset} #{@dim}EMLX.device_info(:gpu) | default :#{dev}#{@reset}"
+    )
+
+    IO.puts("  #{@cyan}Device name     #{@reset}  #{@white}#{name}#{@reset}")
+    IO.puts("  #{@cyan}Architecture    #{@reset}  #{@green}#{arch}#{@reset}")
+    IO.puts("  #{@cyan}Memory size     #{@reset}  #{@white}#{mem}#{@reset}")
+    IO.puts("  #{@cyan}Max working set #{@reset}  #{@white}#{workset}#{@reset}")
+    IO.puts("  #{@cyan}Max buffer len  #{@reset}  #{@white}#{max_buf}#{@reset}")
+
+    if is_integer(info["resource_limit"]) do
+      IO.puts("  #{@cyan}Resource limit  #{@reset}  #{@dim}#{info["resource_limit"]}#{@reset}")
+    end
+
+    info
+  end
+
+  defp format_bytes(bytes) when is_integer(bytes) and bytes >= 1_073_741_824 do
+    "#{Float.round(bytes / 1_073_741_824, 2)} GiB (#{bytes} B)"
+  end
+
+  defp format_bytes(bytes) when is_integer(bytes) and bytes >= 1_048_576 do
+    "#{Float.round(bytes / 1_048_576, 1)} MiB (#{bytes} B)"
+  end
+
+  defp format_bytes(bytes) when is_integer(bytes) and bytes >= 1024 do
+    "#{Float.round(bytes / 1024, 1)} KiB (#{bytes} B)"
+  end
+
+  defp format_bytes(bytes) when is_integer(bytes) and bytes >= 0 do
+    "#{bytes} B"
+  end
+
+  defp format_bytes(_), do: "n/a"
 
   # =========================================================================
   # Demo 1: MicroGPT (char-level 2-layer Transformer on EMLX)

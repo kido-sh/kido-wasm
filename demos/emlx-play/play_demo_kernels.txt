@@ -1,8 +1,10 @@
+all_reduce_orbool_
 all_reduce_sumfloat32
 all_reduce_sumuint8
 arangefloat32
 arangeint32
 argmax_float32
+argmax_uint8
 col_reduce_looped_1_32_32_reduce_sumfloat32
 g1_Selectfloat32
 g2_Addfloat32
@@ -21,8 +23,10 @@ gg1_copyfloat32float32
 gg1_copyuint32uint32
 gg1_copyuint64uint64
 row_reduce_small_1_reduce_maxfloat32
+row_reduce_small_1_reduce_orbool_
 row_reduce_small_1_reduce_sumfloat32
 row_reduce_small_1_reduce_sumuint8
+s_copyuint32uint32
 ss_Adduint32
 ss_BitwiseAnduint64
 ss_BitwiseXoruint32
@@ -41,6 +45,7 @@ sv_Addfloat32
 sv_Adduint32
 sv_Multiplyfloat32
 sv_Subtractfloat32
+sv_Subtractuint32
 svn_Addfloat32
 svn_Multiplyfloat32
 v_ErfInvfloat32float32
@@ -50,6 +55,7 @@ v_LogicalNotbool_bool_
 v_Negativefloat32float32
 v_Rsqrtfloat32float32
 v_Selectfloat32
+v_Selectuint32
 v_Sqrtfloat32float32
 v_Tanhfloat32float32
 v_copybool_uint8
@@ -89,4 +95,5 @@ vv_BitwiseXoruint32
 vv_Dividefloat32
 vv_Equalint32
 vv_Multiplyfloat32
+vv_NotEqualfloat32
 vv_Subtractfloat32
