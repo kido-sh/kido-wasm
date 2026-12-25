@@ -194,6 +194,7 @@ pub(crate) struct RuntimeState {
     pub(crate) kirito_wasm_out: Vec<u8>,
     pub(crate) kirito_entries_out: Vec<u32>,
     pub(crate) kirito_page_hash: u64,
+    pub(crate) kirito_features: u32,
     pub(crate) kirito_pending_deps: PendingRegionDepsMap,
 }
 
@@ -230,6 +231,7 @@ impl RuntimeState {
             kirito_wasm_out: Vec::new(),
             kirito_entries_out: Vec::new(),
             kirito_page_hash: 0,
+            kirito_features: jit_bridge::KIRITO_FEAT_BRANCH_HINTS,
             kirito_pending_deps: std::collections::HashMap::new(),
         }
     }

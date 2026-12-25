@@ -34,6 +34,16 @@ const JIT_PAGE_MASK: u64 = (JIT_CODE_PAGE_SIZE as u64) - 1;
 const JIT_INSN_MASK: u32 = ((JIT_CODE_PAGE_SIZE as u32) - 1) & !3;
 const JIT_RETRY_BLOCKS: usize = 24;
 
+/// Bitmask flags for `vm_kirito_set_features` / `vm_kirito_get_features`.
+pub(crate) const KIRITO_FEAT_BRANCH_HINTS: u32 = 1 << 0;
+pub(crate) const KIRITO_FEAT_RELAXED_SIMD: u32 = 1 << 1;
+pub(crate) const KIRITO_FEAT_WIDE_ARITHMETIC: u32 = 1 << 2;
+pub(crate) const KIRITO_FEAT_TLB_REFILL: u32 = 1 << 3;
+const KIRITO_FEAT_KNOWN_MASK: u32 = KIRITO_FEAT_BRANCH_HINTS
+    | KIRITO_FEAT_RELAXED_SIMD
+    | KIRITO_FEAT_WIDE_ARITHMETIC
+    | KIRITO_FEAT_TLB_REFILL;
+
 #[derive(Clone, Copy)]
 enum ActiveJitBus {
     Single(*mut MachineBus),
@@ -586,6 +596,7 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
         }
 
         let is_smp = smp != 0;
+        let feats = st.kirito_features;
         let mut opts = CompileOptions {
             base_va: va_4k,
             page_size: JIT_CODE_PAGE_SIZE as u32,
@@ -603,7 +614,10 @@ pub unsafe extern "C" fn vm_kirito_compile_page(
             enable_base_cache: true,
             enable_structured_loops: true,
             side_exit_slow_mem: true,
-            enable_tlb_refill: false,
+            enable_tlb_refill: (feats & KIRITO_FEAT_TLB_REFILL) != 0,
+            enable_branch_hints: (feats & KIRITO_FEAT_BRANCH_HINTS) != 0,
+            enable_relaxed_simd: (feats & KIRITO_FEAT_RELAXED_SIMD) != 0,
+            enable_wide_arithmetic: (feats & KIRITO_FEAT_WIDE_ARITHMETIC) != 0,
             smp: is_smp,
             shared_memory_max_pages: if shared_memory_max_pages > 0 {
                 Some(shared_memory_max_pages)
@@ -862,6 +876,23 @@ pub extern "C" fn vm_kirito_entries_ptr() -> *const u32 {
 #[no_mangle]
 pub extern "C" fn vm_kirito_entries_len() -> u32 {
     try_with_state(0, |st| st.kirito_entries_out.len() as u32)
+}
+
+/// Configure runtime-probed Kirito compiler feature bitmask
+/// (bit 0 = branch hints, bit 1 = relaxed SIMD FMA, bit 2 = wide arithmetic, bit 3 = inline TLB refill).
+#[no_mangle]
+pub extern "C" fn vm_kirito_set_features(mask: u32) -> u32 {
+    let clamped = mask & KIRITO_FEAT_KNOWN_MASK;
+    try_with_state(0, |st| {
+        st.kirito_features = clamped;
+        st.kirito_features
+    })
+}
+
+/// Read the active Kirito compiler feature bitmask.
+#[no_mangle]
+pub extern "C" fn vm_kirito_get_features() -> u32 {
+    try_with_state(0, |st| st.kirito_features)
 }
 
 // ============================================================================

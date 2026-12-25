@@ -464,3 +464,415 @@ fn test_smp_inline_lse_cas_cntvct_and_fpcr_v8_execution() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn extract_section_payloads(wasm: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, String> {
+    if wasm.len() < 8 || &wasm[0..8] != b"\0asm\x01\x00\x00\x00" {
+        return Err("invalid wasm header".into());
+    }
+    let mut pos = 8usize;
+    let mut out = Vec::new();
+    while pos < wasm.len() {
+        let id = wasm[pos];
+        pos += 1;
+        let len = read_u32_leb(wasm, &mut pos)? as usize;
+        if pos + len > wasm.len() {
+            return Err("section overflows binary".into());
+        }
+        out.push((id, wasm[pos..pos + len].to_vec()));
+        pos += len;
+    }
+    Ok(out)
+}
+
+#[test]
+fn branch_hint_custom_section_encoding_and_v8_validation() {
+    // Include Fast-TLB load/store, a loop back-edge, and SMP STLR (wfe waiter wakeup guard).
+    let insns: [u32; 7] = [
+        0xF940_0022, // ldr x2, [x1]
+        0x9100_0442, // add x2, x2, #1
+        0xC89F_FC22, // stlr x2, [x1]
+        0xF100_0400, // subs x0, x0, #1
+        0x54FF_FF81, // b.ne -16 (loop)
+        0xD503_201F, // nop
+        0xD400_0002, // hvc #0
+    ];
+    let page = pack_insns(&insns);
+
+    let opts = CompileOptions {
+        base_va: 0x0000_0001_0000_0000,
+        page_size: 4096,
+        entry_offsets: vec![0],
+        side_exit_slow_mem: true,
+        enable_branch_hints: true,
+        smp: true,
+        shared_memory_max_pages: Some(256),
+        ..Default::default()
+    };
+    let compiled = compile_page(&page, &opts).expect("compile_page with branch hints failed");
+    validate_wasm_structure(&compiled.wasm_bytes).expect("structural validation failed");
+
+    let sections = extract_section_payloads(&compiled.wasm_bytes).expect("section parse failed");
+    let code_sec_pos = sections
+        .iter()
+        .position(|(id, _)| *id == 10)
+        .expect("missing Code section");
+    let mut hint_sec_pos = None;
+    let mut hint_payload = None;
+    for (idx, (id, payload)) in sections.iter().enumerate() {
+        if *id == 0 {
+            let mut p = 0usize;
+            let nlen = read_u32_leb(payload, &mut p).unwrap() as usize;
+            let name = std::str::from_utf8(&payload[p..p + nlen]).unwrap();
+            if name == "metadata.code.branch_hint" {
+                hint_sec_pos = Some(idx);
+                hint_payload = Some(&payload[p + nlen..]);
+            }
+        }
+    }
+    let hint_pos = hint_sec_pos.expect("missing metadata.code.branch_hint custom section");
+    assert!(
+        hint_pos < code_sec_pos,
+        "metadata.code.branch_hint custom section ({}) must precede Code section ({})",
+        hint_pos,
+        code_sec_pos
+    );
+
+    // Extract exported `run` function index and its body bytes from Code section.
+    let mut imported_funcs = 0u32;
+    let mut run_func_idx = None;
+    let mut run_body = Vec::new();
+    for (id, payload) in &sections {
+        let mut p = 0usize;
+        match *id {
+            2 => {
+                let count = read_u32_leb(payload, &mut p).unwrap();
+                for _ in 0..count {
+                    let mlen = read_u32_leb(payload, &mut p).unwrap() as usize;
+                    p += mlen;
+                    let nlen = read_u32_leb(payload, &mut p).unwrap() as usize;
+                    p += nlen;
+                    let kind = payload[p];
+                    p += 1;
+                    match kind {
+                        0x00 => {
+                            let _ = read_u32_leb(payload, &mut p).unwrap();
+                            imported_funcs += 1;
+                        }
+                        0x01 => {
+                            p += 1; // elem type
+                            let flags = payload[p];
+                            p += 1;
+                            let _ = read_u32_leb(payload, &mut p).unwrap();
+                            if (flags & 1) != 0 {
+                                let _ = read_u32_leb(payload, &mut p).unwrap();
+                            }
+                        }
+                        0x02 => {
+                            let flags = payload[p];
+                            p += 1;
+                            let _ = read_u32_leb(payload, &mut p).unwrap();
+                            if (flags & 1) != 0 {
+                                let _ = read_u32_leb(payload, &mut p).unwrap();
+                            }
+                        }
+                        other => panic!("unexpected import kind {}", other),
+                    }
+                }
+            }
+            7 => {
+                let count = read_u32_leb(payload, &mut p).unwrap();
+                for _ in 0..count {
+                    let nlen = read_u32_leb(payload, &mut p).unwrap() as usize;
+                    let name = std::str::from_utf8(&payload[p..p + nlen]).unwrap();
+                    p += nlen;
+                    let kind = payload[p];
+                    p += 1;
+                    let idx = read_u32_leb(payload, &mut p).unwrap();
+                    if kind == 0 && name == "run" {
+                        run_func_idx = Some(idx);
+                    }
+                }
+            }
+            10 => {
+                let count = read_u32_leb(payload, &mut p).unwrap();
+                let local_run_idx = run_func_idx.unwrap() - imported_funcs;
+                for i in 0..count {
+                    let blen = read_u32_leb(payload, &mut p).unwrap() as usize;
+                    if i == local_run_idx {
+                        run_body = payload[p..p + blen].to_vec();
+                    }
+                    p += blen;
+                }
+            }
+            _ => {}
+        }
+    }
+    let expected_run_idx = run_func_idx.expect("missing run export");
+    assert!(!run_body.is_empty());
+
+    // Parse every hint entry and verify strictly ascending offsets pointing to `if` (0x04) or `br_if` (0x0D).
+    let hp = hint_payload.unwrap();
+    let mut p = 0usize;
+    let fn_count = read_u32_leb(hp, &mut p).unwrap();
+    assert_eq!(fn_count, 1);
+    let hinted_fn = read_u32_leb(hp, &mut p).unwrap();
+    assert_eq!(hinted_fn, expected_run_idx);
+    let num_hints = read_u32_leb(hp, &mut p).unwrap();
+    assert!(num_hints >= 6, "expected multiple branch hints, got {}", num_hints);
+    let mut prev_off = None;
+    let mut saw_unlikely = false;
+    let mut saw_likely = false;
+    for _ in 0..num_hints {
+        let off = read_u32_leb(hp, &mut p).unwrap();
+        let size = read_u32_leb(hp, &mut p).unwrap();
+        assert_eq!(size, 1, "branch hint payload length must be 1");
+        let hint = hp[p];
+        p += 1;
+        assert!(hint == 0 || hint == 1, "invalid hint byte {}", hint);
+        if let Some(prev) = prev_off {
+            assert!(off > prev, "branch hint offsets must be strictly ascending");
+        }
+        prev_off = Some(off);
+        let op = run_body[off as usize];
+        assert!(
+            op == 0x04 || op == 0x0D,
+            "branch hint offset {} points to opcode 0x{:02x}, expected 0x04 (if) or 0x0D (br_if)",
+            off,
+            op
+        );
+        if hint == 0 {
+            saw_unlikely = true;
+        } else {
+            saw_likely = true;
+        }
+    }
+    assert_eq!(p, hp.len(), "trailing bytes in metadata.code.branch_hint payload");
+    assert!(saw_unlikely && saw_likely, "expected both unlikely (0x00) and likely (0x01) hints");
+
+    // Verify Node/V8 accepts the emitted module via WebAssembly.validate().
+    let bytes_js: Vec<String> = compiled.wasm_bytes.iter().map(|b| b.to_string()).collect();
+    let script = format!(
+        "const b = new Uint8Array([{}]); if (!WebAssembly.validate(b)) process.exit(1);",
+        bytes_js.join(",")
+    );
+    let out = std::process::Command::new("node")
+        .args(["-e", &script])
+        .output()
+        .expect("node must be available");
+    assert!(
+        out.status.success(),
+        "V8 rejected branch_hint module: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Disabling enable_branch_hints must omit the custom section completely.
+    let mut no_hint_opts = opts;
+    no_hint_opts.enable_branch_hints = false;
+    let compiled_no_hints = compile_page(&page, &no_hint_opts).unwrap();
+    let no_hint_sections = extract_section_payloads(&compiled_no_hints.wasm_bytes).unwrap();
+    assert!(
+        !no_hint_sections.iter().any(|(id, _)| *id == 0),
+        "branch_hint custom section must be omitted when enable_branch_hints is false"
+    );
+}
+
+#[test]
+fn relaxed_simd_fma_and_standard_tbl_swizzle_opcodes() {
+    // Exercise vector 3-same FMLA/FMLS (.4s, .2s, .2d), indexed FMLA/FMLS, scalar FMADD/FNMADD,
+    // and 1-register TBL (.16b, .8b).
+    let insns: [u32; 11] = [
+        0x4E22_CC20, // fmla v0.4s, v1.4s, v2.4s
+        0x4EA2_CC23, // fmls v3.4s, v1.4s, v2.4s
+        0x0E22_CC24, // fmla v4.2s, v1.2s, v2.2s
+        0x4E62_CC25, // fmla v5.2d, v1.2d, v2.2d
+        0x4EE2_CC26, // fmls v6.2d, v1.2d, v2.2d
+        0x4FA2_1827, // fmla v7.4s, v1.4s, v2.s[3]
+        0x4FC2_5028, // fmls v8.2d, v1.2d, v2.d[0]
+        0x1F02_0C29, // fmadd s9, s1, s2, s3
+        0x1F62_0C2A, // fnmadd d10, d1, d2, d3
+        0x4E02_002B, // tbl v11.16b, {v1.16b}, v2.16b
+        0x0E02_002C, // tbl v12.8b, {v1.16b}, v2.8b
+    ];
+    let page = pack_insns(&insns);
+
+    let relaxed_opts = CompileOptions {
+        base_va: 0x0000_0001_0000_0000,
+        page_size: 4096,
+        entry_offsets: vec![0],
+        enable_simd: true,
+        enable_relaxed_simd: true,
+        ..Default::default()
+    };
+    let compiled_relaxed = compile_page(&page, &relaxed_opts).expect("relaxed SIMD compile failed");
+    validate_wasm_structure(&compiled_relaxed.wasm_bytes).expect("structural validation failed");
+    assert_eq!(compiled_relaxed.stats.num_fallbacks, 0);
+
+    // Verify exact Relaxed SIMD FMA opcodes (`0xFD` + ULEB128 `0x105..0x108`) and standard swizzle (`0xFD 0x0E`).
+    assert!(find_subslice(&compiled_relaxed.wasm_bytes, &[0xFD, 0x85, 0x02]), "missing f32x4.relaxed_madd");
+    assert!(find_subslice(&compiled_relaxed.wasm_bytes, &[0xFD, 0x86, 0x02]), "missing f32x4.relaxed_nmadd");
+    assert!(find_subslice(&compiled_relaxed.wasm_bytes, &[0xFD, 0x87, 0x02]), "missing f64x2.relaxed_madd");
+    assert!(find_subslice(&compiled_relaxed.wasm_bytes, &[0xFD, 0x88, 0x02]), "missing f64x2.relaxed_nmadd");
+    assert!(find_subslice(&compiled_relaxed.wasm_bytes, &[0xFD, 0x0E]), "missing standard i8x16.swizzle for 1-reg TBL");
+    assert!(
+        !find_subslice(&compiled_relaxed.wasm_bytes, &[0xFD, 0x80, 0x02]),
+        "1-reg TBL must never emit i8x16.relaxed_swizzle (0xFD 0x100)"
+    );
+
+    // Software FMA helpers must NOT be emitted when Relaxed SIMD is active (only 1 defined function: `run`).
+    let relaxed_secs = extract_section_payloads(&compiled_relaxed.wasm_bytes).unwrap();
+    let func_sec = relaxed_secs.iter().find(|(id, _)| *id == 3).unwrap();
+    let mut sp = 0usize;
+    assert_eq!(read_u32_leb(&func_sec.1, &mut sp).unwrap(), 1);
+
+    // Baseline mode (enable_relaxed_simd = false) must omit 0x105..0x108 and include the 2 software FMA helpers.
+    let baseline_opts = CompileOptions {
+        enable_relaxed_simd: false,
+        ..relaxed_opts
+    };
+    let compiled_base = compile_page(&page, &baseline_opts).expect("baseline FMA compile failed");
+    assert!(!find_subslice(&compiled_base.wasm_bytes, &[0xFD, 0x85, 0x02]));
+    assert!(!find_subslice(&compiled_base.wasm_bytes, &[0xFD, 0x87, 0x02]));
+    assert!(find_subslice(&compiled_base.wasm_bytes, &[0xFD, 0x0E]));
+    let base_secs = extract_section_payloads(&compiled_base.wasm_bytes).unwrap();
+    let base_func_sec = base_secs.iter().find(|(id, _)| *id == 3).unwrap();
+    let mut bsp = 0usize;
+    assert_eq!(read_u32_leb(&base_func_sec.1, &mut bsp).unwrap(), 3);
+    assert!(
+        compiled_relaxed.wasm_bytes.len() < compiled_base.wasm_bytes.len(),
+        "Relaxed SIMD FMA binary ({}) must be smaller than software FMA fallback ({})",
+        compiled_relaxed.wasm_bytes.len(),
+        compiled_base.wasm_bytes.len()
+    );
+
+    // Verify Node/V8 accepts the Relaxed SIMD binary.
+    let bytes_js: Vec<String> = compiled_relaxed.wasm_bytes.iter().map(|b| b.to_string()).collect();
+    let script = format!(
+        "const b = new Uint8Array([{}]); if (!WebAssembly.validate(b)) process.exit(1);",
+        bytes_js.join(",")
+    );
+    let out = std::process::Command::new("node")
+        .args(["-e", &script])
+        .output()
+        .expect("node must be available");
+    assert!(
+        out.status.success(),
+        "V8 rejected Relaxed SIMD FMA module: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn wide_arithmetic_mulh_opcodes_and_jsc_edge_cases() {
+    let insns: [u32; 3] = [
+        0x9B42_7C23, // smulh x3, x1, x2
+        0x9BC2_7C24, // umulh x4, x1, x2
+        0xD400_0002, // hvc #0
+    ];
+    let page = pack_insns(&insns);
+
+    let wide_opts = CompileOptions {
+        base_va: 0x0000_0001_0000_0000,
+        page_size: 4096,
+        entry_offsets: vec![0],
+        enable_wide_arithmetic: true,
+        ..Default::default()
+    };
+    let compiled_wide = compile_page(&page, &wide_opts).expect("wide-arithmetic compile failed");
+    validate_wasm_structure(&compiled_wide.wasm_bytes).expect("structural validation failed");
+
+    let fallback_opts = CompileOptions {
+        enable_wide_arithmetic: false,
+        ..wide_opts
+    };
+    let compiled_fallback = compile_page(&page, &fallback_opts).expect("fallback mulh compile failed");
+    validate_wasm_structure(&compiled_fallback.wasm_bytes).expect("structural validation failed");
+
+    assert!(find_subslice(&compiled_wide.wasm_bytes, &[0xFC, 0x15]), "missing i64.mul_wide_s");
+    assert!(find_subslice(&compiled_wide.wasm_bytes, &[0xFC, 0x16]), "missing i64.mul_wide_u");
+    assert!(!find_subslice(&compiled_fallback.wasm_bytes, &[0xFC, 0x15]));
+    assert!(!find_subslice(&compiled_fallback.wasm_bytes, &[0xFC, 0x16]));
+    assert!(
+        compiled_wide.wasm_bytes.len() < compiled_fallback.wasm_bytes.len(),
+        "wide-arithmetic module ({}) should be smaller than 55-insn fallback ({})",
+        compiled_wide.wasm_bytes.len(),
+        compiled_fallback.wasm_bytes.len()
+    );
+
+    // If macOS WebKit JSC is installed on the host, execute exact SMULH/UMULH edge cases under
+    // `--useWasmWideArithmetic=true` and verify bit-exact parity against Rust i128/u128 math.
+    let jsc_path = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc";
+    if std::path::Path::new(jsc_path).exists() {
+        let cases: &[(u64, u64)] = &[
+            (0, 0),
+            (1, 1),
+            (u64::MAX, u64::MAX),
+            (u64::MAX, 2),
+            (i64::MIN as u64, i64::MIN as u64),
+            (i64::MIN as u64, (-1i64) as u64),
+            (i64::MIN as u64, i64::MAX as u64),
+            (i64::MAX as u64, i64::MAX as u64),
+            (0x0000_0001_0000_0000, 0x0000_0001_0000_0000),
+            (0xFFFF_FFFF_0000_0001, 0x8000_0000_FFFF_FFFF),
+            (0x1234_5678_9ABC_DEF0, 0xFEDC_BA98_7654_3210),
+        ];
+        let mut js_cases = Vec::new();
+        for &(a, b) in cases {
+            let want_s = (((a as i64) as i128).wrapping_mul((b as i64) as i128) >> 64) as u64;
+            let want_u = (((a as u128).wrapping_mul(b as u128)) >> 64) as u64;
+            js_cases.push(format!("[{}n, {}n, {}n, {}n]", a, b, want_s, want_u));
+        }
+        let bytes_js: Vec<String> = compiled_wide.wasm_bytes.iter().map(|b| b.to_string()).collect();
+        let script = format!(
+            r#"
+            const bytes = new Uint8Array([{}]);
+            const memory = new WebAssembly.Memory({{ initial: 4 }});
+            const table = new WebAssembly.Table({{ initial: 4, element: "anyfunc" }});
+            const dv = new DataView(memory.buffer);
+            const cpuPtr = 0x1000;
+            const mod = new WebAssembly.Module(bytes);
+            const inst = new WebAssembly.Instance(mod, {{
+              env: {{
+                memory,
+                jit_table: table,
+                jit_slow_load: () => 0n,
+                jit_slow_store: () => 0,
+                jit_slow_load_v128: () => 0,
+                jit_slow_store_v128: () => 0,
+                jit_interp_one: () => 1,
+                jit_dc_zva: () => 0,
+                jit_tlb_refill: () => 0,
+              }}
+            }});
+            const cases = [{}];
+            for (const [a, b, wantS, wantU] of cases) {{
+              dv.setBigUint64(cpuPtr + 8 * 1, a, true);
+              dv.setBigUint64(cpuPtr + 8 * 2, b, true);
+              dv.setBigUint64(cpuPtr + 272, 0x0000000100000000n, true);
+              dv.setInt32(cpuPtr + 808, 100, true);
+              inst.exports.run(cpuPtr, 0);
+              const gotS = dv.getBigUint64(cpuPtr + 8 * 3, true);
+              const gotU = dv.getBigUint64(cpuPtr + 8 * 4, true);
+              if (gotS !== wantS || gotU !== wantU) {{
+                throw new Error(`mulh mismatch for (${{a}}, ${{b}}): gotS=${{gotS}} wantS=${{wantS}} gotU=${{gotU}} wantU=${{wantU}}`);
+              }}
+            }}
+            "#,
+            bytes_js.join(","),
+            js_cases.join(",")
+        );
+        let out = std::process::Command::new(jsc_path)
+            .args(["--useWasmWideArithmetic=true", "-e", &script])
+            .output()
+            .expect("failed to execute jsc");
+        assert!(
+            out.status.success(),
+            "JSC wide-arithmetic SMULH/UMULH parity failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

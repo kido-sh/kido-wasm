@@ -1911,3 +1911,117 @@ fn diff_advsimd_widening_pairwise_indexed_scalar_and_fixed_point() {
         true,
     );
 }
+
+#[test]
+fn diff_relaxed_simd_fma_tbl_and_mulh_parity() {
+    let pack_f32x4 = |a: f32, b: f32, c: f32, d: f32| -> u128 {
+        (a.to_bits() as u128)
+            | ((b.to_bits() as u128) << 32)
+            | ((c.to_bits() as u128) << 64)
+            | ((d.to_bits() as u128) << 96)
+    };
+    let pack_f64x2 = |a: f64, b: f64| -> u128 {
+        (a.to_bits() as u128) | ((b.to_bits() as u128) << 64)
+    };
+
+    // 1. Relaxed SIMD FMA parity against kido-arm64-core across single-rounding edge values,
+    // negative zero, inf, and vector/indexed/scalar forms + 1-reg TBL zeroing for idx >= 16.
+    let fma_tbl_insns: [u32; 16] = [
+        0x4E21_CC04, // fmla v4.4s, v0.4s, v1.4s
+        0x4EA1_CC05, // fmls v5.4s, v0.4s, v1.4s
+        0x0E21_CC06, // fmla v6.2s, v0.2s, v1.2s
+        0x0EA1_CC07, // fmls v7.2s, v0.2s, v1.2s
+        0x4E63_CC48, // fmla v8.2d, v2.2d, v3.2d
+        0x4EE3_CC49, // fmls v9.2d, v2.2d, v3.2d
+        0x4FA1_180A, // fmla v10.4s, v0.4s, v1.s[3]
+        0x0F81_500B, // fmls v11.2s, v0.2s, v1.s[0]
+        0x4FC3_184C, // fmla v12.2d, v2.2d, v3.d[1]
+        0x4FC3_504D, // fmls v13.2d, v2.2d, v3.d[0]
+        0x1F01_140E, // fmadd  s14, s0, s1, s5
+        0x1F01_940F, // fmsub  s15, s0, s1, s5
+        0x1F21_1410, // fnmadd s16, s0, s1, s5
+        0x1F63_A451, // fnmsub d17, d2, d3, d9
+        0x4E13_0254, // tbl v20.16b, {v18.16b}, v19.16b
+        0x0E13_0255, // tbl v21.8b,  {v18.16b}, v19.8b
+    ];
+    let f32_sr = 1.0f32 + 2.0f32.powi(-12);
+    let f32_sr_c = -(1.0f32 + 2.0f32.powi(-11));
+    let f64_sr = 1.0f64 + 2.0f64.powi(-26);
+    let f64_sr_c = -(1.0f64 + 2.0f64.powi(-25));
+
+    for enable_relaxed in [true, false] {
+        let jit = assert_diff_exact(
+            if enable_relaxed { "relaxed_simd_fma_and_tbl" } else { "software_fma_and_tbl" },
+            &fma_tbl_insns,
+            |cpu, _| {
+                cpu.v[0] = pack_f32x4(f32_sr, -0.0, 3.25, f32::INFINITY);
+                cpu.v[1] = pack_f32x4(f32_sr, 0.0, -2.5, 2.0);
+                cpu.v[2] = pack_f64x2(f64_sr, -7.125);
+                cpu.v[3] = pack_f64x2(f64_sr, 3.5);
+                cpu.v[4] = pack_f32x4(f32_sr_c, -0.0, 10.0, -1.0);
+                cpu.v[5] = pack_f32x4(10.0, 0.0, -4.5, 1.0);
+                cpu.v[6] = pack_f32x4(f32_sr_c, 1.0, 99.0, 88.0);
+                cpu.v[7] = pack_f32x4(5.0, -2.0, 77.0, 66.0);
+                cpu.v[8] = pack_f64x2(f64_sr_c, 12.25);
+                cpu.v[9] = pack_f64x2(100.0, -50.0);
+                cpu.v[10] = pack_f32x4(1.0, 2.0, 3.0, 4.0);
+                cpu.v[11] = pack_f32x4(-1.0, 2.5, 11.0, 22.0);
+                cpu.v[12] = pack_f64x2(0.5, -0.25);
+                cpu.v[13] = pack_f64x2(4.0, -8.0);
+                cpu.v[18] = u128::from_le_bytes([
+                    0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+                    0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
+                ]);
+                // Mix valid indices (0..15) and out-of-range indices (16, 17, 127, 128, 255).
+                cpu.v[19] = u128::from_le_bytes([
+                    15, 0, 16, 7, 255, 1, 128, 17,
+                    127, 8, 31, 14, 200, 2, 16, 15,
+                ]);
+                cpu.v[21] = u128::MAX;
+            },
+            |opts| {
+                opts.enable_simd = true;
+                opts.enable_relaxed_simd = enable_relaxed;
+                opts.enable_branch_hints = true;
+            },
+            0,
+            0,
+            true,
+        );
+        assert_eq!(
+            jit.interp_calls, 1,
+            "all FMA and 1-reg TBL instructions must execute inline without fallback"
+        );
+    }
+
+    // 2. SMULH / UMULH exact edge cases in fallback mode (Node V8) against kido-arm64-core.
+    let mulh_insns: [u32; 2] = [
+        0x9B42_7C23, // smulh x3, x1, x2
+        0x9BC2_7C24, // umulh x4, x1, x2
+    ];
+    for &(a, b) in &[
+        (0u64, 0u64),
+        (u64::MAX, u64::MAX),
+        (i64::MIN as u64, i64::MIN as u64),
+        (i64::MIN as u64, (-1i64) as u64),
+        (i64::MIN as u64, i64::MAX as u64),
+        (0xFFFF_FFFF_0000_0001u64, 0x8000_0000_FFFF_FFFFu64),
+    ] {
+        let jit = assert_diff_exact(
+            "mulh_fallback_edges",
+            &mulh_insns,
+            |cpu, _| {
+                cpu.x[1] = a;
+                cpu.x[2] = b;
+            },
+            |opts| {
+                opts.enable_wide_arithmetic = false;
+                opts.enable_branch_hints = true;
+            },
+            0,
+            0,
+            true,
+        );
+        assert_eq!(jit.interp_calls, 1);
+    }
+}

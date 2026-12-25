@@ -11,7 +11,9 @@ use crate::cfg::{
     BasicBlock, BlockTerm, PageCfg,
 };
 use crate::decode::{decode_bitmasks, sign_extend};
-use crate::wasm_emit::{BlockType, FuncBuilder, ModuleBuilder, ValType};
+use crate::wasm_emit::{
+    BlockType, FuncBuilder, ModuleBuilder, ValType, BRANCH_HINT_LIKELY, BRANCH_HINT_UNLIKELY,
+};
 use std::collections::HashMap;
 
 /// Keying convention for `JitChainEntry.va` in `jit_chain_ptr`.
@@ -57,6 +59,14 @@ pub struct CompileOptions {
     /// On a Fast-TLB miss inside `emit_fast_tlb_lookup`, attempt a pure no-fault
     /// `env.jit_tlb_refill(cpu_ptr, va, is_write)` refill-and-retry before taking `$SlowMemExit`.
     pub enable_tlb_refill: bool,
+    /// Emit WebAssembly `"metadata.code.branch_hint"` custom section marking hot/cold branches.
+    pub enable_branch_hints: bool,
+    /// Emit WebAssembly Relaxed SIMD FMA (`f32x4.relaxed_{madd,nmadd}`, `f64x2.relaxed_{madd,nmadd}`)
+    /// when single-rounding hardware FMA has been runtime-probed on the host engine.
+    pub enable_relaxed_simd: bool,
+    /// Emit WebAssembly `wide-arithmetic` (`i64.mul_wide_{s,u}`) for `SMULH`/`UMULH` when
+    /// supported by the host engine.
+    pub enable_wide_arithmetic: bool,
     /// Enable multi-vCPU SharedArrayBuffer SMP memory model (atomic loads/stores, `atomic.fence`,
     /// and safe `jit_interp_one` delegation for `DSB`/`SEV`/LSE/`CAS`).
     pub smp: bool,
@@ -83,6 +93,9 @@ impl Default for CompileOptions {
             enable_structured_loops: true,
             side_exit_slow_mem: false,
             enable_tlb_refill: false,
+            enable_branch_hints: true,
+            enable_relaxed_simd: false,
+            enable_wide_arithmetic: false,
             smp: false,
             shared_memory_max_pages: None,
             max_wasm_bytes: 0,
@@ -474,7 +487,8 @@ fn compile_from_cfg(cfg: PageCfg, opts: &CompileOptions) -> Result<CompiledPage,
     );
 
     // Optional globals for exact f64 FMA fallback and 2-way inline PIC caches.
-    let g_fma_fallback = if cfg.uses_fma_f64 && !opts.fp_trapped {
+    let use_relaxed_fma = opts.enable_simd && opts.enable_relaxed_simd;
+    let g_fma_fallback = if cfg.uses_fma_f64 && !opts.fp_trapped && !use_relaxed_fma {
         Some(mb.add_global_i32(true, 0))
     } else {
         None
@@ -498,8 +512,8 @@ fn compile_from_cfg(cfg: PageCfg, opts: &CompileOptions) -> Result<CompiledPage,
         }
     }
 
-    // Optional internal exact IEEE-754 FMA helpers.
-    let fn_fma_f32 = if cfg.uses_fma_f32 && !opts.fp_trapped {
+    // Optional internal exact IEEE-754 FMA helpers (omitted when Relaxed SIMD hardware FMA is active).
+    let fn_fma_f32 = if cfg.uses_fma_f32 && !opts.fp_trapped && !use_relaxed_fma {
         let ty = mb.add_type(&[ValType::F32, ValType::F32, ValType::F32], &[ValType::F32]);
         let body = crate::fp_simd::build_fma_f32_helper();
         Some(mb.add_func(ty, body))
@@ -507,7 +521,7 @@ fn compile_from_cfg(cfg: PageCfg, opts: &CompileOptions) -> Result<CompiledPage,
         None
     };
 
-    let fn_fma_f64 = if cfg.uses_fma_f64 && !opts.fp_trapped {
+    let fn_fma_f64 = if cfg.uses_fma_f64 && !opts.fp_trapped && !use_relaxed_fma {
         let ty = mb.add_type(&[ValType::F64, ValType::F64, ValType::F64], &[ValType::F64]);
         let body = crate::fp_simd::build_fma_f64_helper(g_fma_fallback.unwrap());
         Some(mb.add_func(ty, body))
@@ -577,8 +591,8 @@ fn compile_from_cfg(cfg: PageCfg, opts: &CompileOptions) -> Result<CompiledPage,
     );
     ctx.compile_run_function();
 
-    let run_body = ctx.fb.finish_body();
-    let run_fn_idx = mb.add_func(ty_run, run_body);
+    let (run_body, run_hints) = ctx.fb.finish_body_with_hints();
+    let run_fn_idx = mb.add_func_with_hints(ty_run, run_body, run_hints);
     mb.export_func("run", run_fn_idx);
 
     let wasm_bytes = mb.finish();
@@ -875,6 +889,23 @@ impl<'a> CompilerCtx<'a> {
     pub(crate) fn push_if(&mut self, bt: BlockType) {
         self.fb.if_(bt);
         self.labels.push(LabelKind::Temp);
+    }
+    #[inline]
+    pub(crate) fn push_if_hinted(&mut self, bt: BlockType, hint: u8) {
+        if self.opts.enable_branch_hints {
+            self.fb.if_hinted(bt, hint);
+        } else {
+            self.fb.if_(bt);
+        }
+        self.labels.push(LabelKind::Temp);
+    }
+    #[inline]
+    pub(crate) fn emit_br_if_hinted(&mut self, depth: u32, hint: u8) {
+        if self.opts.enable_branch_hints {
+            self.fb.br_if_hinted(depth, hint);
+        } else {
+            self.fb.br_if(depth);
+        }
     }
     #[inline]
     pub(crate) fn pop_end(&mut self) {
@@ -1328,7 +1359,7 @@ impl<'a> CompilerCtx<'a> {
         self.fb.local_get(self.l_t32_a);
         self.fb.i32_const(0);
         self.fb.i32_lt_s();
-        self.push_if(BlockType::Void);
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
         // Miss: write BranchMiss without clobbering any GPRs!
         self.fb.local_get(self.l_cpu);
         self.emit_va(self.cfg.base_va);
@@ -1821,7 +1852,7 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.local_get(self.l_budget);
                 self.fb.i32_const(0);
                 self.fb.i32_le_s();
-                self.push_if(BlockType::Void);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
                 self.emit_br_budget_exit_const(target_va, true);
                 self.pop_end();
             }
@@ -2005,7 +2036,7 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.local_get(self.l_budget);
                 self.fb.i32_const(0);
                 self.fb.i32_gt_s();
-                self.fb.br_if(loop_depth + 1);
+                self.emit_br_if_hinted(loop_depth + 1, BRANCH_HINT_LIKELY);
                 self.emit_br_budget_exit_const(taken_va, true);
                 self.pop_end();
 
@@ -2088,7 +2119,7 @@ impl<'a> CompilerCtx<'a> {
         self.fb.local_get(self.l_budget);
         self.fb.i32_const(0);
         self.fb.i32_le_s();
-        self.push_if(BlockType::Void);
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
         self.emit_br_budget_exit_dynamic(self.l_t64_a, true);
         self.pop_end();
 
@@ -2163,7 +2194,7 @@ impl<'a> CompilerCtx<'a> {
             self.fb.local_get(self.l_budget);
             self.fb.i32_const(0);
             self.fb.i32_le_s();
-            self.push_if(BlockType::Void);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
             self.emit_exit_dynamic_pc(target_loc, EXIT_BUDGET_EXPIRED, true);
             self.pop_end();
         }
@@ -4602,6 +4633,21 @@ impl<'a> CompilerCtx<'a> {
 
     /// Exact 64x64 -> high 64 bits (`UMULH` / `SMULH`).
     fn emit_mulh(&mut self, rn: u32, rm: u32, signed: bool) {
+        if self.opts.enable_wide_arithmetic {
+            self.emit_read_gpr(rn);
+            self.emit_read_gpr(rm);
+            if signed {
+                self.fb.i64_mul_wide_s();
+            } else {
+                self.fb.i64_mul_wide_u();
+            }
+            // Stack returns `(lo, hi)` with `hi` on top.
+            self.fb.local_set(self.l_t64_a);
+            self.fb.drop();
+            self.fb.local_get(self.l_t64_a);
+            return;
+        }
+
         self.emit_read_gpr(rn);
         self.fb.local_set(self.l_t64_a); // a
         self.emit_read_gpr(rm);
@@ -4859,7 +4905,7 @@ impl<'a> CompilerCtx<'a> {
         // If write and excl_valid != 0 -> bail to slow path (0)!
         if is_write && check_excl {
             self.fb.local_get(self.l_excl_valid.unwrap());
-            self.push_if(BlockType::Void);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
             self.fb.i32_const(0);
             self.fb.br(1);
             self.pop_end();
@@ -4872,13 +4918,14 @@ impl<'a> CompilerCtx<'a> {
             self.fb.i32_const((access_bytes - 1) as i32);
             self.fb.i32_sub();
             self.fb.i32_gt_u();
-            self.push_if(BlockType::Void);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
             self.fb.i32_const(0);
             self.fb.br(1);
             self.pop_end();
         }
 
         // 1. Check dedicated SP/FP/MRU same-page host pointer cache (1 register compare!)
+        // Leave unhinted so MRU misses into the inline Fast-TLB probe remain hot on pointer-chasing workloads.
         if let Some(c) = cache {
             self.fb.local_get(l_va_page);
             self.fb.local_get(c.page);
@@ -4927,7 +4974,7 @@ impl<'a> CompilerCtx<'a> {
         self.fb.i32_eq();
         self.fb.i32_and();
 
-        self.push_if(BlockType::I32);
+        self.push_if_hinted(BlockType::I32, BRANCH_HINT_LIKELY);
         // Fast-TLB HIT! Load host_ram_ptr, populate base cache, compute host_addr = host_ram_ptr + page_off!
         self.fb.local_get(l_tlb_entry);
         self.fb.i32_load(2, TLB_OFF_HOST_RAM_PTR);
@@ -4947,7 +4994,7 @@ impl<'a> CompilerCtx<'a> {
             self.fb.i32_const(if is_write { 1 } else { 0 });
             self.fb.call(FN_TLB_REFILL);
             self.fb.local_tee(l_host_addr);
-            self.push_if(BlockType::I32);
+            self.push_if_hinted(BlockType::I32, BRANCH_HINT_LIKELY);
             if let Some(c) = cache {
                 self.fb.local_get(l_host_addr);
                 self.fb.local_set(c.host);
@@ -4983,7 +5030,7 @@ impl<'a> CompilerCtx<'a> {
         self.push_if(BlockType::Void);
         self.fb.local_get(self.l_t32_a);
         self.fb.i32_atomic_load(0);
-        self.push_if(BlockType::Void);
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
         self.fb.local_get(self.l_cpu);
         self.fb.i32_load(2, OFF_SEV_EPOCH_PTR);
         self.fb.local_tee(self.l_t32_b);
@@ -5215,7 +5262,7 @@ impl<'a> CompilerCtx<'a> {
         let l_host = self.l_host_addr.unwrap();
 
         self.emit_fast_tlb_lookup(slot, false, size);
-        self.push_if(BlockType::I64);
+        self.push_if_hinted(BlockType::I64, BRANCH_HINT_LIKELY);
         self.fb.local_get(l_host);
         match size {
             1 => self.fb.i64_load8_u(0),
@@ -5237,7 +5284,7 @@ impl<'a> CompilerCtx<'a> {
         let l_host = self.l_host_addr.unwrap();
 
         self.emit_fast_tlb_lookup(slot, true, size);
-        self.push_if(BlockType::Void);
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
         self.fb.local_get(l_host);
         self.fb.local_get(val_loc);
         match size {
@@ -5266,7 +5313,7 @@ impl<'a> CompilerCtx<'a> {
 
         let slot = Self::base_slot_for_reg(rt);
         self.emit_fast_tlb_lookup(slot, true, 64);
-        self.push_if(BlockType::Void);
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
         self.fb.local_get(l_host);
         self.fb.i32_const(0);
         self.fb.i32_const(64);
@@ -5301,7 +5348,7 @@ impl<'a> CompilerCtx<'a> {
 
         if self.opts.enable_simd {
             self.emit_fast_tlb_lookup(slot, false, 16);
-            self.push_if(BlockType::Void);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
             self.fb.local_get(l_host);
             self.fb.v128_load(0, 0);
             self.emit_write_v128(rt);
@@ -5353,7 +5400,7 @@ impl<'a> CompilerCtx<'a> {
 
         if self.opts.enable_simd {
             self.emit_fast_tlb_lookup(slot, true, 16);
-            self.push_if(BlockType::Void);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
             self.fb.local_get(l_host);
             self.emit_read_v128(rt);
             self.fb.v128_store(0, 0);
@@ -5473,7 +5520,7 @@ impl<'a> CompilerCtx<'a> {
                     self.fb.i32_eqz();
                     self.fb.i32_and();
                 }
-                self.push_if(BlockType::Void);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
                 if l == 1 {
                     self.fb.local_get(l_host);
                     match bytes {
@@ -5551,7 +5598,7 @@ impl<'a> CompilerCtx<'a> {
                     self.fb.i32_eqz();
                     self.fb.i32_and();
                 }
-                self.push_if(BlockType::Void);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
                 // expected (masked for subword comparison) -> l_t64_b
                 self.emit_read_gpr(rs);
                 if bytes < 8 {
@@ -5612,7 +5659,7 @@ impl<'a> CompilerCtx<'a> {
 
             self.emit_materialize_lazy_flags();
             self.emit_fast_tlb_lookup(slot, true, bytes);
-            self.push_if(BlockType::Void);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
             self.fb.local_get(l_host);
             match bytes {
                 1 => self.fb.i64_load8_u(0),
@@ -5658,7 +5705,7 @@ impl<'a> CompilerCtx<'a> {
 
             if l == 1 {
                 self.emit_fast_tlb_lookup_inner(slot, false, bytes, false);
-                self.push_if(BlockType::Void);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
                 self.fb.local_get(l_host);
                 match bytes {
                     1 => self.fb.i64_load8_u(0),
@@ -5683,7 +5730,7 @@ impl<'a> CompilerCtx<'a> {
             } else {
                 // `STXR`/`STLXR`: check write permissions & !SMC (skipping `excl_valid != 0` guard!).
                 self.emit_fast_tlb_lookup_inner(slot, true, bytes, false);
-                self.push_if(BlockType::Void);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
                 self.fb.local_get(l_excl);
                 self.fb.local_get(l_host);
                 self.fb.i32_const(!63i32);
@@ -5795,7 +5842,7 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.i32_eqz();
                 self.fb.i32_and();
             }
-            self.push_if(BlockType::Void);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
             if opc == 0 {
                 self.fb.local_get(l_host);
                 self.emit_read_gpr(rt);
@@ -5967,7 +6014,7 @@ impl<'a> CompilerCtx<'a> {
             self.emit_materialize_lazy_flags();
             if is_load {
                 self.emit_fast_tlb_lookup(slot, false, total_bytes);
-                self.push_if(BlockType::Void);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
                 match scale {
                     2 => {
                         self.fb.local_get(l_host);
@@ -6020,7 +6067,7 @@ impl<'a> CompilerCtx<'a> {
             } else {
                 // SIMD STP
                 self.emit_fast_tlb_lookup(slot, true, total_bytes);
-                self.push_if(BlockType::Void);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
                 match scale {
                     2 => {
                         self.fb.local_get(l_host);
@@ -6077,7 +6124,7 @@ impl<'a> CompilerCtx<'a> {
         // Integer LDP / STP / LDPSW / LDNP / STNP
         if is_load {
             self.emit_fast_tlb_lookup(slot, false, total_bytes);
-            self.push_if(BlockType::Void);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
             self.fb.local_get(l_host);
             if scale == 2 {
                 if opc == 1 { self.fb.i64_load32_s(0, 0); } else { self.fb.i64_load32_u(0, 0); }
@@ -6135,7 +6182,7 @@ impl<'a> CompilerCtx<'a> {
             self.fb.local_set(self.l_t64_c);
 
             self.emit_fast_tlb_lookup(slot, true, total_bytes);
-            self.push_if(BlockType::Void);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
             self.fb.local_get(l_host);
             self.fb.local_get(self.l_t64_b);
             if scale == 2 { self.fb.i64_store32(0, 0); } else { self.fb.i64_store(0, 0); }
@@ -6193,7 +6240,7 @@ impl<'a> CompilerCtx<'a> {
                     self.fb.i32_eqz();
                     self.fb.i32_and();
                 }
-                self.push_if(BlockType::Void);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
                 self.fb.local_get(l_host);
                 match bytes {
                     1 => {
@@ -6402,7 +6449,7 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.i32_eqz();
                 self.fb.i32_and();
             }
-            self.push_if(BlockType::Void);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
             self.fb.local_get(l_host);
             self.emit_read_gpr(rs);
             if o3 == 0 && opc == 1 {
@@ -6449,7 +6496,7 @@ impl<'a> CompilerCtx<'a> {
 
         self.emit_materialize_lazy_flags();
         self.emit_fast_tlb_lookup(slot, true, bytes);
-        self.push_if(BlockType::Void);
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
 
         // old -> l_t64_a
         self.fb.local_get(l_host);
@@ -6587,7 +6634,7 @@ impl<'a> CompilerCtx<'a> {
 
         self.emit_materialize_lazy_flags();
         self.emit_fast_tlb_lookup(slot, !is_load, total_bytes);
-        self.push_if(BlockType::Void);
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
         for r in 0..nregs {
             let vreg = (rt + r) & 31;
             let byte_off = r * datasize;

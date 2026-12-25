@@ -3,7 +3,7 @@
 use crate::abi::off_v;
 use crate::compile::{CompilerCtx, LazyFlags};
 use crate::decode::{decode_advsimd_mod_imm, vfp_expand_imm_f32_bits, vfp_expand_imm_f64_bits};
-use crate::wasm_emit::{BlockType, FuncBuilder, ValType};
+use crate::wasm_emit::{BlockType, FuncBuilder, ValType, BRANCH_HINT_UNLIKELY};
 
 /// Internal exact IEEE-754 `fma_f32(a: f32, b: f32, c: f32) -> f32` helper.
 ///
@@ -518,6 +518,25 @@ impl<'a> CompilerCtx<'a> {
 
             match ftype {
                 0 => {
+                    if self.opts.enable_simd && self.opts.enable_relaxed_simd {
+                        self.emit_read_v_f32(rn);
+                        self.fb.f32x4_splat();
+                        self.emit_read_v_f32(rm);
+                        self.fb.f32x4_splat();
+                        self.emit_read_v_f32(ra);
+                        if o1 == 1 {
+                            self.fb.f32_neg();
+                        }
+                        self.fb.f32x4_splat();
+                        if o1 != o0 {
+                            self.fb.f32x4_relaxed_nmadd();
+                        } else {
+                            self.fb.f32x4_relaxed_madd();
+                        }
+                        self.fb.f32x4_extract_lane(0);
+                        self.emit_write_v_f32(rd);
+                        return true;
+                    }
                     let Some(fma_fn) = self.fn_fma_f32 else { return false };
                     self.emit_read_v_f32(rn);
                     if (o1 == 0 && o0 == 1) || (o1 == 1 && o0 == 0) {
@@ -533,6 +552,25 @@ impl<'a> CompilerCtx<'a> {
                     return true;
                 }
                 1 => {
+                    if self.opts.enable_simd && self.opts.enable_relaxed_simd {
+                        self.emit_read_v_f64(rn);
+                        self.fb.f64x2_splat();
+                        self.emit_read_v_f64(rm);
+                        self.fb.f64x2_splat();
+                        self.emit_read_v_f64(ra);
+                        if o1 == 1 {
+                            self.fb.f64_neg();
+                        }
+                        self.fb.f64x2_splat();
+                        if o1 != o0 {
+                            self.fb.f64x2_relaxed_nmadd();
+                        } else {
+                            self.fb.f64x2_relaxed_madd();
+                        }
+                        self.fb.f64x2_extract_lane(0);
+                        self.emit_write_v_f64(rd);
+                        return true;
+                    }
                     let Some(fma_fn) = self.fn_fma_f64 else { return false };
                     let g_fb = self.g_fma_fallback.unwrap();
                     self.emit_read_v_f64(rn);
@@ -548,7 +586,7 @@ impl<'a> CompilerCtx<'a> {
                     let tmp = self.l_f64_b.unwrap();
                     self.fb.local_set(tmp);
                     self.fb.global_get(g_fb);
-                    self.push_if(BlockType::Void);
+                    self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
                     self.emit_interp_fallback_inline_fp(pc);
                     self.fb.else_();
                     self.fb.local_get(tmp);
@@ -1205,6 +1243,23 @@ impl<'a> CompilerCtx<'a> {
             return true;
         }
 
+        // 1b. Single-register table lookup `TBL Vd.{8B,16B}, {Vn.16B}, Vm.{8B,16B}`.
+        // Uses standard `i8x16.swizzle` (0xFD 0x0E) which guarantees zeroing indices >= 16.
+        if (insn & 0xBFE0_8C00) == 0x0E00_0000 {
+            let len = ((insn >> 13) & 3) + 1;
+            let is_tbx = ((insn >> 12) & 1) != 0;
+            if len == 1 && !is_tbx {
+                let rm = (insn >> 16) & 0x1F;
+                self.emit_read_v128(rn);
+                self.emit_read_v128(rm);
+                self.fb.i8x16_swizzle();
+                self.emit_mask_q(q);
+                self.emit_write_v128(rd);
+                return true;
+            }
+            return false;
+        }
+
         // 2. Copy: DUP (element/general), INS (general/element), UMOV, SMOV
         if (insn & 0x9FE0_8400) == 0x0E00_0400 {
             let op = u;
@@ -1548,8 +1603,30 @@ impl<'a> CompilerCtx<'a> {
                 return true;
             }
             // FMLA (0b0001) / FMLS (0b0101) per-lane exact IEEE-754 FMA
-            let Some(fma_fn) = self.fn_fma_f32 else { return false };
             let is_sub = opcode == 0b0101;
+            if self.opts.enable_relaxed_simd {
+                let b = idx * 4;
+                let shuf = [
+                    b, b + 1, b + 2, b + 3,
+                    b, b + 1, b + 2, b + 3,
+                    b, b + 1, b + 2, b + 3,
+                    b, b + 1, b + 2, b + 3,
+                ];
+                self.emit_read_v128(rn);
+                self.emit_read_v128(rm);
+                self.emit_read_v128(rm);
+                self.fb.i8x16_shuffle(shuf);
+                self.emit_read_v128(rd);
+                if is_sub {
+                    self.fb.f32x4_relaxed_nmadd();
+                } else {
+                    self.fb.f32x4_relaxed_madd();
+                }
+                self.emit_mask_q(q);
+                self.emit_write_v128(rd);
+                return true;
+            }
+            let Some(fma_fn) = self.fn_fma_f32 else { return false };
             let nlanes = if q { 4u8 } else { 2u8 };
             let elem_loc = self.l_f32_b.unwrap();
             let out = self.l_v128_b.unwrap();
@@ -1594,9 +1671,28 @@ impl<'a> CompilerCtx<'a> {
                 self.emit_write_v128(rd);
                 return true;
             }
+            let is_sub = opcode == 0b0101;
+            if self.opts.enable_relaxed_simd {
+                let b = idx * 8;
+                let shuf = [
+                    b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7,
+                    b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7,
+                ];
+                self.emit_read_v128(rn);
+                self.emit_read_v128(rm);
+                self.emit_read_v128(rm);
+                self.fb.i8x16_shuffle(shuf);
+                self.emit_read_v128(rd);
+                if is_sub {
+                    self.fb.f64x2_relaxed_nmadd();
+                } else {
+                    self.fb.f64x2_relaxed_madd();
+                }
+                self.emit_write_v128(rd);
+                return true;
+            }
             let Some(fma_fn) = self.fn_fma_f64 else { return false };
             let g_fb = self.g_fma_fallback.unwrap();
-            let is_sub = opcode == 0b0101;
             let elem_loc = self.l_f64_b.unwrap();
             let out = self.l_v128_b.unwrap();
             let fb_any = self.l_t32_a;
@@ -1626,7 +1722,7 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.local_set(fb_any);
             }
             self.fb.local_get(fb_any);
-            self.push_if(BlockType::Void);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
             self.emit_interp_fallback_inline_fp(pc);
             self.fb.else_();
             self.fb.local_get(out);
@@ -1699,6 +1795,23 @@ impl<'a> CompilerCtx<'a> {
                     self.emit_write_v_f32(rd);
                     return true;
                 }
+                if self.opts.enable_relaxed_simd {
+                    self.emit_read_v_f32(rn);
+                    self.fb.f32x4_splat();
+                    self.emit_read_v128(rm);
+                    self.fb.f32x4_extract_lane(idx);
+                    self.fb.f32x4_splat();
+                    self.emit_read_v_f32(rd);
+                    self.fb.f32x4_splat();
+                    if opcode == 0b0101 {
+                        self.fb.f32x4_relaxed_nmadd();
+                    } else {
+                        self.fb.f32x4_relaxed_madd();
+                    }
+                    self.fb.f32x4_extract_lane(0);
+                    self.emit_write_v_f32(rd);
+                    return true;
+                }
                 let Some(fma_fn) = self.fn_fma_f32 else { return false };
                 self.emit_read_v_f32(rn);
                 if opcode == 0b0101 {
@@ -1721,6 +1834,23 @@ impl<'a> CompilerCtx<'a> {
                     self.emit_write_v_f64(rd);
                     return true;
                 }
+                if self.opts.enable_relaxed_simd {
+                    self.emit_read_v_f64(rn);
+                    self.fb.f64x2_splat();
+                    self.emit_read_v128(rm);
+                    self.fb.f64x2_extract_lane(idx);
+                    self.fb.f64x2_splat();
+                    self.emit_read_v_f64(rd);
+                    self.fb.f64x2_splat();
+                    if opcode == 0b0101 {
+                        self.fb.f64x2_relaxed_nmadd();
+                    } else {
+                        self.fb.f64x2_relaxed_madd();
+                    }
+                    self.fb.f64x2_extract_lane(0);
+                    self.emit_write_v_f64(rd);
+                    return true;
+                }
                 let Some(fma_fn) = self.fn_fma_f64 else { return false };
                 let g_fb = self.g_fma_fallback.unwrap();
                 self.emit_read_v_f64(rn);
@@ -1734,7 +1864,7 @@ impl<'a> CompilerCtx<'a> {
                 let tmp = self.l_f64_b.unwrap();
                 self.fb.local_set(tmp);
                 self.fb.global_get(g_fb);
-                self.push_if(BlockType::Void);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
                 self.emit_interp_fallback_inline_fp(pc);
                 self.fb.else_();
                 self.fb.local_get(tmp);
@@ -2158,8 +2288,21 @@ impl<'a> CompilerCtx<'a> {
                     if !sz_bit { self.fb.f32x4_gt(); } else { self.fb.f64x2_gt(); }
                 }
                 (false, _, 0b11001) => {
-                    // FMLA (is_sub=false) / FMLS (is_sub=true): per-lane exact IEEE-754 FMA!
+                    // FMLA (is_sub=false) / FMLS (is_sub=true): Relaxed SIMD FMA or per-lane exact IEEE-754 FMA.
                     if !sz_bit {
+                        if self.opts.enable_relaxed_simd {
+                            self.emit_read_v128(rn);
+                            self.emit_read_v128(rm);
+                            self.emit_read_v128(rd);
+                            if is_sub {
+                                self.fb.f32x4_relaxed_nmadd();
+                            } else {
+                                self.fb.f32x4_relaxed_madd();
+                            }
+                            self.emit_mask_q(q);
+                            self.emit_write_v128(rd);
+                            return true;
+                        }
                         let Some(fma_fn) = self.fn_fma_f32 else { return false };
                         let nlanes = if q { 4u8 } else { 2u8 };
                         let out = self.l_v128_a.unwrap();
@@ -2182,6 +2325,18 @@ impl<'a> CompilerCtx<'a> {
                         self.emit_write_v128(rd);
                         return true;
                     } else {
+                        if self.opts.enable_relaxed_simd {
+                            self.emit_read_v128(rn);
+                            self.emit_read_v128(rm);
+                            self.emit_read_v128(rd);
+                            if is_sub {
+                                self.fb.f64x2_relaxed_nmadd();
+                            } else {
+                                self.fb.f64x2_relaxed_madd();
+                            }
+                            self.emit_write_v128(rd);
+                            return true;
+                        }
                         let Some(fma_fn) = self.fn_fma_f64 else { return false };
                         let g_fb = self.g_fma_fallback.unwrap();
                         let out = self.l_v128_a.unwrap();
@@ -2208,7 +2363,7 @@ impl<'a> CompilerCtx<'a> {
                             self.fb.local_set(fb_any);
                         }
                         self.fb.local_get(fb_any);
-                        self.push_if(BlockType::Void);
+                        self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
                         self.emit_interp_fallback_inline_fp(pc);
                         self.fb.else_();
                         self.fb.local_get(out);

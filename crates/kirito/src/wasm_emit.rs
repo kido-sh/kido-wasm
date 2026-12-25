@@ -146,11 +146,17 @@ fn write_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
+/// WebAssembly `metadata.code.branch_hint` branch-taken probability byte: unlikely (`0x00`).
+pub const BRANCH_HINT_UNLIKELY: u8 = 0x00;
+/// WebAssembly `metadata.code.branch_hint` branch-taken probability byte: likely (`0x01`).
+pub const BRANCH_HINT_LIKELY: u8 = 0x01;
+
 /// Local variable allocator + bytecode buffer for a single Wasm function.
 pub struct FuncBuilder {
     param_count: u32,
     locals: Vec<ValType>,
     pub code: Vec<u8>,
+    branch_hints: Vec<(u32, u8)>,
 }
 
 impl FuncBuilder {
@@ -159,6 +165,7 @@ impl FuncBuilder {
             param_count,
             locals: Vec::with_capacity(64),
             code: Vec::with_capacity(4096),
+            branch_hints: Vec::new(),
         }
     }
 
@@ -170,8 +177,9 @@ impl FuncBuilder {
         idx
     }
 
-    /// Encode the function body (local declarations + code + terminating `end`).
-    pub fn finish_body(&self) -> Vec<u8> {
+    /// Encode the function body (local declarations + code + terminating `end`) along with
+    /// branch hints whose offsets are shifted to byte 0 of the encoded function body.
+    pub fn finish_body_with_hints(&self) -> (Vec<u8>, Vec<(u32, u8)>) {
         // Run-length encode local declarations by ValType.
         let mut runs: Vec<(u32, ValType)> = Vec::new();
         for &ty in &self.locals {
@@ -190,9 +198,21 @@ impl FuncBuilder {
             write_u32_leb(&mut body, count);
             body.push(ty as u8);
         }
+        let locals_prefix_len = body.len() as u32;
         body.extend_from_slice(&self.code);
         body.push(0x0B); // end function
-        body
+
+        let hints = self
+            .branch_hints
+            .iter()
+            .map(|&(code_off, hint)| (code_off + locals_prefix_len, hint))
+            .collect();
+        (body, hints)
+    }
+
+    /// Encode the function body (local declarations + code + terminating `end`).
+    pub fn finish_body(&self) -> Vec<u8> {
+        self.finish_body_with_hints().0
     }
 
     // ---- Control flow ----
@@ -220,6 +240,13 @@ impl FuncBuilder {
         self.code.push(bt as u8);
     }
     #[inline]
+    pub fn if_hinted(&mut self, bt: BlockType, hint: u8) {
+        let off = self.code.len() as u32;
+        self.branch_hints.push((off, hint & 1));
+        self.code.push(0x04);
+        self.code.push(bt as u8);
+    }
+    #[inline]
     pub fn else_(&mut self) {
         self.code.push(0x05);
     }
@@ -234,6 +261,13 @@ impl FuncBuilder {
     }
     #[inline]
     pub fn br_if(&mut self, depth: u32) {
+        self.code.push(0x0D);
+        write_u32_leb(&mut self.code, depth);
+    }
+    #[inline]
+    pub fn br_if_hinted(&mut self, depth: u32, hint: u8) {
+        let off = self.code.len() as u32;
+        self.branch_hints.push((off, hint & 1));
         self.code.push(0x0D);
         write_u32_leb(&mut self.code, depth);
     }
@@ -615,6 +649,12 @@ impl FuncBuilder {
     #[inline] pub fn i64_trunc_sat_f64_s(&mut self) { self.fc_op(6); }
     #[inline] pub fn i64_trunc_sat_f64_u(&mut self) { self.fc_op(7); }
 
+    // ---- Wide arithmetic (0xFC 0x13..0x16) ----
+    #[inline] pub fn i64_add128(&mut self) { self.fc_op(0x13); }
+    #[inline] pub fn i64_sub128(&mut self) { self.fc_op(0x14); }
+    #[inline] pub fn i64_mul_wide_s(&mut self) { self.fc_op(0x15); }
+    #[inline] pub fn i64_mul_wide_u(&mut self) { self.fc_op(0x16); }
+
     // ---- SIMD128 (0xFD + uleb128 opcode) ----
     #[inline]
     pub fn simd_op(&mut self, op: u32) {
@@ -653,6 +693,7 @@ impl FuncBuilder {
         self.simd_op(0x0D);
         self.code.extend_from_slice(&lanes);
     }
+    #[inline] pub fn i8x16_swizzle(&mut self) { self.simd_op(0x0E); }
     #[inline] pub fn i8x16_splat(&mut self) { self.simd_op(0x0F); }
     #[inline] pub fn i16x8_splat(&mut self) { self.simd_op(0x10); }
     #[inline] pub fn i32x4_splat(&mut self) { self.simd_op(0x11); }
@@ -823,6 +864,12 @@ impl FuncBuilder {
     #[inline] pub fn f64x2_min(&mut self) { self.simd_op(0xF4); }
     #[inline] pub fn f64x2_max(&mut self) { self.simd_op(0xF5); }
 
+    // Relaxed SIMD FMA (`0xFD` + ULEB128 `0x105..0x108`)
+    #[inline] pub fn f32x4_relaxed_madd(&mut self) { self.simd_op(0x105); }
+    #[inline] pub fn f32x4_relaxed_nmadd(&mut self) { self.simd_op(0x106); }
+    #[inline] pub fn f64x2_relaxed_madd(&mut self) { self.simd_op(0x107); }
+    #[inline] pub fn f64x2_relaxed_nmadd(&mut self) { self.simd_op(0x108); }
+
     // ---- WebAssembly Threads / Atomics (`0xFE` prefix) ----
     #[inline]
     pub fn atomic_fence(&mut self) {
@@ -880,6 +927,7 @@ pub struct ModuleBuilder {
     globals: Vec<GlobalDef>,
     exports: Vec<ExportEntry>,
     bodies: Vec<Vec<u8>>,
+    func_branch_hints: Vec<(u32, Vec<(u32, u8)>)>,
     imported_func_count: u32,
 }
 
@@ -898,6 +946,7 @@ impl ModuleBuilder {
             globals: Vec::new(),
             exports: Vec::new(),
             bodies: Vec::new(),
+            func_branch_hints: Vec::new(),
             imported_func_count: 0,
         }
     }
@@ -986,6 +1035,14 @@ impl ModuleBuilder {
         let idx = self.imported_func_count + (self.func_type_indices.len() as u32);
         self.func_type_indices.push(type_idx);
         self.bodies.push(body);
+        idx
+    }
+
+    pub fn add_func_with_hints(&mut self, type_idx: u32, body: Vec<u8>, hints: Vec<(u32, u8)>) -> u32 {
+        let idx = self.add_func(type_idx, body);
+        if !hints.is_empty() {
+            self.func_branch_hints.push((idx, hints));
+        }
         idx
     }
 
@@ -1078,6 +1135,23 @@ impl ModuleBuilder {
                 write_u32_leb(&mut sec, exp.index);
             }
             write_section(&mut out, 7, &sec);
+        }
+
+        // Custom section 0: "metadata.code.branch_hint" MUST appear immediately before Code section (10).
+        if !self.func_branch_hints.is_empty() {
+            let mut sec = Vec::new();
+            write_name(&mut sec, "metadata.code.branch_hint");
+            write_u32_leb(&mut sec, self.func_branch_hints.len() as u32);
+            for (func_idx, hints) in &self.func_branch_hints {
+                write_u32_leb(&mut sec, *func_idx);
+                write_u32_leb(&mut sec, hints.len() as u32);
+                for &(off, hint) in hints {
+                    write_u32_leb(&mut sec, off);
+                    write_u32_leb(&mut sec, 1);
+                    sec.push(hint & 1);
+                }
+            }
+            write_section(&mut out, 0, &sec);
         }
 
         // 10. Code section
