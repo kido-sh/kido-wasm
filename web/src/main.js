@@ -191,7 +191,21 @@ let smpWasmModulePromise = null;
 let ghosttyWasmModule = null;
 const sabAvailable = canUseSharedMemory(window);
 const hostCoreCount = Math.max(1, Math.floor(Number(navigator.hardwareConcurrency) || 4));
-const enableKiritoJit = new URLSearchParams(window.location.search).get("jit") !== "0";
+const urlParams = new URLSearchParams(window.location.search);
+const enableKiritoJit = urlParams.get("jit") !== "0";
+function parseOptionalBoolParam(name) {
+  const val = urlParams.get(name);
+  if (val === "0" || val === "false") return false;
+  if (val === "1" || val === "true") return true;
+  return undefined;
+}
+const kiritoFeatureOverrides = {
+  branchHints: parseOptionalBoolParam("branch_hint"),
+  relaxedSimd: parseOptionalBoolParam("relaxed_simd"),
+  wideArithmetic: parseOptionalBoolParam("wide_arith"),
+  tlbRefill: parseOptionalBoolParam("tlb_refill"),
+  jspi: parseOptionalBoolParam("jspi"),
+};
 let cpuPlan = parseCpuParam(window.location.search, hostCoreCount, sabAvailable);
 let selectedRamMib = parseRamParam(window.location.search);
 let maxGuestRamMib = 2046;
@@ -4217,6 +4231,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     cpuSelection: cpuPlan.selection,
     ramMib: selectedRamMib,
     enableJit: enableKiritoJit,
+    kiritoFeatures: kiritoFeatureOverrides,
     profile: activeProfile,
     resetWorkspace: Boolean(resetWorkspace),
     branchSessionId,

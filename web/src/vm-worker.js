@@ -34,6 +34,11 @@ import {
   formatWebGpuTierLabel,
 } from "./webgpu-metal-bridge.js";
 import {
+  createJspiChunkFetcher,
+  probeRuntimeWasmFeatures,
+  resolveKiritoFeatureMask,
+} from "./wasm-features.js";
+import {
   INITIAL_WISP_CREDITS,
   LocalKlMirrorHandler,
   MAX_WISP_FRAME_BYTES,
@@ -298,6 +303,21 @@ let metalPumping = false;
 let metalIdleWaiters = [];
 let metalLastResetGen = 0n;
 let metalBootGen = 0;
+
+// One-shot runtime WebAssembly feature probes (Relaxed SIMD FMA, wide-arithmetic, JSPI).
+const wasmRuntimeFeatures = probeRuntimeWasmFeatures();
+let kiritoFeatureOverrides = null;
+let activeKiritoFeatureMask = resolveKiritoFeatureMask(wasmRuntimeFeatures, null);
+let jspiEnabled = false;
+let wasmStepBatchWithTimeAsync = null;
+let wasmStepBatchAsync = null;
+let stepInFlight = false;
+let stepIdleWaiters = [];
+let jspiDiskMisses = 0;
+let jspiRamMisses = 0;
+const pendingConsoleInputChunks = [];
+const pendingWispIngressFrames = [];
+const pendingGpuInputChunks = [];
 let metalSurfaceGen = 0;
 const activeMetalSurfaces = new Set();
 let metalInputReader = null;
@@ -446,6 +466,13 @@ function clearColdAutoCommand() {
 
 function pushConsoleInputBytes(bytes) {
   if (!running || !wasmExports || !bytes || bytes.byteLength === 0) return false;
+  if (stepInFlight) {
+    pendingConsoleInputChunks.push(new Uint8Array(bytes));
+    interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
+    idleSinceMs = 0;
+    idleBurstInsns = 0;
+    return true;
+  }
   let ptr = 0;
   try {
     ptr = copyIntoWasm(bytes);
@@ -461,6 +488,28 @@ function pushConsoleInputBytes(bytes) {
   setJitCompilePaused(false);
   wakeFromIdle();
   return true;
+}
+
+function flushPendingIngressToWasm() {
+  if (stepInFlight || !wasmExports) return;
+  if (pendingConsoleInputChunks.length > 0) {
+    const chunks = pendingConsoleInputChunks.splice(0);
+    for (const chunk of chunks) {
+      pushConsoleInputBytes(chunk);
+    }
+  }
+  if (pendingWispIngressFrames.length > 0) {
+    const frames = pendingWispIngressFrames.splice(0);
+    for (const frame of frames) {
+      pushWispFrameToWasm(frame);
+    }
+  }
+  if (pendingGpuInputChunks.length > 0) {
+    const batches = pendingGpuInputChunks.splice(0);
+    for (const batch of batches) {
+      pushInputBytesToWasm(batch);
+    }
+  }
 }
 
 function armColdAutoCommand(coldBoot, expectedBootGen) {
@@ -796,58 +845,52 @@ async function openOpfsDiskChunkCache(baseUrl, diskManifest, manifestEtag) {
   }
 }
 
-/**
- * Synchronous host import called by VirtioBlk on cache misses inside the Worker.
- * Fast-path hits OPFS `FileSystemSyncAccessHandle` (~0.1 ms local read) before
- * falling back to synchronous XHR and persisting the chunk into OPFS.
- */
-function hostFetchDiskChunk(rawChunkIdx, rawDstPtr, rawDstCap) {
-  try {
-    if (!diskBaseUrl || !wasmMemory) return -1;
-    const chunkIdx = rawChunkIdx >>> 0;
-    const dstPtr = rawDstPtr >>> 0;
-    const dstCap = rawDstCap >>> 0;
-
-    if (opfsDiskCache) {
-      const tHit0 = performance.now();
-      const cached = opfsDiskCache.readSync(chunkIdx, dstCap);
-      if (cached) {
-        new Uint8Array(wasmMemory.buffer, dstPtr, cached.byteLength).set(cached);
-        opfsDiskHits++;
-        opfsHitTotalMs += performance.now() - tHit0;
-        return cached.byteLength;
-      }
-    }
-
-    const tMiss0 = performance.now();
-    const rel = chunkPathTemplate.replace("{idx}", String(chunkIdx));
-    const url = safeJoinUrl(diskBaseUrl, rel);
-    const xhr = new XMLHttpRequest();
-    xhr.open("GET", url, false);
-    xhr.responseType = "arraybuffer";
-    xhr.send(null);
-    if (xhr.status < 200 || xhr.status >= 300 || !xhr.response) {
-      return -1;
-    }
-    const data = new Uint8Array(xhr.response);
-    if (data.byteLength > dstCap) {
-      return -2;
-    }
-    new Uint8Array(wasmMemory.buffer, dstPtr, data.byteLength).set(data);
-    opfsDiskMisses++;
-    xhrMissTotalMs += performance.now() - tMiss0;
-    if (opfsDiskCache) {
-      try {
-        opfsDiskCache.writeSync(chunkIdx, data);
-      } catch {
-        // Best-effort OPFS persistence.
-      }
-    }
-    return data.byteLength;
-  } catch {
-    return -1;
+function fetchUrlSyncArrayBuffer(url) {
+  const xhr = new XMLHttpRequest();
+  xhr.open("GET", url, false);
+  xhr.responseType = "arraybuffer";
+  xhr.send(null);
+  if (xhr.status < 200 || xhr.status >= 300 || !xhr.response) {
+    return null;
   }
+  return new Uint8Array(xhr.response);
 }
+
+async function fetchUrlAsyncBytes(url) {
+  const res = await fetch(url);
+  if (!res.ok) return null;
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/**
+ * Demand-paged VirtIO-Blk chunk fetcher for `host_fetch_disk_chunk`.
+ * Hits OPFS `FileSystemSyncAccessHandle` synchronously (~0.1 ms, zero JSPI suspend);
+ * on cold R2 misses, uses async `fetch()` via JSPI when active or sync XHR fallback.
+ */
+const hostFetchDiskChunk = createJspiChunkFetcher({
+  readCacheSync: (chunkIdx, dstCap) => (opfsDiskCache ? opfsDiskCache.readSync(chunkIdx, dstCap) : null),
+  writeCacheSync: (chunkIdx, data) => {
+    if (opfsDiskCache) opfsDiskCache.writeSync(chunkIdx, data);
+  },
+  resolveUrl: (chunkIdx) => {
+    if (!diskBaseUrl) return null;
+    const rel = chunkPathTemplate.replace("{idx}", String(chunkIdx));
+    return safeJoinUrl(diskBaseUrl, rel);
+  },
+  fetchAsync: fetchUrlAsyncBytes,
+  fetchSync: fetchUrlSyncArrayBuffer,
+  getMemoryBuffer: () => (wasmMemory ? wasmMemory.buffer : null),
+  canSuspend: () => jspiEnabled && stepInFlight,
+  onCacheHit: (_len, elapsedMs) => {
+    opfsDiskHits++;
+    opfsHitTotalMs += elapsedMs;
+  },
+  onNetworkMiss: (_len, elapsedMs, viaJspi) => {
+    opfsDiskMisses++;
+    xhrMissTotalMs += elapsedMs;
+    if (viaJspi) jspiDiskMisses++;
+  },
+});
 
 async function openOpfsRoot() {
   try {
@@ -1099,6 +1142,13 @@ function broadcastKiritoInvalidate(pa, slot) {
   wasmExports?.vm_smp_wake_all?.();
 }
 
+function applyKiritoFeatureMask() {
+  activeKiritoFeatureMask = resolveKiritoFeatureMask(wasmRuntimeFeatures, kiritoFeatureOverrides);
+  if (wasmExports?.vm_kirito_set_features) {
+    activeKiritoFeatureMask = wasmExports.vm_kirito_set_features(activeKiritoFeatureMask >>> 0) >>> 0;
+  }
+}
+
 function resetJitPoolForNewVm() {
   if (wasmTable) {
     for (const pageRec of jitCompiledPages.values()) {
@@ -1119,6 +1169,7 @@ function resetJitPoolForNewVm() {
   jitHotPagesObserved = 0;
   jitCompileErrors = 0;
 
+  applyKiritoFeatureMask();
   if (jitEnabledByConfig && wasmExports?.vm_jit_init && jitTableBase > 0 && jitTableCapacity > 0) {
     wasmExports.vm_jit_init(jitTableBase >>> 0, jitTableCapacity >>> 0, JIT_DEFAULT_HOT_THRESHOLD);
   }
@@ -1573,44 +1624,35 @@ function initWorker0TlsIfNeeded(exportsObj) {
 }
 
 /**
- * Synchronous demand-paged 64 KiB RAM chunk fetch for `host_fetch_ram_chunk`.
- * Hits local OPFS CAS pool (~0.03 ms) first, falling back to synchronous XHR on R2.
+ * Demand-paged 64 KiB RAM chunk fetch for `host_fetch_ram_chunk`.
+ * Hits local OPFS CAS pool (~0.03 ms, zero JSPI suspend) first; on cold R2 misses,
+ * uses async `fetch()` via JSPI when active or sync XHR fallback.
  */
-function hostFetchRamChunk(rawChunkIdx, rawDstPtr, rawDstCap) {
-  try {
-    if (!wasmMemory) return -1;
-    const chunkIdx = rawChunkIdx >>> 0;
+const hostFetchRamChunk = createJspiChunkFetcher({
+  readCacheSync: (chunkIdx) => {
     const hashHex = ramCasHashByChunk.get(chunkIdx);
-    if (!hashHex) return -1;
-    const dstPtr = rawDstPtr >>> 0;
-    const dstCap = rawDstCap >>> 0;
-
-    const cached = ramCasPool.getSync(hashHex);
-    if (cached) {
-      if (cached.byteLength > dstCap) return -2;
-      new Uint8Array(wasmMemory.buffer, dstPtr, cached.byteLength).set(cached);
-      return cached.byteLength;
-    }
-
-    if (!ramBaseUrl) return -1;
+    if (!hashHex) return null;
+    return ramCasPool.getSync(hashHex);
+  },
+  writeCacheSync: (chunkIdx, data) => {
+    const hashHex = ramCasHashByChunk.get(chunkIdx);
+    if (hashHex) ramCasPool.putSync(hashHex, data);
+  },
+  resolveUrl: (chunkIdx) => {
+    if (!ramBaseUrl) return null;
+    const hashHex = ramCasHashByChunk.get(chunkIdx);
+    if (!hashHex) return null;
     const rel = ramChunkTemplate.replace("{hash}", hashHex);
-    const url = safeJoinUrl(ramBaseUrl, rel);
-    const xhr = new XMLHttpRequest();
-    xhr.open("GET", url, false);
-    xhr.responseType = "arraybuffer";
-    xhr.send(null);
-    if (xhr.status < 200 || xhr.status >= 300 || !xhr.response) {
-      return -1;
-    }
-    const data = new Uint8Array(xhr.response);
-    if (data.byteLength > dstCap) return -2;
-    ramCasPool.putSync(hashHex, data);
-    new Uint8Array(wasmMemory.buffer, dstPtr, data.byteLength).set(data);
-    return data.byteLength;
-  } catch {
-    return -1;
-  }
-}
+    return safeJoinUrl(ramBaseUrl, rel);
+  },
+  fetchAsync: fetchUrlAsyncBytes,
+  fetchSync: fetchUrlSyncArrayBuffer,
+  getMemoryBuffer: () => (wasmMemory ? wasmMemory.buffer : null),
+  canSuspend: () => jspiEnabled && stepInFlight,
+  onNetworkMiss: (_len, _ms, viaJspi) => {
+    if (viaJspi) jspiRamMisses++;
+  },
+});
 
 function readRamCasTablesFromWasm() {
   ramCasHashByChunk = new Map();
@@ -1732,7 +1774,18 @@ function allocateAdaptiveSharedMemory() {
 }
 
 async function ensureWasm(wasmUrl, precompiledModule, wantSmp = false, smpWasmUrl = null, precompiledSmpModule = null) {
-  if (wasmExports) return;
+  if (wasmExports) {
+    applyKiritoFeatureMask();
+    return;
+  }
+
+  jspiEnabled = Boolean(wasmRuntimeFeatures.jspi && kiritoFeatureOverrides?.jspi !== false);
+  const diskChunkImport = jspiEnabled
+    ? new WebAssembly.Suspending(hostFetchDiskChunk)
+    : hostFetchDiskChunk;
+  const ramChunkImport = jspiEnabled
+    ? new WebAssembly.Suspending(hostFetchRamChunk)
+    : hostFetchRamChunk;
 
   if (wantSmp && canUseSharedMemory() && (smpWasmUrl || precompiledSmpModule)) {
     try {
@@ -1744,8 +1797,8 @@ async function ensureWasm(wasmUrl, precompiledModule, wantSmp = false, smpWasmUr
       const smpImports = {
         env: {
           memory: sharedMemory,
-          host_fetch_disk_chunk: hostFetchDiskChunk,
-          host_fetch_ram_chunk: hostFetchRamChunk,
+          host_fetch_disk_chunk: diskChunkImport,
+          host_fetch_ram_chunk: ramChunkImport,
           host_now_ms: hostNowMs,
         },
       };
@@ -1769,8 +1822,8 @@ async function ensureWasm(wasmUrl, precompiledModule, wantSmp = false, smpWasmUr
   if (!wasmExports) {
     const imports = {
       env: {
-        host_fetch_disk_chunk: hostFetchDiskChunk,
-        host_fetch_ram_chunk: hostFetchRamChunk,
+        host_fetch_disk_chunk: diskChunkImport,
+        host_fetch_ram_chunk: ramChunkImport,
       },
     };
     let instance = null;
@@ -1792,6 +1845,24 @@ async function ensureWasm(wasmUrl, precompiledModule, wantSmp = false, smpWasmUr
     wasmIsSmp = false;
   }
 
+  if (jspiEnabled) {
+    try {
+      wasmStepBatchWithTimeAsync = wasmExports.vm_step_batch_with_time
+        ? WebAssembly.promising(wasmExports.vm_step_batch_with_time)
+        : null;
+      wasmStepBatchAsync = wasmExports.vm_step_batch
+        ? WebAssembly.promising(wasmExports.vm_step_batch)
+        : null;
+    } catch {
+      jspiEnabled = false;
+      wasmStepBatchWithTimeAsync = null;
+      wasmStepBatchAsync = null;
+    }
+  } else {
+    wasmStepBatchWithTimeAsync = null;
+    wasmStepBatchAsync = null;
+  }
+
   statsPtr = wasmExports.wasm_alloc(64) >>> 0;
   jitStatsPtr = wasmExports.wasm_alloc(64) >>> 0;
   jitPollPtr = wasmExports.wasm_alloc(32) >>> 0;
@@ -1801,8 +1872,14 @@ async function ensureWasm(wasmUrl, precompiledModule, wantSmp = false, smpWasmUr
     throw new Error("wasm_alloc failed for telemetry/JIT buffers");
   }
   initJitTablePool();
+  applyKiritoFeatureMask();
   if (wasmExports.vm_smp_stats) {
     smpStatsPtr = wasmExports.wasm_alloc(SMP_STATS_U64_COUNT * 8) >>> 0;
+  }
+  if (typeof console !== "undefined") {
+    console.info(
+      `[kido-wasm] features mask=0x${activeKiritoFeatureMask.toString(16)} jspi=${jspiEnabled} probed=${JSON.stringify(wasmRuntimeFeatures)}`,
+    );
   }
 }
 
@@ -2165,6 +2242,10 @@ function pollNetworkClock(nowMs = performance.now(), force = false) {
 function pushWispFrameToWasm(bytes) {
   if (!wasmExports || !wasmMemory || !wasmExports.vm_net_push_wisp) return;
   if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_WISP_FRAME_BYTES) return;
+  if (stepInFlight) {
+    pendingWispIngressFrames.push(new Uint8Array(bytes));
+    return;
+  }
   pollNetworkClock(performance.now(), true);
   let ptr = 0;
   try {
@@ -2870,6 +2951,10 @@ function pushInputBytesToWasm(bytes) {
   ) {
     return 0;
   }
+  if (stepInFlight) {
+    pendingGpuInputChunks.push(new Uint8Array(bytes));
+    return 0;
+  }
   const ptr = copyIntoWasm(bytes);
   try {
     return wasmExports.vm_metal_push_input_events(ptr, bytes.byteLength) | 0;
@@ -3463,24 +3548,55 @@ function notifyMetalIdleWaiters() {
   }
 }
 
-function waitForMetalPumpIdle(timeoutMs) {
-  if (!metalPumping) return Promise.resolve(true);
+function notifyStepIdleWaiters() {
+  if (stepIdleWaiters.length === 0) return;
+  const waiters = stepIdleWaiters.splice(0);
+  for (const resolve of waiters) {
+    resolve();
+  }
+}
+
+function waitForStepIdle(timeoutMs = 5000) {
+  if (!stepInFlight) return Promise.resolve(true);
   return new Promise((resolve) => {
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      metalIdleWaiters = metalIdleWaiters.filter((fn) => fn !== onIdle);
-      resolve(!metalPumping);
+      stepIdleWaiters = stepIdleWaiters.filter((fn) => fn !== onIdle);
+      resolve(!stepInFlight);
     }, timeoutMs);
     const onIdle = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(!metalPumping);
+      resolve(!stepInFlight);
     };
-    metalIdleWaiters.push(onIdle);
+    stepIdleWaiters.push(onIdle);
   });
+}
+
+function waitForMetalPumpIdle(timeoutMs) {
+  const waitMetal = !metalPumping
+    ? Promise.resolve(true)
+    : new Promise((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          metalIdleWaiters = metalIdleWaiters.filter((fn) => fn !== onIdle);
+          resolve(!metalPumping);
+        }, timeoutMs);
+        const onIdle = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(!metalPumping);
+        };
+        metalIdleWaiters.push(onIdle);
+      });
+  if (!stepInFlight) return waitMetal;
+  return Promise.all([waitMetal, waitForStepIdle(timeoutMs)]).then(([a, b]) => Boolean(a && b));
 }
 
 function getSharedFutexView() {
@@ -3508,6 +3624,10 @@ function scheduleStatsTick(delayMs = STATS_INTERVAL_MS) {
   statsTimer = setTimeout(() => {
     statsTimer = null;
     if (!running || pageHidden) return;
+    if (stepInFlight) {
+      scheduleStatsTick(STATS_INTERVAL_MS);
+      return;
+    }
     const isIdleNow = emitStats(performance.now());
     scheduleStatsTick(isIdleNow ? IDLE_STATS_MS : STATS_INTERVAL_MS);
   }, clamped);
@@ -3517,7 +3637,9 @@ function setJitCompilePaused(paused) {
   const next = Boolean(paused);
   if (next === jitCompilePaused) return;
   jitCompilePaused = next;
-  wasmExports?.vm_jit_set_compile_paused?.(next ? 1 : 0);
+  if (!stepInFlight) {
+    wasmExports?.vm_jit_set_compile_paused?.(next ? 1 : 0);
+  }
 }
 
 function setPageVisibility(hidden) {
@@ -3528,24 +3650,32 @@ function setPageVisibility(hidden) {
     sw.worker.postMessage({ type: "visibility", hidden: pageHidden });
   }
   metalBridge?.setDisplayHidden?.(pageHidden);
-  wasmExports?.vm_smp_set_hidden?.(pageHidden ? 1 : 0);
+  if (!stepInFlight) {
+    wasmExports?.vm_smp_set_hidden?.(pageHidden ? 1 : 0);
+  }
   if (pageHidden) {
     stopStatsTimer();
     if (lastIdle) {
       setJitCompilePaused(true);
     }
   } else if (running) {
-    pollNetworkClock(performance.now(), true);
+    if (!stepInFlight) {
+      pollNetworkClock(performance.now(), true);
+    }
     if (
       wispUrl &&
       (!wispSocket || wispSocket.readyState === WebSocket.CLOSED)
     ) {
       connectWisp(wispUrl);
     }
-    wasmExports?.vm_smp_wake_all?.();
-    wakeFromIdle();
-    const isIdleNow = emitStats(performance.now(), true);
-    scheduleStatsTick(isIdleNow ? IDLE_STATS_MS : STATS_INTERVAL_MS);
+    if (!stepInFlight) {
+      wasmExports?.vm_smp_wake_all?.();
+      wakeFromIdle();
+      const isIdleNow = emitStats(performance.now(), true);
+      scheduleStatsTick(isIdleNow ? IDLE_STATS_MS : STATS_INTERVAL_MS);
+    } else {
+      scheduleStatsTick(STATS_INTERVAL_MS);
+    }
   }
 }
 
@@ -3564,7 +3694,7 @@ function cancelScheduledStep() {
 }
 
 function scheduleNextStep(idle, delayOverrideMs) {
-  if (!running || pausedForSnapshot || metalPumping) return;
+  if (!running || pausedForSnapshot || metalPumping || stepInFlight) return;
   if (stepPendingKind !== 0) return;
   const gen = ++stepGen;
   if (!idle && stepChannel) {
@@ -3677,6 +3807,12 @@ function stopLoop() {
   }
   cancelScheduledStep();
   stopStatsTimer();
+  pendingConsoleInputChunks.length = 0;
+  pendingWispIngressFrames.length = 0;
+  pendingGpuInputChunks.length = 0;
+  if (stepInFlight) {
+    return Promise.all([teardownPromise, waitForStepIdle(5000)]);
+  }
   return teardownPromise;
 }
 
@@ -3685,6 +3821,7 @@ function wakeFromIdle() {
     running &&
     !pausedForSnapshot &&
     !metalPumping &&
+    !stepInFlight &&
     (lastIdle || stepPendingKind === 1 || stepPendingKind === 3)
   ) {
     cancelScheduledStep();
@@ -3693,7 +3830,8 @@ function wakeFromIdle() {
 }
 
 function pumpStep() {
-  if (!running || pausedForSnapshot || !wasmExports || metalPumping) return;
+  if (!running || pausedForSnapshot || !wasmExports || metalPumping || stepInFlight) return;
+  flushPendingIngressToWasm();
   drainMetalInputToWasm();
   const t0 = performance.now();
   const baseBudget =
@@ -3703,9 +3841,43 @@ function pumpStep() {
   if (interactiveBurstRemaining > 0) {
     interactiveBurstRemaining--;
   }
+
+  if (jspiEnabled && (wasmStepBatchWithTimeAsync || wasmStepBatchAsync)) {
+    const myBootGen = metalBootGen;
+    stepInFlight = true;
+    const p = wasmStepBatchWithTimeAsync
+      ? wasmStepBatchWithTimeAsync(batchBudget >>> 0, t0 * 1e6)
+      : wasmStepBatchAsync(batchBudget >>> 0);
+    p.then(
+      (rawExecuted) => {
+        stepInFlight = false;
+        notifyStepIdleWaiters();
+        if (myBootGen !== metalBootGen || !running || !wasmExports) return;
+        flushPendingIngressToWasm();
+        finishPumpStep(rawExecuted >>> 0, t0, batchBudget);
+      },
+      (err) => {
+        stepInFlight = false;
+        notifyStepIdleWaiters();
+        if (myBootGen !== metalBootGen || !running) return;
+        stopLoop();
+        self.postMessage({
+          type: "error",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      },
+    );
+    return;
+  }
+
   const executed = wasmExports.vm_step_batch_with_time
     ? wasmExports.vm_step_batch_with_time(batchBudget >>> 0, t0 * 1e6) >>> 0
     : wasmExports.vm_step_batch(batchBudget >>> 0) >>> 0;
+  finishPumpStep(executed, t0, batchBudget);
+}
+
+function finishPumpStep(executed, t0, batchBudget) {
+  if (!running || pausedForSnapshot || !wasmExports || metalPumping) return;
   const t1 = performance.now();
   const dt = t1 - t0;
 
@@ -3844,7 +4016,7 @@ function pumpStep() {
 }
 
 function emitStats(nowMs = performance.now(), force = false) {
-  if (!running || !wasmExports) return false;
+  if (!running || !wasmExports || stepInFlight) return lastIdle;
   pollNetworkClock(nowMs, false);
   if (pageHidden && !force) return lastIdle;
   let hadFreshActive = false;
@@ -3918,6 +4090,10 @@ function emitStats(nowMs = performance.now(), force = false) {
     xhrAvgMissMs: opfsDiskMisses > 0 ? xhrMissTotalMs / opfsDiskMisses : 0,
     jitHotPages: jitHotPagesObserved,
     jitTableCapacity,
+    kiritoFeatureMask: activeKiritoFeatureMask,
+    jspiEnabled,
+    jspiDiskMisses,
+    jspiRamMisses,
     gpuFrameCount,
     gpuFps,
     gpuDrawCalls,
@@ -4008,9 +4184,12 @@ async function bootVm(
   branchSessionId = "",
   rawRamMib = 512,
   rawEnableJit = false,
+  rawKiritoFeatures = null,
 ) {
   ramPrefetchGeneration++;
   jitEnabledByConfig = Boolean(rawEnableJit);
+  kiritoFeatureOverrides =
+    rawKiritoFeatures && typeof rawKiritoFeatures === "object" ? rawKiritoFeatures : null;
   const stopPromise = stopLoop();
   const myBootGen = metalBootGen;
   await stopPromise;
@@ -5894,6 +6073,7 @@ self.onmessage = async (event) => {
         typeof msg.branchSessionId === "string" ? msg.branchSessionId : "",
         msg.ramMib,
         Boolean(msg.enableJit),
+        msg.kiritoFeatures || null,
       );
     } catch (err) {
       stopLoop();

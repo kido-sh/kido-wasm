@@ -6,8 +6,10 @@ import {
   KMTL_CMD,
   WEBGPU_FEATURE_SUBGROUPS,
   WEBGPU_FEATURE_SUBGROUP_MATRIX,
+  WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL,
   WEBGPU_MATRIX_TIER,
   WebGpuMetalBridge,
+  applySubgroupSizeControlWgsl,
   computeChunkHash64,
   decodeKmtlCmdStream,
   formatWebGpuTierLabel,
@@ -1022,6 +1024,147 @@ assert.equal(registeredLibs.has(10n), false);
   assert.equal(shmParent[0], 0x11);
 }
 
+// Chrome 151+ subgroup-size-control opt-in for Intel 8/16-lane and AMD 32/64-lane GPUs.
+{
+  const intelControlled = probeAdapterCapabilities({
+    features: new Set([WEBGPU_FEATURE_SUBGROUPS, WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL]),
+    info: { subgroupMinSize: 8, subgroupMaxSize: 32 },
+  });
+  assert.equal(intelControlled.tier, WEBGPU_MATRIX_TIER.SUBGROUPS);
+  assert.equal(intelControlled.tierCode, "T1");
+  assert.equal(intelControlled.hasSubgroupSizeControl, true);
+  assert.equal(intelControlled.needsSubgroupSize32, true);
+  assert.equal(intelControlled.narrowSubgroup, false);
+  assert.deepEqual(intelControlled.requiredFeatures, [
+    WEBGPU_FEATURE_SUBGROUPS,
+    WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL,
+  ]);
+
+  // Narrow adapter whose maxSubgroupSize < 32 cannot reach 32 -> must stay T2 Baseline.
+  const narrowMax16 = probeAdapterCapabilities({
+    features: new Set([WEBGPU_FEATURE_SUBGROUPS, WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL]),
+    info: { subgroupMinSize: 8, subgroupMaxSize: 16 },
+  });
+  assert.equal(narrowMax16.tier, WEBGPU_MATRIX_TIER.BASELINE);
+  assert.equal(narrowMax16.needsSubgroupSize32, false);
+  assert.equal(narrowMax16.narrowSubgroup, true);
+  assert.deepEqual(narrowMax16.requiredFeatures, []);
+
+  // AMD RDNA (32/64) with subgroup-size-control pins @subgroup_size(32) for 32-lane simdgroups.
+  const amdControlled = probeAdapterCapabilities({
+    features: new Set([WEBGPU_FEATURE_SUBGROUPS, WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL]),
+    info: { subgroupMinSize: 32, subgroupMaxSize: 64 },
+  });
+  assert.equal(amdControlled.tier, WEBGPU_MATRIX_TIER.SUBGROUPS);
+  assert.equal(amdControlled.needsSubgroupSize32, true);
+
+  // Apple/NVIDIA fixed-32 adapter does not rewrite WGSL even when subgroup-size-control is advertised.
+  const fixed32 = probeAdapterCapabilities({
+    features: new Set([
+      WEBGPU_FEATURE_SUBGROUP_MATRIX,
+      WEBGPU_FEATURE_SUBGROUPS,
+      WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL,
+    ]),
+    info: { subgroupMinSize: 32, subgroupMaxSize: 32 },
+  });
+  assert.equal(fixed32.tier, WEBGPU_MATRIX_TIER.SUBGROUP_MATRIX);
+  assert.equal(fixed32.needsSubgroupSize32, false);
+  assert.deepEqual(fixed32.requiredFeatures, [
+    WEBGPU_FEATURE_SUBGROUP_MATRIX,
+    WEBGPU_FEATURE_SUBGROUPS,
+    WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL,
+  ]);
+
+  // WGSL @subgroup_size(32) rewrite: only modifies shaders with `enable subgroups;` when active.
+  const subgroupWgsl =
+    "enable subgroups;\n@compute @workgroup_size(64, 1, 1)\nfn gemm_t1() {}\n";
+  const rewritten = applySubgroupSizeControlWgsl(subgroupWgsl, true);
+  assert.match(rewritten, /enable subgroups;\nenable subgroup_size_control;/);
+  assert.match(rewritten, /@compute @subgroup_size\(32\) @workgroup_size\(64, 1, 1\)/);
+  assert.equal(applySubgroupSizeControlWgsl(rewritten, true), rewritten);
+  assert.equal(applySubgroupSizeControlWgsl(subgroupWgsl, false), subgroupWgsl);
+  const plainWgsl = "@compute @workgroup_size(64, 1, 1)\nfn plain_k() {}\n";
+  assert.equal(applySubgroupSizeControlWgsl(plainWgsl, true), plainWgsl);
+
+  // End-to-end WebGpuMetalBridge.create() on mock Intel 8/32 adapter requests subgroup-size-control
+  // and emits @subgroup_size(32) on subgroup compute kernels.
+  const reqHistory = [];
+  const intelDevice = makeMockDevice(32768);
+  intelDevice.features = new Set([WEBGPU_FEATURE_SUBGROUPS, WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL]);
+  intelDevice.adapterInfo = { subgroupMinSize: 8, subgroupMaxSize: 32 };
+  const mockGpu = {
+    async requestAdapter() {
+      return {
+        features: new Set([WEBGPU_FEATURE_SUBGROUPS, WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL]),
+        info: { vendor: "Intel", device: "Xe", subgroupMinSize: 8, subgroupMaxSize: 32 },
+        limits: intelDevice.limits,
+        async requestDevice(desc) {
+          reqHistory.push(desc?.requiredFeatures || []);
+          return intelDevice;
+        },
+      };
+    },
+  };
+  const intelBridge = await WebGpuMetalBridge.create(
+    new Uint8Array(4096),
+    (_bytes, fnName) => ({
+      entryPoint: fnName,
+      wgsl: `enable subgroups;\n@compute @workgroup_size(64, 1, 1) fn ${fnName}() {}`,
+      bindings: [],
+    }),
+    () => new TextEncoder().encode("sg_k\0"),
+    { gpu: mockGpu },
+  );
+  assert.deepEqual(reqHistory, [[WEBGPU_FEATURE_SUBGROUPS, WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL]]);
+  assert.equal(intelBridge.tier, WEBGPU_MATRIX_TIER.SUBGROUPS);
+  assert.equal(intelBridge.needsSubgroupSize32, true);
+  assert.equal(intelBridge.getCapabilityInfo().hasSubgroupSizeControl, true);
+
+  intelBridge.createLibraryData(1n, new Uint8Array([0x4d, 0x54, 0x4c, 0x42]));
+  intelBridge.createFunction(2n, 1n, "sg_k", []);
+  intelBridge.createComputePipeline(3n, 2n, 256);
+  await intelBridge.commit([
+    { op: KMTL_CMD.BEGIN_COMPUTE },
+    { op: KMTL_CMD.SET_PIPELINE, psoHandle: 3n },
+    { op: KMTL_CMD.DISPATCH_THREADGROUPS, groups: [1, 1, 1], tgsz: [64, 1, 1] },
+    { op: KMTL_CMD.END_ENCODER },
+  ]);
+  assert.match(intelDevice.dispatches[0].pipeline.code, /enable subgroup_size_control;/);
+  assert.match(intelDevice.dispatches[0].pipeline.code, /@compute @subgroup_size\(32\)/);
+
+  // If narrow adapter rejects subgroup-size-control in requestDevice, fallback safely to T2 Baseline.
+  const rejectHistory = [];
+  const fallbackDevice = makeMockDevice(32768);
+  fallbackDevice.features = new Set();
+  const mockGpuReject = {
+    async requestAdapter() {
+      return {
+        features: new Set([WEBGPU_FEATURE_SUBGROUPS, WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL]),
+        info: { subgroupMinSize: 8, subgroupMaxSize: 32 },
+        limits: fallbackDevice.limits,
+        async requestDevice(desc) {
+          const feats = desc?.requiredFeatures || [];
+          rejectHistory.push(feats);
+          if (feats.includes(WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL)) {
+            throw new Error("subgroup-size-control denied");
+          }
+          return fallbackDevice;
+        },
+      };
+    },
+  };
+  const fallbackBridge = await WebGpuMetalBridge.create(
+    new Uint8Array(4096),
+    () => ({ entryPoint: "k", wgsl: "@compute @workgroup_size(64,1,1) fn k() {}", bindings: [] }),
+    () => new TextEncoder().encode("k\0"),
+    { gpu: mockGpuReject },
+  );
+  assert.equal(fallbackBridge.tier, WEBGPU_MATRIX_TIER.BASELINE);
+  assert.equal(fallbackBridge.needsSubgroupSize32, false);
+  assert.equal(fallbackBridge.narrowSubgroup, true);
+  assert.ok(rejectHistory.some((f) => f.includes(WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL)));
+}
+
 console.log(
-  "web/test/webgpu-metal-bridge.test.mjs: SET_TG_MEM, 3-tier probing, fallback, cached metallib, telemetry, dirty-skip, coalesced parallel readback, error-scope gating, limits forwarding, and live GPU checkpoint/fork tests PASSED",
+  "web/test/webgpu-metal-bridge.test.mjs: SET_TG_MEM, 3-tier probing, subgroup-size-control, fallback, cached metallib, telemetry, dirty-skip, coalesced parallel readback, error-scope gating, limits forwarding, and live GPU checkpoint/fork tests PASSED",
 );
