@@ -12,6 +12,12 @@
  */
 
 import { toUnsharedBytes } from "./mips-hud.js";
+import {
+  areBcFormatsViewCompatible,
+  decodeBcRegion,
+  getBcFormatInfo,
+  isBcMetalFormat,
+} from "./webgpu-bc-decode.js";
 
 export const KMTL_GFX_CMD = Object.freeze({
   SET_COMPUTE_TEXTURE: 12,
@@ -71,6 +77,9 @@ const GFX_ERR_PERM = -1;
 const GFX_ERR_NOENT = -2;
 const GFX_ERR_BUSY = -16;
 const GFX_ERR_INVAL = -22;
+const GFX_ERR_UNSUPP = -95;
+const MAX_SW_BC_SCRATCH_BYTES = 4 * 1024 * 1024;
+const MAX_SW_BC_DECODE_BYTES = 256 * 1024 * 1024;
 
 function kmtlError(status, message) {
   const err = new Error(message);
@@ -196,18 +205,57 @@ const MTL_PIXEL_FORMAT_TABLE = Object.freeze({
   },
 });
 
-export function mapMetalPixelFormat(mtlFmt, device = null) {
+export function mapMetalPixelFormat(mtlFmt, device = null, options = null) {
   const entry = MTL_PIXEL_FORMAT_TABLE[mtlFmt];
-  if (!entry) {
+  if (entry) {
+    if (entry.optionalFeature && device?.features && !device.features.has(entry.optionalFeature)) {
+      return {
+        ...entry,
+        format: entry.fallbackFormat,
+      };
+    }
+    return entry;
+  }
+  const bcInfo = getBcFormatInfo(mtlFmt);
+  if (!bcInfo) {
     throw new RangeError(`unsupported MTLPixelFormat ${mtlFmt}`);
   }
-  if (entry.optionalFeature && device?.features && !device.features.has(entry.optionalFeature)) {
+  const forceSwBc = Boolean(options?.forceSwBc);
+  const useHwBc =
+    !forceSwBc && Boolean(device?.features && device.features.has("texture-compression-bc"));
+  if (useHwBc) {
     return {
-      ...entry,
-      format: entry.fallbackFormat,
+      format: bcInfo.hwFormat,
+      bpp: 0,
+      blockBytes: bcInfo.blockBytes,
+      blockWidth: 4,
+      blockHeight: 4,
+      renderable: false,
+      filterable: true,
+      storage: false,
+      compressed: true,
+      bc: true,
+      swBc: false,
+      swMtlFormat: 0,
+      viewFormatSibling: bcInfo.hwViewSibling,
     };
   }
-  return entry;
+  return {
+    format: bcInfo.swFormat,
+    bpp: bcInfo.decodedPixelBytes,
+    blockBytes: bcInfo.blockBytes,
+    blockWidth: 4,
+    blockHeight: 4,
+    renderable: false,
+    filterable: true,
+    storage: false,
+    compressed: false,
+    bc: true,
+    swBc: true,
+    swMtlFormat: mtlFmt,
+    decodedMtlFormat: bcInfo.swMtlFormat,
+    viewFormatSibling: bcInfo.swViewSibling,
+  };
 }
 
 const MTL_VERTEX_FORMAT_TABLE = Object.freeze({
@@ -1314,6 +1362,7 @@ export class WebGpuGraphicsEngine {
     this._inlineBuf = null;
     this._inlineBufSize = 65536;
     this._inlineOffset = 0;
+    this._swBcScratch = null;
 
     // Live OffscreenCanvas presentation state.
     this._canvas = null;
@@ -2092,18 +2141,46 @@ export class WebGpuGraphicsEngine {
 
   // --- Textures ---
 
-  createTexture(handle, descBytes) {
+  _getSwBcScratch(byteLength) {
+    if (byteLength <= MAX_SW_BC_SCRATCH_BYTES) {
+      if (!this._swBcScratch || this._swBcScratch.byteLength < byteLength) {
+        const cap = Math.min(
+          MAX_SW_BC_SCRATCH_BYTES,
+          Math.max(4096, 1 << Math.ceil(Math.log2(Math.max(1, byteLength)))),
+        );
+        this._swBcScratch = new Uint8Array(cap);
+      }
+      return this._swBcScratch;
+    }
+    return new Uint8Array(byteLength);
+  }
+
+  createTexture(handle, descBytes, opts = null) {
     this.bridge._assertAlive();
     const rawDescBytes = descBytes instanceof Uint8Array ? new Uint8Array(descBytes) : null;
     const rawDescObj = rawDescBytes ? null : { ...descBytes };
     const td = rawDescBytes ? decodeTextureDesc(rawDescBytes) : descBytes;
-    const fmtInfo = mapMetalPixelFormat(td.pixelFormat, this.device);
+    const bridgeForceSwBc = Boolean(opts?.forceSwBc || this.bridge?.forceSwBc);
 
     if (td.flags & KMTL_TEX_DESC_FLAG_VIEW) {
       const parent = this.textures.get(td.parentHandle);
       if (!parent) {
         throw new Error(`unknown parent texture handle ${td.parentHandle}`);
       }
+      const parentIsBc = isBcMetalFormat(parent.mtlPixelFormat);
+      const viewIsBc = isBcMetalFormat(td.pixelFormat);
+      if (parentIsBc || viewIsBc) {
+        if (!areBcFormatsViewCompatible(parent.mtlPixelFormat, td.pixelFormat)) {
+          throw kmtlError(
+            GFX_ERR_INVAL,
+            `incompatible BC texture view pixel format ${td.pixelFormat} for parent ${parent.mtlPixelFormat}`,
+          );
+        }
+      }
+      const viewForceSwBc = bridgeForceSwBc || Boolean(parent.swBcMtlFormat);
+      const fmtInfo = mapMetalPixelFormat(td.pixelFormat, this.device, {
+        forceSwBc: viewForceSwBc,
+      });
       const dims = mapTextureDimensions(
         td.textureType,
         parent.width,
@@ -2129,6 +2206,7 @@ export class WebGpuGraphicsEngine {
         format: fmtInfo.format,
         fmtInfo,
         mtlPixelFormat: td.pixelFormat,
+        swBcMtlFormat: fmtInfo.swMtlFormat || 0,
         textureType: td.textureType,
         dimension: dims.dimension,
         viewDimension: dims.viewDimension,
@@ -2166,6 +2244,17 @@ export class WebGpuGraphicsEngine {
     }
     const sampleCount = Math.max(1, td.sampleCount || 1);
     const mipLevelCount = Math.max(1, td.mipmapLevelCount || 1);
+    const isBc = isBcMetalFormat(td.pixelFormat);
+    if (isBc && sampleCount > 1) {
+      throw kmtlError(GFX_ERR_INVAL, "multisampled BC textures are unsupported");
+    }
+    // WebGPU requires compressed 2D textures to have 4x4-aligned base dimensions; fall back to
+    // software BC decoding cleanly for non-2D or non-multiple-of-4 base BC textures.
+    const needSwForLayout =
+      isBc && (dims.dimension !== "2d" || (dims.w & 3) !== 0 || (dims.h & 3) !== 0);
+    const fmtInfo = mapMetalPixelFormat(td.pixelFormat, this.device, {
+      forceSwBc: bridgeForceSwBc || needSwForLayout,
+    });
     const tu = this._textureUsageBits();
 
     let usage = 0;
@@ -2209,7 +2298,7 @@ export class WebGpuGraphicsEngine {
     }
 
     this.destroyTexture(handle);
-    const gpuTexture = this.device.createTexture({
+    const createDesc = {
       label: `kmtl-tex-${handle}`,
       size: {
         width: dims.w,
@@ -2221,16 +2310,24 @@ export class WebGpuGraphicsEngine {
       dimension: dims.dimension,
       format: fmtInfo.format,
       usage,
-    });
+    };
+    if (fmtInfo.viewFormatSibling && (usage & tu.STORAGE_BINDING) === 0) {
+      createDesc.viewFormats = [fmtInfo.viewFormatSibling];
+    }
+    const gpuTexture = this.device.createTexture(createDesc);
     const defaultView = gpuTexture.createView({
       dimension: dims.viewDimension,
     });
-    const allocatedSize =
-      BigInt(dims.w) *
-      BigInt(dims.h) *
-      BigInt(dims.d) *
-      BigInt(fmtInfo.bpp) *
-      BigInt(sampleCount);
+    const allocatedSize = fmtInfo.compressed
+      ? BigInt((dims.w + 3) >>> 2) *
+        BigInt((dims.h + 3) >>> 2) *
+        BigInt(dims.d) *
+        BigInt(fmtInfo.blockBytes)
+      : BigInt(dims.w) *
+        BigInt(dims.h) *
+        BigInt(dims.d) *
+        BigInt(fmtInfo.bpp) *
+        BigInt(sampleCount);
 
     this.textures.set(handle, {
       isView: false,
@@ -2239,6 +2336,7 @@ export class WebGpuGraphicsEngine {
       format: fmtInfo.format,
       fmtInfo,
       mtlPixelFormat: td.pixelFormat,
+      swBcMtlFormat: fmtInfo.swMtlFormat || 0,
       textureType: td.textureType,
       dimension: dims.dimension,
       viewDimension: dims.viewDimension,
@@ -2288,12 +2386,102 @@ export class WebGpuGraphicsEngine {
       throw new Error(`unknown texture handle ${handle}`);
     }
     const rr = decodeTexRegionReq(payloadBytes);
+    if (64 + rr.dataLen > payloadBytes.byteLength) {
+      throw kmtlError(GFX_ERR_INVAL, "truncated textureReplaceRegion pixel payload");
+    }
     const pixelBytes = payloadBytes.subarray(64, 64 + rr.dataLen);
+    const originZ = rec.dimension === "3d" ? rr.z : rr.slice + (rec.baseSlice || 0);
+
+    if (rec.swBcMtlFormat) {
+      if ((rr.x & 3) !== 0 || (rr.y & 3) !== 0 || rr.width === 0 || rr.height === 0 || rr.depth === 0) {
+        throw kmtlError(GFX_ERR_INVAL, "invalid BC textureReplaceRegion origin or extent");
+      }
+      const pxBytes = rec.fmtInfo.bpp;
+      const dstBpr = rr.width * pxBytes;
+      const dstBpi = dstBpr * rr.height;
+      const dstTotal = dstBpi * rr.depth;
+      if (!Number.isSafeInteger(dstTotal) || dstTotal <= 0 || dstTotal > MAX_SW_BC_DECODE_BYTES) {
+        throw kmtlError(GFX_ERR_INVAL, "BC textureReplaceRegion decoded size out of bounds");
+      }
+      const scratch = this._getSwBcScratch(dstTotal);
+      if (
+        !decodeBcRegion(
+          rec.swBcMtlFormat,
+          pixelBytes,
+          0,
+          rr.bytesPerRow,
+          rr.bytesPerImage,
+          scratch,
+          0,
+          dstBpr,
+          dstBpi,
+          rr.width,
+          rr.height,
+          rr.depth,
+        )
+      ) {
+        throw kmtlError(GFX_ERR_INVAL, "BC textureReplaceRegion source bounds or stride invalid");
+      }
+      const uploadBytes = scratch.byteLength === dstTotal ? scratch : scratch.subarray(0, dstTotal);
+      this.device.queue.writeTexture(
+        {
+          texture: rec.gpuTexture,
+          mipLevel: rr.mipmapLevel + (rec.baseLevel || 0),
+          origin: { x: rr.x, y: rr.y, z: originZ },
+        },
+        uploadBytes,
+        {
+          offset: 0,
+          bytesPerRow: dstBpr,
+          rowsPerImage: rr.height,
+        },
+        {
+          width: rr.width,
+          height: rr.height,
+          depthOrArrayLayers: rr.depth,
+        },
+      );
+      return;
+    }
+
+    if (rec.fmtInfo.compressed) {
+      if ((rr.x & 3) !== 0 || (rr.y & 3) !== 0 || rr.width === 0 || rr.height === 0 || rr.depth === 0) {
+        throw kmtlError(GFX_ERR_INVAL, "invalid compressed textureReplaceRegion origin or extent");
+      }
+      const blocksW = (rr.width + 3) >>> 2;
+      const blocksH = (rr.height + 3) >>> 2;
+      const minRowBytes = blocksW * rec.fmtInfo.blockBytes;
+      const bpr = rr.bytesPerRow > 0 ? rr.bytesPerRow : minRowBytes;
+      if (bpr < minRowBytes) {
+        throw kmtlError(GFX_ERR_INVAL, "compressed textureReplaceRegion bytesPerRow too small");
+      }
+      const rowsPerImage =
+        rr.bytesPerImage > 0 && bpr > 0 ? Math.floor(rr.bytesPerImage / bpr) : blocksH;
+      this.device.queue.writeTexture(
+        {
+          texture: rec.gpuTexture,
+          mipLevel: rr.mipmapLevel + (rec.baseLevel || 0),
+          origin: { x: rr.x, y: rr.y, z: originZ },
+        },
+        toUnsharedBytes(pixelBytes),
+        {
+          offset: 0,
+          bytesPerRow: bpr,
+          rowsPerImage,
+        },
+        {
+          width: blocksW << 2,
+          height: blocksH << 2,
+          depthOrArrayLayers: rr.depth,
+        },
+      );
+      return;
+    }
+
     const minRowBytes = rr.width * rec.fmtInfo.bpp;
     const bpr = rr.bytesPerRow > 0 ? rr.bytesPerRow : minRowBytes;
     const rowsPerImage =
       rr.bytesPerImage > 0 && bpr > 0 ? Math.floor(rr.bytesPerImage / bpr) : rr.height;
-    const originZ = rec.dimension === "3d" ? rr.z : rr.slice + (rec.baseSlice || 0);
     // queue.writeTexture supports arbitrary bytesPerRow directly without 256-byte alignment!
     this.device.queue.writeTexture(
       {
@@ -2321,12 +2509,21 @@ export class WebGpuGraphicsEngine {
     if (!rec) {
       throw new Error(`unknown texture handle ${handle}`);
     }
+    if (rec.swBcMtlFormat) {
+      throw kmtlError(GFX_ERR_UNSUPP, "textureGetBytes unsupported on software-decoded BC texture");
+    }
     const rr = reqBytes instanceof Uint8Array ? decodeTexRegionReq(reqBytes) : reqBytes;
-    const minRowBytes = rr.width * rec.fmtInfo.bpp;
+    const isCompressed = Boolean(rec.fmtInfo.compressed);
+    const blocksW = isCompressed ? (rr.width + 3) >>> 2 : 0;
+    const blocksH = isCompressed ? (rr.height + 3) >>> 2 : 0;
+    const minRowBytes = isCompressed ? blocksW * rec.fmtInfo.blockBytes : rr.width * rec.fmtInfo.bpp;
+    const rowCount = isCompressed ? blocksH : rr.height;
+    const copyW = isCompressed ? blocksW << 2 : rr.width;
+    const copyH = isCompressed ? blocksH << 2 : rr.height;
     const guestBpr = rr.bytesPerRow > 0 ? rr.bytesPerRow : minRowBytes;
-    const guestBpi = rr.bytesPerImage > 0 ? rr.bytesPerImage : guestBpr * rr.height;
+    const guestBpi = rr.bytesPerImage > 0 ? rr.bytesPerImage : guestBpr * rowCount;
     const alignedBpr = alignUp256(minRowBytes);
-    const alignedBpi = alignedBpr * rr.height;
+    const alignedBpi = alignedBpr * rowCount;
     const totalAligned = alignUp4(alignedBpi * rr.depth);
     const originZ = rec.dimension === "3d" ? rr.z : rr.slice + (rec.baseSlice || 0);
 
@@ -2350,11 +2547,11 @@ export class WebGpuGraphicsEngine {
           buffer: staging,
           offset: 0,
           bytesPerRow: alignedBpr,
-          rowsPerImage: rr.height,
+          rowsPerImage: rowCount,
         },
         {
-          width: rr.width,
-          height: rr.height,
+          width: copyW,
+          height: copyH,
           depthOrArrayLayers: rr.depth,
         },
       );
@@ -2363,7 +2560,7 @@ export class WebGpuGraphicsEngine {
       const mapped = new Uint8Array(staging.getMappedRange());
       const out = new Uint8Array(rr.dataLen);
       for (let z = 0; z < rr.depth; z++) {
-        for (let y = 0; y < rr.height; y++) {
+        for (let y = 0; y < rowCount; y++) {
           const srcOff = z * alignedBpi + y * alignedBpr;
           const dstOff = z * guestBpi + y * guestBpr;
           const copyLen = Math.min(minRowBytes, out.byteLength - dstOff);
@@ -2841,7 +3038,7 @@ export class WebGpuGraphicsEngine {
     if (!rec) {
       throw new Error(`unknown texture handle ${texHandle}`);
     }
-    if (rec.mipLevelCount <= 1 || rec.dimension !== "2d" || rec.sampleCount > 1) {
+    if (rec.mipLevelCount <= 1 || rec.dimension !== "2d" || rec.sampleCount > 1 || rec.fmtInfo.bc) {
       return;
     }
     const { pipeline, bgl, sampler } = this._ensureBlitPipeline(rec.format);
@@ -2892,10 +3089,149 @@ export class WebGpuGraphicsEngine {
     if (!brec || !trec) {
       throw new Error("unknown buffer or texture handle in BLIT_COPY_BUFFER_TO_TEXTURE");
     }
+    const originZ = trec.dimension === "3d" ? cmd.oz : cmd.slice + (trec.baseSlice || 0);
+
+    if (trec.swBcMtlFormat) {
+      if ((cmd.ox & 3) !== 0 || (cmd.oy & 3) !== 0 || cmd.w === 0 || cmd.h === 0 || cmd.d === 0) {
+        throw kmtlError(GFX_ERR_INVAL, "invalid BC BLIT_COPY_BUFFER_TO_TEXTURE origin or extent");
+      }
+      if (cmd.bufOffset < 0 || cmd.bufOffset > brec.size) {
+        throw kmtlError(GFX_ERR_INVAL, "BC BLIT_COPY_BUFFER_TO_TEXTURE buffer offset out of bounds");
+      }
+      const shm = ctx.getShm();
+      const srcEnd = brec.shmOffset + brec.size;
+      if (srcEnd > shm.byteLength) {
+        throw kmtlError(GFX_ERR_INVAL, "BC BLIT_COPY_BUFFER_TO_TEXTURE buffer exceeds SHM bounds");
+      }
+      const srcSlice = shm.subarray(brec.shmOffset + cmd.bufOffset, srcEnd);
+      const minDstRow = cmd.w * trec.fmtInfo.bpp;
+      const alignedBpr = alignUp256(minDstRow);
+      const alignedBpi = alignedBpr * cmd.h;
+      const totalAligned = alignUp4(alignedBpi * cmd.d);
+      if (
+        !Number.isSafeInteger(totalAligned) ||
+        totalAligned <= 0 ||
+        totalAligned > MAX_SW_BC_DECODE_BYTES
+      ) {
+        throw kmtlError(GFX_ERR_INVAL, "BC BLIT_COPY_BUFFER_TO_TEXTURE decoded size out of bounds");
+      }
+      const decoded = new Uint8Array(totalAligned);
+      if (
+        !decodeBcRegion(
+          trec.swBcMtlFormat,
+          srcSlice,
+          0,
+          cmd.bytesPerRow,
+          cmd.bytesPerImage,
+          decoded,
+          0,
+          alignedBpr,
+          alignedBpi,
+          cmd.w,
+          cmd.h,
+          cmd.d,
+        )
+      ) {
+        throw kmtlError(GFX_ERR_INVAL, "BC BLIT_COPY_BUFFER_TO_TEXTURE source bounds or stride invalid");
+      }
+      const staging = this.device.createBuffer({
+        label: "kmtl-b2t-swbc-staging",
+        size: totalAligned,
+        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      this.device.queue.writeBuffer(staging, 0, decoded);
+      ctx.tempBuffers.push(staging);
+      encoder.copyBufferToTexture(
+        {
+          buffer: staging,
+          offset: 0,
+          bytesPerRow: alignedBpr,
+          rowsPerImage: cmd.h,
+        },
+        {
+          texture: trec.gpuTexture,
+          mipLevel: cmd.level + (trec.baseLevel || 0),
+          origin: { x: cmd.ox, y: cmd.oy, z: originZ },
+        },
+        { width: cmd.w, height: cmd.h, depthOrArrayLayers: cmd.d },
+      );
+      return;
+    }
+
+    if (trec.fmtInfo.compressed) {
+      if ((cmd.ox & 3) !== 0 || (cmd.oy & 3) !== 0 || cmd.w === 0 || cmd.h === 0 || cmd.d === 0) {
+        throw kmtlError(GFX_ERR_INVAL, "invalid compressed BLIT_COPY_BUFFER_TO_TEXTURE origin or extent");
+      }
+      const blocksW = (cmd.w + 3) >>> 2;
+      const blocksH = (cmd.h + 3) >>> 2;
+      const copyW = blocksW << 2;
+      const copyH = blocksH << 2;
+      const minRowBytes = blocksW * trec.fmtInfo.blockBytes;
+      const srcBpr = cmd.bytesPerRow > 0 ? cmd.bytesPerRow : minRowBytes;
+      const srcBpi = cmd.bytesPerImage > 0 ? cmd.bytesPerImage : srcBpr * blocksH;
+      if ((cmd.bufOffset & 3) === 0 && srcBpr >= minRowBytes && srcBpr % 256 === 0) {
+        const uploadBytes = Math.min(
+          brec.size - cmd.bufOffset,
+          Math.max(srcBpi * cmd.d, srcBpr * blocksH),
+        );
+        ctx.ensureBufferUploaded(cmd.bufHandle, cmd.bufOffset, cmd.bufOffset + uploadBytes);
+        encoder.copyBufferToTexture(
+          {
+            buffer: brec.gpuBuffer,
+            offset: cmd.bufOffset,
+            bytesPerRow: srcBpr,
+            rowsPerImage: Math.floor(srcBpi / srcBpr) || blocksH,
+          },
+          {
+            texture: trec.gpuTexture,
+            mipLevel: cmd.level + (trec.baseLevel || 0),
+            origin: { x: cmd.ox, y: cmd.oy, z: originZ },
+          },
+          { width: copyW, height: copyH, depthOrArrayLayers: cmd.d },
+        );
+        return;
+      }
+      const alignedBpr = alignUp256(minRowBytes);
+      const alignedBpi = alignedBpr * blocksH;
+      const totalAligned = alignUp4(alignedBpi * cmd.d);
+      const shm = ctx.getShm();
+      const repacked = new Uint8Array(totalAligned);
+      for (let z = 0; z < cmd.d; z++) {
+        for (let by = 0; by < blocksH; by++) {
+          const srcOff = brec.shmOffset + cmd.bufOffset + z * srcBpi + by * srcBpr;
+          const dstOff = z * alignedBpi + by * alignedBpr;
+          if (srcOff + minRowBytes <= shm.byteLength) {
+            repacked.set(shm.subarray(srcOff, srcOff + minRowBytes), dstOff);
+          }
+        }
+      }
+      const staging = this.device.createBuffer({
+        label: "kmtl-b2t-bc-aligned-staging",
+        size: totalAligned,
+        usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      this.device.queue.writeBuffer(staging, 0, repacked);
+      ctx.tempBuffers.push(staging);
+      encoder.copyBufferToTexture(
+        {
+          buffer: staging,
+          offset: 0,
+          bytesPerRow: alignedBpr,
+          rowsPerImage: blocksH,
+        },
+        {
+          texture: trec.gpuTexture,
+          mipLevel: cmd.level + (trec.baseLevel || 0),
+          origin: { x: cmd.ox, y: cmd.oy, z: originZ },
+        },
+        { width: copyW, height: copyH, depthOrArrayLayers: cmd.d },
+      );
+      return;
+    }
+
     const minRowBytes = cmd.w * trec.fmtInfo.bpp;
     const srcBpr = cmd.bytesPerRow > 0 ? cmd.bytesPerRow : minRowBytes;
     const srcBpi = cmd.bytesPerImage > 0 ? cmd.bytesPerImage : srcBpr * cmd.h;
-    const originZ = trec.dimension === "3d" ? cmd.oz : cmd.slice + (trec.baseSlice || 0);
 
     if ((cmd.bufOffset & 3) === 0 && srcBpr >= minRowBytes && srcBpr % 256 === 0) {
       const uploadBytes = Math.min(brec.size - cmd.bufOffset, Math.max(srcBpi * cmd.d, srcBpr * cmd.h));
@@ -2961,13 +3297,28 @@ export class WebGpuGraphicsEngine {
     if (!brec || !trec) {
       throw new Error("unknown buffer or texture handle in BLIT_COPY_TEXTURE_TO_BUFFER");
     }
-    const minRowBytes = cmd.w * trec.fmtInfo.bpp;
+    if (trec.swBcMtlFormat) {
+      throw kmtlError(
+        GFX_ERR_UNSUPP,
+        "BLIT_COPY_TEXTURE_TO_BUFFER unsupported on software-decoded BC texture",
+      );
+    }
+    const isCompressed = Boolean(trec.fmtInfo.compressed);
+    const blocksW = isCompressed ? (cmd.w + 3) >>> 2 : 0;
+    const blocksH = isCompressed ? (cmd.h + 3) >>> 2 : 0;
+    const minRowBytes = isCompressed ? blocksW * trec.fmtInfo.blockBytes : cmd.w * trec.fmtInfo.bpp;
+    const rowCount = isCompressed ? blocksH : cmd.h;
+    const copyW = isCompressed ? blocksW << 2 : cmd.w;
+    const copyH = isCompressed ? blocksH << 2 : cmd.h;
     const dstBpr = cmd.bytesPerRow > 0 ? cmd.bytesPerRow : minRowBytes;
-    const dstBpi = cmd.bytesPerImage > 0 ? cmd.bytesPerImage : dstBpr * cmd.h;
+    const dstBpi = cmd.bytesPerImage > 0 ? cmd.bytesPerImage : dstBpr * rowCount;
     const originZ = trec.dimension === "3d" ? cmd.oz : cmd.slice + (trec.baseSlice || 0);
 
     if ((cmd.bufOffset & 3) === 0 && dstBpr >= minRowBytes && dstBpr % 256 === 0) {
-      const writeBytes = Math.min(brec.size - cmd.bufOffset, Math.max(dstBpi * cmd.d, dstBpr * cmd.h));
+      const writeBytes = Math.min(
+        brec.size - cmd.bufOffset,
+        Math.max(dstBpi * cmd.d, dstBpr * rowCount),
+      );
       ctx.ensureBufferUploaded(cmd.bufHandle, cmd.bufOffset, cmd.bufOffset + writeBytes);
       encoder.copyTextureToBuffer(
         {
@@ -2979,9 +3330,9 @@ export class WebGpuGraphicsEngine {
           buffer: brec.gpuBuffer,
           offset: cmd.bufOffset,
           bytesPerRow: dstBpr,
-          rowsPerImage: Math.floor(dstBpi / dstBpr) || cmd.h,
+          rowsPerImage: Math.floor(dstBpi / dstBpr) || rowCount,
         },
-        { width: cmd.w, height: cmd.h, depthOrArrayLayers: cmd.d },
+        { width: copyW, height: copyH, depthOrArrayLayers: cmd.d },
       );
       ctx.markBufferWritable(cmd.bufHandle, brec.gen, cmd.bufOffset, cmd.bufOffset + writeBytes);
       return;
@@ -2989,7 +3340,7 @@ export class WebGpuGraphicsEngine {
 
     // Copy into 256-byte-aligned MAP_READ staging buffer, then unpad into SHM after submit.
     const alignedBpr = alignUp256(minRowBytes);
-    const alignedBpi = alignedBpr * cmd.h;
+    const alignedBpi = alignedBpr * rowCount;
     const totalAligned = alignUp4(alignedBpi * cmd.d);
     const staging = this.device.createBuffer({
       label: "kmtl-t2b-aligned-staging",
@@ -3007,9 +3358,9 @@ export class WebGpuGraphicsEngine {
         buffer: staging,
         offset: 0,
         bytesPerRow: alignedBpr,
-        rowsPerImage: cmd.h,
+        rowsPerImage: rowCount,
       },
-      { width: cmd.w, height: cmd.h, depthOrArrayLayers: cmd.d },
+      { width: copyW, height: copyH, depthOrArrayLayers: cmd.d },
     );
     ctx.unalignedTexReadbacks.push({
       staging,
@@ -3021,7 +3372,7 @@ export class WebGpuGraphicsEngine {
       dstBpi,
       alignedBpr,
       alignedBpi,
-      h: cmd.h,
+      h: rowCount,
       d: cmd.d,
     });
   }
@@ -3032,6 +3383,14 @@ export class WebGpuGraphicsEngine {
     if (!src || !dst) {
       throw new Error("unknown texture handle in BLIT_COPY_TEXTURE_TO_TEXTURE");
     }
+    if (Boolean(src.fmtInfo.compressed) !== Boolean(dst.fmtInfo.compressed)) {
+      throw kmtlError(
+        GFX_ERR_INVAL,
+        "cannot copy between compressed and uncompressed texture backing formats",
+      );
+    }
+    const copyW = src.fmtInfo.compressed ? ((cmd.w + 3) >>> 2) << 2 : cmd.w;
+    const copyH = src.fmtInfo.compressed ? ((cmd.h + 3) >>> 2) << 2 : cmd.h;
     encoder.copyTextureToTexture(
       {
         texture: src.gpuTexture,
@@ -3051,7 +3410,7 @@ export class WebGpuGraphicsEngine {
           z: dst.dimension === "3d" ? cmd.dstZ : cmd.dstSlice + (dst.baseSlice || 0),
         },
       },
-      { width: cmd.w, height: cmd.h, depthOrArrayLayers: cmd.d },
+      { width: copyW, height: copyH, depthOrArrayLayers: cmd.d },
     );
   }
 
@@ -3490,6 +3849,7 @@ export class WebGpuGraphicsEngine {
     }
     this._inlineBuf = null;
     this._inlineOffset = 0;
+    this._swBcScratch = null;
     for (const rec of this.textures.values()) {
       if (!rec.isView && rec.gpuTexture && typeof rec.gpuTexture.destroy === "function") {
         rec.gpuTexture.destroy();
@@ -3571,6 +3931,9 @@ export class WebGpuGraphicsEngine {
     for (const [handle, rec] of this.textures.entries()) {
       if (rec.isSwapchain) continue;
       const entry = { h: handle.toString(), isView: Boolean(rec.isView) };
+      if (!rec.isView && rec.swBcMtlFormat) {
+        entry.swBcDecoded = true;
+      }
       if (rec.rawDescBytes) {
         const ref = pushBin(rec.rawDescBytes);
         entry.descOff = ref.off;
@@ -3612,13 +3975,19 @@ export class WebGpuGraphicsEngine {
           continue;
         }
         const mips = Math.max(1, rec.mipLevelCount || 1);
+        const isCompressed = Boolean(rec.fmtInfo.compressed);
         for (let mip = 0; mip < mips; mip++) {
           const w = Math.max(1, rec.width >> mip);
           const hPx = rec.dimension === "1d" ? 1 : Math.max(1, rec.height >> mip);
           const d = rec.dimension === "3d" ? Math.max(1, rec.depth >> mip) : Math.max(1, rec.layers || 1);
-          const rowBytes = w * rec.fmtInfo.bpp;
+          const blocksW = isCompressed ? (w + 3) >>> 2 : 0;
+          const blocksH = isCompressed ? (hPx + 3) >>> 2 : 0;
+          const rowBytes = isCompressed ? blocksW * rec.fmtInfo.blockBytes : w * rec.fmtInfo.bpp;
+          const rowCount = isCompressed ? blocksH : hPx;
+          const copyW = isCompressed ? blocksW << 2 : w;
+          const copyH = isCompressed ? blocksH << 2 : hPx;
           const alignedBpr = alignUp256(rowBytes);
-          const alignedSlice = alignedBpr * hPx;
+          const alignedSlice = alignedBpr * rowCount;
           const totalAligned = alignUp4(alignedSlice * d);
           if (totalAligned <= 0 || totalAligned > maxBatchBytes) continue;
           if (!curBatch || (curBatch.totalSize > 0 && curBatch.totalSize + totalAligned > maxBatchBytes)) {
@@ -3634,6 +4003,10 @@ export class WebGpuGraphicsEngine {
             hPx,
             d,
             rowBytes,
+            rowCount,
+            copyW,
+            copyH,
+            isCompressed,
             alignedBpr,
             alignedSlice,
             totalAligned,
@@ -3665,11 +4038,11 @@ export class WebGpuGraphicsEngine {
                   buffer: batch.staging,
                   offset: sl.stagingOffset,
                   bytesPerRow: sl.alignedBpr,
-                  rowsPerImage: sl.hPx,
+                  rowsPerImage: sl.rowCount,
                 },
                 {
-                  width: sl.w,
-                  height: sl.hPx,
+                  width: sl.copyW,
+                  height: sl.copyH,
                   depthOrArrayLayers: sl.d,
                 },
               );
@@ -3682,12 +4055,12 @@ export class WebGpuGraphicsEngine {
           for (const batch of batches) {
             const mapped = new Uint8Array(batch.staging.getMappedRange(0, batch.totalSize));
             for (const sl of batch.slices) {
-              const tightLen = sl.rowBytes * sl.hPx * sl.d;
+              const tightLen = sl.rowBytes * sl.rowCount * sl.d;
               const packed = new Uint8Array(tightLen);
               let nonZero = false;
               let dstOff = 0;
               for (let z = 0; z < sl.d; z++) {
-                for (let y = 0; y < sl.hPx; y++) {
+                for (let y = 0; y < sl.rowCount; y++) {
                   const srcOff = sl.stagingOffset + z * sl.alignedSlice + y * sl.alignedBpr;
                   const row = mapped.subarray(srcOff, srcOff + sl.rowBytes);
                   if (!nonZero) {
@@ -3704,7 +4077,7 @@ export class WebGpuGraphicsEngine {
               }
               if (nonZero) {
                 const ref = pushBin(packed);
-                texturePixels.push({
+                const pxEntry = {
                   h: sl.handle.toString(),
                   mip: sl.mip,
                   w: sl.w,
@@ -3713,7 +4086,14 @@ export class WebGpuGraphicsEngine {
                   bpr: sl.rowBytes,
                   off: ref.off,
                   len: ref.len,
-                });
+                };
+                if (sl.isCompressed) {
+                  pxEntry.bcCompressed = true;
+                  pxEntry.rows = sl.rowCount;
+                } else if (sl.rec.swBcMtlFormat) {
+                  pxEntry.swBcDecoded = true;
+                }
+                texturePixels.push(pxEntry);
               }
             }
             batch.staging.unmap();
@@ -3858,29 +4238,107 @@ export class WebGpuGraphicsEngine {
     for (const tex of gfxMeta.textures || []) {
       const desc = readDesc(tex);
       if (!desc) continue;
-      this.createTexture(BigInt(tex.h), desc);
+      this.createTexture(BigInt(tex.h), desc, tex.swBcDecoded ? { forceSwBc: true } : null);
     }
 
     for (const px of gfxMeta.texturePixels || []) {
       const rec = this.textures.get(BigInt(px.h));
       if (!rec || rec.isView) continue;
       const bytes = binBuf.subarray(px.off, px.off + px.len);
+      const w = px.w >>> 0;
+      const hPx = px.hPx >>> 0;
+      const d = px.d >>> 0;
+      const mip = px.mip >>> 0;
+      if (px.bcCompressed && rec.swBcMtlFormat) {
+        // Cross-device HW-BC -> SW-BC checkpoint restore: decode compressed BC blocks on restore.
+        const blocksH = (px.rows >>> 0) || ((hPx + 3) >>> 2);
+        const srcBpr = px.bpr >>> 0;
+        const srcBpi = srcBpr * blocksH;
+        const dstBpr = w * rec.fmtInfo.bpp;
+        const dstBpi = dstBpr * hPx;
+        const dstTotal = dstBpi * d;
+        if (!Number.isSafeInteger(dstTotal) || dstTotal <= 0 || dstTotal > MAX_SW_BC_DECODE_BYTES) {
+          continue;
+        }
+        const scratch = this._getSwBcScratch(dstTotal);
+        if (
+          !decodeBcRegion(
+            rec.swBcMtlFormat,
+            bytes,
+            0,
+            srcBpr,
+            srcBpi,
+            scratch,
+            0,
+            dstBpr,
+            dstBpi,
+            w,
+            hPx,
+            d,
+          )
+        ) {
+          continue;
+        }
+        const uploadBytes = scratch.byteLength === dstTotal ? scratch : scratch.subarray(0, dstTotal);
+        this.device.queue.writeTexture(
+          {
+            texture: rec.gpuTexture,
+            mipLevel: mip,
+            origin: { x: 0, y: 0, z: 0 },
+          },
+          uploadBytes,
+          {
+            offset: 0,
+            bytesPerRow: dstBpr,
+            rowsPerImage: hPx,
+          },
+          {
+            width: w,
+            height: hPx,
+            depthOrArrayLayers: d,
+          },
+        );
+        continue;
+      }
+      if (px.bcCompressed && rec.fmtInfo.compressed) {
+        const blocksW = (w + 3) >>> 2;
+        const blocksH = (px.rows >>> 0) || ((hPx + 3) >>> 2);
+        this.device.queue.writeTexture(
+          {
+            texture: rec.gpuTexture,
+            mipLevel: mip,
+            origin: { x: 0, y: 0, z: 0 },
+          },
+          toUnsharedBytes(bytes),
+          {
+            offset: 0,
+            bytesPerRow: px.bpr >>> 0,
+            rowsPerImage: blocksH,
+          },
+          {
+            width: blocksW << 2,
+            height: blocksH << 2,
+            depthOrArrayLayers: d,
+          },
+        );
+        continue;
+      }
       this.device.queue.writeTexture(
         {
           texture: rec.gpuTexture,
-          mipLevel: px.mip >>> 0,
+          mipLevel: mip,
           origin: { x: 0, y: 0, z: 0 },
         },
         toUnsharedBytes(bytes),
         {
           offset: 0,
           bytesPerRow: px.bpr >>> 0,
-          rowsPerImage: px.hPx >>> 0,
+          rowsPerImage: hPx,
         },
         {
-          width: px.w >>> 0,
-          height: px.hPx >>> 0,
-          depthOrArrayLayers: px.d >>> 0,
+          width: w,
+          height: hPx,
+          depthOrArrayLayers: d,
         },
       );
     }

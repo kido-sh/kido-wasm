@@ -226,6 +226,7 @@ const kiritoFeatureOverrides = {
   tlbRefill: parseOptionalBoolParam("tlb_refill"),
   jspi: parseOptionalBoolParam("jspi"),
 };
+const forceSwBcTextures = parseOptionalBoolParam("swbc") === true;
 let cpuPlan = parseCpuParam(window.location.search, hostCoreCount, sabAvailable);
 let selectedRamMib = parseRamParam(window.location.search);
 let maxGuestRamMib = 2046;
@@ -2217,6 +2218,7 @@ async function handleForkClick() {
     wasmModule: precompiledWasm,
     smpWasmModule: precompiledSmpWasm,
     cpus: forkCpus,
+    forceSwBc: forceSwBcTextures,
   });
 
   let captured;
@@ -4126,6 +4128,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     ramMib: selectedRamMib,
     enableJit: enableKiritoJit,
     kiritoFeatures: kiritoFeatureOverrides,
+    forceSwBc: forceSwBcTextures,
     profile: activeProfile,
     resetWorkspace: Boolean(resetWorkspace),
     branchSessionId,

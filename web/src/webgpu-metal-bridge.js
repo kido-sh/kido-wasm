@@ -63,6 +63,7 @@ export const WEBGPU_MATRIX_TIER = Object.freeze({
 export const WEBGPU_FEATURE_SUBGROUP_MATRIX = "chromium-experimental-subgroup-matrix";
 export const WEBGPU_FEATURE_SUBGROUPS = "subgroups";
 export const WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL = "subgroup-size-control";
+export const WEBGPU_FEATURE_TEXTURE_COMPRESSION_BC = "texture-compression-bc";
 
 const MAX_SET_BYTES = 4096;
 const MAX_PSO_CACHE_ENTRIES = 64;
@@ -314,6 +315,7 @@ export function probeAdapterCapabilities(adapter) {
   const hasSubgroupMatrix = featureSetHas(features, WEBGPU_FEATURE_SUBGROUP_MATRIX);
   const hasRawSubgroups = featureSetHas(features, WEBGPU_FEATURE_SUBGROUPS);
   const hasSubgroupSizeControl = featureSetHas(features, WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL);
+  const hasTextureCompressionBc = featureSetHas(features, WEBGPU_FEATURE_TEXTURE_COMPRESSION_BC);
   const hasSubgroups =
     hasRawSubgroups &&
     canGuaranteeSubgroupSize32(minSubgroupSize, maxSubgroupSize, hasSubgroupSizeControl);
@@ -341,6 +343,7 @@ export function probeAdapterCapabilities(adapter) {
       hasSubgroups,
       hasRawSubgroups,
       hasSubgroupSizeControl: hasSubgroups && hasSubgroupSizeControl,
+      hasTextureCompressionBc,
       needsSubgroupSize32,
       narrowSubgroup: hasRawSubgroups && !hasSubgroups,
       minSubgroupSize,
@@ -360,6 +363,7 @@ export function probeAdapterCapabilities(adapter) {
       hasSubgroups: true,
       hasRawSubgroups,
       hasSubgroupSizeControl,
+      hasTextureCompressionBc,
       needsSubgroupSize32,
       narrowSubgroup: false,
       minSubgroupSize,
@@ -375,6 +379,7 @@ export function probeAdapterCapabilities(adapter) {
     hasSubgroups: false,
     hasRawSubgroups,
     hasSubgroupSizeControl: false,
+    hasTextureCompressionBc,
     needsSubgroupSize32: false,
     narrowSubgroup: hasRawSubgroups && minSubgroupSize < 32,
     minSubgroupSize,
@@ -416,82 +421,62 @@ function buildRequestedLimits(adapter) {
   return Object.keys(req).length > 0 ? req : undefined;
 }
 
-async function requestTieredDevice(adapter) {
+async function requestTieredDevice(adapter, options = null) {
   const probed = probeAdapterCapabilities(adapter);
+  const forceSwBc = Boolean(options?.forceSwBc);
+  const wantBcFeature = probed.hasTextureCompressionBc && !forceSwBc;
   const requiredLimits = buildRequestedLimits(adapter);
   const attempts = [];
+  const pushAttempt = (tier, baseFeatures, limits) => {
+    if (wantBcFeature) {
+      attempts.push({
+        tier,
+        requiredFeatures: [...baseFeatures, WEBGPU_FEATURE_TEXTURE_COMPRESSION_BC],
+        requiredLimits: limits,
+      });
+    }
+    attempts.push({
+      tier,
+      requiredFeatures: baseFeatures,
+      requiredLimits: limits,
+    });
+  };
   const t1Features = probed.hasSubgroupSizeControl
     ? [WEBGPU_FEATURE_SUBGROUPS, WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL]
     : [WEBGPU_FEATURE_SUBGROUPS];
   const canDropSizeControl = probed.minSubgroupSize >= 32;
 
   if (probed.tier === WEBGPU_MATRIX_TIER.SUBGROUP_MATRIX) {
-    attempts.push({
-      tier: WEBGPU_MATRIX_TIER.SUBGROUP_MATRIX,
-      requiredFeatures: probed.requiredFeatures,
-      requiredLimits,
-    });
+    pushAttempt(WEBGPU_MATRIX_TIER.SUBGROUP_MATRIX, probed.requiredFeatures, requiredLimits);
     if (probed.hasSubgroupSizeControl && canDropSizeControl) {
-      attempts.push({
-        tier: WEBGPU_MATRIX_TIER.SUBGROUP_MATRIX,
-        requiredFeatures: [WEBGPU_FEATURE_SUBGROUP_MATRIX, WEBGPU_FEATURE_SUBGROUPS],
+      pushAttempt(
+        WEBGPU_MATRIX_TIER.SUBGROUP_MATRIX,
+        [WEBGPU_FEATURE_SUBGROUP_MATRIX, WEBGPU_FEATURE_SUBGROUPS],
         requiredLimits,
-      });
+      );
     }
     if (probed.hasSubgroups) {
-      attempts.push({
-        tier: WEBGPU_MATRIX_TIER.SUBGROUPS,
-        requiredFeatures: t1Features,
-        requiredLimits,
-      });
+      pushAttempt(WEBGPU_MATRIX_TIER.SUBGROUPS, t1Features, requiredLimits);
       if (probed.hasSubgroupSizeControl && canDropSizeControl) {
-        attempts.push({
-          tier: WEBGPU_MATRIX_TIER.SUBGROUPS,
-          requiredFeatures: [WEBGPU_FEATURE_SUBGROUPS],
-          requiredLimits,
-        });
+        pushAttempt(WEBGPU_MATRIX_TIER.SUBGROUPS, [WEBGPU_FEATURE_SUBGROUPS], requiredLimits);
       }
     }
   } else if (probed.tier === WEBGPU_MATRIX_TIER.SUBGROUPS) {
-    attempts.push({
-      tier: WEBGPU_MATRIX_TIER.SUBGROUPS,
-      requiredFeatures: t1Features,
-      requiredLimits,
-    });
+    pushAttempt(WEBGPU_MATRIX_TIER.SUBGROUPS, t1Features, requiredLimits);
     if (probed.hasSubgroupSizeControl && canDropSizeControl) {
-      attempts.push({
-        tier: WEBGPU_MATRIX_TIER.SUBGROUPS,
-        requiredFeatures: [WEBGPU_FEATURE_SUBGROUPS],
-        requiredLimits,
-      });
+      pushAttempt(WEBGPU_MATRIX_TIER.SUBGROUPS, [WEBGPU_FEATURE_SUBGROUPS], requiredLimits);
     }
     if (requiredLimits) {
-      attempts.push({
-        tier: WEBGPU_MATRIX_TIER.SUBGROUPS,
-        requiredFeatures: t1Features,
-        requiredLimits: undefined,
-      });
+      pushAttempt(WEBGPU_MATRIX_TIER.SUBGROUPS, t1Features, undefined);
       if (probed.hasSubgroupSizeControl && canDropSizeControl) {
-        attempts.push({
-          tier: WEBGPU_MATRIX_TIER.SUBGROUPS,
-          requiredFeatures: [WEBGPU_FEATURE_SUBGROUPS],
-          requiredLimits: undefined,
-        });
+        pushAttempt(WEBGPU_MATRIX_TIER.SUBGROUPS, [WEBGPU_FEATURE_SUBGROUPS], undefined);
       }
     }
   }
   if (requiredLimits) {
-    attempts.push({
-      tier: WEBGPU_MATRIX_TIER.BASELINE,
-      requiredFeatures: [],
-      requiredLimits,
-    });
+    pushAttempt(WEBGPU_MATRIX_TIER.BASELINE, [], requiredLimits);
   }
-  attempts.push({
-    tier: WEBGPU_MATRIX_TIER.BASELINE,
-    requiredFeatures: [],
-    requiredLimits: undefined,
-  });
+  pushAttempt(WEBGPU_MATRIX_TIER.BASELINE, [], undefined);
 
   let lastErr = null;
   for (const attempt of attempts) {
@@ -524,6 +509,11 @@ async function requestTieredDevice(adapter) {
         devFeatures && (typeof devFeatures.has === "function" || Array.isArray(devFeatures))
           ? featureSetHas(devFeatures, WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL)
           : attempt.requiredFeatures.includes(WEBGPU_FEATURE_SUBGROUP_SIZE_CONTROL);
+      const devHasBc =
+        !forceSwBc &&
+        (devFeatures && (typeof devFeatures.has === "function" || Array.isArray(devFeatures))
+          ? featureSetHas(devFeatures, WEBGPU_FEATURE_TEXTURE_COMPRESSION_BC)
+          : attempt.requiredFeatures.includes(WEBGPU_FEATURE_TEXTURE_COMPRESSION_BC));
       const devCanGuarantee32 = canGuaranteeSubgroupSize32(
         devMinSubgroup,
         devMaxSubgroup,
@@ -538,7 +528,7 @@ async function requestTieredDevice(adapter) {
           effectiveTier = WEBGPU_MATRIX_TIER.SUBGROUPS;
         } else {
           effectiveTier = WEBGPU_MATRIX_TIER.BASELINE;
-          effectiveFeatures = [];
+          effectiveFeatures = devHasBc ? [WEBGPU_FEATURE_TEXTURE_COMPRESSION_BC] : [];
         }
       }
       const devNeedsSubgroupSize32 =
@@ -547,10 +537,11 @@ async function requestTieredDevice(adapter) {
         devMinSubgroup <= 32 &&
         devMaxSubgroup >= 32 &&
         (devMinSubgroup < 32 || devMaxSubgroup > 32);
+      const bcMode = forceSwBc ? "sw-forced" : devHasBc ? "hw" : "sw";
       if (typeof self !== "undefined" && typeof self.navigator !== "undefined" && typeof console !== "undefined") {
         const adapterFeatList = adapter?.features ? Array.from(adapter.features) : [];
         console.info(
-          `[kido-webgpu] tier=${formatWebGpuTierCode(effectiveTier)} subgroup=[${devMinSubgroup},${devMaxSubgroup}] sizeCtrl=${devHasSizeControl} pin32=${devNeedsSubgroupSize32} requested=${JSON.stringify(effectiveFeatures)} adapterFeatures=${JSON.stringify(adapterFeatList)}`,
+          `[kido-webgpu] tier=${formatWebGpuTierCode(effectiveTier)} bc=${bcMode} subgroup=[${devMinSubgroup},${devMaxSubgroup}] sizeCtrl=${devHasSizeControl} pin32=${devNeedsSubgroupSize32} requested=${JSON.stringify(effectiveFeatures)} adapterFeatures=${JSON.stringify(adapterFeatList)}`,
         );
       }
       return {
@@ -562,6 +553,9 @@ async function requestTieredDevice(adapter) {
         minSubgroupSize: devMinSubgroup,
         maxSubgroupSize: devMaxSubgroup,
         hasSubgroupSizeControl: devHasSizeControl,
+        hasTextureCompressionBc: devHasBc,
+        forceSwBc,
+        bcMode,
         needsSubgroupSize32: devNeedsSubgroupSize32,
         narrowSubgroup:
           effectiveTier === WEBGPU_MATRIX_TIER.BASELINE &&
@@ -768,6 +762,11 @@ export class WebGpuMetalBridge {
     this.hasSubgroupSizeControl = Boolean(
       options.hasSubgroupSizeControl ?? probed.hasSubgroupSizeControl,
     );
+    this.forceSwBc = Boolean(options.forceSwBc);
+    this.hasHardwareBc =
+      !this.forceSwBc &&
+      Boolean(options.hasTextureCompressionBc ?? probed.hasTextureCompressionBc);
+    this.bcMode = this.forceSwBc ? "sw-forced" : this.hasHardwareBc ? "hw" : "sw";
     this.needsSubgroupSize32 = Boolean(
       options.needsSubgroupSize32 ?? probed.needsSubgroupSize32,
     );
@@ -935,7 +934,7 @@ export class WebGpuMetalBridge {
     if (!adapter) {
       return null;
     }
-    const negotiated = await requestTieredDevice(adapter);
+    const negotiated = await requestTieredDevice(adapter, options);
     const adapterName = WebGpuMetalBridge.formatAdapterName(adapter);
     return new WebGpuMetalBridge(
       negotiated.device,
@@ -952,6 +951,8 @@ export class WebGpuMetalBridge {
         minSubgroupSize: negotiated.minSubgroupSize,
         maxSubgroupSize: negotiated.maxSubgroupSize,
         hasSubgroupSizeControl: negotiated.hasSubgroupSizeControl,
+        hasTextureCompressionBc: negotiated.hasTextureCompressionBc,
+        forceSwBc: negotiated.forceSwBc,
         needsSubgroupSize32: negotiated.needsSubgroupSize32,
         narrowSubgroup: negotiated.narrowSubgroup,
       },
@@ -969,6 +970,8 @@ export class WebGpuMetalBridge {
       minSubgroupSize: this.minSubgroupSize,
       maxSubgroupSize: this.maxSubgroupSize,
       hasSubgroupSizeControl: this.hasSubgroupSizeControl,
+      hasHardwareBc: this.hasHardwareBc,
+      bcMode: this.bcMode,
       needsSubgroupSize32: this.needsSubgroupSize32,
       narrowSubgroup: this.narrowSubgroup,
       compiledKernelCount: this.compiledKernelCount,
@@ -3083,10 +3086,17 @@ export class WebGpuMetalBridge {
           }
           case KMTL_CMD.BLIT_COPY_BUFFER_TO_TEXTURE: {
             const trec = this.graphics.textures.get(cmd.texHandle);
-            const minRowBytes = trec ? cmd.w * trec.fmtInfo.bpp : 0;
+            const minRowBytes = trec
+              ? trec.fmtInfo.compressed
+                ? ((cmd.w + 3) >>> 2) * trec.fmtInfo.blockBytes
+                : cmd.w * trec.fmtInfo.bpp
+              : 0;
             const srcBpr = cmd.bytesPerRow > 0 ? cmd.bytesPerRow : minRowBytes;
             const needsShmRepack =
-              (cmd.bufOffset & 3) !== 0 || srcBpr < minRowBytes || srcBpr % 256 !== 0;
+              Boolean(trec?.swBcMtlFormat) ||
+              (cmd.bufOffset & 3) !== 0 ||
+              srcBpr < minRowBytes ||
+              srcBpr % 256 !== 0;
             if (needsShmRepack && touchedWritable.has(cmd.bufHandle)) {
               await flushGpuBatch();
             }

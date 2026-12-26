@@ -320,6 +320,7 @@ let metalBootGen = 0;
 // One-shot runtime WebAssembly feature probes (Relaxed SIMD FMA, wide-arithmetic, JSPI).
 const wasmRuntimeFeatures = probeRuntimeWasmFeatures();
 let kiritoFeatureOverrides = null;
+let forceSwBcByConfig = false;
 let activeKiritoFeatureMask = resolveKiritoFeatureMask(wasmRuntimeFeatures, null);
 let jspiEnabled = false;
 let wasmStepBatchWithTimeAsync = null;
@@ -2898,6 +2899,7 @@ function buildMetalBridgeOptions() {
   const hasShaderFfi = !wasmExports || Boolean(wasmExports?.vm_metal_compile_library_shader);
   const hasListFnsFfi = !wasmExports || Boolean(wasmExports?.vm_metal_list_library_functions);
   return {
+    forceSwBc: forceSwBcByConfig,
     registerLibraryFn: hasCachedLibraryFfi ? registerMetallibViaWasm : null,
     unregisterLibraryFn: hasCachedLibraryFfi ? unregisterMetallibViaWasm : null,
     getLibraryBytesFn: hasGetLibraryFfi ? getMetallibBytesViaWasm : null,
@@ -3060,8 +3062,12 @@ function emitMetalInfo() {
 let pendingMetalCreatePromise = null;
 
 function prewarmWebGpuBridge() {
-  if (metalBridge && !metalBridge.isLost()) {
+  if (metalBridge && !metalBridge.isLost() && Boolean(metalBridge.forceSwBc) === forceSwBcByConfig) {
     return Promise.resolve(metalBridge);
+  }
+  if (metalBridge && Boolean(metalBridge.forceSwBc) !== forceSwBcByConfig) {
+    metalBridge.reset();
+    metalBridge = null;
   }
   if (!pendingMetalCreatePromise) {
     pendingMetalCreatePromise = WebGpuMetalBridge.create(
@@ -4226,9 +4232,11 @@ async function bootVm(
   rawRamMib = 512,
   rawEnableJit = false,
   rawKiritoFeatures = null,
+  rawForceSwBc = false,
 ) {
   ramPrefetchGeneration++;
   jitEnabledByConfig = Boolean(rawEnableJit);
+  forceSwBcByConfig = Boolean(rawForceSwBc);
   kiritoFeatureOverrides =
     rawKiritoFeatures && typeof rawKiritoFeatures === "object" ? rawKiritoFeatures : null;
   const stopPromise = stopLoop();
@@ -4871,6 +4879,7 @@ async function prepareForkWorker(msg) {
   await stopPromise;
   if (myBootGen !== metalBootGen) return null;
   bootMode = "fork";
+  forceSwBcByConfig = Boolean(msg.forceSwBc);
 
   if (!msg.diskManifest || typeof msg.diskManifest !== "object") {
     throw new Error("Missing disk manifest for forked VM");
@@ -6124,6 +6133,7 @@ self.onmessage = async (event) => {
         msg.ramMib,
         Boolean(msg.enableJit),
         msg.kiritoFeatures || null,
+        Boolean(msg.forceSwBc),
       );
     } catch (err) {
       stopLoop();
