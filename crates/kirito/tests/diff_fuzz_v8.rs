@@ -2025,3 +2025,275 @@ fn diff_relaxed_simd_fma_tbl_and_mulh_parity() {
         assert_eq!(jit.interp_calls, 1);
     }
 }
+
+#[test]
+fn diff_side_exit_memarg_folding_and_page_boundary() {
+    // Verify intra-block same-base constant-offset memarg folding in production side-exit mode:
+    // 1. Consecutive scalar + SIMD LDR/STR/LDUR/STUR/LDP/STP within one page.
+    // 2. Page-boundary straddling where access 1 hits page N (seeding anchor) and access 2 crosses
+    //    onto page N+1 (guarded side-exit).
+    // 3. Anchor invalidation on rt == rn pointer chasing, base arithmetic, and intervening LDAR.
+    // Part A: In-page consecutive scalar/SIMD memarg folding + anchor invalidation on rt==rn and LDAR.
+    let insns: [u32; 22] = [
+        // Same-base consecutive stores + loads via x3
+        0xF900_0061, // str x1, [x3, #0]
+        0xF900_0462, // str x2, [x3, #8]
+        0xF801_0064, // stur x4, [x3, #16]
+        0xF940_0065, // ldr x5, [x3, #0]
+        0xF940_0466, // ldr x6, [x3, #8]
+        0xF841_0067, // ldur x7, [x3, #16]
+        // Negative signed LDUR/STUR offsets with positive delta between them
+        0xF81F_0101, // stur x1, [x8, #-16]
+        0xF81F_8102, // stur x2, [x8, #-8]
+        0xF85F_0109, // ldur x9, [x8, #-16]
+        0xF85F_810A, // ldur x10, [x8, #-8]
+        // Consecutive SP STP/LDP (scalar + v128)
+        0xA900_07E1, // stp x1, x2, [sp, #0]
+        0xA901_17E4, // stp x4, x5, [sp, #16]
+        0xA940_2FE0, // ldp x0, x11, [sp, #0]
+        0xA941_37EC, // ldp x12, x13, [sp, #16]
+        0xAD00_07E0, // stp q0, q1, [sp, #0]
+        0xAD40_0FE2, // ldp q2, q3, [sp, #0]
+        // Pointer chase (rt == rn) must invalidate anchor before second load
+        0xF940_01CE, // ldr x14, [x14, #0]
+        0xF940_05CF, // ldr x15, [x14, #8]
+        // Intervening LDAR from another base must invalidate anchor
+        0xF940_0070, // ldr x16, [x3, #0]
+        0xC8DF_FD11, // ldar x17, [x8]
+        0xF940_0472, // ldr x18, [x3, #8]
+        0x9100_0400, // add x0, x0, #1
+    ];
+
+    let ptr_a = GUEST_RAM_BASE + 0x1_8000;
+    let ptr_b = GUEST_RAM_BASE + 0x1_9000;
+    let jit = assert_diff_exact(
+        "side_exit_memarg_folding_in_page",
+        &insns,
+        |cpu, bus| {
+            cpu.x[1] = 0x1111_2222_3333_4444;
+            cpu.x[2] = 0x5555_6666_7777_8888;
+            cpu.x[3] = GUEST_RAM_BASE + 0x1_4000;
+            cpu.x[4] = 0x9999_AAAA_BBBB_CCCC;
+            cpu.x[8] = GUEST_RAM_BASE + 0x1_5000;
+            cpu.x[14] = ptr_a;
+            cpu.v[0] = 0x0011_2233_4455_6677_8899_AABB_CCDD_EEFFu128;
+            cpu.v[1] = 0xFFE0_DCC0_BAA0_9880_7660_5440_3220_1000u128;
+
+            // Pointer chase chain: *ptr_a = ptr_b, *(ptr_b + 8) = sentinel
+            let off_a = (ptr_a - GUEST_RAM_BASE) as usize;
+            let off_b = (ptr_b - GUEST_RAM_BASE) as usize;
+            bus.ram[off_a..off_a + 8].copy_from_slice(&ptr_b.to_le_bytes());
+            bus.ram[off_a + 8..off_a + 16].copy_from_slice(&0xBAD0_BAD0_BAD0_BAD0u64.to_le_bytes());
+            bus.ram[off_b + 8..off_b + 16].copy_from_slice(&0xFACE_FEED_1234_5678u64.to_le_bytes());
+        },
+        |opts| {
+            opts.enable_simd = true;
+            opts.enable_base_cache = true;
+            opts.side_exit_slow_mem = true;
+            opts.enable_tlb_refill = false;
+            opts.enable_branch_hints = true;
+        },
+        0,
+        0,
+        true,
+    );
+    assert_eq!(jit.interp_calls, 1, "in-page folded accesses should not side-exit");
+
+    // Part B: Page-boundary straddle on anchored load MUST side-exit with EXIT_INTERP_ONE
+    // at the exact straddling instruction (never reading out of page N into adjacent host RAM).
+    let base_va = GUEST_RAM_BASE + 0x4000;
+    let page_boundary = GUEST_RAM_BASE + 0x2_0000;
+    let straddle_insns: [u32; 3] = [
+        0xF940_0274, // ldr x20, [x19, #0]  (last 8B of page N -> seeds anchor!)
+        0xF940_0675, // ldr x21, [x19, #8]  (first 8B of page N+1 -> anchored guard MUST side-exit!)
+        0xD400_0002, // hvc #0
+    ];
+    let mut page = vec![0u8; 16384];
+    for (i, &w) in straddle_insns.iter().enumerate() {
+        page[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let compiled = compile_page(
+        &page,
+        &CompileOptions {
+            base_va,
+            page_size: 16384,
+            entry_offsets: vec![0],
+            enable_simd: true,
+            enable_base_cache: true,
+            side_exit_slow_mem: true,
+            enable_tlb_refill: false,
+            enable_branch_hints: true,
+            ..Default::default()
+        },
+    )
+    .expect("compile straddle page");
+
+    let mut bus = TestBus::new();
+    bus.write_insns(base_va, &straddle_insns);
+    let off_pb = (page_boundary - GUEST_RAM_BASE) as usize;
+    bus.ram[off_pb - 8..off_pb].copy_from_slice(&0xAAAA_BBBB_CCCC_DDDDu64.to_le_bytes());
+    bus.ram[off_pb..off_pb + 8].copy_from_slice(&0x1234_5678_9ABC_DEF0u64.to_le_bytes());
+    let mut cpu = Cpu::new();
+    cpu.pc = base_va;
+    cpu.sp_el1 = GUEST_RAM_BASE + 0x3_0000;
+    cpu.sp_el0 = GUEST_RAM_BASE + 0x3_0000;
+    cpu.pstate = PSTATE_EL1H_MASKED;
+    cpu.x[19] = page_boundary - 8;
+
+    let st = run_in_v8(
+        &[PageSpec {
+            base_va,
+            wasm_bytes: compiled.wasm_bytes,
+            entry_offsets: compiled.block_entries.iter().map(|&(off, _)| off).collect(),
+            is_smc_protected: false,
+        }],
+        &cpu,
+        &bus.ram,
+        base_va + 8,
+        14,
+        10_000,
+        false,
+        true,
+        ChainMode::Disabled,
+        &[],
+        &[],
+        0,
+        0,
+    );
+    assert_eq!(st.exit_reason, EXIT_INTERP_ONE, "straddling anchored load must side-exit");
+    assert_eq!(st.pc, base_va + 4, "side-exit PC must point to straddling instruction");
+    assert_eq!(st.insn_count, 1, "first load must be accounted before side-exit");
+    assert_eq!(st.x[20], 0xAAAA_BBBB_CCCC_DDDD, "first load must have completed");
+    assert_eq!(st.x[21], 0, "straddling load must not have committed bogus data");
+}
+
+#[test]
+fn diff_lazy_fcmp_all_conds_and_cset_32bit_alu() {
+    // 1. Exhaustive lazy FCMP (f32/f64, reg-reg and #0.0) across all 16 ARM64 condition codes,
+    //    intervening FP register clobber before consumer, and live-out NZCV materialization.
+    let mut fcmp_f32_insns = Vec::new();
+    // fcmp s0, s1
+    fcmp_f32_insns.push(0x1E21_2000);
+    // Overwrite s0 and s1 before evaluating conditions to verify lazy snapshot locals!
+    fcmp_f32_insns.push(0x1E20_4040); // fmov s0, s2 (clobber s0)
+    fcmp_f32_insns.push(0x1E20_4061); // fmov s1, s3 (clobber s1)
+    // Accumulate a 16-bit mask of all 16 conds into x0 via CSEL x10, x11, xzr, cond
+    for cond in 0u32..16 {
+        let csel = 0x9A9F_016A | (cond << 12); // csel x10, x11, xzr, cond (x11 = 1)
+        fcmp_f32_insns.push(csel);
+        let lsl_orr = 0xAA0A_0000 | (cond << 10); // orr x0, x0, x10, lsl #cond
+        fcmp_f32_insns.push(lsl_orr);
+    }
+    // Also exercise FCSEL directly on GT/LT/EQ/VS
+    fcmp_f32_insns.push(0x1E23_CC44); // fcsel s4, s2, s3, gt
+    fcmp_f32_insns.push(0x1E23_BC45); // fcsel s5, s2, s3, lt
+    fcmp_f32_insns.push(0x1E23_6C46); // fcsel s6, s2, s3, vs
+    // Live-out NZCV materialization happens at HVC exit!
+
+    let f32_pairs: &[(f32, f32)] = &[
+        (-2.5, 3.0),
+        (3.0, -2.5),
+        (-0.0, 0.0),
+        (1.5, 1.5),
+        (f32::NAN, 0.0),
+        (0.0, f32::NAN),
+        (f32::NAN, f32::NAN),
+        (f32::NEG_INFINITY, f32::INFINITY),
+    ];
+    for &(a, b) in f32_pairs {
+        assert_diff_exact(
+            "lazy_fcmp_f32_all_16_conds",
+            &fcmp_f32_insns,
+            |cpu, _| {
+                cpu.x[0] = 0;
+                cpu.x[11] = 1;
+                cpu.v[0] = a.to_bits() as u128;
+                cpu.v[1] = b.to_bits() as u128;
+                cpu.v[2] = 42.25f32.to_bits() as u128;
+                cpu.v[3] = (-17.5f32).to_bits() as u128;
+            },
+            |opts| {
+                opts.enable_simd = true;
+                opts.enable_branch_hints = true;
+            },
+            0,
+            0,
+            true,
+        );
+    }
+
+    // Same for f64 FCMP against #0.0 (`0x1E60_2008`)
+    let mut fcmp_f64_zero_insns = Vec::new();
+    fcmp_f64_zero_insns.push(0x1E60_2008); // fcmp d0, #0.0
+    fcmp_f64_zero_insns.push(0x1E60_4040); // fmov d0, d2 (clobber d0)
+    for cond in 0u32..16 {
+        let csel = 0x9A9F_016A | (cond << 12);
+        fcmp_f64_zero_insns.push(csel);
+        let lsl_orr = 0xAA0A_0000 | (cond << 10);
+        fcmp_f64_zero_insns.push(lsl_orr);
+    }
+    for &a in &[-3.25f64, -0.0f64, 0.0f64, 7.5f64, f64::NAN, f64::INFINITY] {
+        assert_diff_exact(
+            "lazy_fcmp_f64_zero_all_16_conds",
+            &fcmp_f64_zero_insns,
+            |cpu, _| {
+                cpu.x[0] = 0;
+                cpu.x[11] = 1;
+                cpu.v[0] = a.to_bits() as u128;
+                cpu.v[2] = 99.0f64.to_bits() as u128;
+            },
+            |opts| {
+                opts.enable_simd = true;
+                opts.enable_branch_hints = true;
+            },
+            0,
+            0,
+            true,
+        );
+    }
+
+    // 2. CSET / CSETM / CSINC / CSINV / CSNEG (including cond=AL/NV and XZR) + 32-bit shifted ALU + TBNZ/CBNZ
+    let alu_cset_insns: [u32; 19] = [
+        0x0B02_0C20, // add w0, w1, w2, lsl #3
+        0x4B42_0823, // sub w3, w1, w2, lsr #2
+        0x0A82_0424, // and w4, w1, w2, asr #1
+        0x4A22_0425, // eon w5, w1, w2, lsl #1
+        0x6B02_001F, // cmp w0, w2
+        0x9A9F_B7E6, // cset x6, lt (csinc x6, xzr, xzr, ge)
+        0x9A9F_A7E7, // cset x7, ge (csinc x7, xzr, xzr, lt)
+        0x9A9F_E7E8, // csinc x8, xzr, xzr, al (must yield 0!)
+        0x9A9F_F7E9, // csinc x9, xzr, xzr, nv (must yield 0!)
+        0xDA9F_B3EA, // csetm x10, lt (csinv x10, xzr, xzr, ge)
+        0xDA9F_A3EB, // csneg x11, xzr, xzr, lt
+        0x9A82_13EC, // csel x12, xzr, x2, ne
+        0x9A9F_002D, // csel x13, x1, xzr, eq
+        0x3500_0040, // cbnz w0, +8
+        0x9100_05CE, // add x14, x14, #1 (skipped when w0 != 0)
+        0x3718_0041, // tbnz w1, #3, +8
+        0x9100_05EF, // add x15, x15, #1
+        0xB718_0041, // tbnz x1, #35, +8 (high bit > 31)
+        0x9100_0610, // add x16, x16, #1 (skipped when bit 35 set -> lands on HVC!)
+    ];
+    for &(x1, x2) in &[
+        (0xFFFF_FFFF_0000_0008u64, 0x0000_0001_0000_0005u64),
+        (0x0000_0008_0000_0000u64, 0x0000_0000_0000_0000u64),
+        (0x8000_0000_8000_0001u64, 0x7FFF_FFFF_FFFF_FFFFu64),
+    ] {
+        assert_diff_exact(
+            "cset_32bit_alu_and_cbnz_tbnz",
+            &alu_cset_insns,
+            |cpu, _| {
+                cpu.x[1] = x1;
+                cpu.x[2] = x2;
+                cpu.x[14] = 10;
+                cpu.x[15] = 20;
+            },
+            |opts| {
+                opts.enable_branch_hints = true;
+            },
+            0,
+            0,
+            true,
+        );
+    }
+}

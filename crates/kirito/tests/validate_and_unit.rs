@@ -876,3 +876,95 @@ fn wide_arithmetic_mulh_opcodes_and_jsc_edge_cases() {
         );
     }
 }
+
+fn count_last_func_declared_locals(wasm: &[u8]) -> usize {
+    let mut pos = 8usize;
+    while pos < wasm.len() {
+        let id = wasm[pos];
+        pos += 1;
+        let len = read_u32_leb(wasm, &mut pos).unwrap() as usize;
+        let end = pos + len;
+        if id == 10 {
+            let count = read_u32_leb(wasm, &mut pos).unwrap();
+            let mut last = 0usize;
+            for _ in 0..count {
+                let body_len = read_u32_leb(wasm, &mut pos).unwrap() as usize;
+                let body_end = pos + body_len;
+                let decl_groups = read_u32_leb(wasm, &mut pos).unwrap();
+                let mut total = 0usize;
+                for _ in 0..decl_groups {
+                    total += read_u32_leb(wasm, &mut pos).unwrap() as usize;
+                    pos += 1;
+                }
+                last = total;
+                pos = body_end;
+            }
+            return last;
+        }
+        pos = end;
+    }
+    0
+}
+
+#[test]
+fn test_local_compaction_and_direction_aware_memory_prologue() {
+    let opts = CompileOptions {
+        base_va: 0x0000_0001_0000_0000,
+        page_size: 16384,
+        entry_offsets: vec![0],
+        enable_simd: true,
+        enable_base_cache: true,
+        enable_structured_loops: true,
+        side_exit_slow_mem: true,
+        enable_branch_hints: true,
+        ..Default::default()
+    };
+
+    // Pure ALU loop: no memory or FP locals should be declared.
+    let alu_page = pack_insns(&[
+        0x8B01_0000, // add x0, x0, x1
+        0xF100_0442, // subs x2, x2, #1
+        0x54FF_FFC1, // b.ne -8
+        0xD65F_03C0, // ret
+    ]);
+    let alu = compile_page(&alu_page, &opts).expect("alu compile failed");
+    validate_wasm_structure(&alu.wasm_bytes).expect("alu wasm validation failed");
+    assert_eq!(alu.stats.num_locals, count_last_func_declared_locals(&alu.wasm_bytes));
+
+    // Read-only memory loop: omits write masks, l_excl_valid, and unused base-cache pairs.
+    let ro_page = pack_insns(&[
+        0xF840_8465, // ldr x5, [x3], #8
+        0x8B05_0000, // add x0, x0, x5
+        0xF100_0442, // subs x2, x2, #1
+        0x54FF_FFA1, // b.ne -12
+        0xD65F_03C0, // ret
+    ]);
+    let ro = compile_page(&ro_page, &opts).expect("ro compile failed");
+    validate_wasm_structure(&ro.wasm_bytes).expect("ro wasm validation failed");
+    assert_eq!(ro.stats.num_locals, count_last_func_declared_locals(&ro.wasm_bytes));
+
+    // Read+write memory loop using SP + general base.
+    let rw_page = pack_insns(&[
+        0xF840_8465, // ldr x5, [x3], #8
+        0xF900_03E5, // str x5, [sp]
+        0xF100_0442, // subs x2, x2, #1
+        0x54FF_FFA1, // b.ne -12
+        0xD65F_03C0, // ret
+    ]);
+    let rw = compile_page(&rw_page, &opts).expect("rw compile failed");
+    validate_wasm_structure(&rw.wasm_bytes).expect("rw wasm validation failed");
+    assert_eq!(rw.stats.num_locals, count_last_func_declared_locals(&rw.wasm_bytes));
+
+    assert!(
+        alu.stats.num_locals < ro.stats.num_locals && ro.stats.num_locals < rw.stats.num_locals,
+        "expected alu ({}) < ro ({}) < rw ({}) declared locals",
+        alu.stats.num_locals,
+        ro.stats.num_locals,
+        rw.stats.num_locals
+    );
+    assert!(
+        ro.stats.num_locals <= 35,
+        "read-only memory loop should compact unused write/FP locals (got {})",
+        ro.stats.num_locals
+    );
+}

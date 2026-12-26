@@ -115,6 +115,7 @@ pub struct CompileStats {
     pub num_self_loops: usize,
     pub num_natural_loops: usize,
     pub num_pic_sites: usize,
+    pub num_locals: usize,
     pub wasm_bytes_len: usize,
 }
 
@@ -170,6 +171,8 @@ pub(crate) enum LazyFlags {
     Add { is_64: bool },
     AddImm { is_64: bool, res_local: u32, imm: u64 },
     Logic { is_64: bool, res_local: u32 },
+    Fcmp { is_64: bool },
+    FcmpZero { is_64: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -192,6 +195,16 @@ pub(crate) enum BaseCacheSlot {
     Sp,
     Fp,
     Mru,
+}
+
+/// Active intra-block translated base pointer for folding consecutive same-base constant-offset
+/// loads/stores directly into Wasm memarg offsets (`host_addr + delta`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlockMemAnchor {
+    pub rn: u32,
+    pub rn_local: Option<u32>,
+    pub base_off: i64,
+    pub is_write: bool,
 }
 
 pub(crate) struct CompilerCtx<'a> {
@@ -225,6 +238,10 @@ pub(crate) struct CompilerCtx<'a> {
     pub l_fl_lhs: Option<u32>,
     pub l_fl_rhs: Option<u32>,
     pub l_fl_res: Option<u32>,
+    pub l_fl_f32_a: Option<u32>,
+    pub l_fl_f32_b: Option<u32>,
+    pub l_fl_f64_a: Option<u32>,
+    pub l_fl_f64_b: Option<u32>,
     pub lazy_flags: LazyFlags,
 
     // Scratch locals
@@ -285,6 +302,8 @@ pub(crate) struct CompilerCtx<'a> {
     pub ret_entries: Vec<(i32, u32)>,
     // Uncommitted instruction count inside current basic block
     pub pending_insns: u32,
+    // Intra-block translated base pointer anchor (cleared on block entry, rn write, or any other mem op)
+    pub block_mem_anchor: Option<BlockMemAnchor>,
 }
 
 /// Emit a compact internal ARMv8 CRC32 / CRC32C helper `(acc: i32, data: i64, nbits: i32, poly: i32) -> i32`.
@@ -607,6 +626,7 @@ fn compile_from_cfg(cfg: PageCfg, opts: &CompileOptions) -> Result<CompiledPage,
     stats.num_natural_loops = cfg.natural_loops.len();
     stats.num_self_loops = cfg.blocks.iter().filter(|b| b.is_self_loop).count();
     stats.num_pic_sites = ctx.pic_globals.len();
+    stats.num_locals = ctx.fb.local_count();
     stats.wasm_bytes_len = wasm_bytes.len();
 
     // External entry points returned to the runtime cover ONLY the root page (`0..page_size`).
@@ -662,16 +682,31 @@ impl<'a> CompilerCtx<'a> {
         let l_budget = fb.add_local(ValType::I32);
         let l_budget_start = fb.add_local(ValType::I32);
 
-        let (l_nzcv, l_fl_lhs, l_fl_rhs, l_fl_res) = if cfg.uses_nzcv {
-            (
-                Some(fb.add_local(ValType::I32)),
-                Some(fb.add_local(ValType::I64)),
-                Some(fb.add_local(ValType::I64)),
-                Some(fb.add_local(ValType::I64)),
-            )
-        } else {
-            (None, None, None, None)
-        };
+        let (l_nzcv, l_fl_lhs, l_fl_rhs, l_fl_res, l_fl_f32_a, l_fl_f32_b, l_fl_f64_a, l_fl_f64_b) =
+            if cfg.uses_nzcv {
+                let (fa, fb32, da, db) = if cfg.used_vregs != 0 {
+                    (
+                        Some(fb.add_local(ValType::F32)),
+                        Some(fb.add_local(ValType::F32)),
+                        Some(fb.add_local(ValType::F64)),
+                        Some(fb.add_local(ValType::F64)),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
+                (
+                    Some(fb.add_local(ValType::I32)),
+                    Some(fb.add_local(ValType::I64)),
+                    Some(fb.add_local(ValType::I64)),
+                    Some(fb.add_local(ValType::I64)),
+                    fa,
+                    fb32,
+                    da,
+                    db,
+                )
+            } else {
+                (None, None, None, None, None, None, None, None)
+            };
 
         let l_t64_a = fb.add_local(ValType::I64);
         let l_t64_b = fb.add_local(ValType::I64);
@@ -723,6 +758,7 @@ impl<'a> CompilerCtx<'a> {
             cache_mru_r,
             cache_mru_w,
         ) = if cfg.uses_memory {
+            let m = cfg.mem_usage;
             let mk_pair = |fb: &mut FuncBuilder| BaseCacheLocals {
                 page: fb.add_local(ValType::I64),
                 host: fb.add_local(ValType::I32),
@@ -732,22 +768,22 @@ impl<'a> CompilerCtx<'a> {
                 Some(fb.add_local(ValType::I32)),
                 Some(fb.add_local(ValType::I64)),
                 Some(fb.add_local(ValType::I32)),
-                Some(fb.add_local(ValType::I32)),
-                Some(fb.add_local(ValType::I32)),
-                Some(fb.add_local(ValType::I32)),
-                Some(fb.add_local(ValType::I32)),
-                Some(fb.add_local(ValType::I32)),
+                if m.read { Some(fb.add_local(ValType::I32)) } else { None },
+                if m.read { Some(fb.add_local(ValType::I32)) } else { None },
+                if m.write { Some(fb.add_local(ValType::I32)) } else { None },
+                if m.write { Some(fb.add_local(ValType::I32)) } else { None },
+                if m.write || m.exclusive { Some(fb.add_local(ValType::I32)) } else { None },
                 Some(fb.add_local(ValType::I64)),
                 Some(fb.add_local(ValType::I64)),
                 Some(fb.add_local(ValType::I32)),
                 Some(fb.add_local(ValType::I32)),
                 Some(fb.add_local(ValType::I32)),
-                if opts.enable_base_cache && cfg.uses_sp_mem { Some(mk_pair(&mut fb)) } else { None },
-                if opts.enable_base_cache && cfg.uses_sp_mem { Some(mk_pair(&mut fb)) } else { None },
-                if opts.enable_base_cache && cfg.uses_fp_mem { Some(mk_pair(&mut fb)) } else { None },
-                if opts.enable_base_cache && cfg.uses_fp_mem { Some(mk_pair(&mut fb)) } else { None },
-                if opts.enable_base_cache && cfg.uses_other_mem { Some(mk_pair(&mut fb)) } else { None },
-                if opts.enable_base_cache && cfg.uses_other_mem { Some(mk_pair(&mut fb)) } else { None },
+                if opts.enable_base_cache && m.sp_read { Some(mk_pair(&mut fb)) } else { None },
+                if opts.enable_base_cache && m.sp_write { Some(mk_pair(&mut fb)) } else { None },
+                if opts.enable_base_cache && m.fp_read { Some(mk_pair(&mut fb)) } else { None },
+                if opts.enable_base_cache && m.fp_write { Some(mk_pair(&mut fb)) } else { None },
+                if opts.enable_base_cache && m.other_read { Some(mk_pair(&mut fb)) } else { None },
+                if opts.enable_base_cache && m.other_write { Some(mk_pair(&mut fb)) } else { None },
             )
         } else {
             (
@@ -827,6 +863,10 @@ impl<'a> CompilerCtx<'a> {
             l_fl_lhs,
             l_fl_rhs,
             l_fl_res,
+            l_fl_f32_a,
+            l_fl_f32_b,
+            l_fl_f64_a,
+            l_fl_f64_b,
             lazy_flags: LazyFlags::Materialized,
             l_t64_a,
             l_t64_b,
@@ -871,6 +911,7 @@ impl<'a> CompilerCtx<'a> {
             primary_entry,
             ret_entries,
             pending_insns: 0,
+            block_mem_anchor: None,
         }
     }
 
@@ -950,6 +991,11 @@ impl<'a> CompilerCtx<'a> {
 
     /// Ensure lazy flags do not alias `loc` before `loc` is overwritten.
     pub(crate) fn detach_lazy_if_uses(&mut self, loc: u32) {
+        if let Some(a) = self.block_mem_anchor {
+            if a.rn_local == Some(loc) {
+                self.block_mem_anchor = None;
+            }
+        }
         match self.lazy_flags {
             LazyFlags::SubImm { is_64, res_local, imm } if res_local == loc => {
                 let dst = self.l_fl_res.unwrap();
@@ -1001,7 +1047,14 @@ impl<'a> CompilerCtx<'a> {
     pub(crate) fn emit_write_gpr(&mut self, r: u32) {
         if r == 31 {
             self.fb.drop();
-        } else if let Some(loc) = self.gpr_locals[r as usize] {
+            return;
+        }
+        if let Some(a) = self.block_mem_anchor {
+            if a.rn == r {
+                self.block_mem_anchor = None;
+            }
+        }
+        if let Some(loc) = self.gpr_locals[r as usize] {
             // Note: value is ALREADY on stack! Save to temp if detach needs to emit code, or detach safely:
             // Since `detach_lazy_if_uses` leaves stack height unchanged, it's safe even with value on stack!
             self.detach_lazy_if_uses(loc);
@@ -1017,6 +1070,11 @@ impl<'a> CompilerCtx<'a> {
     /// Write top-of-stack `i64` to GPR `r` or `SP` (`r == 31`).
     #[inline]
     pub(crate) fn emit_write_gpr_sp(&mut self, r: u32) {
+        if let Some(a) = self.block_mem_anchor {
+            if a.rn == r {
+                self.block_mem_anchor = None;
+            }
+        }
         if let Some(loc) = self.gpr_locals[r as usize] {
             self.detach_lazy_if_uses(loc);
             self.fb.local_set(loc);
@@ -1075,11 +1133,6 @@ impl<'a> CompilerCtx<'a> {
         let l_tlb_mask = self.l_tlb_mask.unwrap();
         let l_page_shift = self.l_page_shift.unwrap();
         let l_page_mask = self.l_page_mask.unwrap();
-        let l_read_mask = self.l_read_mask.unwrap();
-        let l_read_exp = self.l_read_exp.unwrap();
-        let l_write_mask = self.l_write_mask.unwrap();
-        let l_write_exp = self.l_write_exp.unwrap();
-        let l_excl_valid = self.l_excl_valid.unwrap();
 
         self.fb.local_get(self.l_cpu);
         self.fb.i32_load(2, OFF_TLB_PTR);
@@ -1109,34 +1162,40 @@ impl<'a> CompilerCtx<'a> {
         self.fb.local_set(self.l_t32_a);
 
         // read_mask = 0xFFFF_FF00 | el_perm_read; read_exp = tlb_gen_shifted | el_perm_read
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_load(2, OFF_EL_PERM_READ);
-        self.fb.local_tee(self.l_t32_b);
-        self.fb.i32_const(TLB_META_GEN_MASK as i32);
-        self.fb.i32_or();
-        self.fb.local_set(l_read_mask);
+        if let (Some(l_read_mask), Some(l_read_exp)) = (self.l_read_mask, self.l_read_exp) {
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_EL_PERM_READ);
+            self.fb.local_tee(l_read_exp);
+            self.fb.i32_const(TLB_META_GEN_MASK as i32);
+            self.fb.i32_or();
+            self.fb.local_set(l_read_mask);
 
-        self.fb.local_get(self.l_t32_a);
-        self.fb.local_get(self.l_t32_b);
-        self.fb.i32_or();
-        self.fb.local_set(l_read_exp);
+            self.fb.local_get(self.l_t32_a);
+            self.fb.local_get(l_read_exp);
+            self.fb.i32_or();
+            self.fb.local_set(l_read_exp);
+        }
 
         // write_mask = 0xFFFF_FF80 | el_perm_write; write_exp = tlb_gen_shifted | el_perm_write
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_load(2, OFF_EL_PERM_WRITE);
-        self.fb.local_tee(self.l_t32_b);
-        self.fb.i32_const((TLB_META_GEN_MASK | TLB_META_HAS_JIT_CODE) as i32);
-        self.fb.i32_or();
-        self.fb.local_set(l_write_mask);
+        if let (Some(l_write_mask), Some(l_write_exp)) = (self.l_write_mask, self.l_write_exp) {
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_EL_PERM_WRITE);
+            self.fb.local_tee(l_write_exp);
+            self.fb.i32_const((TLB_META_GEN_MASK | TLB_META_HAS_JIT_CODE) as i32);
+            self.fb.i32_or();
+            self.fb.local_set(l_write_mask);
 
-        self.fb.local_get(self.l_t32_a);
-        self.fb.local_get(self.l_t32_b);
-        self.fb.i32_or();
-        self.fb.local_set(l_write_exp);
+            self.fb.local_get(self.l_t32_a);
+            self.fb.local_get(l_write_exp);
+            self.fb.i32_or();
+            self.fb.local_set(l_write_exp);
+        }
 
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_load(2, OFF_EXCL_VALID);
-        self.fb.local_set(l_excl_valid);
+        if let Some(l_excl_valid) = self.l_excl_valid {
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_EXCL_VALID);
+            self.fb.local_set(l_excl_valid);
+        }
 
         self.emit_invalidate_base_caches();
     }
@@ -1254,7 +1313,7 @@ impl<'a> CompilerCtx<'a> {
             self.fb.i32_const(16);
             self.fb.i32_shr_u();
             self.fb.local_set(l_le);
-        } else {
+        } else if self.dispatch_blocks.len() > 1 {
             self.fb.local_get(self.l_t32_a);
             self.fb.local_set(self.l_bid);
         }
@@ -1596,6 +1655,7 @@ impl<'a> CompilerCtx<'a> {
         let num_insns = blk.insns.len();
         self.lazy_flags = LazyFlags::Materialized;
         self.pending_insns = 0;
+        self.block_mem_anchor = None;
 
         let mut i = 0usize;
         while i < num_insns {
@@ -1761,10 +1821,10 @@ impl<'a> CompilerCtx<'a> {
 
         self.stats.num_fused_conds += 1;
         self.pending_insns += 2;
+        self.emit_commit_pending_insns();
 
         if (cond2 & 0xE) == 0xE {
             self.fb.i32_const(1);
-            self.fb.local_set(self.l_t32_a);
         } else {
             let c2_false = eval_const_nzcv(cond2, nzcv_imm);
             // Evaluate `cond1` (0/1) -> `l_t32_b`
@@ -1815,11 +1875,9 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.local_get(self.l_t32_b);
                 self.fb.i32_and();
             }
-            self.fb.local_set(self.l_t32_a);
         }
 
         self.lazy_flags = LazyFlags::Materialized;
-        self.emit_commit_pending_insns();
         self.emit_cond_branch_dispatch(
             from_bid,
             taken_va,
@@ -1934,14 +1992,16 @@ impl<'a> CompilerCtx<'a> {
         physical_next_bid: Option<usize>,
         enclosing_nat_loop: Option<usize>,
     ) {
-        // Compute condition (i32 0/1) into `l_t32_a`.
+        // Commit pending insns FIRST so the branch condition stays directly on the Wasm operand stack!
+        self.emit_commit_pending_insns();
+
+        // Push branch condition (i32 non-zero = taken) directly onto the Wasm operand stack.
         let op0 = (insn >> 29) & 0x7;
         match op0 {
             0b010 => {
                 // B.cond
                 let cond = insn & 0xF;
                 self.emit_eval_cond(cond);
-                self.fb.local_set(self.l_t32_a);
             }
             0b001 | 0b101 if ((insn >> 25) & 1) == 0 => {
                 // CBZ / CBNZ
@@ -1958,14 +2018,10 @@ impl<'a> CompilerCtx<'a> {
                     }
                 } else {
                     self.fb.i32_wrap_i64();
-                    if is_cbnz {
-                        self.fb.i32_const(0);
-                        self.fb.i32_ne();
-                    } else {
+                    if !is_cbnz {
                         self.fb.i32_eqz();
                     }
                 }
-                self.fb.local_set(self.l_t32_a);
             }
             _ => {
                 // TBZ / TBNZ
@@ -1975,21 +2031,26 @@ impl<'a> CompilerCtx<'a> {
                 let bit_pos = (b5 << 5) | b40;
                 let rt = insn & 0x1F;
                 self.emit_read_gpr(rt);
-                if bit_pos != 0 {
+                if bit_pos < 32 {
+                    self.fb.i32_wrap_i64();
+                    self.fb.i32_const((1u32 << bit_pos) as i32);
+                    self.fb.i32_and();
+                    if !is_tbnz {
+                        self.fb.i32_eqz();
+                    }
+                } else {
                     self.fb.i64_const(bit_pos as i64);
                     self.fb.i64_shr_u();
+                    self.fb.i32_wrap_i64();
+                    self.fb.i32_const(1);
+                    self.fb.i32_and();
+                    if !is_tbnz {
+                        self.fb.i32_eqz();
+                    }
                 }
-                self.fb.i32_wrap_i64();
-                self.fb.i32_const(1);
-                self.fb.i32_and();
-                if !is_tbnz {
-                    self.fb.i32_eqz();
-                }
-                self.fb.local_set(self.l_t32_a);
             }
         }
 
-        self.emit_commit_pending_insns();
         let taken_live = self.edge_nzcv_live(taken_va);
         let fall_live = self.edge_nzcv_live(fallthrough_va);
         self.emit_cond_branch_dispatch(
@@ -2003,6 +2064,7 @@ impl<'a> CompilerCtx<'a> {
         );
     }
 
+    /// Consumes top-of-stack `i32` condition (non-zero = taken) and dispatches to `taken_va` or `fallthrough_va`.
     #[allow(clippy::too_many_arguments)]
     fn emit_cond_branch_dispatch(
         &mut self,
@@ -2031,7 +2093,6 @@ impl<'a> CompilerCtx<'a> {
             if !taken_live {
                 // Ultra-hot structured loop back-edge!
                 // If (cond) { br_if $loop (budget > 0); cold exit_budget; } -> compiles to `cbz; subs; b.gt`!
-                self.fb.local_get(self.l_t32_a);
                 self.push_if(BlockType::Void);
                 self.fb.local_get(self.l_budget);
                 self.fb.i32_const(0);
@@ -2054,7 +2115,6 @@ impl<'a> CompilerCtx<'a> {
                         .depth_of(LabelKind::InnerBlock(tbid))
                         .or_else(|| self.depth_of(LabelKind::BlockCase(tbid)));
                     if let Some(d) = fwd_depth {
-                        self.fb.local_get(self.l_t32_a);
                         self.fb.br_if(d);
                         self.emit_branch_to_const(
                             from_bid,
@@ -2071,7 +2131,6 @@ impl<'a> CompilerCtx<'a> {
 
         // General 2-way conditional branch.
         let saved_lazy = self.lazy_flags;
-        self.fb.local_get(self.l_t32_a);
         self.push_if(BlockType::Void);
         self.emit_branch_to_const(from_bid, taken_va, taken_live, None, enclosing_nat_loop);
         self.pop_end();
@@ -2376,6 +2435,7 @@ impl<'a> CompilerCtx<'a> {
 
     // ---- Fallback to `env.jit_interp_one(cpu_ptr, pc)` ----
     pub(crate) fn emit_interp_fallback(&mut self, pc: u64, is_block_terminator: bool) {
+        self.block_mem_anchor = None;
         self.stats.num_fallbacks += 1;
         // Commit all instructions BEFORE this fallback instruction (jit_interp_one executes & counts this insn).
         self.emit_commit_pending_insns();
@@ -2615,6 +2675,124 @@ impl<'a> CompilerCtx<'a> {
                     }
                 }
             }
+            LazyFlags::Fcmp { is_64 } => {
+                self.stats.num_fused_conds += 1;
+                self.emit_eval_fcmp_cond(is_64, false, cond);
+            }
+            LazyFlags::FcmpZero { is_64 } => {
+                self.stats.num_fused_conds += 1;
+                self.emit_eval_fcmp_cond(is_64, true, cond);
+            }
+        }
+    }
+
+    /// Evaluate ARM64 condition `cond` (`0..13`) directly from lazy `FCMP` operands with exact
+    /// IEEE-754 NaN semantics (`EQ: ZC`, `LT: N`, `GT: C`, `NaN: CV`).
+    fn emit_eval_fcmp_cond(&mut self, is_64: bool, cmp_zero: bool, cond: u32) {
+        let a = if is_64 {
+            self.l_fl_f64_a.unwrap()
+        } else {
+            self.l_fl_f32_a.unwrap()
+        };
+        let b_opt = if cmp_zero {
+            None
+        } else {
+            Some(if is_64 {
+                self.l_fl_f64_b.unwrap()
+            } else {
+                self.l_fl_f32_b.unwrap()
+            })
+        };
+        let push_pair = |ctx: &mut Self| {
+            ctx.fb.local_get(a);
+            if let Some(b) = b_opt {
+                ctx.fb.local_get(b);
+            } else if is_64 {
+                ctx.fb.f64_const(0.0);
+            } else {
+                ctx.fb.f32_const(0.0);
+            }
+        };
+        match cond {
+            0 => {
+                // EQ: a == b
+                push_pair(self);
+                if is_64 { self.fb.f64_eq(); } else { self.fb.f32_eq(); }
+            }
+            1 => {
+                // NE: a != b (true on NaN)
+                push_pair(self);
+                if is_64 { self.fb.f64_ne(); } else { self.fb.f32_ne(); }
+            }
+            2 | 5 => {
+                // CS/HS / PL: !(a < b) (EQ, GT, NaN)
+                push_pair(self);
+                if is_64 { self.fb.f64_lt(); } else { self.fb.f32_lt(); }
+                self.fb.i32_eqz();
+            }
+            3 | 4 => {
+                // CC/LO / MI: a < b
+                push_pair(self);
+                if is_64 { self.fb.f64_lt(); } else { self.fb.f32_lt(); }
+            }
+            6 => {
+                // VS (unordered / NaN): a != a || b != b
+                self.fb.local_get(a);
+                self.fb.local_get(a);
+                if is_64 { self.fb.f64_ne(); } else { self.fb.f32_ne(); }
+                if let Some(b) = b_opt {
+                    self.fb.local_get(b);
+                    self.fb.local_get(b);
+                    if is_64 { self.fb.f64_ne(); } else { self.fb.f32_ne(); }
+                    self.fb.i32_or();
+                }
+            }
+            7 => {
+                // VC (ordered): a == a && b == b
+                self.fb.local_get(a);
+                self.fb.local_get(a);
+                if is_64 { self.fb.f64_eq(); } else { self.fb.f32_eq(); }
+                if let Some(b) = b_opt {
+                    self.fb.local_get(b);
+                    self.fb.local_get(b);
+                    if is_64 { self.fb.f64_eq(); } else { self.fb.f32_eq(); }
+                    self.fb.i32_and();
+                }
+            }
+            8 => {
+                // HI: !(a <= b) (GT, NaN)
+                push_pair(self);
+                if is_64 { self.fb.f64_le(); } else { self.fb.f32_le(); }
+                self.fb.i32_eqz();
+            }
+            9 => {
+                // LS: a <= b (LT, EQ)
+                push_pair(self);
+                if is_64 { self.fb.f64_le(); } else { self.fb.f32_le(); }
+            }
+            10 => {
+                // GE: a >= b (EQ, GT)
+                push_pair(self);
+                if is_64 { self.fb.f64_ge(); } else { self.fb.f32_ge(); }
+            }
+            11 => {
+                // LT: !(a >= b) (LT, NaN)
+                push_pair(self);
+                if is_64 { self.fb.f64_ge(); } else { self.fb.f32_ge(); }
+                self.fb.i32_eqz();
+            }
+            12 => {
+                // GT: a > b (GT only)
+                push_pair(self);
+                if is_64 { self.fb.f64_gt(); } else { self.fb.f32_gt(); }
+            }
+            13 => {
+                // LE: !(a > b) (LT, EQ, NaN)
+                push_pair(self);
+                if is_64 { self.fb.f64_gt(); } else { self.fb.f32_gt(); }
+                self.fb.i32_eqz();
+            }
+            _ => self.fb.i32_const(1),
         }
     }
 
@@ -2998,8 +3176,60 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.local_set(l_rhs);
                 self.emit_materialize_add_nzcv(is_64, l_lhs, l_rhs, res_local);
             }
+            LazyFlags::Fcmp { is_64 } => {
+                self.emit_materialize_fcmp_nzcv(is_64, false);
+            }
+            LazyFlags::FcmpZero { is_64 } => {
+                self.emit_materialize_fcmp_nzcv(is_64, true);
+            }
         }
         self.lazy_flags = LazyFlags::Materialized;
+    }
+
+    /// Branchlessly materialize ARM64 `FCMP` NZCV (`EQ=0x6000_0000`, `LT=0x8000_0000`,
+    /// `GT=0x2000_0000`, `NaN=0x3000_0000`) from lazy FP locals into `l_nzcv`.
+    fn emit_materialize_fcmp_nzcv(&mut self, is_64: bool, cmp_zero: bool) {
+        let l_nzcv = self.l_nzcv.unwrap();
+        let a = if is_64 {
+            self.l_fl_f64_a.unwrap()
+        } else {
+            self.l_fl_f32_a.unwrap()
+        };
+        let b_opt = if cmp_zero {
+            None
+        } else {
+            Some(if is_64 {
+                self.l_fl_f64_b.unwrap()
+            } else {
+                self.l_fl_f32_b.unwrap()
+            })
+        };
+        let push_pair = |ctx: &mut Self| {
+            ctx.fb.local_get(a);
+            if let Some(b) = b_opt {
+                ctx.fb.local_get(b);
+            } else if is_64 {
+                ctx.fb.f64_const(0.0);
+            } else {
+                ctx.fb.f32_const(0.0);
+            }
+        };
+
+        // select(EQ, select(LT, select(GT, NaN, a > b), a < b), a == b)
+        self.fb.i32_const(0x6000_0000);
+        self.fb.i32_const(0x8000_0000u32 as i32);
+        self.fb.i32_const(0x2000_0000);
+        self.fb.i32_const(0x3000_0000);
+        push_pair(self);
+        if is_64 { self.fb.f64_gt(); } else { self.fb.f32_gt(); }
+        self.fb.select();
+        push_pair(self);
+        if is_64 { self.fb.f64_lt(); } else { self.fb.f32_lt(); }
+        self.fb.select();
+        push_pair(self);
+        if is_64 { self.fb.f64_eq(); } else { self.fb.f32_eq(); }
+        self.fb.select();
+        self.fb.local_set(l_nzcv);
     }
 
     pub(crate) fn emit_materialize_sub_nzcv(&mut self, is_64: bool, lhs: u32, rhs: u32, res: u32) {
@@ -3166,9 +3396,9 @@ impl<'a> CompilerCtx<'a> {
         let compiled = match (insn >> 25) & 0xF {
             0b1000 | 0b1001 => self.compile_dp_imm(insn, pc, nzcv_live_after),
             0b1010 | 0b1011 => self.compile_sys_non_branch(insn, pc),
-            0b0100 | 0b0110 | 0b1100 | 0b1110 => self.compile_ldst(insn, pc),
+            0b0100 | 0b0110 | 0b1100 | 0b1110 => self.compile_ldst(blk, idx, insn, pc),
             0b0101 | 0b1101 => self.compile_dp_reg(insn, nzcv_live_after),
-            0b0111 | 0b1111 => self.compile_fp_simd(insn, pc),
+            0b0111 | 0b1111 => self.compile_fp_simd(insn, pc, nzcv_live_after),
             _ => false,
         };
         if compiled {
@@ -3646,6 +3876,7 @@ impl<'a> CompilerCtx<'a> {
             return true;
         }
         if is_clrex(insn) {
+            self.block_mem_anchor = None;
             self.fb.local_get(self.l_cpu);
             self.fb.i32_const(0);
             self.fb.i32_store(2, OFF_EXCL_VALID);
@@ -3860,6 +4091,36 @@ impl<'a> CompilerCtx<'a> {
         }
     }
 
+    fn emit_shift_reg_i32(&mut self, rm: u32, shift_type: u32, amount: u32) {
+        self.emit_read_gpr(rm);
+        self.fb.i32_wrap_i64();
+        if amount != 0 {
+            self.fb.i32_const((amount & 31) as i32);
+            match shift_type {
+                0 => self.fb.i32_shl(),
+                1 => self.fb.i32_shr_u(),
+                2 => self.fb.i32_shr_s(),
+                _ => self.fb.i32_rotr(),
+            }
+        }
+    }
+
+    fn emit_extend_reg_i32(&mut self, rm: u32, option: u32, shift: u32) {
+        self.emit_read_gpr(rm);
+        self.fb.i32_wrap_i64();
+        match option {
+            0 => { self.fb.i32_const(0xFF); self.fb.i32_and(); }     // UXTB
+            1 => { self.fb.i32_const(0xFFFF); self.fb.i32_and(); }   // UXTH
+            4 => self.fb.i32_extend8_s(),                            // SXTB
+            5 => self.fb.i32_extend16_s(),                           // SXTH
+            _ => {}                                                  // UXTW/UXTX/SXTW/SXTX
+        }
+        if shift != 0 {
+            self.fb.i32_const(shift as i32);
+            self.fb.i32_shl();
+        }
+    }
+
     fn compile_dp_reg(&mut self, insn: u32, nzcv_live_after: bool) -> bool {
         let op0 = (insn >> 30) & 1;
         let op1 = (insn >> 28) & 1;
@@ -3883,26 +4144,38 @@ impl<'a> CompilerCtx<'a> {
                 if opc == 1 && !n_inv && rn == 31 && shift_type == 0 && imm6 == 0 {
                     self.emit_read_gpr(rm);
                     if !sf {
-                        self.fb.i64_const(0xFFFF_FFFF);
-                        self.fb.i64_and();
+                        self.fb.i32_wrap_i64();
+                        self.fb.i64_extend_i32_u();
                     }
                     self.emit_write_gpr(rd);
                     return true;
                 }
-                self.emit_read_gpr(rn);
-                if !sf {
-                    self.fb.i64_const(0xFFFF_FFFF);
-                    self.fb.i64_and();
-                }
-                self.emit_shift_reg(rm, shift_type, imm6, sf);
-                if n_inv {
-                    self.fb.i64_const(if sf { -1 } else { 0xFFFF_FFFF });
-                    self.fb.i64_xor();
-                }
-                match opc {
-                    0 | 3 => self.fb.i64_and(),
-                    1 => self.fb.i64_or(),
-                    _ => self.fb.i64_xor(),
+                if sf {
+                    self.emit_read_gpr(rn);
+                    self.emit_shift_reg(rm, shift_type, imm6, true);
+                    if n_inv {
+                        self.fb.i64_const(-1);
+                        self.fb.i64_xor();
+                    }
+                    match opc {
+                        0 | 3 => self.fb.i64_and(),
+                        1 => self.fb.i64_or(),
+                        _ => self.fb.i64_xor(),
+                    }
+                } else {
+                    self.emit_read_gpr(rn);
+                    self.fb.i32_wrap_i64();
+                    self.emit_shift_reg_i32(rm, shift_type, imm6);
+                    if n_inv {
+                        self.fb.i32_const(-1);
+                        self.fb.i32_xor();
+                    }
+                    match opc {
+                        0 | 3 => self.fb.i32_and(),
+                        1 => self.fb.i32_or(),
+                        _ => self.fb.i32_xor(),
+                    }
+                    self.fb.i64_extend_i32_u();
                 }
                 if opc == 3 {
                     if nzcv_live_after {
@@ -3968,17 +4241,19 @@ impl<'a> CompilerCtx<'a> {
                     let fl_lhs = self.l_fl_lhs.unwrap();
                     let fl_rhs = self.l_fl_rhs.unwrap();
                     let fl_res = self.l_fl_res.unwrap();
-                    self.emit_read_gpr(rn);
-                    self.fb.local_tee(fl_lhs);
-                    self.emit_shift_reg(rm, shift_type, imm6, sf);
-                    self.fb.local_tee(fl_rhs);
                     if sf {
+                        self.emit_read_gpr(rn);
+                        self.fb.local_tee(fl_lhs);
+                        self.emit_shift_reg(rm, shift_type, imm6, true);
+                        self.fb.local_tee(fl_rhs);
                         if op { self.fb.i64_sub(); } else { self.fb.i64_add(); }
                     } else {
+                        self.emit_read_gpr(rn);
+                        self.fb.local_tee(fl_lhs);
                         self.fb.i32_wrap_i64();
-                        self.fb.local_set(self.l_t32_b);
+                        self.emit_shift_reg(rm, shift_type, imm6, false);
+                        self.fb.local_tee(fl_rhs);
                         self.fb.i32_wrap_i64();
-                        self.fb.local_get(self.l_t32_b);
                         if op { self.fb.i32_sub(); } else { self.fb.i32_add(); }
                         self.fb.i64_extend_i32_u();
                     }
@@ -3989,15 +4264,14 @@ impl<'a> CompilerCtx<'a> {
                     if s {
                         self.stats.num_dead_nzcv_elims += 1;
                     }
-                    self.emit_read_gpr(rn);
-                    self.emit_shift_reg(rm, shift_type, imm6, sf);
                     if sf {
+                        self.emit_read_gpr(rn);
+                        self.emit_shift_reg(rm, shift_type, imm6, true);
                         if op { self.fb.i64_sub(); } else { self.fb.i64_add(); }
                     } else {
+                        self.emit_read_gpr(rn);
                         self.fb.i32_wrap_i64();
-                        self.fb.local_set(self.l_t32_b);
-                        self.fb.i32_wrap_i64();
-                        self.fb.local_get(self.l_t32_b);
+                        self.emit_shift_reg_i32(rm, shift_type, imm6);
                         if op { self.fb.i32_sub(); } else { self.fb.i32_add(); }
                         self.fb.i64_extend_i32_u();
                     }
@@ -4021,17 +4295,19 @@ impl<'a> CompilerCtx<'a> {
                     let fl_lhs = self.l_fl_lhs.unwrap();
                     let fl_rhs = self.l_fl_rhs.unwrap();
                     let fl_res = self.l_fl_res.unwrap();
-                    self.emit_read_gpr_sp(rn);
-                    self.fb.local_tee(fl_lhs);
-                    self.emit_extend_reg(rm, option, imm3, sf);
-                    self.fb.local_tee(fl_rhs);
                     if sf {
+                        self.emit_read_gpr_sp(rn);
+                        self.fb.local_tee(fl_lhs);
+                        self.emit_extend_reg(rm, option, imm3, true);
+                        self.fb.local_tee(fl_rhs);
                         if op { self.fb.i64_sub(); } else { self.fb.i64_add(); }
                     } else {
+                        self.emit_read_gpr_sp(rn);
+                        self.fb.local_tee(fl_lhs);
                         self.fb.i32_wrap_i64();
-                        self.fb.local_set(self.l_t32_b);
+                        self.emit_extend_reg(rm, option, imm3, false);
+                        self.fb.local_tee(fl_rhs);
                         self.fb.i32_wrap_i64();
-                        self.fb.local_get(self.l_t32_b);
                         if op { self.fb.i32_sub(); } else { self.fb.i32_add(); }
                         self.fb.i64_extend_i32_u();
                     }
@@ -4042,15 +4318,14 @@ impl<'a> CompilerCtx<'a> {
                     if s {
                         self.stats.num_dead_nzcv_elims += 1;
                     }
-                    self.emit_read_gpr_sp(rn);
-                    self.emit_extend_reg(rm, option, imm3, sf);
                     if sf {
+                        self.emit_read_gpr_sp(rn);
+                        self.emit_extend_reg(rm, option, imm3, true);
                         if op { self.fb.i64_sub(); } else { self.fb.i64_add(); }
                     } else {
+                        self.emit_read_gpr_sp(rn);
                         self.fb.i32_wrap_i64();
-                        self.fb.local_set(self.l_t32_b);
-                        self.fb.i32_wrap_i64();
-                        self.fb.local_get(self.l_t32_b);
+                        self.emit_extend_reg_i32(rm, option, imm3);
                         if op { self.fb.i32_sub(); } else { self.fb.i32_add(); }
                         self.fb.i64_extend_i32_u();
                     }
@@ -4372,25 +4647,56 @@ impl<'a> CompilerCtx<'a> {
                 let cond = (insn >> 12) & 0xF;
                 let rn = (insn >> 5) & 0x1F;
                 let rd = insn & 0x1F;
+                let inc = (op2_sel & 1) != 0;
+
+                // Fast alias: `CSET Rd, inv(cond)` = `CSINC Rd, XZR, XZR, cond` -> `eval_cond(cond ^ 1)`!
+                if rn == 31 && rm == 31 && !op && inc {
+                    if cond < 14 {
+                        self.emit_eval_cond(cond ^ 1);
+                        self.fb.i64_extend_i32_u();
+                    } else {
+                        self.fb.i64_const(0);
+                    }
+                    self.emit_write_gpr(rd);
+                    return true;
+                }
 
                 // Evaluate true value (rn), false value (op/inc on rm), and fused cond -> Wasm `select`!
-                self.emit_read_gpr(rn);
-                if !sf {
-                    self.fb.i64_const(0xFFFF_FFFF);
-                    self.fb.i64_and();
+                if rn == 31 {
+                    self.fb.i64_const(0);
+                } else {
+                    self.emit_read_gpr(rn);
+                    if !sf {
+                        self.fb.i32_wrap_i64();
+                        self.fb.i64_extend_i32_u();
+                    }
                 }
-                self.emit_read_gpr(rm);
-                if op {
-                    self.fb.i64_const(-1);
-                    self.fb.i64_xor();
-                }
-                if (op2_sel & 1) != 0 {
-                    self.fb.i64_const(1);
-                    self.fb.i64_add();
-                }
-                if !sf {
-                    self.fb.i64_const(0xFFFF_FFFF);
-                    self.fb.i64_and();
+                if rm == 31 {
+                    let mut val = 0u64;
+                    if op {
+                        val = !val;
+                    }
+                    if inc {
+                        val = val.wrapping_add(1);
+                    }
+                    if !sf {
+                        val &= 0xFFFF_FFFF;
+                    }
+                    self.fb.i64_const(val as i64);
+                } else {
+                    self.emit_read_gpr(rm);
+                    if op {
+                        self.fb.i64_const(-1);
+                        self.fb.i64_xor();
+                    }
+                    if inc {
+                        self.fb.i64_const(1);
+                        self.fb.i64_add();
+                    }
+                    if !sf {
+                        self.fb.i32_wrap_i64();
+                        self.fb.i64_extend_i32_u();
+                    }
                 }
                 self.emit_eval_cond(cond);
                 self.fb.select();
@@ -4874,6 +5180,7 @@ impl<'a> CompilerCtx<'a> {
         access_bytes: u32,
         check_excl: bool,
     ) {
+        self.block_mem_anchor = None;
         let l_va = self.l_va.unwrap();
         let l_va_page = self.l_va_page.unwrap();
         let l_page_off = self.l_page_off.unwrap();
@@ -5178,36 +5485,40 @@ impl<'a> CompilerCtx<'a> {
     /// Lightweight post-call refresh after a successful `jit_slow_load*`/`jit_slow_store*`/`jit_dc_zva`.
     /// Avoids emitting 150B of full `emit_load_tlb_state` at every memory instruction!
     pub(crate) fn emit_finish_slow_mem_ok_light(&mut self) {
-        let l_read_exp = self.l_read_exp.unwrap();
-        let l_write_exp = self.l_write_exp.unwrap();
-        let l_excl_valid = self.l_excl_valid.unwrap();
-
         // Reload `excl_valid` (1 load) and invalidate base caches.
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_load(2, OFF_EXCL_VALID);
-        self.fb.local_set(l_excl_valid);
+        if let Some(l_excl_valid) = self.l_excl_valid {
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_EXCL_VALID);
+            self.fb.local_set(l_excl_valid);
+        }
         self.emit_invalidate_base_caches();
 
         // Refresh `l_read_exp`/`l_write_exp` ONLY if `tlb_gen_shifted` wrapped (1 in 16M flushes!).
+        let Some(ref_exp) = self.l_read_exp.or(self.l_write_exp) else {
+            return;
+        };
         self.fb.local_get(self.l_cpu);
         self.fb.i32_load(2, OFF_TLB_GEN_SHIFTED);
         self.fb.local_tee(self.l_t32_a);
-        self.fb.local_get(l_read_exp);
+        self.fb.local_get(ref_exp);
         self.fb.i32_const(TLB_META_GEN_MASK as i32);
         self.fb.i32_and();
         self.fb.i32_ne();
         self.push_if(BlockType::Void);
-        self.fb.local_get(self.l_t32_a);
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_load(2, OFF_EL_PERM_READ);
-        self.fb.i32_or();
-        self.fb.local_set(l_read_exp);
-
-        self.fb.local_get(self.l_t32_a);
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_load(2, OFF_EL_PERM_WRITE);
-        self.fb.i32_or();
-        self.fb.local_set(l_write_exp);
+        if let Some(l_read_exp) = self.l_read_exp {
+            self.fb.local_get(self.l_t32_a);
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_EL_PERM_READ);
+            self.fb.i32_or();
+            self.fb.local_set(l_read_exp);
+        }
+        if let Some(l_write_exp) = self.l_write_exp {
+            self.fb.local_get(self.l_t32_a);
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_EL_PERM_WRITE);
+            self.fb.i32_or();
+            self.fb.local_set(l_write_exp);
+        }
         self.pop_end();
     }
 
@@ -5257,8 +5568,138 @@ impl<'a> CompilerCtx<'a> {
         self.emit_finish_slow_mem_ok_light();
     }
 
+    /// Direct operand-stack Fast-TLB lookup for `side_exit_slow_mem && !enable_tlb_refill`.
+    /// Leaves `host_addr: i32` directly on the Wasm operand stack on hit, or jumps directly to
+    /// `$SlowMemExit` on miss (eliminating boolean hit/miss materialization, outer `if/else`,
+    /// and `l_host_addr` local traffic on single loads/stores).
+    fn emit_fast_tlb_addr_side_exit(
+        &mut self,
+        slot: BaseCacheSlot,
+        is_write: bool,
+        access_bytes: u32,
+        check_excl: bool,
+        pc: u64,
+    ) {
+        self.block_mem_anchor = None;
+        let l_va = self.l_va.unwrap();
+        let l_va_page = self.l_va_page.unwrap();
+        let l_page_off = self.l_page_off.unwrap();
+        let l_tlb_entry = self.l_tlb_entry.unwrap();
+        let l_page_shift = self.l_page_shift.unwrap();
+        let l_page_mask = self.l_page_mask.unwrap();
+        let l_tlb_ptr = self.l_tlb_ptr.unwrap();
+        let l_tlb_mask = self.l_tlb_mask.unwrap();
+
+        // va_page = va >> page_shift
+        self.fb.local_get(l_va);
+        self.fb.local_get(l_page_shift);
+        self.fb.i64_shr_u();
+        self.fb.local_set(l_va_page);
+
+        // page_off = (va as i32) & page_mask
+        self.fb.local_get(l_va);
+        self.fb.i32_wrap_i64();
+        self.fb.local_get(l_page_mask);
+        self.fb.i32_and();
+        self.fb.local_set(l_page_off);
+
+        let cache = self.base_cache_for(slot, is_write);
+        let need_cross_check = access_bytes > 1 && access_bytes != 64;
+
+        // block $hit (result i32) { block $miss { ... } <SlowMemExit>; }
+        self.push_block(LabelKind::Temp, BlockType::I32);
+        self.push_block(LabelKind::Temp, BlockType::Void);
+
+        if is_write && check_excl {
+            self.fb.local_get(self.l_excl_valid.unwrap());
+            self.emit_br_if_hinted(0, BRANCH_HINT_UNLIKELY);
+        }
+
+        if need_cross_check {
+            self.fb.local_get(l_page_off);
+            self.fb.local_get(l_page_mask);
+            self.fb.i32_const((access_bytes - 1) as i32);
+            self.fb.i32_sub();
+            self.fb.i32_gt_u();
+            self.emit_br_if_hinted(0, BRANCH_HINT_UNLIKELY);
+        }
+
+        // 1. Dedicated SP/FP/MRU same-page host pointer cache (leave unhinted for pointer-chasing)
+        if let Some(c) = cache {
+            self.fb.local_get(l_va_page);
+            self.fb.local_get(c.page);
+            self.fb.i64_eq();
+            self.push_if(BlockType::Void);
+            self.fb.local_get(c.host);
+            self.fb.local_get(l_page_off);
+            self.fb.i32_add();
+            self.fb.br(2);
+            self.pop_end();
+        }
+
+        // 2. Inline 16-byte Fast-TLB probe
+        self.fb.local_get(l_tlb_ptr);
+        self.fb.local_get(l_va_page);
+        self.fb.i32_wrap_i64();
+        self.fb.local_get(l_tlb_mask);
+        self.fb.i32_and();
+        self.fb.i32_const(4);
+        self.fb.i32_shl();
+        self.fb.i32_add();
+        self.fb.local_set(l_tlb_entry);
+
+        self.fb.local_get(l_tlb_entry);
+        self.fb.i64_load(3, TLB_OFF_VA_PAGE);
+        self.fb.local_get(l_va_page);
+        self.fb.i64_eq();
+
+        self.fb.local_get(l_tlb_entry);
+        self.fb.i32_load(2, TLB_OFF_META);
+        self.fb.local_get(if is_write {
+            self.l_write_mask.unwrap()
+        } else {
+            self.l_read_mask.unwrap()
+        });
+        self.fb.i32_and();
+        self.fb.local_get(if is_write {
+            self.l_write_exp.unwrap()
+        } else {
+            self.l_read_exp.unwrap()
+        });
+        self.fb.i32_eq();
+        self.fb.i32_and();
+
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+        self.fb.local_get(l_tlb_entry);
+        self.fb.i32_load(2, TLB_OFF_HOST_RAM_PTR);
+        if let Some(c) = cache {
+            self.fb.local_tee(c.host);
+            self.fb.local_get(l_va_page);
+            self.fb.local_set(c.page);
+        }
+        self.fb.local_get(l_page_off);
+        self.fb.i32_add();
+        self.fb.br(2);
+        self.pop_end();
+
+        // $miss -> shared cold $SlowMemExit (unconditional br makes $hit result polymorphic)
+        self.pop_end();
+        self.emit_br_slow_mem_exit(pc);
+        self.pop_end();
+    }
+
     /// Perform scalar integer load of `size` bytes (`1, 2, 4, 8`) from `l_va` into stack (`i64`, unsigned!).
     pub(crate) fn emit_load_scalar_u(&mut self, slot: BaseCacheSlot, size: u32, pc: u64) {
+        if self.opts.side_exit_slow_mem && !self.opts.enable_tlb_refill {
+            self.emit_fast_tlb_addr_side_exit(slot, false, size, true, pc);
+            match size {
+                1 => self.fb.i64_load8_u(0),
+                2 => self.fb.i64_load16_u(0, 0),
+                4 => self.fb.i64_load32_u(0, 0),
+                _ => self.fb.i64_load(0, 0),
+            }
+            return;
+        }
         let l_host = self.l_host_addr.unwrap();
 
         self.emit_fast_tlb_lookup(slot, false, size);
@@ -5281,6 +5722,17 @@ impl<'a> CompilerCtx<'a> {
 
     /// Perform scalar integer store of `size` bytes (`1, 2, 4, 8`) of `val_loc: i64` to `l_va`.
     pub(crate) fn emit_store_scalar(&mut self, slot: BaseCacheSlot, size: u32, val_loc: u32, pc: u64) {
+        if self.opts.side_exit_slow_mem && !self.opts.enable_tlb_refill {
+            self.emit_fast_tlb_addr_side_exit(slot, true, size, true, pc);
+            self.fb.local_get(val_loc);
+            match size {
+                1 => self.fb.i64_store8(0),
+                2 => self.fb.i64_store16(0, 0),
+                4 => self.fb.i64_store32(0, 0),
+                _ => self.fb.i64_store(0, 0),
+            }
+            return;
+        }
         let l_host = self.l_host_addr.unwrap();
 
         self.emit_fast_tlb_lookup(slot, true, size);
@@ -5305,13 +5757,20 @@ impl<'a> CompilerCtx<'a> {
     /// Perform `DC ZVA Xt` (64-byte aligned zero via `memory.fill` fastpath + `env.jit_dc_zva` slowpath).
     fn emit_dc_zva(&mut self, rt: u32, pc: u64) {
         let l_va = self.l_va.unwrap();
-        let l_host = self.l_host_addr.unwrap();
         self.emit_read_gpr(rt);
         self.fb.i64_const(!63u64 as i64);
         self.fb.i64_and();
         self.fb.local_set(l_va);
 
         let slot = Self::base_slot_for_reg(rt);
+        if self.opts.side_exit_slow_mem && !self.opts.enable_tlb_refill {
+            self.emit_fast_tlb_addr_side_exit(slot, true, 64, true, pc);
+            self.fb.i32_const(0);
+            self.fb.i32_const(64);
+            self.fb.memory_fill();
+            return;
+        }
+        let l_host = self.l_host_addr.unwrap();
         self.emit_fast_tlb_lookup(slot, true, 64);
         self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
         self.fb.local_get(l_host);
@@ -5343,10 +5802,16 @@ impl<'a> CompilerCtx<'a> {
 
     /// Load 128-bit Q value from `l_va` into V-register `rt` (promoted `v128` local or `JitCpuState.v[rt]`).
     pub(crate) fn emit_load_v128(&mut self, slot: BaseCacheSlot, rt: u32, pc: u64) {
-        let l_host = self.l_host_addr.unwrap();
         let l_va = self.l_va.unwrap();
 
         if self.opts.enable_simd {
+            if self.opts.side_exit_slow_mem && !self.opts.enable_tlb_refill {
+                self.emit_fast_tlb_addr_side_exit(slot, false, 16, true, pc);
+                self.fb.v128_load(0, 0);
+                self.emit_write_v128(rt);
+                return;
+            }
+            let l_host = self.l_host_addr.unwrap();
             self.emit_fast_tlb_lookup(slot, false, 16);
             self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
             self.fb.local_get(l_host);
@@ -5395,10 +5860,16 @@ impl<'a> CompilerCtx<'a> {
 
     /// Store 128-bit Q value from V-register `rt` to `l_va`.
     pub(crate) fn emit_store_v128(&mut self, slot: BaseCacheSlot, rt: u32, pc: u64) {
-        let l_host = self.l_host_addr.unwrap();
         let l_va = self.l_va.unwrap();
 
         if self.opts.enable_simd {
+            if self.opts.side_exit_slow_mem && !self.opts.enable_tlb_refill {
+                self.emit_fast_tlb_addr_side_exit(slot, true, 16, true, pc);
+                self.emit_read_v128(rt);
+                self.fb.v128_store(0, 0);
+                return;
+            }
+            let l_host = self.l_host_addr.unwrap();
             self.emit_fast_tlb_lookup(slot, true, 16);
             self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
             self.fb.local_get(l_host);
@@ -5448,10 +5919,115 @@ impl<'a> CompilerCtx<'a> {
         }
     }
 
+    /// Try to reuse the active intra-block translated base pointer (`l_host_addr`, `l_page_off`)
+    /// for a same-base, same-direction constant-offset access `[rn, #off]` of `access_bytes` bytes.
+    /// On match, emits a single page-boundary guard (`l_page_off > l_page_mask - (delta + size - 1)`),
+    /// pushes `l_host_addr` onto the Wasm operand stack, and returns `Some(delta)` for the Wasm memarg.
+    fn try_emit_anchored_addr(
+        &mut self,
+        rn: u32,
+        off: i64,
+        is_write: bool,
+        access_bytes: u32,
+        pc: u64,
+    ) -> Option<u32> {
+        if !self.opts.side_exit_slow_mem || self.opts.enable_tlb_refill {
+            return None;
+        }
+        let anchor = self.block_mem_anchor?;
+        if anchor.rn != rn || anchor.is_write != is_write || access_bytes == 0 || access_bytes > 32 {
+            return None;
+        }
+        let delta = off.checked_sub(anchor.base_off)?;
+        if !(0..=2048).contains(&delta) {
+            return None;
+        }
+        let delta_u32 = delta as u32;
+        let guard_sub = delta_u32 + access_bytes - 1;
+        if guard_sub > 0 {
+            self.fb.local_get(self.l_page_off.unwrap());
+            self.fb.local_get(self.l_page_mask.unwrap());
+            self.fb.i32_const(guard_sub as i32);
+            self.fb.i32_sub();
+            self.fb.i32_gt_u();
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
+            self.emit_br_slow_mem_exit(pc);
+            self.pop_end();
+        }
+        self.fb.local_get(self.l_host_addr.unwrap());
+        Some(delta_u32)
+    }
+
+    /// Look ahead within the current basic block to decide whether seeding `block_mem_anchor`
+    /// (`local.tee(l_host_addr)`) will be reused by a subsequent same-base constant-offset access.
+    fn has_same_base_mem_ahead(
+        blk: &BasicBlock,
+        idx: usize,
+        rn: u32,
+        base_off: i64,
+        is_write: bool,
+    ) -> bool {
+        let end = (idx + 9).min(blk.insns.len());
+        for &w in &blk.insns[idx + 1..end] {
+            let top = (w >> 25) & 0xF;
+            if matches!(top, 0b0100 | 0b0110 | 0b1100 | 0b1110) {
+                let w_rn = (w >> 5) & 0x1F;
+                // LDP / STP (non-writeback)
+                if (w & 0x3A00_0000) == 0x2800_0000 {
+                    let mode = (w >> 23) & 3;
+                    if (mode == 0 || mode == 2) && w_rn == rn {
+                        let w_write = ((w >> 22) & 1) == 0;
+                        let opc = (w >> 30) & 3;
+                        let is_simd = ((w >> 26) & 1) != 0;
+                        let scale = if is_simd {
+                            match opc { 0 => 2, 1 => 3, 2 => 4, _ => return false }
+                        } else {
+                            match (opc, !w_write) { (0, _) => 2, (1, true) => 2, (2, _) => 3, _ => return false }
+                        };
+                        let off2 = sign_extend(((w >> 15) & 0x7F) as u64, 7).wrapping_shl(scale) as i64;
+                        if w_write == is_write && (0..=2048).contains(&(off2.wrapping_sub(base_off))) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                // LDR / STR (uimm or LDUR/STUR)
+                if (w & 0x3B00_0000) == 0x3800_0000 || (w & 0x3B00_0000) == 0x3900_0000 {
+                    let is_simd = ((w >> 26) & 1) != 0;
+                    let is_uimm = ((w >> 24) & 1) != 0;
+                    let opc = (w >> 22) & 3;
+                    let size = (w >> 30) & 3;
+                    if !is_simd && size == 3 && opc == 2 && is_uimm {
+                        continue; // PRFM -> NOP
+                    }
+                    if w_rn == rn && (is_uimm || (((w >> 21) & 1) == 0 && ((w >> 10) & 3) == 0)) {
+                        let w_write = if is_simd { (opc & 1) == 0 } else { opc == 0 };
+                        let scale = if is_simd && (opc & 2) != 0 {
+                            if size == 0 { 4 } else { return false }
+                        } else {
+                            size
+                        };
+                        let off2 = if is_uimm {
+                            (((w >> 10) & 0xFFF) as i64) << scale
+                        } else {
+                            sign_extend(((w >> 12) & 0x1FF) as u64, 9) as i64
+                        };
+                        if w_write == is_write && (0..=2048).contains(&(off2.wrapping_sub(base_off))) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
     // =========================================================================
     // Loads and Stores (op0 = x1x0)
     // =========================================================================
-    fn compile_ldst(&mut self, insn: u32, pc: u64) -> bool {
+    fn compile_ldst(&mut self, blk: &BasicBlock, idx: usize, insn: u32, pc: u64) -> bool {
         // 1. Load/Store Exclusive, Ordered (LDAR/STLR), and CAS/CASP: [29:24] = 001000
         if (insn & 0x3F00_0000) == 0x0800_0000 {
             return self.compile_ldst_ordered_cas(insn, pc);
@@ -5470,11 +6046,11 @@ impl<'a> CompilerCtx<'a> {
         }
         // 4. Load/Store Pair (LDP / STP / LDNP / STNP / LDPSW)
         if (insn & 0x3A00_0000) == 0x2800_0000 {
-            return self.compile_ldst_pair(insn, pc);
+            return self.compile_ldst_pair(blk, idx, insn, pc);
         }
         // 5. Load/Store Register (uimm, unscaled, post/pre-idx, reg-offset, LSE atomics, LDAPR)
         if (insn & 0x3B00_0000) == 0x3800_0000 || (insn & 0x3B00_0000) == 0x3900_0000 {
-            return self.compile_ldst_reg(insn, pc);
+            return self.compile_ldst_reg(blk, idx, insn, pc);
         }
         false
     }
@@ -5773,6 +6349,7 @@ impl<'a> CompilerCtx<'a> {
     /// Cold-branch inline fallback to `jit_interp_one` inside an `else` of an instruction (keeps `pending_insns` accurate!).
     /// Callers MUST materialize lazy flags BEFORE the enclosing `if/else` so fast and slow paths agree on `l_nzcv`!
     fn emit_interp_fallback_inline(&mut self, pc: u64) {
+        self.block_mem_anchor = None;
         if self.opts.side_exit_slow_mem {
             self.emit_br_slow_mem_exit(pc);
             return;
@@ -5961,7 +6538,7 @@ impl<'a> CompilerCtx<'a> {
         true
     }
 
-    fn compile_ldst_pair(&mut self, insn: u32, pc: u64) -> bool {
+    fn compile_ldst_pair(&mut self, blk: &BasicBlock, idx: usize, insn: u32, pc: u64) -> bool {
         let opc = (insn >> 30) & 3;
         let is_simd = ((insn >> 26) & 1) != 0;
         let mode = (insn >> 23) & 3; // 0=LDNP/STNP, 1=post-idx, 2=signed-off, 3=pre-idx
@@ -5997,6 +6574,148 @@ impl<'a> CompilerCtx<'a> {
         let slot = Self::base_slot_for_reg(rn);
         let l_va = self.l_va.unwrap();
         let l_host = self.l_host_addr.unwrap();
+        let direct_side_exit = self.opts.side_exit_slow_mem && !self.opts.enable_tlb_refill;
+
+        // Fast intra-block same-base memarg folding for non-writeback LDP/STP!
+        if direct_side_exit && !wb {
+            let off_i64 = offset as i64;
+            let mem_off = if let Some(delta) = self.try_emit_anchored_addr(rn, off_i64, !is_load, total_bytes, pc) {
+                // l_host already holds the anchor host address and is on top of stack!
+                delta
+            } else {
+                self.emit_read_gpr_sp(rn);
+                if offset != 0 {
+                    self.fb.i64_const(off_i64);
+                    self.fb.i64_add();
+                }
+                self.fb.local_set(l_va);
+                self.emit_fast_tlb_addr_side_exit(slot, !is_load, total_bytes, true, pc);
+                self.fb.local_tee(l_host);
+                if Self::has_same_base_mem_ahead(blk, idx, rn, off_i64, !is_load) {
+                    self.block_mem_anchor = Some(BlockMemAnchor {
+                        rn,
+                        rn_local: self.gpr_locals[rn as usize],
+                        base_off: off_i64,
+                        is_write: !is_load,
+                    });
+                }
+                0u32
+            };
+
+            if is_simd {
+                if is_load {
+                    match scale {
+                        2 => {
+                            self.fb.i64_load32_u(0, mem_off);
+                            self.emit_write_v_scalar_u64(rt);
+                            self.fb.local_get(l_host);
+                            self.fb.i64_load32_u(0, mem_off + 4);
+                            self.emit_write_v_scalar_u64(rt2);
+                        }
+                        3 => {
+                            self.fb.i64_load(0, mem_off);
+                            self.emit_write_v_scalar_u64(rt);
+                            self.fb.local_get(l_host);
+                            self.fb.i64_load(0, mem_off + 8);
+                            self.emit_write_v_scalar_u64(rt2);
+                        }
+                        4 => {
+                            if self.opts.enable_simd {
+                                self.fb.v128_load(0, mem_off);
+                                self.emit_write_v128(rt);
+                                self.fb.local_get(l_host);
+                                self.fb.v128_load(0, mem_off + 16);
+                                self.emit_write_v128(rt2);
+                            } else {
+                                self.fb.drop();
+                                for (idx_b, reg) in [(mem_off, rt), (mem_off + 16, rt2)] {
+                                    self.fb.local_get(self.l_cpu);
+                                    self.fb.local_get(l_host);
+                                    self.fb.i64_load(0, idx_b);
+                                    self.fb.i64_store(3, off_v(reg));
+                                    self.fb.local_get(self.l_cpu);
+                                    self.fb.local_get(l_host);
+                                    self.fb.i64_load(0, idx_b + 8);
+                                    self.fb.i64_store(3, off_v(reg) + 8);
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    match scale {
+                        2 => {
+                            self.emit_read_v_scalar_u64(rt);
+                            self.fb.i64_store32(0, mem_off);
+                            self.fb.local_get(l_host);
+                            self.emit_read_v_scalar_u64(rt2);
+                            self.fb.i64_store32(0, mem_off + 4);
+                        }
+                        3 => {
+                            self.emit_read_v_scalar_u64(rt);
+                            self.fb.i64_store(0, mem_off);
+                            self.fb.local_get(l_host);
+                            self.emit_read_v_scalar_u64(rt2);
+                            self.fb.i64_store(0, mem_off + 8);
+                        }
+                        4 => {
+                            if self.opts.enable_simd {
+                                self.emit_read_v128(rt);
+                                self.fb.v128_store(0, mem_off);
+                                self.fb.local_get(l_host);
+                                self.emit_read_v128(rt2);
+                                self.fb.v128_store(0, mem_off + 16);
+                            } else {
+                                self.fb.drop();
+                                for (idx_b, reg) in [(mem_off, rt), (mem_off + 16, rt2)] {
+                                    self.fb.local_get(l_host);
+                                    self.fb.local_get(self.l_cpu);
+                                    self.fb.i64_load(3, off_v(reg));
+                                    self.fb.i64_store(0, idx_b);
+                                    self.fb.local_get(l_host);
+                                    self.fb.local_get(self.l_cpu);
+                                    self.fb.i64_load(3, off_v(reg) + 8);
+                                    self.fb.i64_store(0, idx_b + 8);
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            } else if is_load {
+                if scale == 2 {
+                    if opc == 1 { self.fb.i64_load32_s(0, mem_off); } else { self.fb.i64_load32_u(0, mem_off); }
+                } else {
+                    self.fb.i64_load(0, mem_off);
+                }
+                if rt != rt2 {
+                    self.emit_write_gpr(rt);
+                    self.fb.local_get(l_host);
+                    if scale == 2 {
+                        if opc == 1 { self.fb.i64_load32_s(0, mem_off + 4); } else { self.fb.i64_load32_u(0, mem_off + 4); }
+                    } else {
+                        self.fb.i64_load(0, mem_off + 8);
+                    }
+                    self.emit_write_gpr(rt2);
+                } else {
+                    self.fb.drop();
+                    self.fb.local_get(l_host);
+                    if scale == 2 {
+                        if opc == 1 { self.fb.i64_load32_s(0, mem_off + 4); } else { self.fb.i64_load32_u(0, mem_off + 4); }
+                    } else {
+                        self.fb.i64_load(0, mem_off + 8);
+                    }
+                    self.emit_write_gpr(rt2);
+                }
+            } else {
+                self.emit_read_gpr(rt);
+                if scale == 2 { self.fb.i64_store32(0, mem_off); } else { self.fb.i64_store(0, mem_off); }
+                self.fb.local_get(l_host);
+                self.emit_read_gpr(rt2);
+                if scale == 2 { self.fb.i64_store32(0, mem_off + 4); } else { self.fb.i64_store(0, mem_off + 8); }
+            }
+            return true;
+        }
 
         // Compute base -> l_t64_a, addr -> l_va
         self.emit_read_gpr_sp(rn);
@@ -6009,6 +6728,96 @@ impl<'a> CompilerCtx<'a> {
 
         // Single Fast-TLB/base-cache lookup for the whole pair (`total_bytes`)!
         if is_simd {
+            if direct_side_exit {
+                self.emit_fast_tlb_addr_side_exit(slot, !is_load, total_bytes, true, pc);
+                self.fb.local_tee(l_host);
+                if is_load {
+                    match scale {
+                        2 => {
+                            self.fb.i64_load32_u(0, 0);
+                            self.emit_write_v_scalar_u64(rt);
+                            self.fb.local_get(l_host);
+                            self.fb.i64_load32_u(0, 4);
+                            self.emit_write_v_scalar_u64(rt2);
+                        }
+                        3 => {
+                            self.fb.i64_load(0, 0);
+                            self.emit_write_v_scalar_u64(rt);
+                            self.fb.local_get(l_host);
+                            self.fb.i64_load(0, 8);
+                            self.emit_write_v_scalar_u64(rt2);
+                        }
+                        4 => {
+                            if self.opts.enable_simd {
+                                self.fb.v128_load(0, 0);
+                                self.emit_write_v128(rt);
+                                self.fb.local_get(l_host);
+                                self.fb.v128_load(0, 16);
+                                self.emit_write_v128(rt2);
+                            } else {
+                                self.fb.drop();
+                                for (idx, reg) in [(0u32, rt), (16u32, rt2)] {
+                                    self.fb.local_get(self.l_cpu);
+                                    self.fb.local_get(l_host);
+                                    self.fb.i64_load(0, idx);
+                                    self.fb.i64_store(3, off_v(reg));
+                                    self.fb.local_get(self.l_cpu);
+                                    self.fb.local_get(l_host);
+                                    self.fb.i64_load(0, idx + 8);
+                                    self.fb.i64_store(3, off_v(reg) + 8);
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    match scale {
+                        2 => {
+                            self.emit_read_v_scalar_u64(rt);
+                            self.fb.i64_store32(0, 0);
+                            self.fb.local_get(l_host);
+                            self.emit_read_v_scalar_u64(rt2);
+                            self.fb.i64_store32(0, 4);
+                        }
+                        3 => {
+                            self.emit_read_v_scalar_u64(rt);
+                            self.fb.i64_store(0, 0);
+                            self.fb.local_get(l_host);
+                            self.emit_read_v_scalar_u64(rt2);
+                            self.fb.i64_store(0, 8);
+                        }
+                        4 => {
+                            if self.opts.enable_simd {
+                                self.emit_read_v128(rt);
+                                self.fb.v128_store(0, 0);
+                                self.fb.local_get(l_host);
+                                self.emit_read_v128(rt2);
+                                self.fb.v128_store(0, 16);
+                            } else {
+                                self.fb.drop();
+                                for (idx, reg) in [(0u32, rt), (16u32, rt2)] {
+                                    self.fb.local_get(l_host);
+                                    self.fb.local_get(self.l_cpu);
+                                    self.fb.i64_load(3, off_v(reg));
+                                    self.fb.i64_store(0, idx);
+                                    self.fb.local_get(l_host);
+                                    self.fb.local_get(self.l_cpu);
+                                    self.fb.i64_load(3, off_v(reg) + 8);
+                                    self.fb.i64_store(0, idx + 8);
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                if wb {
+                    self.fb.local_get(self.l_t64_a);
+                    self.fb.i64_const(offset as i64);
+                    self.fb.i64_add();
+                    self.emit_write_gpr_sp(rn);
+                }
+                return true;
+            }
             // Materialize lazy flags BEFORE the fast/slow branch so `emit_interp_fallback_inline`
             // (which calls `emit_load_promoted_state()`) never leaves fast path with stale `l_nzcv`!
             self.emit_materialize_lazy_flags();
@@ -6123,6 +6932,45 @@ impl<'a> CompilerCtx<'a> {
 
         // Integer LDP / STP / LDPSW / LDNP / STNP
         if is_load {
+            if direct_side_exit {
+                self.emit_fast_tlb_addr_side_exit(slot, false, total_bytes, true, pc);
+                self.fb.local_tee(l_host);
+                if scale == 2 {
+                    if opc == 1 { self.fb.i64_load32_s(0, 0); } else { self.fb.i64_load32_u(0, 0); }
+                } else {
+                    self.fb.i64_load(0, 0);
+                }
+                if !wb && rt != rt2 {
+                    self.emit_write_gpr(rt);
+                    self.fb.local_get(l_host);
+                    if scale == 2 {
+                        if opc == 1 { self.fb.i64_load32_s(0, 4); } else { self.fb.i64_load32_u(0, 4); }
+                    } else {
+                        self.fb.i64_load(0, 8);
+                    }
+                    self.emit_write_gpr(rt2);
+                } else {
+                    self.fb.local_set(self.l_t64_b);
+                    self.fb.local_get(l_host);
+                    if scale == 2 {
+                        if opc == 1 { self.fb.i64_load32_s(0, 4); } else { self.fb.i64_load32_u(0, 4); }
+                    } else {
+                        self.fb.i64_load(0, 8);
+                    }
+                    self.fb.local_set(self.l_t64_c);
+                    if wb {
+                        self.fb.local_get(self.l_t64_a);
+                        self.fb.i64_const(offset as i64);
+                        self.fb.i64_add();
+                        self.emit_write_gpr_sp(rn);
+                    }
+                    self.fb.local_get(self.l_t64_b);
+                    self.emit_write_gpr(rt);
+                    self.fb.local_get(self.l_t64_c);
+                    self.emit_write_gpr(rt2);
+                }
+                return true;
+            }
             self.emit_fast_tlb_lookup(slot, false, total_bytes);
             self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
             self.fb.local_get(l_host);
@@ -6176,6 +7024,22 @@ impl<'a> CompilerCtx<'a> {
             self.emit_write_gpr(rt2);
         } else {
             // Integer STP / STNP
+            if direct_side_exit {
+                self.emit_fast_tlb_addr_side_exit(slot, true, total_bytes, true, pc);
+                self.fb.local_tee(l_host);
+                self.emit_read_gpr(rt);
+                if scale == 2 { self.fb.i64_store32(0, 0); } else { self.fb.i64_store(0, 0); }
+                self.fb.local_get(l_host);
+                self.emit_read_gpr(rt2);
+                if scale == 2 { self.fb.i64_store32(0, 4); } else { self.fb.i64_store(0, 8); }
+                if wb {
+                    self.fb.local_get(self.l_t64_a);
+                    self.fb.i64_const(offset as i64);
+                    self.fb.i64_add();
+                    self.emit_write_gpr_sp(rn);
+                }
+                return true;
+            }
             self.emit_read_gpr(rt);
             self.fb.local_set(self.l_t64_b);
             self.emit_read_gpr(rt2);
@@ -6211,7 +7075,7 @@ impl<'a> CompilerCtx<'a> {
         true
     }
 
-    fn compile_ldst_reg(&mut self, insn: u32, pc: u64) -> bool {
+    fn compile_ldst_reg(&mut self, blk: &BasicBlock, idx: usize, insn: u32, pc: u64) -> bool {
         let size = (insn >> 30) & 3;
         let is_simd = ((insn >> 26) & 1) != 0;
         let is_uimm = ((insn >> 24) & 1) != 0;
@@ -6305,6 +7169,118 @@ impl<'a> CompilerCtx<'a> {
             return false;
         }
 
+        // Fast intra-block same-base memarg folding for non-writeback immediate LDR/STR/LDUR/STUR!
+        let direct_side_exit = self.opts.side_exit_slow_mem && !self.opts.enable_tlb_refill;
+        let const_no_wb_off: Option<i64> = if is_uimm {
+            Some((((insn >> 10) & 0xFFF) as i64) << scale)
+        } else if ((insn >> 21) & 1) == 0 && ((insn >> 10) & 3) == 0 {
+            Some(sign_extend(((insn >> 12) & 0x1FF) as u64, 9) as i64)
+        } else {
+            None
+        };
+        if direct_side_exit {
+            if let Some(off_i64) = const_no_wb_off {
+                let is_write = if is_simd { (opc & 1) == 0 } else { opc == 0 };
+                let bytes = 1u32 << scale;
+                let mem_off = if let Some(delta) = self.try_emit_anchored_addr(rn, off_i64, is_write, bytes, pc) {
+                    delta
+                } else {
+                    self.emit_read_gpr_sp(rn);
+                    if off_i64 != 0 {
+                        self.fb.i64_const(off_i64);
+                        self.fb.i64_add();
+                    }
+                    self.fb.local_set(l_va);
+                    self.emit_fast_tlb_addr_side_exit(slot, is_write, bytes, true, pc);
+                    if Self::has_same_base_mem_ahead(blk, idx, rn, off_i64, is_write) {
+                        self.fb.local_tee(self.l_host_addr.unwrap());
+                        self.block_mem_anchor = Some(BlockMemAnchor {
+                            rn,
+                            rn_local: self.gpr_locals[rn as usize],
+                            base_off: off_i64,
+                            is_write,
+                        });
+                    }
+                    0u32
+                };
+
+                if is_simd {
+                    if !is_write {
+                        if scale == 4 {
+                            if self.opts.enable_simd {
+                                self.fb.v128_load(0, mem_off);
+                                self.emit_write_v128(rt);
+                            } else {
+                                let l_host = self.l_host_addr.unwrap();
+                                self.fb.local_set(l_host);
+                                self.fb.local_get(self.l_cpu);
+                                self.fb.local_get(l_host);
+                                self.fb.i64_load(0, mem_off);
+                                self.fb.i64_store(3, off_v(rt));
+                                self.fb.local_get(self.l_cpu);
+                                self.fb.local_get(l_host);
+                                self.fb.i64_load(0, mem_off + 8);
+                                self.fb.i64_store(3, off_v(rt) + 8);
+                            }
+                        } else {
+                            match bytes {
+                                1 => self.fb.i64_load8_u(mem_off),
+                                2 => self.fb.i64_load16_u(0, mem_off),
+                                4 => self.fb.i64_load32_u(0, mem_off),
+                                _ => self.fb.i64_load(0, mem_off),
+                            }
+                            self.emit_write_v_scalar_u64(rt);
+                        }
+                    } else if scale == 4 {
+                        if self.opts.enable_simd {
+                            self.emit_read_v128(rt);
+                            self.fb.v128_store(0, mem_off);
+                        } else {
+                            let l_host = self.l_host_addr.unwrap();
+                            self.fb.local_set(l_host);
+                            self.fb.local_get(l_host);
+                            self.fb.local_get(self.l_cpu);
+                            self.fb.i64_load(3, off_v(rt));
+                            self.fb.i64_store(0, mem_off);
+                            self.fb.local_get(l_host);
+                            self.fb.local_get(self.l_cpu);
+                            self.fb.i64_load(3, off_v(rt) + 8);
+                            self.fb.i64_store(0, mem_off + 8);
+                        }
+                    } else {
+                        self.emit_read_v_scalar_u64(rt);
+                        match bytes {
+                            1 => self.fb.i64_store8(mem_off),
+                            2 => self.fb.i64_store16(0, mem_off),
+                            4 => self.fb.i64_store32(0, mem_off),
+                            _ => self.fb.i64_store(0, mem_off),
+                        }
+                    }
+                    return true;
+                }
+
+                if is_write {
+                    self.emit_read_gpr(rt);
+                    match bytes {
+                        1 => self.fb.i64_store8(mem_off),
+                        2 => self.fb.i64_store16(0, mem_off),
+                        4 => self.fb.i64_store32(0, mem_off),
+                        _ => self.fb.i64_store(0, mem_off),
+                    }
+                } else {
+                    match bytes {
+                        1 => self.fb.i64_load8_u(mem_off),
+                        2 => self.fb.i64_load16_u(0, mem_off),
+                        4 => self.fb.i64_load32_u(0, mem_off),
+                        _ => self.fb.i64_load(0, mem_off),
+                    }
+                    self.apply_load_sign_ext(size, opc);
+                    self.emit_write_gpr(rt);
+                }
+                return true;
+            }
+        }
+
         // Compute effective address -> `l_va`, optional writeback address -> `l_t64_a`.
         let mut has_wb = false;
         self.emit_read_gpr_sp(rn);
@@ -6375,6 +7351,16 @@ impl<'a> CompilerCtx<'a> {
             } else {
                 if scale == 4 {
                     self.emit_store_v128(slot, rt, pc);
+                } else if self.opts.side_exit_slow_mem && !self.opts.enable_tlb_refill {
+                    let bytes = 1u32 << scale;
+                    self.emit_fast_tlb_addr_side_exit(slot, true, bytes, true, pc);
+                    self.emit_read_v_scalar_u64(rt);
+                    match bytes {
+                        1 => self.fb.i64_store8(0),
+                        2 => self.fb.i64_store16(0, 0),
+                        4 => self.fb.i64_store32(0, 0),
+                        _ => self.fb.i64_store(0, 0),
+                    }
                 } else {
                     self.emit_read_v_scalar_u64(rt);
                     self.fb.local_set(self.l_t64_b);
@@ -6391,9 +7377,20 @@ impl<'a> CompilerCtx<'a> {
         let bytes = 1u32 << size;
         if opc == 0 {
             // Store (read old rt before writeback!)
-            self.emit_read_gpr(rt);
-            self.fb.local_set(self.l_t64_b);
-            self.emit_store_scalar(slot, bytes, self.l_t64_b, pc);
+            if self.opts.side_exit_slow_mem && !self.opts.enable_tlb_refill {
+                self.emit_fast_tlb_addr_side_exit(slot, true, bytes, true, pc);
+                self.emit_read_gpr(rt);
+                match bytes {
+                    1 => self.fb.i64_store8(0),
+                    2 => self.fb.i64_store16(0, 0),
+                    4 => self.fb.i64_store32(0, 0),
+                    _ => self.fb.i64_store(0, 0),
+                }
+            } else {
+                self.emit_read_gpr(rt);
+                self.fb.local_set(self.l_t64_b);
+                self.emit_store_scalar(slot, bytes, self.l_t64_b, pc);
+            }
             if has_wb {
                 self.fb.local_get(self.l_t64_a);
                 self.emit_write_gpr_sp(rn);

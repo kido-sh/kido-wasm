@@ -83,6 +83,7 @@ pub struct PageCfg {
     pub uses_sp_mem: bool,
     pub uses_fp_mem: bool,
     pub uses_other_mem: bool,
+    pub mem_usage: MemUsage,
     /// Whether the page uses scalar/vector `f32` or `f64` fused multiply-add.
     pub uses_fma_f32: bool,
     pub uses_fma_f64: bool,
@@ -535,6 +536,57 @@ pub fn discover_page_entries(
     entries
 }
 
+/// Direction- and base-register-aware memory usage summary for one compiled unit.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemUsage {
+    pub read: bool,
+    pub write: bool,
+    pub exclusive: bool,
+    pub sp_read: bool,
+    pub sp_write: bool,
+    pub fp_read: bool,
+    pub fp_write: bool,
+    pub other_read: bool,
+    pub other_write: bool,
+}
+
+impl MemUsage {
+    #[inline]
+    pub fn any(&self) -> bool {
+        self.read || self.write
+    }
+    #[inline]
+    pub fn sp_any(&self) -> bool {
+        self.sp_read || self.sp_write
+    }
+    #[inline]
+    pub fn fp_any(&self) -> bool {
+        self.fp_read || self.fp_write
+    }
+    #[inline]
+    pub fn other_any(&self) -> bool {
+        self.other_read || self.other_write
+    }
+    #[inline]
+    fn note_read(&mut self, rn: u32) {
+        self.read = true;
+        match rn {
+            31 => self.sp_read = true,
+            29 => self.fp_read = true,
+            _ => self.other_read = true,
+        }
+    }
+    #[inline]
+    fn note_write(&mut self, rn: u32) {
+        self.write = true;
+        match rn {
+            31 => self.sp_write = true,
+            29 => self.fp_write = true,
+            _ => self.other_write = true,
+        }
+    }
+}
+
 /// Scan register usage & memory / FMA properties of a single instruction.
 #[allow(clippy::too_many_arguments)]
 fn scan_insn_usage(
@@ -543,10 +595,7 @@ fn scan_insn_usage(
     written_gprs: &mut u32,
     used_vregs: &mut u32,
     written_vregs: &mut u32,
-    uses_memory: &mut bool,
-    uses_sp_mem: &mut bool,
-    uses_fp_mem: &mut bool,
-    uses_other_mem: &mut bool,
+    mem: &mut MemUsage,
     uses_fma_f32: &mut bool,
     uses_fma_f64: &mut bool,
 ) {
@@ -567,14 +616,6 @@ fn scan_insn_usage(
     let wr_sp = |r: u32, u: &mut u32, w: &mut u32| {
         *u |= 1u32 << r;
         *w |= 1u32 << r;
-    };
-    let note_mem_base = |rn: u32, um: &mut bool, usp: &mut bool, ufp: &mut bool, uoth: &mut bool| {
-        *um = true;
-        match rn {
-            31 => *usp = true,
-            29 => *ufp = true,
-            _ => *uoth = true,
-        }
     };
 
     let top = (insn >> 25) & 0xF;
@@ -642,7 +683,7 @@ fn scan_insn_usage(
                     } else if bit24 == 1 && is_dc_zva(insn) {
                         let rt = insn & 0x1F;
                         rd_gpr(rt, used_gprs);
-                        note_mem_base(rt, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                        mem.note_write(rt);
                     } else if bit24 == 1
                         && (is_mrs_tpidr_el1(insn)
                             || is_mrs_tpidrro_el0(insn)
@@ -717,7 +758,25 @@ fn scan_insn_usage(
             if (insn & 0x3F00_0000) == 0x0800_0000 {
                 // Exclusive / Ordered / CAS
                 rd_sp(rn, used_gprs);
-                note_mem_base(rn, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                let o2 = (insn >> 23) & 1;
+                let l = (insn >> 22) & 1;
+                let o1 = (insn >> 21) & 1;
+                if o2 == 0 && o1 == 0 {
+                    mem.exclusive = true;
+                    if l == 1 {
+                        mem.note_read(rn);
+                    } else {
+                        mem.note_write(rn);
+                    }
+                } else if o2 == 1 && o1 == 0 {
+                    if l == 1 {
+                        mem.note_read(rn);
+                    } else {
+                        mem.note_write(rn);
+                    }
+                } else {
+                    mem.note_write(rn);
+                }
                 let rs = (insn >> 16) & 0x1F;
                 let rt2 = (insn >> 10) & 0x1F;
                 wr_gpr(rt, used_gprs, written_gprs);
@@ -726,6 +785,7 @@ fn scan_insn_usage(
             } else if (insn & 0x3E00_0000) == 0x0C00_0000 {
                 // AdvSIMD load/store structures
                 let is_post = ((insn >> 23) & 1) != 0;
+                let is_load = ((insn >> 22) & 1) != 0;
                 let rm = (insn >> 16) & 0x1F;
                 rd_sp(rn, used_gprs);
                 if is_post {
@@ -734,7 +794,11 @@ fn scan_insn_usage(
                         rd_gpr(rm, used_gprs);
                     }
                 }
-                note_mem_base(rn, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                if is_load {
+                    mem.note_read(rn);
+                } else {
+                    mem.note_write(rn);
+                }
                 for k in 0..4u32 {
                     let vr = (rt + k) & 31;
                     *used_vregs |= 1u32 << vr;
@@ -743,8 +807,7 @@ fn scan_insn_usage(
             } else if (insn & 0x3B00_0000) == 0x1800_0000 {
                 // LDR literal
                 let is_simd = ((insn >> 26) & 1) != 0;
-                *uses_memory = true;
-                *uses_other_mem = true;
+                mem.note_read(0);
                 if is_simd {
                     *used_vregs |= 1u32 << rt;
                     *written_vregs |= 1u32 << rt;
@@ -755,10 +818,11 @@ fn scan_insn_usage(
                 // LDAPUR / STLUR
                 let opc = (insn >> 22) & 3;
                 rd_sp(rn, used_gprs);
-                note_mem_base(rn, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
                 if opc == 0 {
+                    mem.note_write(rn);
                     rd_gpr(rt, used_gprs);
                 } else {
+                    mem.note_read(rn);
                     wr_gpr(rt, used_gprs, written_gprs);
                 }
             } else if (insn & 0x3A00_0000) == 0x2800_0000 {
@@ -771,7 +835,11 @@ fn scan_insn_usage(
                 if mode == 1 || mode == 3 {
                     wr_sp(rn, used_gprs, written_gprs);
                 }
-                note_mem_base(rn, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                if is_load {
+                    mem.note_read(rn);
+                } else {
+                    mem.note_write(rn);
+                }
                 if is_simd {
                     *used_vregs |= (1u32 << rt) | (1u32 << rt2);
                     if is_load {
@@ -794,7 +862,21 @@ fn scan_insn_usage(
                     return;
                 }
                 rd_sp(rn, used_gprs);
-                note_mem_base(rn, uses_memory, uses_sp_mem, uses_fp_mem, uses_other_mem);
+                if !is_simd && !is_uimm && (insn & 0x3FFF_FC00) == 0x38BF_C000 {
+                    mem.note_read(rn);
+                } else if !is_simd && !is_uimm && ((insn >> 21) & 1) != 0 && ((insn >> 10) & 3) == 0 {
+                    mem.note_write(rn);
+                } else if is_simd {
+                    if (opc & 1) != 0 {
+                        mem.note_read(rn);
+                    } else {
+                        mem.note_write(rn);
+                    }
+                } else if opc == 0 {
+                    mem.note_write(rn);
+                } else {
+                    mem.note_read(rn);
+                }
                 if !is_uimm {
                     if ((insn >> 21) & 1) != 0 {
                         let rm = (insn >> 16) & 0x1F;
@@ -1120,10 +1202,7 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
     let mut written_gprs = 0u32;
     let mut used_vregs = 0u32;
     let mut written_vregs = 0u32;
-    let mut uses_memory = false;
-    let mut uses_sp_mem = false;
-    let mut uses_fp_mem = false;
-    let mut uses_other_mem = false;
+    let mut mem_usage = MemUsage::default();
     let mut uses_fma_f32 = false;
     let mut uses_fma_f64 = false;
     let mut uses_crc32 = false;
@@ -1160,10 +1239,7 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
                 &mut written_gprs,
                 &mut used_vregs,
                 &mut written_vregs,
-                &mut uses_memory,
-                &mut uses_sp_mem,
-                &mut uses_fp_mem,
-                &mut uses_other_mem,
+                &mut mem_usage,
                 &mut uses_fma_f32,
                 &mut uses_fma_f64,
             );
@@ -1436,10 +1512,11 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
         written_gprs,
         used_vregs,
         written_vregs,
-        uses_memory,
-        uses_sp_mem,
-        uses_fp_mem,
-        uses_other_mem,
+        uses_memory: mem_usage.any(),
+        uses_sp_mem: mem_usage.sp_any(),
+        uses_fp_mem: mem_usage.fp_any(),
+        uses_other_mem: mem_usage.other_any(),
+        mem_usage,
         uses_fma_f32,
         uses_fma_f64,
         uses_crc32,

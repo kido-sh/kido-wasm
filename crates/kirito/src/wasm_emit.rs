@@ -157,6 +157,7 @@ pub struct FuncBuilder {
     locals: Vec<ValType>,
     pub code: Vec<u8>,
     branch_hints: Vec<(u32, u8)>,
+    local_uses: Vec<(u32, u32)>,
 }
 
 impl FuncBuilder {
@@ -166,6 +167,7 @@ impl FuncBuilder {
             locals: Vec::with_capacity(64),
             code: Vec::with_capacity(4096),
             branch_hints: Vec::new(),
+            local_uses: Vec::with_capacity(256),
         }
     }
 
@@ -177,10 +179,80 @@ impl FuncBuilder {
         idx
     }
 
+    /// Number of referenced non-parameter local variables that will be emitted in this function.
+    pub fn local_count(&self) -> usize {
+        if self.param_count as usize + self.locals.len() > 128 {
+            return self.locals.len();
+        }
+        let mut used = vec![false; self.locals.len()];
+        for &(_, idx) in &self.local_uses {
+            let slot = (idx - self.param_count) as usize;
+            used[slot] = true;
+        }
+        used.into_iter().filter(|&u| u).count()
+    }
+
     /// Encode the function body (local declarations + code + terminating `end`) along with
     /// branch hints whose offsets are shifted to byte 0 of the encoded function body.
+    ///
+    /// Eliminates unreferenced locals and groups surviving locals by `ValType` when all local
+    /// indices fit in 1-byte ULEB128 (`< 128`), keeping code offsets and branch hints invariant.
     pub fn finish_body_with_hints(&self) -> (Vec<u8>, Vec<(u32, u8)>) {
-        // Run-length encode local declarations by ValType.
+        let total_locals = self.param_count as usize + self.locals.len();
+        if total_locals <= 128 && !self.locals.is_empty() {
+            let mut used = vec![false; self.locals.len()];
+            for &(_, idx) in &self.local_uses {
+                let slot = (idx - self.param_count) as usize;
+                used[slot] = true;
+            }
+
+            let mut remap = vec![0u8; self.locals.len()];
+            let mut runs: Vec<(u32, ValType)> = Vec::with_capacity(6);
+            let mut next_idx = self.param_count;
+            for ty in [
+                ValType::I32,
+                ValType::I64,
+                ValType::F32,
+                ValType::F64,
+                ValType::V128,
+                ValType::FuncRef,
+            ] {
+                let mut count = 0u32;
+                for (slot, &slot_ty) in self.locals.iter().enumerate() {
+                    if used[slot] && slot_ty == ty {
+                        remap[slot] = next_idx as u8;
+                        next_idx += 1;
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    runs.push((count, ty));
+                }
+            }
+
+            let mut body = Vec::with_capacity(self.code.len() + runs.len() * 4 + 8);
+            write_u32_leb(&mut body, runs.len() as u32);
+            for (count, ty) in runs {
+                write_u32_leb(&mut body, count);
+                body.push(ty as u8);
+            }
+            let locals_prefix_len = body.len() as u32;
+            body.extend_from_slice(&self.code);
+            for &(imm_off, idx) in &self.local_uses {
+                let slot = (idx - self.param_count) as usize;
+                body[(locals_prefix_len + imm_off) as usize] = remap[slot];
+            }
+            body.push(0x0B); // end function
+
+            let hints = self
+                .branch_hints
+                .iter()
+                .map(|&(code_off, hint)| (code_off + locals_prefix_len, hint))
+                .collect();
+            return (body, hints);
+        }
+
+        // Fallback when total local indices exceed 1-byte ULEB128 (`> 128`).
         let mut runs: Vec<(u32, ValType)> = Vec::new();
         for &ty in &self.locals {
             if let Some(last) = runs.last_mut() {
@@ -326,19 +398,25 @@ impl FuncBuilder {
 
     // ---- Variable access ----
     #[inline]
-    pub fn local_get(&mut self, idx: u32) {
-        self.code.push(0x20);
+    fn emit_local_op(&mut self, op: u8, idx: u32) {
+        self.code.push(op);
+        if idx >= self.param_count {
+            let imm_off = self.code.len() as u32;
+            self.local_uses.push((imm_off, idx));
+        }
         write_u32_leb(&mut self.code, idx);
+    }
+    #[inline]
+    pub fn local_get(&mut self, idx: u32) {
+        self.emit_local_op(0x20, idx);
     }
     #[inline]
     pub fn local_set(&mut self, idx: u32) {
-        self.code.push(0x21);
-        write_u32_leb(&mut self.code, idx);
+        self.emit_local_op(0x21, idx);
     }
     #[inline]
     pub fn local_tee(&mut self, idx: u32) {
-        self.code.push(0x22);
-        write_u32_leb(&mut self.code, idx);
+        self.emit_local_op(0x22, idx);
     }
     #[inline]
     pub fn global_get(&mut self, idx: u32) {

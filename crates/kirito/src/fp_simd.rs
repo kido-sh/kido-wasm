@@ -478,13 +478,13 @@ impl<'a> CompilerCtx<'a> {
     }
 
     /// Top-level FP & AdvSIMD compiler entry point (`op0 = x111`).
-    pub(crate) fn compile_fp_simd(&mut self, insn: u32, pc: u64) -> bool {
+    pub(crate) fn compile_fp_simd(&mut self, insn: u32, pc: u64, nzcv_live_after: bool) -> bool {
         if self.opts.fp_trapped {
             return false;
         }
         // Scalar Floating-Point family
         if (insn & 0x5E00_0000) == 0x1E00_0000 {
-            return self.compile_scalar_fp(insn, pc);
+            return self.compile_scalar_fp(insn, pc, nzcv_live_after);
         }
         // AdvSIMD Vector (only when SIMD128 enabled!)
         if self.opts.enable_simd && (insn & 0x1E00_0000) == 0x0E00_0000 {
@@ -500,7 +500,7 @@ impl<'a> CompilerCtx<'a> {
     // =========================================================================
     // Scalar Floating-Point (`f32` / `f64`)
     // =========================================================================
-    fn compile_scalar_fp(&mut self, insn: u32, pc: u64) -> bool {
+    fn compile_scalar_fp(&mut self, insn: u32, pc: u64, nzcv_live_after: bool) -> bool {
         let m = (insn >> 31) & 1;
         let s = (insn >> 29) & 1;
         let ftype = (insn >> 22) & 3; // 0=f32, 1=f64
@@ -519,15 +519,21 @@ impl<'a> CompilerCtx<'a> {
             match ftype {
                 0 => {
                     if self.opts.enable_simd && self.opts.enable_relaxed_simd {
-                        self.emit_read_v_f32(rn);
-                        self.fb.f32x4_splat();
-                        self.emit_read_v_f32(rm);
-                        self.fb.f32x4_splat();
-                        self.emit_read_v_f32(ra);
+                        // Direct-lane v128 lowering avoids scalar extract + splat round-trips!
+                        let emit_f32_lane0 = |ctx: &mut Self, r: u32| {
+                            if let Some(vloc) = ctx.vreg_locals[r as usize] {
+                                ctx.fb.local_get(vloc);
+                            } else {
+                                ctx.fb.local_get(ctx.l_cpu);
+                                ctx.fb.v128_load32_zero(2, off_v(r));
+                            }
+                        };
+                        emit_f32_lane0(self, rn);
+                        emit_f32_lane0(self, rm);
+                        emit_f32_lane0(self, ra);
                         if o1 == 1 {
-                            self.fb.f32_neg();
+                            self.fb.f32x4_neg();
                         }
-                        self.fb.f32x4_splat();
                         if o1 != o0 {
                             self.fb.f32x4_relaxed_nmadd();
                         } else {
@@ -553,15 +559,20 @@ impl<'a> CompilerCtx<'a> {
                 }
                 1 => {
                     if self.opts.enable_simd && self.opts.enable_relaxed_simd {
-                        self.emit_read_v_f64(rn);
-                        self.fb.f64x2_splat();
-                        self.emit_read_v_f64(rm);
-                        self.fb.f64x2_splat();
-                        self.emit_read_v_f64(ra);
+                        let emit_f64_lane0 = |ctx: &mut Self, r: u32| {
+                            if let Some(vloc) = ctx.vreg_locals[r as usize] {
+                                ctx.fb.local_get(vloc);
+                            } else {
+                                ctx.fb.local_get(ctx.l_cpu);
+                                ctx.fb.v128_load64_zero(3, off_v(r));
+                            }
+                        };
+                        emit_f64_lane0(self, rn);
+                        emit_f64_lane0(self, rm);
+                        emit_f64_lane0(self, ra);
                         if o1 == 1 {
-                            self.fb.f64_neg();
+                            self.fb.f64x2_neg();
                         }
-                        self.fb.f64x2_splat();
                         if o1 != o0 {
                             self.fb.f64x2_relaxed_nmadd();
                         } else {
@@ -684,6 +695,10 @@ impl<'a> CompilerCtx<'a> {
                     if ftype != 0 && ftype != 1 {
                         return false;
                     }
+                    if !nzcv_live_after {
+                        self.stats.num_dead_nzcv_elims += 1;
+                        return true;
+                    }
                     self.emit_eval_cond(cond);
                     self.push_if(BlockType::Void);
                     if ftype == 0 {
@@ -725,27 +740,43 @@ impl<'a> CompilerCtx<'a> {
                         }
                     }
                     if bits14_13 == 0b01 {
-                        // FCMP / FCMPE
+                        // FCMP / FCMPE -> lazy FP compare (0 branches when fused with B.cond/FCSEL/CSEL!)
                         let rm = (insn >> 16) & 0x1F;
                         let rn = (insn >> 5) & 0x1F;
                         let cmp_zero = ((insn >> 3) & 1) != 0;
-                        match ftype {
-                            0 => {
-                                self.emit_read_v_f32(rn);
-                                if cmp_zero { self.fb.f32_const(0.0); } else { self.emit_read_v_f32(rm); }
-                                self.emit_fcmp_f32();
-                                self.lazy_flags = LazyFlags::Materialized;
-                                return true;
-                            }
-                            1 => {
-                                self.emit_read_v_f64(rn);
-                                if cmp_zero { self.fb.f64_const(0.0); } else { self.emit_read_v_f64(rm); }
-                                self.emit_fcmp_f64();
-                                self.lazy_flags = LazyFlags::Materialized;
-                                return true;
-                            }
-                            _ => return false,
+                        if ftype != 0 && ftype != 1 {
+                            return false;
                         }
+                        if !nzcv_live_after {
+                            self.stats.num_dead_nzcv_elims += 1;
+                            return true;
+                        }
+                        if ftype == 0 {
+                            let a = self.l_fl_f32_a.unwrap();
+                            self.emit_read_v_f32(rn);
+                            self.fb.local_set(a);
+                            if cmp_zero {
+                                self.lazy_flags = LazyFlags::FcmpZero { is_64: false };
+                            } else {
+                                let b = self.l_fl_f32_b.unwrap();
+                                self.emit_read_v_f32(rm);
+                                self.fb.local_set(b);
+                                self.lazy_flags = LazyFlags::Fcmp { is_64: false };
+                            }
+                        } else {
+                            let a = self.l_fl_f64_a.unwrap();
+                            self.emit_read_v_f64(rn);
+                            self.fb.local_set(a);
+                            if cmp_zero {
+                                self.lazy_flags = LazyFlags::FcmpZero { is_64: true };
+                            } else {
+                                let b = self.l_fl_f64_b.unwrap();
+                                self.emit_read_v_f64(rm);
+                                self.fb.local_set(b);
+                                self.lazy_flags = LazyFlags::Fcmp { is_64: true };
+                            }
+                        }
+                        return true;
                     }
                     if ((insn >> 10) & 0x1F) == 0b10000 {
                         // 1-source: FMOV/FABS/FNEG/FSQRT/FCVT/FRINT*
@@ -1116,6 +1147,7 @@ impl<'a> CompilerCtx<'a> {
 
     /// Cold inline `jit_interp_one` fallback for extreme-exponent `f64` FMA.
     fn emit_interp_fallback_inline_fp(&mut self, pc: u64) {
+        self.block_mem_anchor = None;
         use crate::abi::{OFF_EXIT_REASON, OFF_INSN_BUDGET, OFF_INSN_COUNT, OFF_PC, OFF_PSTATE, OFF_SP_ACTIVE, off_x};
         use crate::compile::FN_INTERP_ONE;
 
