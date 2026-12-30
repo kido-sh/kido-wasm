@@ -2823,3 +2823,594 @@ fn diff_advsimd_extended_three_same_diff_misc_shift_and_indexed() {
     assert_ne!(jit_int.fpsr & (1 << 27), 0, "saturating SQRDMULH/SQXTN/UQRSHRN must set FPSR.QC");
     assert_eq!(jit_int.interp_calls, 1, "all lowered integer AdvSIMD ops must stay native");
 }
+
+#[test]
+fn diff_intra_region_ret_live_and_dead_nzcv_callers() {
+    // Helper at +36 sets lazy NZCV via `subs x0, x0, x1; ret`.
+    // Caller A (+0..+16) is an assembly caller reading N/Z/C/V directly after `ret`!
+    // Caller B (+20..+32) immediately clobbers NZCV via `subs` (dead NZCV on return site!).
+    // Caller A MUST still observe exact N/Z/C/V while Caller B takes the dead-NZCV fast path.
+    let insns = [
+        // Caller A (+0): bl +36 (helper), then inspect all 4 NZCV flags!
+        0x9400_0009, // +0:  bl +36 -> helper
+        0x9A9F_07EA, // +4:  cset x10, ne
+        0x9A9F_37EB, // +8:  cset x11, hs (C==1)
+        0x9A9F_57EC, // +12: cset x12, mi (N==1)
+        0x9A9F_77ED, // +16: cset x13, vs (V==1)
+        // Caller B (+20): bl +16 (helper), then immediately overwrite NZCV!
+        0x9400_0004, // +20: bl +16 -> helper
+        0xF100_0402, // +24: subs x2, x0, #1
+        0x9A9F_17EE, // +28: cset x14, eq
+        0x1400_0003, // +32: b +12 -> end (HVC sentinel)
+        // helper (+36):
+        0xEB01_0000, // +36: subs x0, x0, x1
+        0xD65F_03C0, // +40: ret
+    ];
+    for &(x0, x1) in &[
+        (10u64, 10u64),                // Z=1, C=1, N=0, V=0
+        (3u64, 10u64),                 // Z=0, C=0, N=1, V=0
+        (0x8000_0000_0000_0000u64, 1), // signed underflow -> V=1, C=1, N=0, Z=0
+        (0x7FFF_FFFF_FFFF_FFFFu64, u64::MAX), // signed overflow -> V=1, C=0, N=1, Z=0
+        (11u64, 5u64),                 // Z=0, C=1, N=0, V=0 -> second call x0=1 -> x2=0 -> eq
+    ] {
+        for &side_exit in &[false, true] {
+            let jit = assert_diff_exact(
+                "intra_region_ret_live_and_dead_nzcv_callers",
+                &insns,
+                |cpu, _| {
+                    cpu.x[0] = x0;
+                    cpu.x[1] = x1;
+                },
+                |opts| {
+                    opts.side_exit_slow_mem = side_exit;
+                },
+                0,
+                0,
+                true,
+            );
+            assert_eq!(jit.interp_calls, 1, "intra-region BL/RET must stay native with zero fallbacks");
+        }
+    }
+}
+
+#[test]
+fn diff_descending_and_preindexed_anchored_mem_and_page_bounds() {
+    // Tests:
+    // 1. Pre-indexed `stp x29, x30, [sp, #-64]!` anchoring subsequent `stp`s at +48, +32, +16
+    // 2. Descending-offset `ldp`s (`[sp, #48]`, `[sp, #32]`, `[sp, #16]`, `[sp, #0]`)
+    // 3. Overlapping negative-delta `ldp x10, x11, [x1, #8]` after `ldr x9, [x1, #16]`
+    //    (neg = 8, access_bytes = 16 -> tests BOTH lower underflow and upper page-cross guards!)
+    // 4. Anchored `ldraa` load following `ldr` on the same base!
+    let insns = [
+        0xA9BC_7BFD, // stp x29, x30, [sp, #-64]!
+        0xA903_4FF4, // stp x20, x19, [sp, #48]
+        0xA902_57F6, // stp x22, x21, [sp, #32]
+        0xA901_5FF8, // stp x24, x23, [sp, #16]
+        0xA943_13E3, // ldp x3, x4, [sp, #48]
+        0xA942_1BE5, // ldp x5, x6, [sp, #32]
+        0xA941_23E7, // ldp x7, x8, [sp, #16]
+        0xA940_2FE9, // ldp x9, x11, [sp, #0]
+        0xF940_082C, // ldr x12, [x1, #16]
+        0xA940_B82D, // ldp x13, x14, [x1, #8]   (delta = -8, bytes = 16!)
+        0xF820_042F, // ldraa x15, [x1, #0]      (delta = -8, anchored!)
+        0x9101_03FF, // add sp, sp, #64
+    ];
+    // Part A: In-page execution (mid-page and exact upper-bound fit) must match bit-for-bit inline.
+    for &(label, x1_off, sp_off) in &[
+        ("mid_page", 0x1_8100usize, 0x1_8200usize),
+        ("page_end_exact_fit", 0x1_BFE8usize, 0x1_8200usize), // on 16K page: +0x3FE8+16=+0x3FF8, +8..+24 fits [0x3FF0..0x4000)!
+    ] {
+        let jit = assert_diff_exact(
+            label,
+            &insns,
+            |cpu, bus| {
+                cpu.sp_el1 = GUEST_RAM_BASE + sp_off as u64;
+                cpu.sp_el0 = GUEST_RAM_BASE + sp_off as u64;
+                cpu.x[1] = GUEST_RAM_BASE + x1_off as u64;
+                cpu.x[19] = 0x1919_1919_1919_1919;
+                cpu.x[20] = 0x2020_2020_2020_2020;
+                cpu.x[21] = 0x2121_2121_2121_2121;
+                cpu.x[22] = 0x2222_2222_2222_2222;
+                cpu.x[23] = 0x2323_2323_2323_2323;
+                cpu.x[24] = 0x2424_2424_2424_2424;
+                cpu.x[29] = 0x2929_2929_2929_2929;
+                cpu.x[30] = 0x3030_3030_3030_3030;
+                for i in 0..8usize {
+                    let off = x1_off + i * 8;
+                    bus.ram[off..off + 8]
+                        .copy_from_slice(&(0xCAFE_0000_0000_0000u64 | i as u64).to_le_bytes());
+                }
+            },
+            |opts| {
+                opts.side_exit_slow_mem = true;
+            },
+            0x1_8000,
+            0x4000,
+            true,
+        );
+        assert_eq!(jit.interp_calls, 1, "{label}: all in-page anchored accesses must run inline");
+    }
+
+    // Part B: Negative-delta anchored side-exit guards (both lower page-start underflow AND
+    // overlapping negative-delta upper page-end overflow) must exit cleanly with EXIT_INTERP_ONE
+    // at the exact guarded instruction without reading across page boundaries.
+    let base_va = GUEST_RAM_BASE + 0x4000;
+    let page_boundary = GUEST_RAM_BASE + 0x2_0000; // 16 KiB boundary
+    // 1. Lower page-start underflow: `ldr x12, [x1, #16]` hits page N+1 at +0; `ldp x13, x14, [x1, #8]`
+    //    has delta=-8 (`page_off = 0 < 8`) -> MUST side-exit!
+    // 2. Upper page-end overflow on overlapping negative delta: `ldr w12, [x1, #16]` hits page N at
+    //    `page_size - 4`; `ldp x13, x14, [x1, #8]` has `neg=8, bytes=16` (`over=7`, `page_off > page_mask - 7`) -> MUST side-exit!
+    for &(label, first_insn, x1_va, expect_x12) in &[
+        ("neg_delta_lower_underflow", 0xF940_082Cu32, page_boundary - 16, 0xAAAA_BBBB_CCCC_DDDDu64),
+        ("neg_delta_upper_overflow", 0xB940_102Cu32, page_boundary - 20, 0x5566_7788u64),
+    ] {
+        let pair_insns: [u32; 3] = [
+            first_insn,  // ldr x12/w12, [x1, #16] (seeds anchor!)
+            0xA940_B82D, // ldp x13, x14, [x1, #8] (negative delta -8, size 16!)
+            0xD400_0002, // hvc #0
+        ];
+        let mut page = vec![0u8; 16384];
+        for (i, &w) in pair_insns.iter().enumerate() {
+            page[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let compiled = compile_page(
+            &page,
+            &CompileOptions {
+                base_va,
+                page_size: 16384,
+                entry_offsets: vec![0],
+                enable_base_cache: true,
+                side_exit_slow_mem: true,
+                ..Default::default()
+            },
+        )
+        .expect("compile neg-delta boundary page");
+        let mut bus = TestBus::new();
+        bus.write_insns(base_va, &pair_insns);
+        let first_off = (x1_va + 16 - GUEST_RAM_BASE) as usize;
+        bus.ram[first_off..first_off + 8].copy_from_slice(&expect_x12.to_le_bytes());
+        let mut cpu = Cpu::new();
+        cpu.pc = base_va;
+        cpu.sp_el1 = GUEST_RAM_BASE + 0x3_0000;
+        cpu.sp_el0 = GUEST_RAM_BASE + 0x3_0000;
+        cpu.pstate = PSTATE_EL1H_MASKED;
+        cpu.x[1] = x1_va;
+
+        let st = run_in_v8(
+            &[PageSpec {
+                base_va,
+                wasm_bytes: compiled.wasm_bytes,
+                entry_offsets: compiled.block_entries.iter().map(|&(off, _)| off).collect(),
+                is_smc_protected: false,
+            }],
+            &cpu,
+            &bus.ram,
+            base_va + 8,
+            14,
+            10_000,
+            false,
+            true,
+            ChainMode::Disabled,
+            &[],
+            &[],
+            0,
+            0,
+        );
+        assert_eq!(st.exit_reason, EXIT_INTERP_ONE, "{label}: must side-exit with EXIT_INTERP_ONE");
+        assert_eq!(st.pc, base_va + 4, "{label}: side-exit PC must point to LDP");
+        assert_eq!(st.insn_count, 1, "{label}: only first load must be counted");
+        assert_eq!(st.x[12], expect_x12, "{label}: first load must have completed");
+        assert_eq!(st.x[13], 0, "{label}: guarded LDP must not commit data");
+        assert_eq!(st.x[14], 0, "{label}: guarded LDP must not commit data");
+    }
+}
+
+#[test]
+fn diff_smp_atomics_and_ld1_preserve_lazy_flags_side_exit() {
+    // Part A (single-core): Live `CmpImm` lazy flags directly referencing promoted GPR `x10`
+    // MUST survive inline across LDAR, STLR, CAS, LDADD, LDAPR, LDAPUR, STLUR, LD1R, LD1, ST1,
+    // including when `ldar x10, [x1]` clobbers `x10` (`detach_lazy_if_uses`)!
+    let insns = [
+        0xF100_1D5F, // cmp    x10, #7             (LazyFlags::CmpImm referencing promoted x10!)
+        0xC8DF_FC22, // ldar   x2, [x1]
+        0xC89F_FC23, // stlr   x3, [x1]
+        0xC8E3_FC24, // cas    x3, x4, [x1]
+        0xF8E5_0026, // ldadd  x5, x6, [x1]
+        0xF8BF_C027, // ldapr  x7, [x1]
+        0xD940_8028, // ldapur x8, [x1, #8]
+        0xD900_8029, // stlur  x9, [x1, #8]
+        0x4D40_CC20, // ld1r   {v0.2d}, [x1]
+        0x4C40_7021, // ld1    {v1.16b}, [x1]
+        0x4C00_7181, // st1    {v1.16b}, [x12]
+        0xC8DF_FC2A, // ldar   x10, [x1]           (clobbers x10 referenced by LazyFlags::CmpImm!)
+        0x9A9F_17ED, // cset   x13, eq
+        0x9A9F_37EE, // cset   x14, hs
+        0x9A9F_57EF, // cset   x15, mi
+    ];
+    for &(label, base_off, x10_init) in &[
+        ("aligned_eq_7", 0x1_8040usize, 7u64),
+        ("aligned_lt_7", 0x1_8040usize, 5u64),
+    ] {
+        for &side_exit in &[true, false] {
+            let jit = assert_diff_exact(
+                label,
+                &insns,
+                |cpu, bus| {
+                    cpu.x[1] = GUEST_RAM_BASE + base_off as u64;
+                    cpu.x[12] = GUEST_RAM_BASE + 0x1_8100;
+                    cpu.x[3] = 0x1111_2222_3333_4444;
+                    cpu.x[4] = 0x5555_6666_7777_8888;
+                    cpu.x[5] = 0x10;
+                    cpu.x[9] = 0x9999_AAAA_BBBB_CCCC;
+                    cpu.x[10] = x10_init;
+                    bus.ram[base_off..base_off + 8]
+                        .copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+                    bus.ram[base_off + 8..base_off + 16]
+                        .copy_from_slice(&0x1112_1314_1516_1718u64.to_le_bytes());
+                },
+                |opts| {
+                    opts.side_exit_slow_mem = side_exit;
+                },
+                0x1_8040,
+                0x100,
+                true,
+            );
+            assert_eq!(jit.interp_calls, 1, "{label} (side_exit={side_exit}) must run inline");
+            assert_eq!(jit.x[13], u64::from(x10_init == 7));
+        }
+    }
+
+    // Part B (real SMP + shared WebAssembly.Memory): exercise `emit_fast_tlb_aligned_side_exit`
+    // across all SMP atomics (`LDAR`/`STLR`/`CAS`/`LDADD`/`LDAPR`/`LDAPUR`/`STLUR`) + `LD1`/`ST1`/`LD1R`
+    // on both aligned fast-path (0 fallbacks, exact CSET after x10 clobber) and unaligned side-exit
+    // (`EXIT_INTERP_ONE` at exact LDAR PC with exact materialized NZCV `Z=1, C=1`).
+    let mut smp_insns = insns.to_vec();
+    smp_insns.push(0xD400_0002); // hvc #0
+    let base_va = GUEST_RAM_BASE + 0x4000;
+    let mut page = vec![0u8; 4096];
+    for (i, &w) in smp_insns.iter().enumerate() {
+        page[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let compiled = compile_page(
+        &page,
+        &CompileOptions {
+            base_va,
+            page_size: 4096,
+            entry_offsets: vec![0],
+            enable_simd: true,
+            enable_base_cache: true,
+            side_exit_slow_mem: true,
+            smp: true,
+            shared_memory_max_pages: Some(256),
+            ..Default::default()
+        },
+    )
+    .expect("compile SMP atomics page");
+    assert_eq!(compiled.stats.num_fallbacks, 1, "only HVC sentinel should fall back in SMP");
+
+    let hex: String = compiled.wasm_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let script = format!(
+        r#"
+        const bytes = Uint8Array.from("{hex}".match(/../g).map(h => parseInt(h, 16)));
+        const memory = new WebAssembly.Memory({{ initial: 64, maximum: 256, shared: true }});
+        const jit_table = new WebAssembly.Table({{ initial: 16, element: "anyfunc" }});
+        const dv = new DataView(memory.buffer);
+        const CPU = 0x1000, TLB = 0x4000, RAM = 0x100000, WFE = 0x2000, SEV = 0x2004;
+        const DATA_VA = 0x40018000n;
+        const tlbGenShifted = 1 << 8;
+        let interpCalls = 0;
+        const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {{
+            env: {{
+                memory, jit_table,
+                jit_slow_load: () => 0n, jit_slow_store: () => 0,
+                jit_slow_load_v128: () => 0, jit_slow_store_v128: () => 0,
+                jit_interp_one: (c, pc) => {{
+                    interpCalls++;
+                    dv.setBigUint64(c + 272, BigInt.asUintN(64, pc), true);
+                    dv.setUint32(c + 840, 1, true);
+                    return 1;
+                }},
+                jit_dc_zva: () => 0, jit_tlb_refill: () => 0,
+            }},
+        }});
+
+        function runCase(addrOff) {{
+            new Uint8Array(memory.buffer, CPU, 992).fill(0);
+            for (let i = 0; i < 2048; i++) dv.setBigUint64(TLB + i * 16, 0xFFFFFFFFFFFFFFFFn, true);
+            const vp = DATA_VA >> 12n;
+            const e = TLB + Number(vp & 2047n) * 16;
+            dv.setBigUint64(e, vp, true);
+            dv.setUint32(e + 8, RAM + 0x18000, true);
+            dv.setUint32(e + 12, tlbGenShifted | 3, true);
+            dv.setBigUint64(RAM + 0x18000 + addrOff, 0x0102030405060708n, true);
+            dv.setBigUint64(RAM + 0x18000 + addrOff + 8, 0x1112131415161718n, true);
+            dv.setBigUint64(CPU + 8, DATA_VA + BigInt(addrOff), true);      // x1
+            dv.setBigUint64(CPU + 24, 0x1111222233334444n, true);           // x3
+            dv.setBigUint64(CPU + 32, 0x5555666677778888n, true);           // x4
+            dv.setBigUint64(CPU + 40, 0x10n, true);                         // x5
+            dv.setBigUint64(CPU + 72, 0x9999AAAABBBBCCCCn, true);           // x9
+            dv.setBigUint64(CPU + 80, 7n, true);                            // x10 == 7 -> cmp x10, #7 sets Z=1,C=1
+            dv.setBigUint64(CPU + 96, DATA_VA + 0x100n, true);              // x12
+            dv.setBigUint64(CPU + 272, {base_va}n, true);                   // pc
+            dv.setBigUint64(CPU + 280, 0x800003C5n, true);                  // stale N=1 before cmp!
+            dv.setInt32(CPU + 808, 10000, true);
+            dv.setUint32(CPU + 812, tlbGenShifted, true);
+            dv.setUint32(CPU + 816, TLB, true);
+            dv.setUint32(CPU + 820, 2047, true);
+            dv.setUint32(CPU + 824, 12, true);
+            dv.setUint32(CPU + 828, RAM, true);
+            dv.setUint32(CPU + 832, 1, true);
+            dv.setUint32(CPU + 836, 2, true);
+            dv.setUint32(CPU + 916, WFE, true);
+            dv.setUint32(CPU + 920, SEV, true);
+            interpCalls = 0;
+            const reason = inst.exports.run(CPU, 0);
+            return {{
+                reason,
+                pc: dv.getBigUint64(CPU + 272, true),
+                pstate: dv.getBigUint64(CPU + 280, true),
+                x10: dv.getBigUint64(CPU + 80, true),
+                x13: dv.getBigUint64(CPU + 104, true),
+                x14: dv.getBigUint64(CPU + 112, true),
+                x15: dv.getBigUint64(CPU + 120, true),
+                memVal: dv.getBigUint64(RAM + 0x18000 + addrOff, true),
+                interpCalls,
+            }};
+        }}
+
+        // 1. Aligned SMP fast-path: completes all 15 insns inline before HVC sentinel!
+        const rAligned = runCase(0x40);
+        if (rAligned.interpCalls !== 1 || rAligned.pc !== {hvc_va}n)
+            throw new Error("aligned SMP expected HVC exit, got " + JSON.stringify(rAligned, (_, v) => typeof v === 'bigint' ? v.toString(16) : v));
+        if (rAligned.memVal !== 0x5555666677778898n)
+            throw new Error("aligned SMP CAS+LDADD mismatch: 0x" + rAligned.memVal.toString(16));
+        if (rAligned.x10 !== 0x5555666677778898n || rAligned.x13 !== 1n || rAligned.x14 !== 1n || rAligned.x15 !== 0n)
+            throw new Error("aligned SMP lazy CmpImm across x10 clobber corrupted: x13=" + rAligned.x13 + " x14=" + rAligned.x14 + " x15=" + rAligned.x15);
+
+        // 2. Unaligned SMP atomic (+0x42): MUST side-exit with EXIT_INTERP_ONE at LDAR (+4) and materialized Z=1,C=1!
+        const rUnaligned = runCase(0x42);
+        if (rUnaligned.reason !== 1 || rUnaligned.pc !== {ldar_va}n)
+            throw new Error("unaligned SMP expected EXIT_INTERP_ONE at LDAR, got reason=" + rUnaligned.reason + " pc=0x" + rUnaligned.pc.toString(16));
+        if ((rUnaligned.pstate & 0xF0000000n) !== 0x60000000n)
+            throw new Error("unaligned SMP side-exit lost lazy NZCV: got 0x" + (rUnaligned.pstate & 0xF0000000n).toString(16));
+        console.log("SMP_ATOMICS_LAZY_OK");
+        "#,
+        hvc_va = base_va + 60,
+        ldar_va = base_va + 4,
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node available for SMP atomics test");
+    assert!(
+        out.status.success(),
+        "V8 SMP atomics lazy-flags test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("SMP_ATOMICS_LAZY_OK"));
+}
+
+#[test]
+fn diff_stxr_aliased_lazy_flags_succeed_and_fail() {
+    // Regression: both failing and succeeding `STXR`/`STLXR` whose status register `rs` aliases
+    // a promoted GPR referenced by live `LazyFlags` (`CmpImm`/`SubImm`) MUST preserve exact NZCV!
+    let insns_fail = [
+        0xD280_00E5, // movz  x5, #7
+        0xF100_1CBF, // cmp   x5, #7             (LazyFlags::CmpImm referencing promoted x5: Z=1, C=1)
+        0xC805_7C2B, // stxr  w5, x11, [x1]      (monitor invalid -> fails, x5 = 1)
+        0x9A9F_17EC, // cset  x12, eq            (MUST be 1!)
+        0x9A9F_37ED, // cset  x13, hs            (MUST be 1!)
+        0xF100_1CC6, // subs  x6, x6, #7         (LazyFlags::SubImm referencing promoted x6)
+        0xC806_FC2B, // stlxr w6, x11, [x1]      (monitor invalid -> fails, x6 = 1)
+        0x9A9F_17EE, // cset  x14, eq
+    ];
+    let insns_succeed = [
+        0xC85F_7C22, // ldxr  x2, [x1]           (arms exclusive monitor!)
+        0xD280_00E5, // movz  x5, #7
+        0xF100_1CBF, // cmp   x5, #7             (LazyFlags::CmpImm referencing promoted x5: Z=1, C=1)
+        0xC805_7C2B, // stxr  w5, x11, [x1]      (succeeds -> x5 = 0)
+        0x9A9F_17EC, // cset  x12, eq            (MUST be 1!)
+        0x9A9F_37ED, // cset  x13, hs            (MUST be 1!)
+        0xC85F_FC23, // ldaxr x3, [x1]
+        0xF100_1CC6, // subs  x6, x6, #7
+        0xC806_FC2B, // stlxr w6, x11, [x1]      (succeeds -> x6 = 0)
+        0x9A9F_17EE, // cset  x14, eq
+    ];
+    for &(label, insns, expect_status) in &[
+        ("stxr_fail_aliased_lazy", &insns_fail[..], 1u64),
+        ("stxr_succeed_aliased_lazy", &insns_succeed[..], 0u64),
+    ] {
+        for &side_exit in &[true, false] {
+            for &x6_init in &[7u64, 12u64] {
+                let jit = assert_diff_exact(
+                    label,
+                    insns,
+                    |cpu, bus| {
+                        cpu.x[1] = GUEST_RAM_BASE + 0x1_8040;
+                        cpu.x[6] = x6_init;
+                        cpu.x[11] = 0xDEAD_BEEF_CAFE_BABE;
+                        bus.ram[0x1_8040..0x1_8048].copy_from_slice(&0x1234u64.to_le_bytes());
+                    },
+                    |opts| {
+                        opts.side_exit_slow_mem = side_exit;
+                    },
+                    0x1_8040,
+                    16,
+                    true,
+                );
+                assert_eq!(jit.x[5], expect_status, "{label} (side_exit={side_exit}) status mismatch");
+                assert_eq!(jit.x[12], 1, "{label} (side_exit={side_exit}) CSET EQ after STXR corrupted");
+                assert_eq!(jit.x[13], 1, "{label} (side_exit={side_exit}) CSET HS after STXR corrupted");
+                assert_eq!(jit.x[14], u64::from(x6_init == 7));
+                assert_eq!(jit.interp_calls, 1, "{label} must stay inline");
+            }
+        }
+    }
+}
+
+#[test]
+fn diff_intra_region_ret_preserves_nzcv_before_return_site_fault() {
+    // Regression: intra-region `RET` returning to a caller block that has a load BEFORE its
+    // NZCV kill (`ldr x2, [x3]; subs x4, x4, #1`) MUST materialize exact lazy NZCV from the
+    // callee so a faulting load or `$SlowMemExit` preserves exact `SPSR_EL1.NZCV`!
+    let base_va = GUEST_RAM_BASE + 0x4000;
+    let unmapped_va = GUEST_RAM_BASE + 0x2_0000;
+    let insns: [u32; 8] = [
+        // Caller (+0):
+        0x9400_0005, // +0:  bl +20 -> helper (+20)
+        0xF940_0062, // +4:  ldr x2, [x3]      (faults/side-exits on unmapped page!)
+        0xF100_0484, // +8:  subs x4, x4, #1   (kills NZCV AFTER load!)
+        0x9A9F_17E5, // +12: cset x5, eq
+        0xD400_0002, // +16: hvc #0
+        // Helper (+20):
+        0xF100_1400, // +20: subs x0, x0, #5   (lazy Z=1, C=1 when x0 == 5!)
+        0xD65F_03C0, // +24: ret
+        0xD503_201F, // +28: nop
+    ];
+    let mut page = vec![0u8; 16384];
+    for (i, &w) in insns.iter().enumerate() {
+        page[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    for &side_exit in &[true, false] {
+        let compiled = compile_page(
+            &page,
+            &CompileOptions {
+                base_va,
+                page_size: 16384,
+                entry_offsets: vec![0],
+                enable_base_cache: true,
+                side_exit_slow_mem: side_exit,
+                ..Default::default()
+            },
+        )
+        .expect("compile ret-fault page");
+        let mut bus = TestBus::new();
+        bus.write_insns(base_va, &insns);
+        let mut cpu = Cpu::new();
+        cpu.pc = base_va;
+        cpu.sp_el1 = GUEST_RAM_BASE + 0x3_0000;
+        cpu.sp_el0 = GUEST_RAM_BASE + 0x3_0000;
+        cpu.pstate = PSTATE_EL1H_MASKED | 0x8000_0000; // stale N=1 before call!
+        cpu.x[0] = 5; // helper `subs x0, x0, #5` sets Z=1, C=1 (0x6000_0000)!
+        cpu.x[3] = unmapped_va;
+        cpu.x[4] = 1;
+
+        let st = run_in_v8(
+            &[PageSpec {
+                base_va,
+                wasm_bytes: compiled.wasm_bytes,
+                entry_offsets: compiled.block_entries.iter().map(|&(off, _)| off).collect(),
+                is_smc_protected: false,
+            }],
+            &cpu,
+            &bus.ram,
+            base_va + 16,
+            14,
+            10_000,
+            false,
+            true,
+            ChainMode::Disabled,
+            &[],
+            &[unmapped_va],
+            0,
+            0,
+        );
+        let expect_reason = if side_exit { EXIT_INTERP_ONE } else { EXIT_FAULT_OR_TRAP };
+        assert_eq!(st.exit_reason, expect_reason, "side_exit={side_exit}: unexpected exit reason");
+        assert_eq!(st.pc, base_va + 4, "side_exit={side_exit}: exit PC must be faulting ldr");
+        assert_eq!(
+            st.pstate & 0xF000_0000,
+            0x6000_0000,
+            "side_exit={side_exit}: faulting return-site load saw stale NZCV 0x{:08x} instead of helper Z=1,C=1",
+            st.pstate & 0xF000_0000
+        );
+    }
+}
+
+#[test]
+fn diff_excl_monitor_range_overlap_exact_boundaries() {
+    // Monitored granule is [base + 0x80 ..= base + 0xBF].
+    // Verify exact byte-level hit/miss boundaries for 8B, 1B, and 64B DC ZVA writes!
+    let cases: &[(&str, u32, u64, u64)] = &[
+        // (name, write_insn_with_rn=x2_rt=x10, write_offset_from_base, expected_stxr_status)
+        ("8B_before_miss_0x78", 0xF900_004A, 0x78, 0), // [0x78..0x7F] -> miss
+        ("8B_straddle_hit_0x79", 0xF900_004A, 0x79, 1), // [0x79..0x80] -> hit!
+        ("8B_inside_hit_0xB8", 0xF900_004A, 0xB8, 1),  // [0xB8..0xBF] -> hit!
+        ("8B_tail_straddle_0xBF", 0xF900_004A, 0xBF, 1), // [0xBF..0xC6] -> hit!
+        ("8B_after_miss_0xC0", 0xF900_004A, 0xC0, 0),  // [0xC0..0xC7] -> miss
+        ("1B_before_miss_0x7F", 0x3900_004A, 0x7F, 0), // [0x7F] -> miss
+        ("1B_start_hit_0x80", 0x3900_004A, 0x80, 1),   // [0x80] -> hit!
+        ("1B_end_hit_0xBF", 0x3900_004A, 0xBF, 1),     // [0xBF] -> hit!
+        ("1B_after_miss_0xC0", 0x3900_004A, 0xC0, 0),  // [0xC0] -> miss
+        ("dczva_before_miss_0x40", 0xD50B_7422, 0x40, 0), // [0x40..0x7F] -> miss
+        ("dczva_same_hit_0x80", 0xD50B_7422, 0x80, 1),    // [0x80..0xBF] -> hit!
+    ];
+    for &(name, write_insn, w_off, expect_stxr) in cases {
+        let insns = [
+            0xC85F_7C23, // ldxr x3, [x1]
+            write_insn,  // write to [x2]
+            0xC805_7C2B, // stxr w5, x11, [x1]
+        ];
+        for &side_exit in &[true, false] {
+            let jit = assert_diff_exact(
+                name,
+                &insns,
+                |cpu, bus| {
+                    let base = GUEST_RAM_BASE + 0x1_8000;
+                    cpu.x[1] = base + 0x80;
+                    cpu.x[2] = base + w_off;
+                    cpu.x[10] = 0x1122_3344_5566_7788;
+                    cpu.x[11] = 0xAABB_CCDD_EEFF_0011;
+                    bus.ram[0x1_8080..0x1_8088].copy_from_slice(&0xDEAD_BEEFu64.to_le_bytes());
+                },
+                |opts| {
+                    opts.side_exit_slow_mem = side_exit;
+                },
+                0x1_8000,
+                0x100,
+                true,
+            );
+            assert_eq!(jit.x[5], expect_stxr, "{name} (side_exit={side_exit}): wrong STXR status");
+            assert_eq!(jit.interp_calls, 1, "{name} (side_exit={side_exit}): must stay inline");
+        }
+    }
+}
+
+#[test]
+fn diff_dead_xzr_flag_ops_and_adcs_sbcs_dead_flags() {
+    // Verifies dead XZR-dest flag setters (CMN/TST/CMP/ADCS/SBCS) and dead-flag ADCS/SBCS
+    // (including rd aliasing a prior lazy-flag operand) match arm64-core bit-for-bit.
+    let insns = [
+        0xF100_042F, // subs x15, x1, #1         (live lazy flags for ADCS below!)
+        0xBA02_0023, // adcs x3, x1, x2          (consumes C, writes x3, flags dead!)
+        0xB100_0C3F, // cmn  x1, #3              (dead)
+        0xF240_043F, // tst  x1, #3              (dead)
+        0xEA02_003F, // tst  x1, x2              (dead)
+        0xEB02_043F, // cmp  x1, x2, lsl #1      (dead)
+        0xAB22_403F, // cmn  x1, w2, uxtw        (dead)
+        0xFA02_003F, // sbcs xzr, x1, x2         (dead)
+        0xEB02_003F, // cmp  x1, x2              (live lazy flags for SBCS below!)
+        0xFA02_0021, // sbcs x1, x1, x2          (consumes C, aliases x1, flags dead!)
+        0xF100_0824, // subs x4, x1, #2          (clobbers NZCV)
+        0x9A9F_17E5, // cset x5, eq
+    ];
+    for &(x1, x2) in &[(0u64, 0u64), (1, 1), (5, 10), (u64::MAX, 1), (100, 33)] {
+        let jit = assert_diff_exact(
+            "dead_xzr_flag_ops_and_adcs_sbcs_dead_flags",
+            &insns,
+            |cpu, _| {
+                cpu.x[1] = x1;
+                cpu.x[2] = x2;
+            },
+            |opts| {
+                opts.side_exit_slow_mem = true;
+            },
+            0,
+            0,
+            true,
+        );
+        assert_eq!(jit.interp_calls, 1, "all ALU/ADCS/SBCS ops must execute natively");
+    }
+}

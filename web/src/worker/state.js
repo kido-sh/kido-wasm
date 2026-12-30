@@ -4,6 +4,8 @@ import { KMTL_INPUT_EVENT_BYTES } from "../metal-input-ring.js";
 import { toUnsharedBytes } from "../mips-hud.js";
 import { OpfsBootCache } from "../opfs-boot-cache.js";
 import { OpfsRamCasPool } from "../opfs-ram-pool.js";
+import { DEFAULT_CODEC_WORKERS, Lz4CodecPool } from "../snapshot/lz4-pool.js";
+import { ResumeDoorbellHost } from "../snapshot/resume-doorbell.js";
 import { probeRuntimeWasmFeatures, resolveKiritoFeatureMask } from "../wasm-features.js";
 import { toPtr } from "../wasm64-abi.js";
 
@@ -86,6 +88,7 @@ export const COMPRESSION_ID = {
   lz4: 1,
   deflate: 2,
   zstd: 3,
+  "lz4-chunked": 4,
 };
 
 export const EXIT_WFI_IDLE = 1;
@@ -257,6 +260,7 @@ export const st = {
   jitPollPtr: 0,
   jitInvPtr: 0,
   jitEntriesPtr: 0,
+  jitSnapshotPtr: 0,
   jitTableBase: 0,
   jitTableCapacity: 0,
   jitNextAllocSlot: 0,
@@ -264,14 +268,26 @@ export const st = {
   jitFreeSlots: [],
   jitFreeSlotsHead: 0,
   jitCompiledPages: new Map(),
-  jitInFlightPages: new Set(),
-  jitInFlightOffsets: new Set(),
+  jitInFlightPages: new Map(),
+  jitInFlightPas: new Map(),
+  jitInFlightOffsets: new Map(),
   jitDeferredOffsets: new Map(),
+  jitNextJobId: 1,
   jitEnvImports: null,
+  jitCompileGen: 0,
+  kiritoCompilerWasmUrl: null,
+  jitOffVcpuActive: false,
+  jitCompileCount: 0,
+  jitVcpu0CompileMs: 0,
+  jitVcpu0InstallMs: 0,
+  jitWorkerCompileMs: 0,
+  jitStaleDropped: 0,
   jitHotPagesObserved: 0,
   jitCompileErrors: 0,
   jitLiveModules: 0,
   jitCodeBytes: 0,
+  jitReservedBytes: 0,
+  jitReservations: new Map(),
   jitQuarantinedBytes: 0,
   jitEvicting: false,
   jitEvictions: 0,
@@ -282,6 +298,11 @@ export const st = {
   activeVcpus: 1,
   secondaryWorkers: [],
   secondaryTeardownChain: Promise.resolve(),
+  resumeDoorbell: null,
+  lastResumeDoorbellWakeMs: 0,
+  snapshotCodecPool: null,
+  snapshotCodecWasmUrl: null,
+  lastSnapshotTelemetry: null,
   prevPerCpuInsns: new BigUint64Array(16),
   prevSmpStatsTimeMs: 0,
   lastPerCpuMips: [0],
@@ -296,7 +317,11 @@ export const st = {
   xhrMissTotalMs: 0,
   running: false,
   pausedForSnapshot: false,
+  snapshotOpInFlight: false,
+  snapshotOpSeq: 0,
+  snapshotOpOwner: 0,
   pageHidden: false,
+  pendingVisibilitySync: false,
   idleSinceMs: 0,
   idleBurstInsns: 0,
   lastRawTotalMips: 0,
@@ -369,6 +394,7 @@ export const st = {
   pendingConsoleInputChunks: [],
   pendingWispIngressFrames: [],
   pendingGpuInputChunks: [],
+  pendingVirtioInputEvents: [],
   metalSurfaceGen: 0,
   activeMetalSurfaces: new Set(),
   metalInputReader: null,
@@ -627,4 +653,40 @@ export function sanitizeCacheTag(str) {
 export function hostNowMs() {
   const now = performance.now();
   return now > 0 ? now : 0;
+}
+
+export function resolveLz4SimdWasmUrl() {
+  if (st.snapshotCodecWasmUrl) return st.snapshotCodecWasmUrl;
+  try {
+    return new URL("./kido_lz4_simd.wasm", self.location.href).href;
+  } catch {
+    return "/kido_lz4_simd.wasm";
+  }
+}
+
+export function getOrCreateSnapshotCodecPool() {
+  if (!st.snapshotCodecPool || st.snapshotCodecPool.disposed) {
+    st.snapshotCodecPool = new Lz4CodecPool({
+      workerCount: DEFAULT_CODEC_WORKERS,
+      wasmUrl: resolveLz4SimdWasmUrl(),
+    });
+  }
+  return st.snapshotCodecPool;
+}
+
+export function disposeSnapshotCodecPool() {
+  if (st.snapshotCodecPool) {
+    st.snapshotCodecPool.dispose();
+    st.snapshotCodecPool = null;
+  }
+}
+
+export function getOrCreateResumeDoorbell() {
+  if (!st.resumeDoorbell) {
+    const db = new ResumeDoorbellHost();
+    if (db.isAvailable()) {
+      st.resumeDoorbell = db;
+    }
+  }
+  return st.resumeDoorbell;
 }

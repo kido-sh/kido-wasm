@@ -57,6 +57,7 @@ export function validateWispUrl(rawUrl, allowUntrustedHost) {
 
 export function pollNetworkClock(nowMs = performance.now(), force = false) {
   if (!st.wasmExports || !st.wasmExports.vm_net_poll) return;
+  if (st.stepInFlight || st.pausedForSnapshot) return;
   if (!force && nowMs - st.lastNetPollMs < 250) return;
   st.lastNetPollMs = nowMs;
   st.wasmExports.vm_net_poll(nowMs);
@@ -65,7 +66,7 @@ export function pollNetworkClock(nowMs = performance.now(), force = false) {
 export function pushWispFrameToWasm(bytes) {
   if (!st.wasmExports || !st.wasmMemory || !st.wasmExports.vm_net_push_wisp) return;
   if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_WISP_FRAME_BYTES) return;
-  if (st.stepInFlight) {
+  if (st.stepInFlight || st.pausedForSnapshot) {
     st.pendingWispIngressFrames.push(new Uint8Array(bytes));
     return;
   }
@@ -85,6 +86,9 @@ export function pushWispFrameToWasm(bytes) {
 }
 
 export function getStreamRxRoom(streamId) {
+  if (st.stepInFlight || st.pausedForSnapshot) {
+    return 0;
+  }
   if (!st.wasmExports || !st.wasmExports.vm_net_stream_rx_room) {
     return 65_536;
   }
@@ -160,7 +164,15 @@ export function flushPendingRemoteFrames() {
 }
 
 export function drainWispTx() {
-  if (!st.wasmExports || !st.wasmMemory || !st.wasmExports.vm_net_drain_wisp) return;
+  if (
+    st.stepInFlight ||
+    st.pausedForSnapshot ||
+    !st.wasmExports ||
+    !st.wasmMemory ||
+    !st.wasmExports.vm_net_drain_wisp
+  ) {
+    return;
+  }
   for (let i = 0; i < 64; i++) {
     const len = toPtr(st.wasmExports.vm_net_drain_wisp());
     if (len === 0) break;

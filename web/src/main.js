@@ -319,6 +319,7 @@ const kiritoFeatureOverrides = {
   wideArithmetic: parseOptionalBoolParam("wide_arith"),
   tlbRefill: parseOptionalBoolParam("tlb_refill"),
   jspi: parseOptionalBoolParam("jspi"),
+  offVcpuWorker: parseOptionalBoolParam("kirito_worker"),
 };
 const forceSwBcTextures = parseOptionalBoolParam("swbc") === true;
 let cpuPlan = parseCpuParam(window.location.search, hostCoreCount, sabAvailable);
@@ -564,6 +565,14 @@ let latestStats = {
   jitCodeBytes: 0,
   jitEvictions: 0,
   jitRecompiles: 0,
+  jitOffVcpuActive: false,
+  jitCompileCount: 0,
+  jitVcpu0CompileMs: 0,
+  jitVcpu0InstallMs: 0,
+  jitWorkerCompileMs: 0,
+  jitStaleDropped: 0,
+  jitInFlight: 0,
+  wasm64Mode: false,
   opfsDiskEnabled: false,
   opfsDiskHits: 0,
   opfsDiskMisses: 0,
@@ -3066,6 +3075,8 @@ async function handleForkClick() {
     smp64WasmModule: precompiledSmp64Wasm,
     wasm64: activeWasm64Mode,
     cpus: forkCpus,
+    enableJit: enableKiritoJit,
+    kiritoFeatures: kiritoFeatureOverrides,
     forceSwBc: forceSwBcTextures,
   });
 
@@ -4466,6 +4477,14 @@ async function spawnBoot(mode, { resetWorkspace = false, win11Plan = null } = {}
     jitCodeBytes: 0,
     jitEvictions: 0,
     jitRecompiles: 0,
+    jitOffVcpuActive: false,
+    jitCompileCount: 0,
+    jitVcpu0CompileMs: 0,
+    jitVcpu0InstallMs: 0,
+    jitWorkerCompileMs: 0,
+    jitStaleDropped: 0,
+    jitInFlight: 0,
+    wasm64Mode: false,
     ramMib: 0,
     wasmMemoryBytes: 0,
   };
@@ -4850,6 +4869,16 @@ async function spawnBoot(mode, { resetWorkspace = false, win11Plan = null } = {}
         latestStats.jitCodeBytes = msg.jitCodeBytes || 0;
         latestStats.jitEvictions = msg.jitEvictions || 0;
         latestStats.jitRecompiles = msg.jitRecompiles || 0;
+        latestStats.jitOffVcpuActive = Boolean(msg.jitOffVcpuActive);
+        latestStats.jitCompileCount = msg.jitCompileCount || 0;
+        latestStats.jitVcpu0CompileMs = Number(msg.jitVcpu0CompileMs || 0);
+        latestStats.jitVcpu0InstallMs = Number(msg.jitVcpu0InstallMs || 0);
+        latestStats.jitWorkerCompileMs = Number(msg.jitWorkerCompileMs || 0);
+        latestStats.jitStaleDropped = msg.jitStaleDropped || 0;
+        latestStats.jitInFlight = msg.jitInFlight || 0;
+        if (typeof msg.wasm64Mode === "boolean") {
+          latestStats.wasm64Mode = msg.wasm64Mode;
+        }
         latestStats.opfsDiskEnabled = Boolean(msg.opfsDiskEnabled);
         latestStats.opfsDiskHits = msg.opfsDiskHits || 0;
         latestStats.opfsDiskMisses = msg.opfsDiskMisses || 0;

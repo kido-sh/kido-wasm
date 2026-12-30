@@ -370,8 +370,7 @@ pub mod native {
     }
 
     fn is_all_zero(buf: &[u8]) -> bool {
-        let (chunks, rem) = buf.as_chunks::<8>();
-        chunks.iter().all(|&c| u64::from_ne_bytes(c) == 0) && rem.iter().all(|&b| b == 0)
+        kido_lz4_simd::is_zero_slice(buf)
     }
 
     /// Pack a sparse raw disk image (read-only) into `out_dir/disk.manifest.json` +

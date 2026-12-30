@@ -452,6 +452,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kido-kirito-wasm"
+version = "0.1.0"
+dependencies = [
+ "kido-kirito",
+]
+
+[[package]]
+name = "kido-lz4-simd"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "lz4_flex",
+]
+
+[[package]]
 name = "kido-snapshot"
 version = "0.1.0"
 dependencies = [
@@ -459,6 +474,7 @@ dependencies = [
  "flate2",
  "kido-arm64-core",
  "kido-devices",
+ "kido-lz4-simd",
  "kido-virtio-metal",
  "kido-virtio-net",
  "lz4_flex",

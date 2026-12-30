@@ -36,10 +36,14 @@ jobs:
         working-directory: web
         run: npm ci
 
-      - name: Build release Wasm binary
+      - name: Build release Wasm binaries
         run: |
-          cargo build --target wasm32-unknown-unknown --release --locked -p kido-wasm-entry
+          cargo build --target wasm32-unknown-unknown --release --locked -p kido-wasm-entry -p kido-kirito-wasm
           cp target/wasm32-unknown-unknown/release/kido_wasm_entry.wasm web/public/kido_wasm_entry.wasm
+          cp target/wasm32-unknown-unknown/release/kido_kirito_wasm.wasm web/public/kido_kirito_compiler.wasm
+          RUSTFLAGS="-C target-feature=+simd128,+bulk-memory" \
+            cargo build --target wasm32-unknown-unknown --release --locked -p kido-lz4-simd --features wasm-exports
+          cp target/wasm32-unknown-unknown/release/kido_lz4_simd.wasm web/public/kido_lz4_simd.wasm
 
       - name: Run worker and web test suites
         run: |
@@ -52,5 +56,7 @@ jobs:
           npm run build
           test -s dist/index.html
           test -s dist/kido_wasm_entry.wasm
+          test -s dist/kido_kirito_compiler.wasm
+          test -s dist/kido_lz4_simd.wasm
           test -s dist/og-image.png
           test -s dist/_headers

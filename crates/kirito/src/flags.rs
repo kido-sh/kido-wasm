@@ -690,9 +690,20 @@ impl<'a> CompilerCtx<'a> {
     /// Materialize `self.lazy_flags` into `l_nzcv` (bits `[31:28]`).
     pub(crate) fn emit_materialize_lazy_flags(&mut self) {
         let Some(l_nzcv) = self.l_nzcv else {
+            debug_assert_eq!(
+                self.lazy_flags,
+                LazyFlags::Materialized,
+                "lazy_flags cannot be active without l_nzcv"
+            );
             self.lazy_flags = LazyFlags::Materialized;
             return;
         };
+        if self.lazy_flags != LazyFlags::Materialized {
+            debug_assert!(
+                self.cfg.writes_nzcv,
+                "materializing lazy flags requires cfg.writes_nzcv == true"
+            );
+        }
         match self.lazy_flags {
             LazyFlags::Materialized => return,
             LazyFlags::Logic { is_64, res_local } => {

@@ -11,10 +11,23 @@
  */
 
 import { toUnsharedBytes } from "./mips-hud.js";
+import {
+  KWSN_COMPRESSION_LZ4_CHUNKED,
+  KWSN_HEADER_LEN,
+  KWSN_MAGIC_U32,
+  parseKwsnHeader,
+} from "./snapshot/format.js";
+import {
+  acquireTempFileLock,
+  isActiveTempFile,
+  makeUniqueTempFileName,
+  openOpfsStreamReader,
+  tryPruneOrphanTempFile,
+  withOpfsCommitLock,
+} from "./snapshot/opfs-stream.js";
 
 export const OPFS_WS_DIR = "kido-workspace-v1";
-export const KWSN_MAGIC_U32 = 0x4e53574b; // "KWSN" little-endian
-export const KWSN_HEADER_LEN = 56;
+export { KWSN_MAGIC_U32, KWSN_HEADER_LEN };
 export const WS_META_VERSION = 1;
 const MAX_WS_META_BYTES = 512 * 1024;
 const MAX_SCREEN_TEXT_CHARS = 32768;
@@ -175,47 +188,52 @@ async function writeHandleBytes(fh, safeBytes) {
  * (preferring the 2-argument `move(dir, finalName)` form required by Safari WebKit
  * and supported by Chromium, with 1-arg `move(finalName)` and `createWritable()` fallbacks).
  */
-export async function atomicWriteOpfsFile(dir, finalName, tmpName, bytes) {
+export async function atomicWriteOpfsFile(dir, finalName, baseTmpName, bytes) {
   const safeBytes = toUnsharedBytes(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
-  const tmpFh = await dir.getFileHandle(tmpName, { create: true });
+  const tmpName = makeUniqueTempFileName(baseTmpName || `${finalName}.tmp`);
+  const releaseTempLock = await acquireTempFileLock(tmpName);
   let moved = false;
 
   try {
+    const tmpFh = await dir.getFileHandle(tmpName, { create: true });
     if (typeof tmpFh.move === "function") {
       await writeHandleBytes(tmpFh, safeBytes);
-      try {
-        await tmpFh.move(dir, finalName);
-        moved = true;
-        return;
-      } catch {
+      await withOpfsCommitLock(finalName, async () => {
         try {
-          await tmpFh.move(finalName);
+          await tmpFh.move(dir, finalName);
           moved = true;
-          return;
         } catch {
-          // Fall through to direct writable/sync fallback below and clean up tmpName.
+          try {
+            await tmpFh.move(finalName);
+            moved = true;
+          } catch {
+            moved = false;
+          }
         }
-      }
+      });
+      if (moved) return;
     }
 
     // Fallback for engines where FileSystemFileHandle.move() is absent or fails:
     // FileSystemWritableFileStream itself stages to a swap file and replaces atomically on close.
-    const finalFh = await dir.getFileHandle(finalName, { create: true });
-    if (typeof finalFh.createWritable === "function") {
-      const w = await finalFh.createWritable();
-      let closed = false;
-      try {
-        await w.write(safeBytes);
-        await w.close();
-        closed = true;
-      } finally {
-        if (!closed && typeof w.abort === "function") {
-          await w.abort().catch(() => {});
+    await withOpfsCommitLock(finalName, async () => {
+      const finalFh = await dir.getFileHandle(finalName, { create: true });
+      if (typeof finalFh.createWritable === "function") {
+        const w = await finalFh.createWritable();
+        let closed = false;
+        try {
+          await w.write(safeBytes);
+          await w.close();
+          closed = true;
+        } finally {
+          if (!closed && typeof w.abort === "function") {
+            await w.abort().catch(() => {});
+          }
         }
+      } else {
+        await writeHandleBytes(finalFh, safeBytes);
       }
-    } else {
-      await writeHandleBytes(finalFh, safeBytes);
-    }
+    });
   } finally {
     if (!moved) {
       try {
@@ -224,10 +242,11 @@ export async function atomicWriteOpfsFile(dir, finalName, tmpName, bytes) {
         // Best-effort cleanup of temp file on fallback or write failure.
       }
     }
+    releaseTempLock();
   }
 }
 
-export async function readOpfsFileFast(dir, fileName) {
+export async function readOpfsFileFast(dir, fileName, maxBytes = null) {
   let fh;
   try {
     fh = await dir.getFileHandle(fileName);
@@ -239,6 +258,7 @@ export async function readOpfsFileFast(dir, fileName) {
     try {
       const size = access.getSize();
       if (!Number.isSafeInteger(size) || size < 0) return null;
+      if (maxBytes !== null && size > maxBytes) return null;
       const buf = new Uint8Array(size);
       let off = 0;
       while (off < size) {
@@ -256,6 +276,9 @@ export async function readOpfsFileFast(dir, fileName) {
     }
   }
   const file = await fh.getFile();
+  const size = Number(file.size || 0);
+  if (!Number.isSafeInteger(size) || size < 0) return null;
+  if (maxBytes !== null && size > maxBytes) return null;
   return new Uint8Array(await file.arrayBuffer());
 }
 
@@ -263,8 +286,14 @@ async function pruneStaleProfileWorkspaces(dir, prefix, keepSet) {
   try {
     if (typeof dir.entries !== "function") return;
     const toRemove = [];
+    const orphanTmps = [];
     for await (const [name] of dir.entries()) {
-      if (name.startsWith(prefix) && !keepSet.has(name)) {
+      if (!name.startsWith(prefix) || keepSet.has(name) || isActiveTempFile(name)) {
+        continue;
+      }
+      if (name.includes(".tmp")) {
+        orphanTmps.push(name);
+      } else {
         toRemove.push(name);
       }
     }
@@ -273,6 +302,14 @@ async function pruneStaleProfileWorkspaces(dir, prefix, keepSet) {
         await dir.removeEntry(stale);
       } catch {
         // Ignore if another tab holds a lock.
+      }
+    }
+    // Cross-tab safe orphan .tmp cleanup: only delete when exclusive non-blocking Web Lock succeeds.
+    for (const tmp of orphanTmps) {
+      try {
+        await tryPruneOrphanTempFile(tmp, () => dir.removeEntry(tmp));
+      } catch {
+        // Ignore if locked or already moved.
       }
     }
   } catch {
@@ -345,6 +382,282 @@ export async function saveOpfsWorkspace({
 }
 
 /**
+ * Atomically persist the `.meta.json` sidecar and prune stale workspace files after a
+ * streaming parallel snapshot write commits `names.dataFile` directly into `dir`.
+ */
+export async function writeWorkspaceMetaSidecar({
+  dir,
+  profile,
+  manifestTag,
+  bytesLen,
+  meta = {},
+}) {
+  const names = buildWorkspaceFileNames(profile, manifestTag);
+  const rawScreen = typeof meta.screenText === "string" ? meta.screenText : "";
+  const trimmedScreen =
+    rawScreen.length > MAX_SCREEN_TEXT_CHARS
+      ? rawScreen.slice(rawScreen.length - MAX_SCREEN_TEXT_CHARS)
+      : rawScreen;
+  const rawVtSnap =
+    meta.vtSnapshot instanceof Uint8Array &&
+    meta.vtSnapshot.byteLength > 0 &&
+    meta.vtSnapshot.byteLength <= MAX_VT_SNAPSHOT_BYTES
+      ? meta.vtSnapshot
+      : null;
+  const metaPayload = {
+    version: WS_META_VERSION,
+    profile: names.profile,
+    manifestTag: names.manifestTag,
+    savedAt: Number(meta.savedAt) || Date.now(),
+    bytes: Math.max(0, Number(bytesLen) || 0),
+    dirtyBlocks: Math.max(0, Number(meta.dirtyBlocks) || 0),
+    hasGpu: Boolean(meta.hasGpu),
+    prompt: typeof meta.prompt === "string" ? meta.prompt.slice(0, 128) : "# ",
+    screenText: trimmedScreen,
+    vtSnapshotB64: rawVtSnap ? encodeBytesBase64(rawVtSnap) : "",
+  };
+  const metaBytes = textEnc.encode(JSON.stringify(metaPayload));
+  try {
+    await atomicWriteOpfsFile(dir, names.metaFile, names.metaTmpFile, metaBytes);
+  } catch {
+    // Metadata sidecar is optional; snapshot itself is already atomically committed.
+  }
+  void pruneStaleProfileWorkspaces(dir, names.prefix, new Set([names.dataFile, names.metaFile]));
+  return {
+    savedAt: metaPayload.savedAt,
+    fileName: names.dataFile,
+  };
+}
+
+async function readWorkspaceMetaSidecar(dir, metaFile) {
+  try {
+    const metaBytes = await readOpfsFileFast(dir, metaFile, MAX_WS_META_BYTES);
+    if (metaBytes && metaBytes.byteLength > 0 && metaBytes.byteLength <= MAX_WS_META_BYTES) {
+      const parsed = JSON.parse(textDec.decode(metaBytes));
+      if (parsed && typeof parsed === "object") {
+        if (typeof parsed.vtSnapshotB64 === "string" && parsed.vtSnapshotB64.length > 0) {
+          const decodedVt = decodeBytesBase64(parsed.vtSnapshotB64);
+          if (decodedVt && decodedVt.byteLength > 0 && decodedVt.byteLength <= MAX_VT_SNAPSHOT_BYTES) {
+            parsed.vtSnapshot = decodedVt;
+          }
+        }
+        return parsed;
+      }
+    }
+  } catch {
+    // Optional metadata sidecar.
+  }
+  return null;
+}
+
+function isOpfsNotFoundError(err) {
+  return err?.name === "NotFoundError" || err?.code === "ENOENT";
+}
+
+function isOpfsLockBusyError(err) {
+  return (
+    err?.name === "NoModificationAllowedError" ||
+    err?.name === "InvalidStateError" ||
+    err?.code === "EBUSY"
+  );
+}
+
+/**
+ * Shared OPFS snapshot probe used by both workspace and branch snapshot loaders.
+ * Keeps `Lz4Chunked` files streaming (optionally keeping the opened handle alive for
+ * TOCTOU-free restore via `keepReaderOpen: true`), returns full `bytes` for legacy v1/v2
+ * snapshots, distinguishes lock-busy from missing files, and removes only truly corrupt files.
+ */
+async function probeOpfsSnapshotFile({
+  storage = null,
+  dataFile,
+  cleanupFiles,
+  metaFile = null,
+  keepReaderOpen = false,
+}) {
+  const dir = await openWorkspaceDir(storage);
+  if (!dir) {
+    return { found: false, available: false, corrupted: false, locked: false, readMs: 0 };
+  }
+  const t0 = performance.now();
+  let reader = null;
+  try {
+    reader = await openOpfsStreamReader(dir, dataFile);
+  } catch (err) {
+    if (isOpfsLockBusyError(err)) {
+      return {
+        found: false,
+        available: true,
+        corrupted: false,
+        locked: true,
+        reason: err instanceof Error ? err.message : "OPFS file locked",
+        readMs: performance.now() - t0,
+      };
+    }
+    if (isOpfsNotFoundError(err)) {
+      return {
+        found: false,
+        available: true,
+        corrupted: false,
+        locked: false,
+        readMs: performance.now() - t0,
+      };
+    }
+    return {
+      found: false,
+      available: true,
+      corrupted: false,
+      locked: false,
+      reason: err instanceof Error ? err.message : String(err),
+      readMs: performance.now() - t0,
+    };
+  }
+
+  let handOffReader = false;
+  try {
+    if (reader.size < KWSN_HEADER_LEN) {
+      await reader.close();
+      for (const bad of cleanupFiles) {
+        await dir.removeEntry(bad).catch(() => {});
+      }
+      return {
+        found: false,
+        available: true,
+        corrupted: true,
+        locked: false,
+        reason: "truncated KWSN header",
+        readMs: performance.now() - t0,
+      };
+    }
+
+    const hdrBytes = await reader.readAt(0, KWSN_HEADER_LEN);
+    const fullCheck = parseKwsnHeader(hdrBytes, reader.size);
+    if (hdrBytes[12] === KWSN_COMPRESSION_LZ4_CHUNKED) {
+      if (!fullCheck.valid) {
+        await reader.close();
+        for (const bad of cleanupFiles) {
+          await dir.removeEntry(bad).catch(() => {});
+        }
+        return {
+          found: false,
+          available: true,
+          corrupted: true,
+          locked: false,
+          reason: fullCheck.reason,
+          readMs: performance.now() - t0,
+        };
+      }
+      const size = reader.size;
+      if (!keepReaderOpen) {
+        await reader.close();
+      } else {
+        handOffReader = true;
+      }
+      const meta = metaFile ? await readWorkspaceMetaSidecar(dir, metaFile) : null;
+      return {
+        found: true,
+        available: true,
+        corrupted: false,
+        locked: false,
+        streaming: true,
+        dir,
+        fileName: dataFile,
+        size,
+        header: fullCheck,
+        meta,
+        reader: handOffReader ? reader : null,
+        readMs: performance.now() - t0,
+      };
+    }
+
+    // Legacy v1/v2 snapshot: validate header bounds BEFORE reading full payload into JS heap.
+    if (!fullCheck.valid) {
+      await reader.close();
+      for (const bad of cleanupFiles) {
+        await dir.removeEntry(bad).catch(() => {});
+      }
+      return {
+        found: false,
+        available: true,
+        corrupted: true,
+        locked: false,
+        reason: fullCheck.reason,
+        readMs: performance.now() - t0,
+      };
+    }
+    const bytes = await reader.readAt(0, reader.size);
+    await reader.close();
+    const meta = metaFile ? await readWorkspaceMetaSidecar(dir, metaFile) : null;
+    return {
+      found: true,
+      available: true,
+      corrupted: false,
+      locked: false,
+      streaming: false,
+      dir,
+      fileName: dataFile,
+      size: bytes.byteLength,
+      bytes,
+      meta,
+      reader: null,
+      readMs: performance.now() - t0,
+    };
+  } catch (err) {
+    if (!handOffReader) {
+      await reader.close().catch(() => {});
+    }
+    return {
+      found: false,
+      available: true,
+      corrupted: false,
+      locked: isOpfsLockBusyError(err),
+      reason: err instanceof Error ? err.message : String(err),
+      readMs: performance.now() - t0,
+    };
+  }
+}
+
+/**
+ * Probe a saved OPFS workspace without reading multi-hundred-MiB payloads into JS heap
+ * when stored in `Lz4Chunked` streaming format.
+ */
+export async function probeOpfsWorkspace({
+  profile,
+  manifestTag,
+  storage = null,
+  keepReaderOpen = false,
+}) {
+  const names = buildWorkspaceFileNames(profile, manifestTag);
+  return await probeOpfsSnapshotFile({
+    storage,
+    dataFile: names.dataFile,
+    cleanupFiles: [names.dataFile, names.tmpFile, names.metaFile, names.metaTmpFile],
+    metaFile: names.metaFile,
+    keepReaderOpen,
+  });
+}
+
+/**
+ * Probe a persisted Fork Tree branch snapshot for zero-copy streaming restore.
+ */
+export async function probeOpfsBranchSnapshot({
+  profile,
+  manifestTag,
+  storageKey,
+  storage = null,
+  keepReaderOpen = false,
+}) {
+  const names = buildBranchFileNames(profile, manifestTag, storageKey);
+  return await probeOpfsSnapshotFile({
+    storage,
+    dataFile: names.dataFile,
+    cleanupFiles: [names.dataFile, names.tmpFile],
+    metaFile: null,
+    keepReaderOpen,
+  });
+}
+
+/**
  * Load and validate a saved OPFS workspace snapshot for `(profile, manifestTag)`.
  * Corrupt/truncated files are cleanly removed and reported as `{ found: false, corrupted: true }`.
  */
@@ -384,7 +697,7 @@ export async function loadOpfsWorkspace({ profile, manifestTag, storage = null }
 
   let meta = null;
   try {
-    const metaBytes = await readOpfsFileFast(dir, names.metaFile);
+    const metaBytes = await readOpfsFileFast(dir, names.metaFile, MAX_WS_META_BYTES);
     if (metaBytes && metaBytes.byteLength > 0 && metaBytes.byteLength <= MAX_WS_META_BYTES) {
       const parsed = JSON.parse(textDec.decode(metaBytes));
       if (parsed && typeof parsed === "object") {

@@ -57,12 +57,15 @@ async function withSmpJit(overrides, fn) {
     jitInvPtr: 0,
     _jitPollDv: null,
     jitCompiledPages: new Map(),
-    jitInFlightPages: new Set(),
-    jitInFlightOffsets: new Set(),
+    jitInFlightPages: new Map(),
+    jitInFlightPas: new Map(),
+    jitInFlightOffsets: new Map(),
     jitDeferredOffsets: new Map(),
     jitEvictedPas: new Set(),
     jitLiveModules: 0,
     jitCodeBytes: 0,
+    jitReservedBytes: 0,
+    jitReservations: new Map(),
     jitQuarantinedBytes: 0,
     jitEvicting: false,
     jitEvictions: 0,
@@ -145,8 +148,11 @@ test("pollJitRuntime refreshes cached DataView when non-shared Wasm memory grows
     wasmIsSmp: st.wasmIsSmp,
     activeVcpus: st.activeVcpus,
     jitCompiledPages: new Map(st.jitCompiledPages),
-    jitInFlightPages: new Set(st.jitInFlightPages),
-    jitInFlightOffsets: new Set(st.jitInFlightOffsets),
+    jitInFlightPages: new Map(st.jitInFlightPages),
+    jitInFlightPas: new Map(st.jitInFlightPas),
+    jitInFlightOffsets: new Map(st.jitInFlightOffsets),
+    jitReservedBytes: st.jitReservedBytes,
+    jitReservations: new Map(st.jitReservations),
   };
 
   const mem = new WebAssembly.Memory({ initial: 2, maximum: 8 });
@@ -173,7 +179,10 @@ test("pollJitRuntime refreshes cached DataView when non-shared Wasm memory grows
     st._jitInvView = null;
     st.jitCompiledPages.clear();
     st.jitInFlightPages.clear();
+    st.jitInFlightPas.clear();
     st.jitInFlightOffsets.clear();
+    st.jitReservedBytes = 0;
+    st.jitReservations.clear();
 
     st.wasmExports = {
       vm_jit_poll_compile_request(paPtr, vaPtr, ramPtrOut, lenOut) {
@@ -217,9 +226,14 @@ test("pollJitRuntime refreshes cached DataView when non-shared Wasm memory grows
     st.jitCompiledPages.clear();
     for (const [k, v] of saved.jitCompiledPages) st.jitCompiledPages.set(k, v);
     st.jitInFlightPages.clear();
-    for (const v of saved.jitInFlightPages) st.jitInFlightPages.add(v);
+    for (const [k, v] of saved.jitInFlightPages) st.jitInFlightPages.set(k, v);
+    st.jitInFlightPas.clear();
+    for (const [k, v] of saved.jitInFlightPas) st.jitInFlightPas.set(k, v);
     st.jitInFlightOffsets.clear();
-    for (const v of saved.jitInFlightOffsets) st.jitInFlightOffsets.add(v);
+    for (const [k, v] of saved.jitInFlightOffsets) st.jitInFlightOffsets.set(k, v);
+    st.jitReservedBytes = saved.jitReservedBytes;
+    st.jitReservations.clear();
+    for (const [k, v] of saved.jitReservations) st.jitReservations.set(k, v);
   }
 });
 

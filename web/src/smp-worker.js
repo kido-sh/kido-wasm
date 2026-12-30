@@ -8,6 +8,7 @@ import {
   wrapWasmExports,
 } from "./wasm64-abi.js";
 import { SabOpfsSyncDiskClient } from "./opfs-sync-disk.js";
+import { DOORBELL_CMD_PARK, ResumeDoorbellWorker } from "./snapshot/resume-doorbell.js";
 
 const BATCH_INSNS_INITIAL = 2_000_000;
 const BATCH_INSNS_MIN = 250_000;
@@ -47,6 +48,8 @@ let reportedStopped = false;
 let pageHidden = false;
 let pendingEarlyKiritoMsgs = [];
 let kiritoReady = false;
+let resumeDoorbell = null;
+let parkedAtDoorbell = false;
 
 const pumpChannel = typeof MessageChannel === "function" ? new MessageChannel() : null;
 if (pumpChannel) {
@@ -55,21 +58,27 @@ if (pumpChannel) {
   };
 }
 
-function cleanupAndReportStopped() {
-  stopped = true;
+function clearInstalledJitSlots() {
   if (wasmTable && installedSlots.size > 0) {
     for (const slotSet of installedSlots.values()) {
       for (const slot of slotSet) {
         try {
           tableSet(wasmTable, slot, null, wasmIs64);
         } catch {
-          // Ignore clear errors during teardown.
+          // Ignore clear errors during teardown or park.
         }
       }
     }
     installedSlots.clear();
   }
+}
+
+function cleanupAndReportStopped() {
+  stopped = true;
+  parkedAtDoorbell = false;
+  clearInstalledJitSlots();
   jitEntriesPtr = 0;
+  resumeDoorbell = null;
   if (!reportedStopped) {
     reportedStopped = true;
     self.postMessage({ type: "stopped", vcpuId, generation });
@@ -78,6 +87,32 @@ function cleanupAndReportStopped() {
     self.close();
   } catch {
     // Ignore close errors if worker is already terminating.
+  }
+}
+
+async function enterDoorbellPark() {
+  if (parkedAtDoorbell || stopped || !resumeDoorbell) {
+    cleanupAndReportStopped();
+    return;
+  }
+  parkedAtDoorbell = true;
+  clearInstalledJitSlots();
+  pendingEarlyKiritoMsgs = [];
+  try {
+    const next = await resumeDoorbell.parkAndWaitNextGeneration(() => stopped);
+    if (stopped || next.action !== "run") {
+      cleanupAndReportStopped();
+      return;
+    }
+    generation = next.generation >>> 0;
+    currentBatchInsns = BATCH_INSNS_INITIAL;
+    parkedAtDoorbell = false;
+    if (wasmExports?.vm_smp_jit_sync_invalidations) {
+      wasmExports.vm_smp_jit_sync_invalidations(vcpuId >>> 0, generation >>> 0);
+    }
+    scheduleNext();
+  } catch {
+    cleanupAndReportStopped();
   }
 }
 
@@ -193,6 +228,7 @@ async function installKiritoPage(msg) {
   try {
     if (
       stopped ||
+      parkedAtDoorbell ||
       !wasmExports ||
       !wasmMemory ||
       !wasmTable ||
@@ -202,6 +238,7 @@ async function installKiritoPage(msg) {
     ) {
       return;
     }
+    if (msg.skipInstall) return;
     const slot = msg.slot >>> 0;
     if (slot < jitTableBase || slot >= jitTableBase + jitTableCapacity) return;
 
@@ -214,11 +251,18 @@ async function installKiritoPage(msg) {
       } catch {
         inst = await WebAssembly.instantiate(msg.module, jitEnvImports);
       }
-    } else if (msg.wasmBytes) {
+    } else if (msg.wasmBytes instanceof Uint8Array && msg.wasmBytes.byteLength > 0) {
       const compiled = await WebAssembly.instantiate(msg.wasmBytes, jitEnvImports);
       inst = compiled.instance;
     }
-    if (stopped || !wasmExports || !jitEntriesPtr || (msg.generation >>> 0) !== generation || !inst) {
+    if (
+      stopped ||
+      parkedAtDoorbell ||
+      !wasmExports ||
+      !jitEntriesPtr ||
+      (msg.generation >>> 0) !== generation ||
+      !inst
+    ) {
       return;
     }
     const runFn = inst.exports.run;
@@ -280,7 +324,7 @@ async function installKiritoPage(msg) {
 }
 
 function invalidateKiritoPage(msg) {
-  if (!wasmExports || (msg.generation >>> 0) !== generation) return;
+  if (stopped || parkedAtDoorbell || !wasmExports || (msg.generation >>> 0) !== generation) return;
   // Drain local SMC/rebind invalidations immediately (even while this vCPU is parked in WFI
   // or if JIT table growth failed) so `jit_smc_ack_epoch` always advances for Worker 0.
   if (wasmExports.vm_smp_jit_sync_invalidations) {
@@ -311,7 +355,15 @@ function invalidateKiritoPage(msg) {
 
 /** Drop retired modules. Worker 0 only sends slots that no vCPU can still reach. */
 function releaseKiritoSlots(msg) {
-  if (!wasmTable || (msg.generation >>> 0) !== generation || !Array.isArray(msg.slots)) return;
+  if (
+    stopped ||
+    parkedAtDoorbell ||
+    !wasmTable ||
+    (msg.generation >>> 0) !== generation ||
+    !Array.isArray(msg.slots)
+  ) {
+    return;
+  }
   for (const slot of msg.slots) {
     if (slot >= jitTableBase && slot < jitTableBase + jitTableCapacity) {
       tableSet(wasmTable, slot, null, wasmIs64);
@@ -320,19 +372,23 @@ function releaseKiritoSlots(msg) {
 }
 
 function runSlice() {
-  if (stopped || !wasmExports) return;
+  if (stopped || parkedAtDoorbell || !wasmExports) return;
   try {
     // Adapt slice budget so secondary Kirito workers stay ~99% inside Wasm JIT (~4 ms/slice)
     // while keeping interpreter cold boot responsive to `kirito-install` / `stop` messages.
     for (let iter = 0; iter < 4; iter++) {
-      if (stopped) return;
+      if (stopped || parkedAtDoorbell) return;
       const budget = currentBatchInsns >>> 0;
       const waitMs = pageHidden ? HIDDEN_WAIT_MS : IDLE_WAIT_MS;
       const t0 = performance.now();
       const rc = wasmExports.vm_smp_worker_step(vcpuId, generation, budget, waitMs);
       const dt = performance.now() - t0;
       if (rc < 0) {
-        cleanupAndReportStopped();
+        if (resumeDoorbell && resumeDoorbell.currentCommand() === DOORBELL_CMD_PARK) {
+          void enterDoorbellPark();
+        } else {
+          cleanupAndReportStopped();
+        }
         return;
       }
       if (rc === 0) {
@@ -410,6 +466,11 @@ self.onmessage = async (event) => {
     kiritoReady = false;
     vcpuId = msg.vcpuId >>> 0;
     generation = msg.generation >>> 0;
+    parkedAtDoorbell = false;
+    resumeDoorbell =
+      msg.resumeDoorbellSab instanceof SharedArrayBuffer
+        ? new ResumeDoorbellWorker(msg.resumeDoorbellSab, vcpuId)
+        : null;
     originDeltaMs = workerTimeOriginMs - Number(msg.originMs || 0);
     currentBatchInsns = BATCH_INSNS_INITIAL;
     wasmMemory = msg.memory;

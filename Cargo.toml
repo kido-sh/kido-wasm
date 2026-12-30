@@ -3,9 +3,11 @@ resolver = "2"
 members = [
     "crates/arm64-core",
     "crates/kirito",
+    "crates/kirito-wasm",
     "crates/devices",
     "crates/virtio-net",
     "crates/virtio-metal",
+    "crates/lz4-simd",
     "crates/snapshot",
     "crates/cli-runner",
     "crates/wasm-entry",

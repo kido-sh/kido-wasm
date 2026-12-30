@@ -10,7 +10,14 @@ import {
   toPtr,
   wrapWasmExports,
 } from "../wasm64-abi.js";
-import { applyKiritoFeatureMask, broadcastKiritoInstall, initJitTablePool } from "./jit-compiler.js";
+import {
+  applyKiritoFeatureMask,
+  broadcastKiritoInstall,
+  initJitTablePool,
+  initOffVcpuKiritoCompiler,
+  shouldUseOffVcpuWorker,
+} from "./jit-compiler.js";
+import { deriveKiritoCompilerWasmUrl } from "./jit/protocol.js";
 import {
   fetchUrlAsyncBytes,
   fetchUrlSyncArrayBuffer,
@@ -30,6 +37,7 @@ import {
   SMP_STATS_U64_COUNT,
   SMP_WORKER_STACK_BYTES,
   assertSameOriginHttpUrl,
+  getOrCreateResumeDoorbell,
   hostNowMs,
   isConstrainedMobileUa,
   safeJoinUrl,
@@ -239,6 +247,20 @@ export async function ensureWasm(
     return;
   }
 
+  // Derive the sibling kido_lz4_simd.wasm URL from whichever entry Wasm URL is configured
+  // so subpath deployments never hardcode an origin-root path.
+  const codecRefUrl = smp64WasmUrl || smpWasmUrl || wasmUrl;
+  if (typeof codecRefUrl === "string" && codecRefUrl.length > 0) {
+    try {
+      st.snapshotCodecWasmUrl = new URL(
+        "kido_lz4_simd.wasm",
+        new URL(codecRefUrl, self.location.href),
+      ).href;
+    } catch {
+      // Fall back to default resolution in resolveLz4SimdWasmUrl().
+    }
+  }
+
   st.jspiEnabled = Boolean(st.wasmRuntimeFeatures.jspi && st.kiritoFeatureOverrides?.jspi !== false);
   const diskChunkImport = st.jspiEnabled
     ? new WebAssembly.Suspending(hostFetchDiskChunk)
@@ -398,11 +420,29 @@ export async function ensureWasm(
   st.jitPollPtr = toPtr(st.wasmExports.wasm_alloc(32));
   st.jitInvPtr = toPtr(st.wasmExports.wasm_alloc(512));
   st.jitEntriesPtr = toPtr(st.wasmExports.wasm_alloc(JIT_MAX_ENTRIES_PER_PAGE * 4));
-  if (!st.statsPtr || !st.jitStatsPtr || !st.jitPollPtr || !st.jitInvPtr || !st.jitEntriesPtr) {
+  // Allocated lazily by `jit-compiler.js` only when off-vCPU compilation is active.
+  st.jitSnapshotPtr = 0;
+  if (
+    !st.statsPtr ||
+    !st.jitStatsPtr ||
+    !st.jitPollPtr ||
+    !st.jitInvPtr ||
+    !st.jitEntriesPtr
+  ) {
     throw new Error("wasm_alloc failed for telemetry/JIT buffers");
   }
   initJitTablePool();
   applyKiritoFeatureMask();
+  const compilerWasmUrl = deriveKiritoCompilerWasmUrl(
+    smp64WasmUrl || smpWasmUrl || wasmUrl,
+    typeof self !== "undefined" ? self.location?.href : null,
+  );
+  if (compilerWasmUrl) {
+    st.kiritoCompilerWasmUrl = compilerWasmUrl;
+  }
+  if (shouldUseOffVcpuWorker(st.requestedVcpus)) {
+    initOffVcpuKiritoCompiler(compilerWasmUrl, st.requestedVcpus);
+  }
   if (st.wasmExports.vm_smp_stats) {
     st.smpStatsPtr = toPtr(st.wasmExports.wasm_alloc(SMP_STATS_U64_COUNT * 8));
   }
@@ -413,8 +453,103 @@ export async function ensureWasm(
   }
 }
 
+async function teardownWorkerEntries(existing, stopActiveVm, timeoutMs, sendStopSignals = true) {
+  if (sendStopSignals) {
+    if (st.resumeDoorbell) {
+      st.resumeDoorbell.shutdown();
+    }
+    if (stopActiveVm && st.wasmExports && st.wasmExports.vm_smp_stop) {
+      try {
+        st.wasmExports.vm_smp_stop();
+      } catch {
+        // Ignore stop error during teardown.
+      }
+    }
+    for (const entry of existing) {
+      try {
+        entry.worker.postMessage({ type: "stop" });
+      } catch {
+        // Ignore postMessage errors if worker already closed.
+      }
+    }
+  }
+
+  if (existing.length > 0) {
+    let timerId = null;
+    const timeoutPromise = new Promise((resolve) => {
+      timerId = setTimeout(() => resolve("timeout"), timeoutMs);
+    });
+    await Promise.race([
+      Promise.all(existing.map((e) => e.stoppedPromise)),
+      timeoutPromise,
+    ]);
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+  }
+
+  // Confirm Rust's ActiveWorkerGuard has dropped every secondary Arc<SmpMachine>
+  // before terminating workers or reclaiming stack/TLS allocations.
+  if (st.wasmExports && typeof st.wasmExports.vm_smp_active_workers === "function") {
+    const deadline = performance.now() + Math.min(500, timeoutMs);
+    while ((st.wasmExports.vm_smp_active_workers() >>> 0) > 0 && performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1));
+    }
+  }
+
+  const activeRemaining =
+    st.wasmExports && typeof st.wasmExports.vm_smp_active_workers === "function"
+      ? st.wasmExports.vm_smp_active_workers() >>> 0
+      : 0;
+
+  for (const entry of existing) {
+    if (!entry.isCleanStopped()) {
+      // Never force-terminate a worker that may still hold Rust locks or Arc<SmpMachine>;
+      // smp-worker.js calls self.close() as soon as its synchronous call unwinds.
+      continue;
+    }
+    try {
+      entry.worker.terminate();
+    } catch {
+      // Ignore worker terminate errors.
+    }
+  }
+
+  if (activeRemaining === 0 && st.wasmExports && st.wasmExports.wasm_dealloc) {
+    for (const entry of existing) {
+      if (!entry.isCleanStopped()) {
+        continue;
+      }
+      if (entry.stackPtr) {
+        try {
+          st.wasmExports.wasm_dealloc(entry.stackPtr, entry.stackSize);
+        } catch {
+          // Ignore dealloc errors during teardown.
+        }
+      }
+      if (entry.tlsPtr && entry.tlsAllocSize > 0) {
+        try {
+          st.wasmExports.wasm_dealloc(entry.tlsPtr, entry.tlsAllocSize);
+        } catch {
+          // Ignore dealloc errors during teardown.
+        }
+      }
+      if (entry.jitEntriesPtr && entry.jitEntriesSize > 0) {
+        try {
+          st.wasmExports.wasm_dealloc(entry.jitEntriesPtr, entry.jitEntriesSize);
+        } catch {
+          // Ignore dealloc errors during teardown.
+        }
+      }
+    }
+  }
+}
+
 export function teardownSecondaryWorkersAsync(stopActiveVm = true, timeoutMs = 2000) {
   const existing = st.secondaryWorkers.splice(0);
+  if (st.resumeDoorbell) {
+    st.resumeDoorbell.shutdown();
+  }
   if (stopActiveVm && st.wasmExports && st.wasmExports.vm_smp_stop) {
     try {
       st.wasmExports.vm_smp_stop();
@@ -430,83 +565,15 @@ export function teardownSecondaryWorkersAsync(stopActiveVm = true, timeoutMs = 2
     }
   }
 
-  const runTeardown = async () => {
-    if (existing.length > 0) {
-      let timerId = null;
-      const timeoutPromise = new Promise((resolve) => {
-        timerId = setTimeout(() => resolve("timeout"), timeoutMs);
-      });
-      await Promise.race([
-        Promise.all(existing.map((e) => e.stoppedPromise)),
-        timeoutPromise,
-      ]);
-      if (timerId !== null) {
-        clearTimeout(timerId);
-      }
-    }
-
-    // Confirm Rust's ActiveWorkerGuard has dropped every secondary Arc<SmpMachine>
-    // before terminating workers or reclaiming stack/TLS allocations.
-    if (st.wasmExports && typeof st.wasmExports.vm_smp_active_workers === "function") {
-      const deadline = performance.now() + Math.min(500, timeoutMs);
-      while ((st.wasmExports.vm_smp_active_workers() >>> 0) > 0 && performance.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 1));
-      }
-    }
-
-    const activeRemaining =
-      st.wasmExports && typeof st.wasmExports.vm_smp_active_workers === "function"
-        ? st.wasmExports.vm_smp_active_workers() >>> 0
-        : 0;
-
-    for (const entry of existing) {
-      if (!entry.isCleanStopped()) {
-        // Never force-terminate a worker that may still hold Rust locks or Arc<SmpMachine>;
-        // smp-worker.js calls self.close() as soon as its synchronous call unwinds.
-        continue;
-      }
-      try {
-        entry.worker.terminate();
-      } catch {
-        // Ignore worker terminate errors.
-      }
-    }
-
-    if (activeRemaining === 0 && st.wasmExports && st.wasmExports.wasm_dealloc) {
-      for (const entry of existing) {
-        if (!entry.isCleanStopped()) {
-          continue;
-        }
-        if (entry.stackPtr) {
-          try {
-            st.wasmExports.wasm_dealloc(entry.stackPtr, entry.stackSize);
-          } catch {
-            // Ignore dealloc errors during teardown.
-          }
-        }
-        if (entry.tlsPtr && entry.tlsAllocSize > 0) {
-          try {
-            st.wasmExports.wasm_dealloc(entry.tlsPtr, entry.tlsAllocSize);
-          } catch {
-            // Ignore dealloc errors during teardown.
-          }
-        }
-        if (entry.jitEntriesPtr && entry.jitEntriesSize > 0) {
-          try {
-            st.wasmExports.wasm_dealloc(entry.jitEntriesPtr, entry.jitEntriesSize);
-          } catch {
-            // Ignore dealloc errors during teardown.
-          }
-        }
-      }
-    }
-  };
-
+  const runTeardown = () => teardownWorkerEntries(existing, false, timeoutMs, false);
   st.secondaryTeardownChain = st.secondaryTeardownChain.then(runTeardown, runTeardown);
   return st.secondaryTeardownChain;
 }
 
 export async function spawnSecondaryWorkers(numVcpus, expectedBootGen = st.metalBootGen) {
+  if (expectedBootGen !== st.metalBootGen) {
+    return;
+  }
   await teardownSecondaryWorkersAsync(false);
   if (
     expectedBootGen !== st.metalBootGen ||
@@ -521,6 +588,10 @@ export async function spawnSecondaryWorkers(numVcpus, expectedBootGen = st.metal
   const generation = st.wasmExports.vm_smp_generation ? (st.wasmExports.vm_smp_generation() >>> 0) : 0;
   if (generation === 0) {
     return;
+  }
+  const doorbell = getOrCreateResumeDoorbell();
+  if (doorbell) {
+    doorbell.resetForFreshSpawn(generation, numVcpus);
   }
   const tlsSize = Number(st.rawWasmExports?.__tls_size?.value || 0);
   const tlsAlign = Math.max(16, Number(st.rawWasmExports?.__tls_align?.value || 16));
@@ -614,6 +685,7 @@ export async function spawnSecondaryWorkers(numVcpus, expectedBootGen = st.metal
       jitTableBase: st.jitEnabledByConfig ? st.jitTableBase : 0,
       jitTableCapacity: st.jitEnabledByConfig ? st.jitTableCapacity : 0,
       hidden: st.pageHidden,
+      resumeDoorbellSab: doorbell ? doorbell.buffer : null,
     });
     st.secondaryWorkers.push({
       vcpuId,
@@ -635,6 +707,128 @@ export async function spawnSecondaryWorkers(numVcpus, expectedBootGen = st.metal
       broadcastKiritoInstall(rec);
     }
   }
+}
+
+function secondaryMaskForWorkers(workers) {
+  let mask = 0;
+  for (const entry of workers) {
+    mask |= 1 << (entry.vcpuId >>> 0);
+  }
+  return mask >>> 0;
+}
+
+/**
+ * Park warm secondary vCPU workers at the shared resume doorbell instead of terminating them,
+ * allowing an immediate in-place snapshot restore or Fork Tree switch without cold Wasm
+ * re-instantiation. Serialized onto `st.secondaryTeardownChain` with captured `expectedBootGen`
+ * and target worker list so a stale/slow park never clobbers a newer boot's workers.
+ */
+export function parkSecondaryWorkersForFastRestore(
+  expectedBootGen = st.metalBootGen,
+  timeoutMs = 1500,
+) {
+  const targetWorkers = st.secondaryWorkers.slice();
+
+  const runPark = async () => {
+    if (expectedBootGen !== st.metalBootGen) {
+      return false;
+    }
+    if (targetWorkers.length === 0) {
+      return true;
+    }
+    const anyExited = targetWorkers.some((entry) => entry.isCleanStopped());
+    if (
+      anyExited ||
+      !st.resumeDoorbell ||
+      !st.resumeDoorbell.isAvailable() ||
+      !st.wasmExports?.vm_smp_stop
+    ) {
+      return await teardownCapturedWorkers(targetWorkers, expectedBootGen, timeoutMs);
+    }
+
+    const secondaryMask = secondaryMaskForWorkers(targetWorkers);
+    const ok = await st.resumeDoorbell.parkWorkers({
+      secondaryMask,
+      stopVmFn: () => st.wasmExports.vm_smp_stop(),
+      getActiveWorkersFn: () =>
+        typeof st.wasmExports?.vm_smp_active_workers === "function"
+          ? st.wasmExports.vm_smp_active_workers() >>> 0
+          : 0,
+      timeoutMs,
+    });
+    if (expectedBootGen !== st.metalBootGen) {
+      return false;
+    }
+    if (!ok) {
+      return await teardownCapturedWorkers(targetWorkers, expectedBootGen, timeoutMs);
+    }
+    return true;
+  };
+
+  st.secondaryTeardownChain = st.secondaryTeardownChain.then(runPark, runPark);
+  return st.secondaryTeardownChain;
+}
+
+async function teardownCapturedWorkers(targetWorkers, expectedBootGen, timeoutMs) {
+  const targetSet = new Set(targetWorkers);
+  st.secondaryWorkers = st.secondaryWorkers.filter((entry) => !targetSet.has(entry));
+  await teardownWorkerEntries(
+    targetWorkers,
+    expectedBootGen === st.metalBootGen,
+    timeoutMs,
+  );
+  return false;
+}
+
+/**
+ * Wake already-parked warm secondary workers via `Atomics.store` + `Atomics.notify` when
+ * the restored snapshot has the same vCPU count; otherwise cleanly respawn the new topology.
+ */
+export async function resumeOrRespawnSecondaryWorkers(
+  numVcpus,
+  expectedBootGen = st.metalBootGen,
+) {
+  if (expectedBootGen !== st.metalBootGen || !st.wasmIsSmp || !st.wasmExports) {
+    return { warmReused: false, wakeLatencyMs: 0 };
+  }
+  if (numVcpus <= 1) {
+    if (st.secondaryWorkers.length > 0 && expectedBootGen === st.metalBootGen) {
+      await teardownSecondaryWorkersAsync(false);
+    }
+    st.lastResumeDoorbellWakeMs = 0;
+    return { warmReused: false, wakeLatencyMs: 0 };
+  }
+  if (
+    st.secondaryWorkers.length === numVcpus - 1 &&
+    !st.secondaryWorkers.some((entry) => entry.isCleanStopped()) &&
+    st.resumeDoorbell &&
+    st.resumeDoorbell.isAvailable()
+  ) {
+    const generation = st.wasmExports.vm_smp_generation
+      ? st.wasmExports.vm_smp_generation() >>> 0
+      : 0;
+    if (generation > 0) {
+      const secondaryMask = secondaryMaskForWorkers(st.secondaryWorkers);
+      const res = await st.resumeDoorbell.wakeForGeneration({
+        generation,
+        activeVcpus: numVcpus,
+        secondaryMask,
+      });
+      if (expectedBootGen !== st.metalBootGen) {
+        return { warmReused: false, wakeLatencyMs: 0 };
+      }
+      if (res.ok) {
+        st.lastResumeDoorbellWakeMs = res.wakeLatencyMs;
+        return { warmReused: true, wakeLatencyMs: res.wakeLatencyMs };
+      }
+    }
+  }
+  if (expectedBootGen !== st.metalBootGen) {
+    return { warmReused: false, wakeLatencyMs: 0 };
+  }
+  await spawnSecondaryWorkers(numVcpus, expectedBootGen);
+  st.lastResumeDoorbellWakeMs = 0;
+  return { warmReused: false, wakeLatencyMs: 0 };
 }
 
 export function readSmpTelemetry(nowMs) {

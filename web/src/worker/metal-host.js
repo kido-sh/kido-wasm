@@ -442,7 +442,7 @@ export function pushInputBytesToWasm(bytes) {
   ) {
     return 0;
   }
-  if (st.stepInFlight) {
+  if (st.stepInFlight || st.pausedForSnapshot) {
     st.pendingGpuInputChunks.push(new Uint8Array(bytes));
     return 0;
   }

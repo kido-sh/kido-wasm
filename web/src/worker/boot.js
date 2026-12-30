@@ -10,8 +10,8 @@ import {
 import {
   clearOpfsBranches,
   clearOpfsWorkspace,
-  loadOpfsWorkspace,
   normalizeWsProfile,
+  probeOpfsWorkspace,
 } from "../opfs-workspace.js";
 import { selectWasm64SnapshotEntry, toPtr } from "../wasm64-abi.js";
 import { resetJitPoolForNewVm } from "./jit-compiler.js";
@@ -23,7 +23,10 @@ import {
 } from "./loop.js";
 import { getMetalCapabilitySnapshot, initWebGpuMetal, prewarmWebGpuBridge } from "./metal-host.js";
 import { configureDiskFromManifest, fetchBinaryWithProgress } from "./opfs-disk.js";
-import { restoreSnapshotBytesInternal } from "./snapshot.js";
+import {
+  restoreOpfsStreamingSnapshotInternal,
+  restoreSnapshotBytesInternal,
+} from "./snapshot.js";
 import {
   RAM_CHUNK_TEMPLATE_RE,
   assertTrustedAssetsBaseUrl,
@@ -75,7 +78,7 @@ export async function bootVm(
   st.forceSwBcByConfig = Boolean(rawForceSwBc);
   st.kiritoFeatureOverrides =
     rawKiritoFeatures && typeof rawKiritoFeatures === "object" ? rawKiritoFeatures : null;
-  const stopPromise = stopLoop();
+  const stopPromise = stopLoop({ disposeCodecPool: true });
   const myBootGen = st.metalBootGen;
   await stopPromise;
   if (myBootGen !== st.metalBootGen) return;
@@ -346,18 +349,44 @@ export async function bootVm(
   ].join("|");
   st.currentWorkspaceTag = hashTagHex(wsTagIdentity);
 
-  const [, , preloadedWs] = await Promise.all([
-    configureDiskFromManifest(diskManifest, baseUrl, diskManifestEtag),
-    webGpuPrewarmPromise.then(() => initWebGpuMetal()),
-    effectiveMode === "instant"
-      ? loadOpfsWorkspace({
-          profile: st.currentProfile,
-          manifestTag: st.currentWorkspaceTag,
-        })
-      : Promise.resolve(null),
-    ramCasOpenPromise,
-  ]);
-  if (myBootGen !== st.metalBootGen) return;
+  let openedWsReader = null;
+  let aborted = false;
+  let preloadedWs = null;
+  try {
+    [, , preloadedWs] = await Promise.all([
+      configureDiskFromManifest(diskManifest, baseUrl, diskManifestEtag),
+      webGpuPrewarmPromise.then(() => initWebGpuMetal()),
+      effectiveMode === "instant"
+        ? probeOpfsWorkspace({
+            profile: st.currentProfile,
+            manifestTag: st.currentWorkspaceTag,
+            keepReaderOpen: !resetWorkspace,
+          }).then((res) => {
+            if (aborted) {
+              if (res?.reader) {
+                void res.reader.close().catch(() => {});
+              }
+              return null;
+            }
+            openedWsReader = res?.reader || null;
+            return res;
+          })
+        : Promise.resolve(null),
+      ramCasOpenPromise,
+    ]);
+  } catch (err) {
+    aborted = true;
+    if (openedWsReader) {
+      await openedWsReader.close().catch(() => {});
+    }
+    throw err;
+  }
+  if (myBootGen !== st.metalBootGen) {
+    if (preloadedWs?.reader) {
+      await preloadedWs.reader.close().catch(() => {});
+    }
+    return;
+  }
   st.metalLastResetGen = 0n;
   let effectiveWispUrl = null;
   if (explicitWispUrl !== "off") {
@@ -380,6 +409,9 @@ export async function bootVm(
   if (effectiveMode === "instant") {
     const snap = selectedSnap;
     if (!snap || typeof snap.path !== "string") {
+      if (preloadedWs?.reader) {
+        await preloadedWs.reader.close().catch(() => {});
+      }
       throw new Error("manifest.json missing snapshot metadata");
     }
     const snapUrl = safeJoinUrl(baseUrl, snap.path);
@@ -388,21 +420,42 @@ export async function bootVm(
 
     // Check OPFS for a saved Private Darwin Workspace before downloading stock snapshot.
     const ws = preloadedWs || { found: false, available: false, readMs: 0 };
+    const wsProfile = st.currentProfile;
     const workspaceAvailable = Boolean(ws.available);
+    const runBootSnapshotRestore = async (fn) => {
+      const myOpId = ++st.snapshotOpSeq;
+      st.snapshotOpOwner = myOpId;
+      st.snapshotOpInFlight = true;
+      try {
+        return await fn();
+      } finally {
+        if (st.snapshotOpOwner === myOpId) {
+          st.snapshotOpOwner = 0;
+          st.snapshotOpInFlight = false;
+        }
+      }
+    };
     let resumedWorkspace = null;
-    if (!resetWorkspace && ws.found && ws.bytes) {
+    if (!resetWorkspace && ws.found && (ws.streaming || ws.bytes)) {
       self.postMessage({
         type: "status",
         state: "loading",
         message: "Resuming Private Darwin from local OPFS...",
       });
       const tWsRestore0 = performance.now();
+      const openReader = ws.reader || null;
+      ws.reader = null;
       try {
-        const gpuSummary = await restoreSnapshotBytesInternal(ws.bytes, myBootGen);
-        if (myBootGen !== st.metalBootGen) return;
+        const restoreRes = await runBootSnapshotRestore(() =>
+          ws.streaming
+            ? restoreOpfsStreamingSnapshotInternal(ws.dir, ws.fileName, myBootGen, openReader)
+            : restoreSnapshotBytesInternal(ws.bytes, myBootGen),
+        );
+        if (restoreRes.cancelled || !restoreRes.restored || myBootGen !== st.metalBootGen) return;
+        const gpuSummary = restoreRes.gpuSummary;
         const wsRestoreOnlyMs = performance.now() - tWsRestore0;
         resumedWorkspace = {
-          bytesLen: ws.bytes.byteLength,
+          bytesLen: ws.streaming ? ws.size : ws.bytes.byteLength,
           readMs: ws.readMs,
           restoreMs: wsRestoreOnlyMs,
           resumeMs: ws.readMs + wsRestoreOnlyMs,
@@ -413,14 +466,24 @@ export async function bootVm(
           fileName: ws.fileName,
         };
       } catch (wsErr) {
+        if (myBootGen !== st.metalBootGen) return;
         console.warn("[kido-opfs] saved workspace restore failed; falling back to stock:", wsErr);
-        await clearOpfsWorkspace({ profile: st.currentProfile });
+        // Only evict persisted workspace on verified format/CRC corruption, never on
+        // transient I/O, lock-busy, OOM, cancellation, or concurrent pool disposal.
+        if (wsErr?.isCorruption === true) {
+          await clearOpfsWorkspace({ profile: wsProfile });
+        }
+        if (myBootGen !== st.metalBootGen) return;
         if (st.metalBridge && !st.metalBridge.isLost()) {
           await st.metalBridge.waitQueue().catch(() => {});
+          if (myBootGen !== st.metalBootGen) return;
           st.metalBridge.reset();
         }
         resumedWorkspace = null;
       }
+    } else if (ws.reader) {
+      await ws.reader.close().catch(() => {});
+      ws.reader = null;
     }
 
     let snapBytesLen = 0;
@@ -464,8 +527,10 @@ export async function bootVm(
         message: `Restoring ${targetCpus}c Darwin hot working set...`,
       });
       const tRestore0 = performance.now();
-      await restoreSnapshotBytesInternal(bootBytes, myBootGen);
-      if (myBootGen !== st.metalBootGen) return;
+      const lazyRes = await runBootSnapshotRestore(() =>
+        restoreSnapshotBytesInternal(bootBytes, myBootGen),
+      );
+      if (lazyRes.cancelled || !lazyRes.restored || myBootGen !== st.metalBootGen) return;
       const casTables = readRamCasTablesFromWasm();
       lazyMissingEntries = casTables.missingEntries;
       restoreMs = performance.now() - tRestore0;
@@ -495,8 +560,10 @@ export async function bootVm(
         });
         const tRestore0 = performance.now();
         try {
-          await restoreSnapshotBytesInternal(rawHit.bytes, myBootGen);
-          if (myBootGen !== st.metalBootGen) return;
+          const rawRes = await runBootSnapshotRestore(() =>
+            restoreSnapshotBytesInternal(rawHit.bytes, myBootGen),
+          );
+          if (rawRes.cancelled || !rawRes.restored || myBootGen !== st.metalBootGen) return;
           restoreMs = performance.now() - tRestore0;
           restoredFromRaw = true;
         } catch {
@@ -544,9 +611,11 @@ export async function bootVm(
         });
 
         const tRestore0 = performance.now();
-        await restoreSnapshotBytesInternal(snapBytes, myBootGen);
+        const dlRes = await runBootSnapshotRestore(() =>
+          restoreSnapshotBytesInternal(snapBytes, myBootGen),
+        );
         snapBytes = null;
-        if (myBootGen !== st.metalBootGen) return;
+        if (dlRes.cancelled || !dlRes.restored || myBootGen !== st.metalBootGen) return;
         restoreMs = performance.now() - tRestore0;
       }
     }

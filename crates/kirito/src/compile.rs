@@ -5,10 +5,10 @@
 
 use crate::abi::*;
 use crate::cfg::{
-    build_page_cfg, build_region_cfg, is_clrex, is_dc_zva, is_dmb, is_dsb, is_mrs_cntvct_or_cntpct,
-    is_mrs_daif, is_mrs_fpcr, is_mrs_fpsr, is_mrs_tpidr_el1, is_mrs_tpidrro_el0, is_msr_daifset,
-    is_pure_nop_sys_for, is_sev,
-    BasicBlock, BlockTerm, PageCfg,
+    build_page_cfg_with_opts, build_region_cfg_with_opts, is_clrex, is_dc_zva, is_dmb, is_dsb,
+    is_mrs_cntvct_or_cntpct, is_mrs_daif, is_mrs_fpcr, is_mrs_fpsr, is_mrs_tpidr_el1,
+    is_mrs_tpidrro_el0, is_msr_daifset, is_pauth_1src_insn, is_pauth_hint, is_pure_nop_sys_ex,
+    is_sev, BasicBlock, BlockTerm, CfgOptions, PageCfg,
 };
 use crate::decode::{decode_bitmasks, sign_extend};
 pub(crate) use crate::flags::{eval_const_nzcv, LazyFlags};
@@ -51,6 +51,9 @@ pub struct CompileOptions {
     pub max_insns_per_block: usize,
     /// If true, FP/SIMD instructions trap via `CPACR_EL1` and delegate to `jit_interp_one`.
     pub fp_trapped: bool,
+    /// If true, architectural `FEAT_PAuth` is active and PAC/AUT/XPAC/LDRAA/BRAA*/RETAA*
+    /// instructions must delegate to `jit_interp_one` instead of folding as pass-through NOPs.
+    pub pauth_enabled: bool,
     /// Enable dedicated `SP`, `X29`, and MRU same-page host pointer caches.
     pub enable_base_cache: bool,
     /// Enable direct structured Wasm `loop` emission for self-loops and natural loops.
@@ -93,6 +96,7 @@ impl Default for CompileOptions {
             max_blocks: 256,
             max_insns_per_block: 128,
             fp_trapped: false,
+            pauth_enabled: false,
             enable_base_cache: true,
             enable_structured_loops: true,
             side_exit_slow_mem: false,
@@ -117,6 +121,7 @@ pub struct CompileStats {
     pub num_fallbacks: usize,
     pub num_fused_conds: usize,
     pub num_dead_nzcv_elims: usize,
+    pub num_pauth_nops: usize,
     pub num_self_loops: usize,
     pub num_natural_loops: usize,
     pub num_pic_sites: usize,
@@ -277,6 +282,14 @@ pub(crate) struct CompilerCtx<'a> {
     pub pending_insns: u32,
     // Intra-block translated base pointer anchor (cleared on block entry, rn write, or any other mem op)
     pub block_mem_anchor: Option<BlockMemAnchor>,
+    // Epilogue liveness tracking (unused epilogue blocks emit 1-byte `unreachable`)
+    pub used_slow_mem_exit: bool,
+    pub used_fault_exit: bool,
+    pub used_budget_exit: bool,
+    pub used_tail_call_exit: bool,
+    pub tail_call_needs_budget_check: bool,
+    // Share ONE `$TailCallExit` flush + `jit_chain` probe across `>= 2` PIC sites
+    pub use_shared_pic_tail_call: bool,
 }
 
 /// Evaluate ARM64 condition `cond` (`0..15`) against a compile-time 4-bit `nzcv_imm` (`N=bit3, Z=bit2, C=bit1, V=bit0`).
@@ -329,16 +342,19 @@ pub fn compile_page(code: &[u8], opts: &CompileOptions) -> Result<CompiledPage, 
         return Err(CompileError::EmptyCode);
     }
 
-    let cfg = build_page_cfg(
+    let cfg = build_page_cfg_with_opts(
         code,
         opts.base_va,
         opts.page_size,
         &opts.entry_offsets,
-        opts.max_blocks.max(1),
-        opts.max_insns_per_block.max(1),
-        opts.enable_simd,
-        opts.fp_trapped,
-        opts.enable_structured_loops,
+        CfgOptions {
+            max_blocks: opts.max_blocks.max(1),
+            max_insns_per_block: opts.max_insns_per_block.max(1),
+            enable_simd: opts.enable_simd,
+            fp_trapped: opts.fp_trapped,
+            enable_structured_loops: opts.enable_structured_loops,
+            pauth_enabled: opts.pauth_enabled,
+        },
     );
 
     compile_from_cfg(cfg, opts)
@@ -353,15 +369,18 @@ pub fn compile_region<F: FnMut(u64) -> Option<u32>>(
     if opts.page_size == 0 || !opts.page_size.is_power_of_two() || opts.page_size < 4096 || opts.page_size > 65536 {
         return Err(CompileError::InvalidPageSize(opts.page_size));
     }
-    let cfg = build_region_cfg(
+    let cfg = build_region_cfg_with_opts(
         opts.base_va,
         opts.page_size,
         &opts.entry_offsets,
-        opts.max_blocks.max(1),
-        opts.max_insns_per_block.max(1),
-        opts.enable_simd,
-        opts.fp_trapped,
-        opts.enable_structured_loops,
+        CfgOptions {
+            max_blocks: opts.max_blocks.max(1),
+            max_insns_per_block: opts.max_insns_per_block.max(1),
+            enable_simd: opts.enable_simd,
+            fp_trapped: opts.fp_trapped,
+            enable_structured_loops: opts.enable_structured_loops,
+            pauth_enabled: opts.pauth_enabled,
+        },
         fetch_insn,
     );
     compile_from_cfg(cfg, opts)
@@ -626,8 +645,13 @@ impl<'a> CompilerCtx<'a> {
         let l_budget = fb.add_local(ValType::I32);
         let l_budget_start = fb.add_local(ValType::I32);
 
-        let (l_nzcv, l_fl_lhs, l_fl_rhs, l_fl_res, l_fl_f32_a, l_fl_f32_b, l_fl_f64_a, l_fl_f64_b) =
-            if cfg.uses_nzcv {
+        let l_nzcv = if cfg.uses_nzcv {
+            Some(fb.add_local(ValType::I32))
+        } else {
+            None
+        };
+        let (l_fl_lhs, l_fl_rhs, l_fl_res, l_fl_f32_a, l_fl_f32_b, l_fl_f64_a, l_fl_f64_b) =
+            if cfg.writes_nzcv {
                 let (fa, fb32, da, db) = if cfg.used_vregs != 0 {
                     (
                         Some(fb.add_local(ValType::F32)),
@@ -639,7 +663,6 @@ impl<'a> CompilerCtx<'a> {
                     (None, None, None, None)
                 };
                 (
-                    Some(fb.add_local(ValType::I32)),
                     Some(fb.add_local(ValType::I64)),
                     Some(fb.add_local(ValType::I64)),
                     Some(fb.add_local(ValType::I64)),
@@ -649,7 +672,7 @@ impl<'a> CompilerCtx<'a> {
                     db,
                 )
             } else {
-                (None, None, None, None, None, None, None, None)
+                (None, None, None, None, None, None, None)
             };
 
         let l_t64_a = fb.add_local(ValType::I64);
@@ -787,6 +810,10 @@ impl<'a> CompilerCtx<'a> {
             }
         }
 
+        let use_shared_pic_tail_call = opts.enable_tail_call_chaining
+            && opts.chain_mode != ChainMode::Disabled
+            && pic_globals.len() >= 2;
+
         Self {
             cfg,
             opts,
@@ -864,6 +891,12 @@ impl<'a> CompilerCtx<'a> {
             ret_entries,
             pending_insns: 0,
             block_mem_anchor: None,
+            used_slow_mem_exit: false,
+            used_fault_exit: false,
+            used_budget_exit: false,
+            used_tail_call_exit: false,
+            tail_call_needs_budget_check: false,
+            use_shared_pic_tail_call,
         }
     }
 
@@ -1130,6 +1163,24 @@ impl<'a> CompilerCtx<'a> {
         self.fb.local_set(self.l_budget);
     }
 
+    /// Flush `l_nzcv` back to `JitCpuState.pstate[31:28]` iff this unit actually writes NZCV.
+    #[inline]
+    pub(crate) fn emit_flush_nzcv(&mut self) {
+        if !self.cfg.writes_nzcv {
+            return;
+        }
+        if let Some(l_nzcv) = self.l_nzcv {
+            self.fb.local_get(self.l_cpu);
+            self.fb.local_get(self.l_cpu);
+            self.fb.i32_load(2, OFF_PSTATE);
+            self.fb.i32_const(0x0FFF_FFFF);
+            self.fb.i32_and();
+            self.fb.local_get(l_nzcv);
+            self.fb.i32_or();
+            self.fb.i32_store(2, OFF_PSTATE);
+        }
+    }
+
     /// Flush written GPRs, written Vregs, NZCV (materializing lazy flags), `insn_count`, and `insn_budget`.
     /// Note: preserves `self.lazy_flags` if `keep_lazy == true` (for cold exit branches!).
     pub(crate) fn emit_flush_state(&mut self, keep_lazy: bool) {
@@ -1159,16 +1210,7 @@ impl<'a> CompilerCtx<'a> {
                 }
             }
         }
-        if let Some(l_nzcv) = self.l_nzcv {
-            self.fb.local_get(self.l_cpu);
-            self.fb.local_get(self.l_cpu);
-            self.fb.i32_load(2, OFF_PSTATE);
-            self.fb.i32_const(0x0FFF_FFFF);
-            self.fb.i32_and();
-            self.fb.local_get(l_nzcv);
-            self.fb.i32_or();
-            self.fb.i32_store(2, OFF_PSTATE);
-        }
+        self.emit_flush_nzcv();
         // insn_count += (l_budget_start - l_budget); l_budget_start = l_budget; insn_budget = l_budget
         self.fb.local_get(self.l_cpu);
         self.fb.local_get(self.l_cpu);
@@ -1280,6 +1322,7 @@ impl<'a> CompilerCtx<'a> {
 
     /// Emit branch to shared `$BudgetExit` epilogue (materializing NZCV while optionally keeping lazy_flags).
     fn emit_br_budget_exit_const(&mut self, next_pc: u64, keep_lazy: bool) {
+        self.used_budget_exit = true;
         let saved_lazy = self.lazy_flags;
         self.emit_materialize_lazy_flags();
         if keep_lazy {
@@ -1292,6 +1335,7 @@ impl<'a> CompilerCtx<'a> {
     }
 
     fn emit_br_budget_exit_dynamic(&mut self, target_loc: u32, keep_lazy: bool) {
+        self.used_budget_exit = true;
         let saved_lazy = self.lazy_flags;
         self.emit_materialize_lazy_flags();
         if keep_lazy {
@@ -1456,40 +1500,82 @@ impl<'a> CompilerCtx<'a> {
         // Shared `$TailCallExit`: `l_t64_a` holds target VA, NZCV is materialized, pending_insns committed.
         self.pop_end(); // closes TailCallExit
         self.lazy_flags = LazyFlags::Materialized;
-        self.emit_cross_page_tail_call(self.l_t64_a, None, true);
+        if self.used_tail_call_exit {
+            if self.tail_call_needs_budget_check {
+                self.used_budget_exit = true;
+                self.fb.local_get(self.l_budget);
+                self.fb.i32_const(0);
+                self.fb.i32_le_s();
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
+                let depth = self.depth_of(LabelKind::BudgetExit).unwrap();
+                self.fb.br(depth);
+                self.pop_end();
+            }
+            if self.use_shared_pic_tail_call {
+                self.emit_shared_pic_tail_call_epilogue();
+            } else {
+                self.emit_cross_page_tail_call(self.l_t64_a, None);
+            }
+        } else {
+            self.fb.unreachable();
+        }
 
         // Shared `$BudgetExit`: `l_t64_a` holds next PC, NZCV is materialized, pending_insns committed.
         self.pop_end(); // closes BudgetExit
         self.lazy_flags = LazyFlags::Materialized;
-        self.emit_exit_dynamic_pc(self.l_t64_a, EXIT_BUDGET_EXPIRED, false);
+        if self.used_budget_exit {
+            self.emit_exit_dynamic_pc(self.l_t64_a, EXIT_BUDGET_EXPIRED, false);
+        } else {
+            self.fb.unreachable();
+        }
 
         // Shared `$FaultExit`: `l_t32_c` holds `extra` insn count; helper already updated PC/PSTATE/SP_ACTIVE!
         if has_mem && !has_side_exit {
             self.pop_end(); // closes FaultExit
             self.lazy_flags = LazyFlags::Materialized;
-            self.emit_shared_fault_epilogue();
+            if self.used_fault_exit {
+                self.emit_shared_fault_epilogue();
+            } else {
+                self.fb.unreachable();
+            }
         }
 
-        // Shared `$SlowMemExit`: `l_t64_a` holds faulting/missing `pc`, `l_t32_c` holds `pending_insns`
-        // (instructions completed BEFORE `pc`), NZCV already materialized!
+        // Shared `$SlowMemExit`: `l_t32_b` holds signed PC delta from `l_base`, `l_t32_c` holds
+        // `pending_insns` (instructions completed BEFORE `pc`), NZCV already materialized!
         if has_side_exit {
             self.pop_end(); // closes SlowMemExit
             self.lazy_flags = LazyFlags::Materialized;
-            self.fb.local_get(self.l_budget);
-            self.fb.local_get(self.l_t32_c);
-            self.fb.i32_sub();
-            self.fb.local_set(self.l_budget);
-            self.emit_exit_dynamic_pc(self.l_t64_a, EXIT_INTERP_ONE, false);
+            if self.used_slow_mem_exit {
+                self.fb.local_get(self.l_base);
+                self.fb.local_get(self.l_t32_b);
+                self.fb.i64_extend_i32_s();
+                self.fb.i64_add();
+                self.fb.local_set(self.l_t64_a);
+                self.fb.local_get(self.l_budget);
+                self.fb.local_get(self.l_t32_c);
+                self.fb.i32_sub();
+                self.fb.local_set(self.l_budget);
+                self.emit_exit_dynamic_pc(self.l_t64_a, EXIT_INTERP_ONE, false);
+            } else {
+                self.fb.unreachable();
+            }
         }
     }
 
     /// Branch to the shared `$SlowMemExit` epilogue BEFORE executing `pc` (zero call in hot loop!).
     pub(crate) fn emit_br_slow_mem_exit(&mut self, pc: u64) {
+        self.used_slow_mem_exit = true;
         let saved_lazy = self.lazy_flags;
         self.emit_materialize_lazy_flags();
         self.lazy_flags = saved_lazy;
-        self.emit_va(pc);
-        self.fb.local_set(self.l_t64_a);
+        let delta = pc.wrapping_sub(self.cfg.base_va) as i64;
+        debug_assert!(
+            i32::try_from(delta).is_ok(),
+            "SlowMemExit PC delta {} out of i32 region range",
+            delta
+        );
+        self.fb.i32_const(delta as i32);
+        self.fb.local_set(self.l_t32_b);
         self.fb.i32_const(self.pending_insns as i32);
         self.fb.local_set(self.l_t32_c);
         let depth = self.depth_of(LabelKind::SlowMemExit).unwrap();
@@ -1875,9 +1961,17 @@ impl<'a> CompilerCtx<'a> {
         }
 
         // Cross-page branch: jump to single shared `$TailCallExit` epilogue!
+        self.used_tail_call_exit = true;
+        self.tail_call_needs_budget_check = true;
         self.emit_materialize_lazy_flags();
         self.emit_va(target_va);
         self.fb.local_set(self.l_t64_a);
+        if self.use_shared_pic_tail_call {
+            self.fb.i32_const(0);
+            self.fb.local_set(self.l_bid);
+            self.fb.i32_const(-1);
+            self.fb.local_set(self.l_entry_off);
+        }
         let depth = self.depth_of(LabelKind::TailCallExit).unwrap();
         self.fb.br(depth);
     }
@@ -2046,9 +2140,124 @@ impl<'a> CompilerCtx<'a> {
         );
     }
 
+    /// Load active JIT epoch (`jit_kernel_epoch` for TTBR1 VA < 0, else per-ASID `jit_epoch`) into `l_t32_a`.
+    fn emit_load_cur_jit_epoch(&mut self, target_loc: u32) {
+        self.fb.local_get(self.l_cpu);
+        self.fb.i32_load(2, OFF_JIT_KERNEL_EPOCH);
+        self.fb.local_get(self.l_cpu);
+        self.fb.i32_load(2, OFF_JIT_EPOCH);
+        self.fb.local_get(target_loc);
+        self.fb.i64_const(0);
+        self.fb.i64_lt_s();
+        self.fb.select();
+        self.fb.local_set(self.l_t32_a);
+    }
+
+    /// Update 2-way inline PIC globals `pg` with `(l_t32_a = cur_epoch, target_loc = va, l_bid = slot)`.
+    fn emit_update_pic_globals(&mut self, pg: PicGlobals, target_loc: u32) {
+        self.fb.global_get(pg.epoch);
+        self.fb.local_get(self.l_t32_a);
+        self.fb.i32_ne();
+        self.push_if(BlockType::Void);
+        self.fb.local_get(self.l_t32_a);
+        self.fb.global_set(pg.epoch);
+        self.fb.local_get(target_loc);
+        self.fb.global_set(pg.va0);
+        self.fb.local_get(self.l_bid);
+        self.fb.global_set(pg.slot0);
+        self.fb.i64_const(-1);
+        self.fb.global_set(pg.va1);
+        self.fb.i32_const(0);
+        self.fb.global_set(pg.slot1);
+        self.fb.else_();
+        self.fb.global_get(pg.va0);
+        self.fb.global_set(pg.va1);
+        self.fb.global_get(pg.slot0);
+        self.fb.global_set(pg.slot1);
+        self.fb.local_get(target_loc);
+        self.fb.global_set(pg.va0);
+        self.fb.local_get(self.l_bid);
+        self.fb.global_set(pg.slot0);
+        self.pop_end();
+    }
+
+    /// Compact inline 2-way PIC hit check for multi-PIC modules: resolves `pg.slot{0,1}` into
+    /// `l_bid` on hit (or sets `l_bid = 0, l_entry_off = site_idx` on miss) and branches to the
+    /// single shared `$TailCallExit` epilogue.
+    fn emit_shared_pic_probe(&mut self, site_idx: usize, pg: PicGlobals) {
+        self.used_tail_call_exit = true;
+        self.emit_load_cur_jit_epoch(self.l_t64_a);
+        self.fb.i32_const(0);
+        self.fb.local_set(self.l_bid);
+        self.fb.i32_const(site_idx as i32);
+        self.fb.local_set(self.l_entry_off);
+
+        self.fb.global_get(pg.epoch);
+        self.fb.local_get(self.l_t32_a);
+        self.fb.i32_eq();
+        self.push_if(BlockType::Void);
+        self.fb.global_get(pg.va0);
+        self.fb.local_get(self.l_t64_a);
+        self.fb.i64_eq();
+        self.push_if(BlockType::Void);
+        self.fb.global_get(pg.slot0);
+        self.fb.local_set(self.l_bid);
+        let d = self.depth_of(LabelKind::TailCallExit).unwrap();
+        self.fb.br(d);
+        self.pop_end();
+
+        self.fb.global_get(pg.va1);
+        self.fb.local_get(self.l_t64_a);
+        self.fb.i64_eq();
+        self.push_if(BlockType::Void);
+        self.fb.global_get(pg.slot1);
+        self.fb.local_set(self.l_bid);
+        self.pop_end();
+        self.pop_end();
+
+        let d = self.depth_of(LabelKind::TailCallExit).unwrap();
+        self.fb.br(d);
+    }
+
+    /// Single shared `$TailCallExit` epilogue for modules with `>= 2` PIC sites:
+    /// flushes CPU state ONCE, fast-dispatches pre-resolved PIC hits (`l_bid != 0`), and on
+    /// miss probes `jit_chain_ptr` and updates `pic_globals[l_entry_off]` when `l_entry_off >= 0`.
+    fn emit_shared_pic_tail_call_epilogue(&mut self) {
+        let target_loc = self.l_t64_a;
+        self.emit_flush_state(false);
+        self.fb.local_get(self.l_cpu);
+        self.fb.local_get(target_loc);
+        self.fb.i64_store(3, OFF_PC);
+
+        let page_mask = (self.opts.page_size - 1) as i32;
+        self.fb.local_get(target_loc);
+        self.fb.i32_wrap_i64();
+        self.fb.i32_const(page_mask);
+        self.fb.i32_and();
+        self.fb.local_set(self.l_t32_c);
+
+        // 1. Pre-resolved 2-way inline PIC hit (`l_bid != 0`) -> direct tail-call!
+        self.fb.local_get(self.l_bid);
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+        self.fb.local_get(self.l_cpu);
+        self.fb.local_get(self.l_t32_c);
+        self.fb.local_get(self.l_bid);
+        if self.opts.memory64 {
+            self.fb.i64_extend_i32_u();
+        }
+        self.fb.return_call_indirect(self.ty_run, 0);
+        self.pop_end();
+
+        // 2. PIC miss / direct cross-page exit -> probe `jit_chain_ptr` ONCE for the module!
+        self.emit_load_cur_jit_epoch(target_loc);
+        self.emit_jit_chain_probe_and_dispatch(target_loc, None, true);
+    }
+
     /// Indirect branch (`BR`, `BLR`, `RET`, `BRAA*`, `BLRAA*`, `RETAA`, `RETAB`):
-    /// 1. Check intra-page first (dispatches inside same Wasm function if target is a compiled block!).
-    /// 2. Otherwise try 2-way inline PIC + `jit_chain_ptr` -> `return_call_indirect`!
+    /// 1. Check intra-region first with exact per-target / region NZCV liveness (skipping dead
+    ///    lazy-flag materialization when return targets never read NZCV!).
+    /// 2. Fall through to 2-way inline PIC + `jit_chain_ptr` -> `return_call_indirect` (always
+    ///    materializing exact NZCV for cross-unit callers).
     fn emit_indirect_branch(
         &mut self,
         insn: u32,
@@ -2088,6 +2297,32 @@ impl<'a> CompilerCtx<'a> {
         // Leaf units with zero intra-region `BL`/`BLR` return sites skip intra-region lookup on `RET`!
         let is_ret = opc == 2;
         if !(is_ret && self.ret_entries.is_empty()) {
+            let inline_rets = is_ret && self.ret_entries.len() <= 6;
+            // Only skip lazy-flag materialization when the target block unconditionally kills NZCV
+            // via a live pure native instruction BEFORE any memory op, fault, fallback, or branch
+            // (preserving exact `SPSR_EL1.NZCV` on faulting return-site loads and `$SlowMemExit`).
+            let target_needs_nzcv = |off: i32| -> bool {
+                self.cfg
+                    .off_to_block
+                    .get(&off)
+                    .is_none_or(|&bid| !self.cfg.nzcv_pure_kill_in_block[bid])
+            };
+            let hoist_materialize = if inline_rets {
+                let live_cnt = self
+                    .ret_entries
+                    .iter()
+                    .filter(|&&(off, _)| target_needs_nzcv(off))
+                    .count();
+                let dead_cnt = self.ret_entries.len() - live_cnt;
+                // Hoist once before region dispatch when no target is pure-dead or >= 2 targets need NZCV!
+                dead_cnt == 0 || live_cnt >= 2
+            } else {
+                self.all_entries.iter().any(|&(off, _)| target_needs_nzcv(off))
+            };
+            if hoist_materialize {
+                self.emit_materialize_lazy_flags();
+            }
+
             self.fb.local_get(self.l_t64_a);
             self.emit_va(self.cfg.base_va);
             self.fb.i64_sub();
@@ -2099,67 +2334,93 @@ impl<'a> CompilerCtx<'a> {
             self.fb.i64_const(self.cfg.region_span as i64);
             self.fb.i64_lt_u();
             self.push_if(BlockType::Void);
-            // Materialize NZCV before intra-region indirect jump (`RET` / `BR` / `BLR`).
-            let saved_lazy = self.lazy_flags;
-            self.emit_materialize_lazy_flags();
-            self.fb.local_get(self.l_t64_b);
-            self.fb.i32_wrap_i64();
-            self.fb.local_set(self.l_entry_off);
 
-            if is_ret && self.ret_entries.len() <= 6 {
-                // Fast inline return-site dispatch (zero call to `fn_lookup_bid`!).
-                let rets = self.ret_entries.clone();
-                self.fb.i32_const(-1);
+            if inline_rets {
+                // Fast inline per-target return-site dispatch: zero `fn_lookup_bid` call, early
+                // jump on first match, and skip lazy-flag materialization on pure-dead callers!
+                self.fb.local_get(self.l_t64_b);
+                self.fb.i32_wrap_i64();
                 self.fb.local_set(self.l_t32_a);
+                let rets = self.ret_entries.clone();
+                let had_lazy = self.lazy_flags != LazyFlags::Materialized;
+                let mut skipped_any = false;
                 for &(off, code) in &rets {
-                    self.fb.local_get(self.l_entry_off);
+                    let needs_nzcv = target_needs_nzcv(off);
+                    self.fb.local_get(self.l_t32_a);
                     self.fb.i32_const(off);
                     self.fb.i32_eq();
                     self.push_if(BlockType::Void);
-                    self.fb.i32_const(code as i32);
-                    self.fb.local_set(self.l_t32_a);
+                    if needs_nzcv {
+                        let saved = self.lazy_flags;
+                        self.emit_materialize_lazy_flags();
+                        self.lazy_flags = saved;
+                    } else if had_lazy {
+                        skipped_any = true;
+                    }
+                    let d_idx = (code & 0xFFFF) as i32;
+                    let sub_idx = (code >> 16) as i32;
+                    if let Some(l_le) = self.l_loop_entry {
+                        self.fb.i32_const(d_idx);
+                        self.fb.local_set(self.l_bid);
+                        self.fb.i32_const(sub_idx);
+                        self.fb.local_set(l_le);
+                    } else if self.dispatch_blocks.len() > 1 {
+                        self.fb.i32_const(d_idx);
+                        self.fb.local_set(self.l_bid);
+                    }
+                    let d = self.depth_of(LabelKind::DispatchLoop).unwrap();
+                    self.fb.br(d);
                     self.pop_end();
                 }
+                if skipped_any {
+                    self.stats.num_dead_nzcv_elims += 1;
+                }
             } else {
+                self.fb.local_get(self.l_t64_b);
+                self.fb.i32_wrap_i64();
+                self.fb.local_set(self.l_entry_off);
                 self.emit_lookup_entry_off();
+                self.fb.local_get(self.l_t32_a);
+                self.fb.i32_const(0);
+                self.fb.i32_ge_s();
+                self.push_if(BlockType::Void);
+                if !hoist_materialize && self.lazy_flags != LazyFlags::Materialized {
+                    self.stats.num_dead_nzcv_elims += 1;
+                }
+                self.emit_unpack_dispatch_code();
+                let d = self.depth_of(LabelKind::DispatchLoop).unwrap();
+                self.fb.br(d);
+                self.pop_end();
             }
-            self.fb.local_get(self.l_t32_a);
-            self.fb.i32_const(0);
-            self.fb.i32_ge_s();
-            self.push_if(BlockType::Void);
-            self.emit_unpack_dispatch_code();
-            let d = self.depth_of(LabelKind::DispatchLoop).unwrap();
-            self.fb.br(d);
+            // Intra-region miss falls through directly into the 2-way PIC / `$TailCallExit` path!
             self.pop_end();
-            // Target is within the VA span but in a sibling unit: probe `jit_chain` via `$TailCallExit`!
-            let depth = self.depth_of(LabelKind::TailCallExit).unwrap();
-            self.fb.br(depth);
-            self.pop_end();
-            self.lazy_flags = saved_lazy;
         }
 
-        // Cross-page indirect branch: 2-way inline PIC (if allocated) or shared `$TailCallExit`!
-        let pic = pic_site.and_then(|s| self.pic_globals.get(s).copied());
-        if pic.is_some() {
-            self.emit_cross_page_tail_call(self.l_t64_a, pic, false);
-        } else {
-            self.emit_materialize_lazy_flags();
-            let depth = self.depth_of(LabelKind::TailCallExit).unwrap();
-            self.fb.br(depth);
+        // Cross-page (or sibling-unit) indirect branch: ALWAYS materialize exact NZCV before exit!
+        self.emit_materialize_lazy_flags();
+        if let Some(site_idx) = pic_site {
+            if let Some(pg) = self.pic_globals.get(site_idx).copied() {
+                if self.use_shared_pic_tail_call {
+                    self.emit_shared_pic_probe(site_idx, pg);
+                } else {
+                    self.emit_cross_page_tail_call(self.l_t64_a, Some(pg));
+                }
+                return;
+            }
         }
+        self.used_tail_call_exit = true;
+        if self.use_shared_pic_tail_call {
+            self.fb.i32_const(0);
+            self.fb.local_set(self.l_bid);
+            self.fb.i32_const(-1);
+            self.fb.local_set(self.l_entry_off);
+        }
+        let depth = self.depth_of(LabelKind::TailCallExit).unwrap();
+        self.fb.br(depth);
     }
 
     /// Emit cross-page `return_call_indirect` lookup via optional 2-way inline PIC + `jit_chain_ptr`.
-    fn emit_cross_page_tail_call(&mut self, target_loc: u32, pic: Option<PicGlobals>, check_budget: bool) {
-        if check_budget {
-            self.fb.local_get(self.l_budget);
-            self.fb.i32_const(0);
-            self.fb.i32_le_s();
-            self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
-            self.emit_exit_dynamic_pc(target_loc, EXIT_BUDGET_EXPIRED, true);
-            self.pop_end();
-        }
-
+    fn emit_cross_page_tail_call(&mut self, target_loc: u32, pic: Option<PicGlobals>) {
         if !self.opts.enable_tail_call_chaining || self.opts.chain_mode == ChainMode::Disabled {
             self.emit_exit_dynamic_pc(target_loc, EXIT_BRANCH_MISS, false);
             return;
@@ -2172,7 +2433,6 @@ impl<'a> CompilerCtx<'a> {
         self.fb.i64_store(3, OFF_PC);
 
         // Compute `entry_pc_off = (target_va as i32) & (page_size - 1)` -> l_t32_c
-        // Note: use `JitCpuState.tlb_page_shift` or `opts.page_size - 1` (code page size is fixed for this module/engine).
         let page_mask = (self.opts.page_size - 1) as i32;
         self.fb.local_get(target_loc);
         self.fb.i32_wrap_i64();
@@ -2180,16 +2440,7 @@ impl<'a> CompilerCtx<'a> {
         self.fb.i32_and();
         self.fb.local_set(self.l_t32_c);
 
-        // Load cur_jit_epoch -> l_t32_a (global TTBR1 kernel epoch if target <s 0, else per-ASID TTBR0 epoch).
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_load(2, OFF_JIT_KERNEL_EPOCH);
-        self.fb.local_get(self.l_cpu);
-        self.fb.i32_load(2, OFF_JIT_EPOCH);
-        self.fb.local_get(target_loc);
-        self.fb.i64_const(0);
-        self.fb.i64_lt_s();
-        self.fb.select();
-        self.fb.local_set(self.l_t32_a);
+        self.emit_load_cur_jit_epoch(target_loc);
 
         // 1. Check 2-way inline PIC cache (if present)!
         if let Some(pg) = pic {
@@ -2197,36 +2448,56 @@ impl<'a> CompilerCtx<'a> {
             self.fb.local_get(self.l_t32_a);
             self.fb.i32_eq();
             self.push_if(BlockType::Void);
-            // Way 0
+            // Way 0 (guard `slot0 != 0` so an uninitialized `-1` sentinel never traps on `va == u64::MAX`)
             self.fb.global_get(pg.va0);
             self.fb.local_get(target_loc);
             self.fb.i64_eq();
             self.push_if(BlockType::Void);
+            self.fb.global_get(pg.slot0);
+            self.fb.local_tee(self.l_bid);
+            self.push_if(BlockType::Void);
             self.fb.local_get(self.l_cpu);
             self.fb.local_get(self.l_t32_c);
-            self.fb.global_get(pg.slot0);
+            self.fb.local_get(self.l_bid);
             if self.opts.memory64 {
                 self.fb.i64_extend_i32_u();
             }
             self.fb.return_call_indirect(self.ty_run, 0);
             self.pop_end();
-            // Way 1
+            self.pop_end();
+            // Way 1 (guard `slot1 != 0` so an uninitialized `-1` sentinel never traps on `va == u64::MAX`)
             self.fb.global_get(pg.va1);
             self.fb.local_get(target_loc);
             self.fb.i64_eq();
             self.push_if(BlockType::Void);
+            self.fb.global_get(pg.slot1);
+            self.fb.local_tee(self.l_bid);
+            self.push_if(BlockType::Void);
             self.fb.local_get(self.l_cpu);
             self.fb.local_get(self.l_t32_c);
-            self.fb.global_get(pg.slot1);
+            self.fb.local_get(self.l_bid);
             if self.opts.memory64 {
                 self.fb.i64_extend_i32_u();
             }
             self.fb.return_call_indirect(self.ty_run, 0);
             self.pop_end();
             self.pop_end();
+            self.pop_end();
         }
 
-        // 2. Probe direct-mapped `jit_chain_ptr` table (only if non-null!).
+        // 2. Probe direct-mapped `jit_chain_ptr` table and exit on miss.
+        self.emit_jit_chain_probe_and_dispatch(target_loc, pic, false);
+    }
+
+    /// Probe direct-mapped `jit_chain_ptr` (using `l_t32_a = cur_epoch`, `l_t32_c = entry_pc_off`),
+    /// update inline PIC cache on hit (single `pic` or dynamic `l_entry_off` dispatch when
+    /// `shared_pic_dispatch`), tail-call into target module, or exit with `EXIT_BRANCH_MISS`.
+    fn emit_jit_chain_probe_and_dispatch(
+        &mut self,
+        target_loc: u32,
+        pic: Option<PicGlobals>,
+        shared_pic_dispatch: bool,
+    ) {
         let chain_entry_loc = if self.opts.memory64 {
             self.fb.local_get(self.l_cpu);
             self.fb.i64_load(3, OFF_JIT_CHAIN_PTR64);
@@ -2323,30 +2594,30 @@ impl<'a> CompilerCtx<'a> {
         self.push_if(BlockType::Void);
         // Update 2-way inline PIC on hit!
         if let Some(pg) = pic {
-            self.fb.global_get(pg.epoch);
-            self.fb.local_get(self.l_t32_a);
-            self.fb.i32_ne();
-            self.push_if(BlockType::Void);
-            self.fb.local_get(self.l_t32_a);
-            self.fb.global_set(pg.epoch);
-            self.fb.local_get(target_loc);
-            self.fb.global_set(pg.va0);
-            self.fb.local_get(self.l_bid);
-            self.fb.global_set(pg.slot0);
-            self.fb.i64_const(-1);
-            self.fb.global_set(pg.va1);
+            self.emit_update_pic_globals(pg, target_loc);
+        } else if shared_pic_dispatch && !self.pic_globals.is_empty() {
+            let pics = self.pic_globals.clone();
+            let n = pics.len();
+            self.push_block(LabelKind::Temp, BlockType::Void); // $done
+            self.fb.local_get(self.l_entry_off);
             self.fb.i32_const(0);
-            self.fb.global_set(pg.slot1);
-            self.fb.else_();
-            self.fb.global_get(pg.va0);
-            self.fb.global_set(pg.va1);
-            self.fb.global_get(pg.slot0);
-            self.fb.global_set(pg.slot1);
-            self.fb.local_get(target_loc);
-            self.fb.global_set(pg.va0);
-            self.fb.local_get(self.l_bid);
-            self.fb.global_set(pg.slot0);
-            self.pop_end();
+            self.fb.i32_lt_s();
+            self.fb.br_if(0);
+            for _ in 0..n {
+                self.push_block(LabelKind::Temp, BlockType::Void);
+            }
+            self.fb.local_get(self.l_entry_off);
+            let targets: Vec<u32> = (0..n as u32).collect();
+            self.fb.br_table(&targets, (n - 1) as u32);
+            for (idx, pg) in pics.into_iter().enumerate() {
+                self.pop_end();
+                self.emit_update_pic_globals(pg, target_loc);
+                let rem = n - 1 - idx;
+                if rem > 0 {
+                    self.fb.br(rem as u32);
+                }
+            }
+            self.pop_end(); // $done
         }
         // Tail-call directly into target module!
         self.fb.local_get(self.l_cpu);
@@ -2490,25 +2761,28 @@ impl<'a> CompilerCtx<'a> {
 
                 if s && !nzcv_live_after {
                     self.stats.num_dead_nzcv_elims += 1;
+                    self.lazy_flags = LazyFlags::Materialized;
+                    // Pure dead `CMP` / `CMN` (`SUBS`/`ADDS` to XZR/WZR) -> 0 Wasm ops!
+                    if rd == 31 {
+                        return true;
+                    }
                 }
 
                 // Special ultra-fast case: CMP (SUBS XZR/WZR, Xn/SP, #imm) when NZCV is live!
                 if s && op && rd == 31 {
-                    if nzcv_live_after {
-                        let lhs_loc = if let Some(loc) = self.gpr_locals[rn as usize] {
-                            loc
-                        } else {
-                            let tmp = self.l_fl_lhs.unwrap();
-                            self.emit_read_gpr_sp(rn);
-                            self.fb.local_set(tmp);
-                            tmp
-                        };
-                        self.lazy_flags = LazyFlags::CmpImm {
-                            is_64: sf,
-                            lhs_local: lhs_loc,
-                            imm: if sf { imm } else { imm & 0xFFFF_FFFF },
-                        };
-                    }
+                    let lhs_loc = if let Some(loc) = self.gpr_locals[rn as usize] {
+                        loc
+                    } else {
+                        let tmp = self.l_fl_lhs.unwrap();
+                        self.emit_read_gpr_sp(rn);
+                        self.fb.local_set(tmp);
+                        tmp
+                    };
+                    self.lazy_flags = LazyFlags::CmpImm {
+                        is_64: sf,
+                        lhs_local: lhs_loc,
+                        imm: if sf { imm } else { imm & 0xFFFF_FFFF },
+                    };
                     return true;
                 }
 
@@ -2591,6 +2865,13 @@ impl<'a> CompilerCtx<'a> {
                     return false;
                 };
                 let imm = if sf { wmask } else { wmask & 0xFFFF_FFFF };
+
+                // Dead `TST Xn, #imm` (`ANDS XZR/WZR`) -> 0 Wasm ops!
+                if opc == 3 && rd == 31 && !nzcv_live_after {
+                    self.lazy_flags = LazyFlags::Materialized;
+                    self.stats.num_dead_nzcv_elims += 1;
+                    return true;
+                }
 
                 self.emit_read_gpr(rn);
                 if !sf {
@@ -2912,7 +3193,9 @@ impl<'a> CompilerCtx<'a> {
                     // Always emit atomic fence; only trap to `jit_interp_one` when a prior `TLBI *IS`
                     // left `pending_tlbi_ish != 0` (safe across both EL0 and EL1 identity-mapped boot).
                     self.fb.atomic_fence();
-                    self.emit_materialize_lazy_flags();
+                    if !self.opts.side_exit_slow_mem {
+                        self.emit_materialize_lazy_flags();
+                    }
                     self.fb.local_get(self.l_cpu);
                     self.fb.i32_load(2, OFF_PENDING_TLBI_ISH);
                     self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
@@ -2931,7 +3214,10 @@ impl<'a> CompilerCtx<'a> {
                 return false;
             }
         }
-        if is_pure_nop_sys_for(insn, self.opts.smp) {
+        if is_pure_nop_sys_ex(insn, self.opts.smp, self.opts.pauth_enabled) {
+            if is_pauth_hint(insn) {
+                self.stats.num_pauth_nops += 1;
+            }
             return true;
         }
         // DRPS (0xD6BF_03E0) -> NOP at EL1
@@ -3014,7 +3300,9 @@ impl<'a> CompilerCtx<'a> {
         // Inline `MRS Xt, CNTVCT_EL0` / `CNTPCT_EL0` in SMP mode via 1 atomic load of `SmpClock.virtual_ticks`.
         if is_mrs_cntvct_or_cntpct(insn) && self.opts.smp && self.opts.shared_memory_max_pages.is_some() {
             let rt = insn & 0x1F;
-            self.emit_materialize_lazy_flags();
+            if !self.opts.side_exit_slow_mem {
+                self.emit_materialize_lazy_flags();
+            }
             if self.opts.memory64 {
                 self.fb.local_get(self.l_cpu);
                 self.fb.i64_load(3, OFF_SMP_CNT_PTR64);
@@ -3045,7 +3333,9 @@ impl<'a> CompilerCtx<'a> {
         // Inline `MRS Xt, CNTVCT_EL0` / `CNTPCT_EL0` in single-core mode (BEAM scheduler / rtclock hotpath!).
         if is_mrs_cntvct_or_cntpct(insn) && !self.opts.smp {
             let rt = insn & 0x1F;
-            self.emit_materialize_lazy_flags();
+            if !self.opts.side_exit_slow_mem {
+                self.emit_materialize_lazy_flags();
+            }
             // Load cnt_shift -> l_t32_a (`6` = wall-clock, `1` = synthetic, `-1` = fallback)
             self.fb.local_get(self.l_cpu);
             self.fb.i32_load(2, OFF_CNT_SHIFT);
@@ -3217,6 +3507,12 @@ impl<'a> CompilerCtx<'a> {
                 if !sf && imm6 >= 32 {
                     return false;
                 }
+                // Dead `TST`/`BICS` to XZR/WZR -> 0 Wasm ops!
+                if opc == 3 && rd == 31 && !nzcv_live_after {
+                    self.lazy_flags = LazyFlags::Materialized;
+                    self.stats.num_dead_nzcv_elims += 1;
+                    return true;
+                }
                 // Fast alias: MOV Xd/Wd, Xm/Wm (`ORR Rd, XZR, Rm, LSL #0`)
                 if opc == 1 && !n_inv && rn == 31 && shift_type == 0 && imm6 == 0 {
                     self.emit_read_gpr(rm);
@@ -3288,29 +3584,31 @@ impl<'a> CompilerCtx<'a> {
                 if shift_type == 3 || (!sf && imm6 >= 32) {
                     return false;
                 }
+                // Dead `CMP`/`CMN` (shifted) to XZR/WZR -> 0 Wasm ops!
+                if s && rd == 31 && !nzcv_live_after {
+                    self.lazy_flags = LazyFlags::Materialized;
+                    self.stats.num_dead_nzcv_elims += 1;
+                    return true;
+                }
                 // Ultra-fast CMP Xn, Xm (`SUBS XZR, Xn, Xm, LSL #0`)!
                 if s && op && rd == 31 && imm6 == 0 {
-                    if nzcv_live_after {
-                        let lhs_loc = if rn < 31 && self.gpr_locals[rn as usize].is_some() {
-                            self.gpr_locals[rn as usize].unwrap()
-                        } else {
-                            let tmp = self.l_fl_lhs.unwrap();
-                            self.emit_read_gpr(rn);
-                            self.fb.local_set(tmp);
-                            tmp
-                        };
-                        let rhs_loc = if rm < 31 && self.gpr_locals[rm as usize].is_some() {
-                            self.gpr_locals[rm as usize].unwrap()
-                        } else {
-                            let tmp = self.l_fl_rhs.unwrap();
-                            self.emit_read_gpr(rm);
-                            self.fb.local_set(tmp);
-                            tmp
-                        };
-                        self.lazy_flags = LazyFlags::CmpReg { is_64: sf, lhs_local: lhs_loc, rhs_local: rhs_loc };
+                    let lhs_loc = if rn < 31 && self.gpr_locals[rn as usize].is_some() {
+                        self.gpr_locals[rn as usize].unwrap()
                     } else {
-                        self.stats.num_dead_nzcv_elims += 1;
-                    }
+                        let tmp = self.l_fl_lhs.unwrap();
+                        self.emit_read_gpr(rn);
+                        self.fb.local_set(tmp);
+                        tmp
+                    };
+                    let rhs_loc = if rm < 31 && self.gpr_locals[rm as usize].is_some() {
+                        self.gpr_locals[rm as usize].unwrap()
+                    } else {
+                        let tmp = self.l_fl_rhs.unwrap();
+                        self.emit_read_gpr(rm);
+                        self.fb.local_set(tmp);
+                        tmp
+                    };
+                    self.lazy_flags = LazyFlags::CmpReg { is_64: sf, lhs_local: lhs_loc, rhs_local: rhs_loc };
                     return true;
                 }
 
@@ -3372,6 +3670,12 @@ impl<'a> CompilerCtx<'a> {
                 let rd = insn & 0x1F;
                 if opt != 0 || imm3 > 4 {
                     return false;
+                }
+                // Dead `CMP`/`CMN` (extended) to XZR/WZR -> 0 Wasm ops!
+                if s && rd == 31 && !nzcv_live_after {
+                    self.lazy_flags = LazyFlags::Materialized;
+                    self.stats.num_dead_nzcv_elims += 1;
+                    return true;
                 }
                 if s && nzcv_live_after {
                     self.lazy_flags = LazyFlags::Materialized;
@@ -3531,6 +3835,12 @@ impl<'a> CompilerCtx<'a> {
                 let rn = (insn >> 5) & 0x1F;
                 let rd = insn & 0x1F;
 
+                if s && rd == 31 && !nzcv_live_after {
+                    self.lazy_flags = LazyFlags::Materialized;
+                    self.stats.num_dead_nzcv_elims += 1;
+                    return true;
+                }
+
                 // Evaluate carry-in (CS = cond 2) -> l_t32_a (0 or 1)
                 self.emit_eval_cond(2);
                 self.fb.local_set(self.l_t32_a);
@@ -3601,6 +3911,9 @@ impl<'a> CompilerCtx<'a> {
                         self.fb.i32_or();
                         self.fb.local_set(l_nzcv);
                         self.lazy_flags = LazyFlags::Materialized;
+                    } else if s {
+                        self.lazy_flags = LazyFlags::Materialized;
+                        self.stats.num_dead_nzcv_elims += 1;
                     }
                     self.fb.local_get(self.l_t64_d);
                     self.emit_write_gpr(rd);
@@ -3666,6 +3979,9 @@ impl<'a> CompilerCtx<'a> {
                         self.fb.i32_or();
                         self.fb.local_set(l_nzcv);
                         self.lazy_flags = LazyFlags::Materialized;
+                    } else if s {
+                        self.lazy_flags = LazyFlags::Materialized;
+                        self.stats.num_dead_nzcv_elims += 1;
                     }
                     self.fb.local_get(self.l_t64_d);
                     self.emit_write_gpr(rd);
@@ -3688,6 +4004,7 @@ impl<'a> CompilerCtx<'a> {
                 let rm_or_imm = (insn >> 16) & 0x1F;
 
                 if !nzcv_live_after {
+                    self.lazy_flags = LazyFlags::Materialized;
                     self.stats.num_dead_nzcv_elims += 1;
                     return true;
                 }
@@ -3911,9 +4228,13 @@ impl<'a> CompilerCtx<'a> {
                             true
                         }
                         0b001100 if sf => {
+                            if self.opts.pauth_enabled {
+                                return false;
+                            }
                             // PACGA pass-through (PAC disabled: Xd = 0)
                             self.fb.i64_const(0);
                             self.emit_write_gpr(rd);
+                            self.stats.num_pauth_nops += 1;
                             true
                         }
                         0b010000..=0b010111 => {
@@ -3947,8 +4268,12 @@ impl<'a> CompilerCtx<'a> {
                     // 1-source: RBIT / REV16 / REV32 / REV / CLZ / CLS / PAC* pass-through
                     let opcode2 = (insn >> 16) & 0x1F;
                     let opcode = (insn >> 10) & 0x3F;
-                    if opcode2 == 1 && sf && opcode <= 0b010001 {
+                    if is_pauth_1src_insn(insn) {
+                        if self.opts.pauth_enabled {
+                            return false;
+                        }
                         // PAC*/AUT*/XPAC* pass-through (matches arm64-core!)
+                        self.stats.num_pauth_nops += 1;
                         return true;
                     }
                     if opcode2 != 0 {

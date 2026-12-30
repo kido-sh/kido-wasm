@@ -83,6 +83,12 @@ pub const OFF_JIT_KERNEL_EPOCH: u32 = 984;
 pub const OFF_PENDING_TLBI_ISH: u32 = 988;
 pub const JIT_CPU_STATE_SIZE: usize = 992;
 
+/// Binary ABI fingerprint shared by `kido-wasm-entry` and `kido-kirito-wasm`.
+pub const KIRITO_ABI_VERSION: u32 = 0x0001_0000
+    ^ (JIT_CPU_STATE_SIZE as u32)
+    ^ (OFF_PENDING_TLBI_ISH << 4)
+    ^ (OFF_JIT_CHAIN_PTR64 << 8);
+
 // Fixed byte offsets within `FastTlbEntry` (16 bytes).
 pub const TLB_OFF_VA_PAGE: u32 = 0;
 pub const TLB_OFF_HOST_RAM_PTR: u32 = 8;

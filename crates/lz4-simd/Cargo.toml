@@ -1,0 +1,18 @@
+[package]
+name = "kido-lz4-simd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wasm-SIMD128 zero-page scanner, GF(2) CRC32 combiner, and sparse LZ4 RAM chunk codec"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm-exports = []
+
+[dependencies]
+crc32fast = "1.5"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }

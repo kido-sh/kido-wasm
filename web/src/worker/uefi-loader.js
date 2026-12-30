@@ -49,7 +49,7 @@ export async function bootUefi(msg) {
   st.forceSwBcByConfig = Boolean(msg.forceSwBc);
   st.kiritoFeatureOverrides =
     msg.kiritoFeatures && typeof msg.kiritoFeatures === "object" ? msg.kiritoFeatures : null;
-  const stopPromise = stopLoop();
+  const stopPromise = stopLoop({ disposeCodecPool: true });
   const myBootGen = st.metalBootGen;
   await stopPromise;
   if (myBootGen !== st.metalBootGen) return;

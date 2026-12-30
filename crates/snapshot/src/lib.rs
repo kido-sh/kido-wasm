@@ -1,4 +1,5 @@
 pub mod disk_pack;
+pub mod lz4_chunked;
 pub mod ram_cas;
 pub mod v2;
 
@@ -83,6 +84,37 @@ impl ChunkedSnapshotBuf {
                 first[..HEADER_LEN].copy_from_slice(header);
             }
         }
+    }
+
+    pub(crate) fn write_zeros(&mut self, mut count: usize) -> Result<(), String> {
+        const ZERO_SLAB: [u8; 4096] = [0u8; 4096];
+        while count > 0 {
+            let take = count.min(ZERO_SLAB.len());
+            self.write_all(&ZERO_SLAB[..take])
+                .map_err(|e| format!("snapshot zero placeholder write error: {e}"))?;
+            count -= take;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn patch_bytes(&mut self, mut offset: usize, mut data: &[u8]) -> Result<(), String> {
+        if offset.checked_add(data.len()).is_none_or(|e| e > self.total_len) {
+            return Err("snapshot patch_bytes out of bounds".to_string());
+        }
+        for chunk in &mut self.chunks {
+            if data.is_empty() {
+                break;
+            }
+            if offset >= chunk.len() {
+                offset -= chunk.len();
+                continue;
+            }
+            let take = (chunk.len() - offset).min(data.len());
+            chunk[offset..offset + take].copy_from_slice(&data[..take]);
+            data = &data[take..];
+            offset = 0;
+        }
+        Ok(())
     }
 
     pub(crate) fn payload_len(&self) -> usize {
@@ -189,6 +221,7 @@ pub enum SnapshotCompression {
     Lz4 = 1,
     Deflate = 2,
     Zstd = 3,
+    Lz4Chunked = 4,
 }
 
 impl SnapshotCompression {
@@ -198,6 +231,7 @@ impl SnapshotCompression {
             1 => Ok(Self::Lz4),
             2 => Ok(Self::Deflate),
             3 => Ok(Self::Zstd),
+            4 => Ok(Self::Lz4Chunked),
             _ => Err(format!("unsupported snapshot compression id {v}")),
         }
     }
@@ -208,6 +242,7 @@ impl SnapshotCompression {
             Self::Lz4 => "lz4",
             Self::Deflate => "deflate",
             Self::Zstd => "zstd",
+            Self::Lz4Chunked => "lz4-chunked",
         }
     }
 }
@@ -253,17 +288,7 @@ pub fn decompress_gzip_bounded(data: &[u8], max_out: usize) -> Result<Vec<u8>, S
 
 #[inline]
 fn is_zero_page(page: &[u8]) -> bool {
-    let (chunks, rem) = page.as_chunks::<32>();
-    for c in chunks {
-        let a = u64::from_ne_bytes(c[0..8].try_into().unwrap());
-        let b = u64::from_ne_bytes(c[8..16].try_into().unwrap());
-        let d = u64::from_ne_bytes(c[16..24].try_into().unwrap());
-        let e = u64::from_ne_bytes(c[24..32].try_into().unwrap());
-        if (a | b | d | e) != 0 {
-            return false;
-        }
-    }
-    rem.iter().all(|&b| b == 0)
+    kido_lz4_simd::is_zero_slice(page)
 }
 
 pub(crate) struct CrcCountingWriter<W: Write> {
@@ -1721,7 +1746,8 @@ pub(crate) fn read_payload<R: Read>(
     Ok((state, ram))
 }
 
-pub fn inspect_snapshot_header(bytes: &[u8]) -> Result<SnapshotHeader, String> {
+/// Validate the 56-byte `.kwsn` header fields independently of the trailing payload slice.
+pub fn inspect_snapshot_header_bytes(bytes: &[u8]) -> Result<SnapshotHeader, String> {
     if bytes.len() < HEADER_LEN {
         return Err(format!(
             "snapshot too small: {} bytes (need >= {HEADER_LEN})",
@@ -1778,12 +1804,6 @@ pub fn inspect_snapshot_header(bytes: &[u8]) -> Result<SnapshotHeader, String> {
             "snapshot uncompressed_len {uncompressed_len} out of bounds (max {max_uncomp})"
         ));
     }
-    let payload_len = (bytes.len() - HEADER_LEN) as u64;
-    if compressed_len != payload_len {
-        return Err(format!(
-            "snapshot compressed_len mismatch: header={compressed_len}, actual={payload_len}"
-        ));
-    }
 
     Ok(SnapshotHeader {
         version,
@@ -1798,10 +1818,25 @@ pub fn inspect_snapshot_header(bytes: &[u8]) -> Result<SnapshotHeader, String> {
     })
 }
 
+pub fn inspect_snapshot_header(bytes: &[u8]) -> Result<SnapshotHeader, String> {
+    let hdr = inspect_snapshot_header_bytes(bytes)?;
+    let payload_len = (bytes.len() - HEADER_LEN) as u64;
+    if hdr.compressed_len != payload_len {
+        return Err(format!(
+            "snapshot compressed_len mismatch: header={}, actual={payload_len}",
+            hdr.compressed_len
+        ));
+    }
+    Ok(hdr)
+}
+
 pub fn save_snapshot_chunked(
     vm: &Machine,
     compression: SnapshotCompression,
 ) -> Result<(ChunkedSnapshotBuf, SnapshotStats), String> {
+    if compression == SnapshotCompression::Lz4Chunked {
+        return lz4_chunked::save_v1_lz4_chunked(vm);
+    }
     vm.bus.ram.materialize_all();
     let state = vm.snapshot_state()?;
     let ram = vm.bus.ram.as_slice();
@@ -1878,6 +1913,7 @@ pub fn save_snapshot_chunked(
                     .map_err(|e| format!("zstd finish error: {e}"))?;
                 (tp, pp, db, len, crc)
             }
+            SnapshotCompression::Lz4Chunked => unreachable!(),
         };
 
     let compressed_len = out.payload_len() as u64;
@@ -2026,6 +2062,12 @@ where
                 }
                 res
             }
+            SnapshotCompression::Lz4Chunked => lz4_chunked::decompress_lz4_chunked_v1_payload(
+                &hdr,
+                compressed_payload,
+                ram_size,
+                reusable_ram,
+            )?,
         }
     };
 
@@ -2053,6 +2095,10 @@ pub fn transcode_kwsn_to_raw(bytes: &[u8]) -> Result<ChunkedSnapshotBuf, String>
             "snapshot compressed CRC32 mismatch: expected {:#010x}, got {actual_comp_crc:#010x}",
             hdr.compressed_crc32
         ));
+    }
+
+    if hdr.compression == SnapshotCompression::Lz4Chunked {
+        return lz4_chunked::transcode_lz4_chunked_to_raw(bytes, &hdr);
     }
 
     let mut out = ChunkedSnapshotBuf::new_with_header_placeholder()?;
@@ -2106,7 +2152,7 @@ pub fn transcode_kwsn_to_raw(bytes: &[u8]) -> Result<ChunkedSnapshotBuf, String>
                     return Err("snapshot zstd stream has trailing compressed bytes".to_string());
                 }
             }
-            SnapshotCompression::Raw => unreachable!(),
+            SnapshotCompression::Raw | SnapshotCompression::Lz4Chunked => unreachable!(),
         }
 
         if total_written != hdr.uncompressed_len {

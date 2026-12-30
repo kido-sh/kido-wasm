@@ -1,6 +1,6 @@
 //! Page-batched superblock CFG builder, natural loop detector, register scanner, and NZCV liveness analysis.
 
-use crate::decode::sign_extend;
+use crate::decode::{decode_bitmasks, sign_extend};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 /// Control-flow terminator of a basic block.
@@ -93,10 +93,26 @@ pub struct PageCfg {
     pub uses_sha256: bool,
     /// Number of indirect branch PIC sites allocated (capped at `MAX_PIC_SITES`).
     pub num_pic_sites: usize,
-    /// Whether any instruction reads or writes NZCV.
+    /// Whether any native Kirito instruction reads or writes `l_nzcv`.
     pub uses_nzcv: bool,
+    /// Whether any live native Kirito instruction writes `l_nzcv` (requiring `OFF_PSTATE` flush).
+    pub writes_nzcv: bool,
     /// Per-block NZCV live-in flag (for exact per-edge dead-flag elimination!).
     pub nzcv_live_in: Vec<bool>,
+    /// Per-block guarantee that entering the block unconditionally overwrites all 4 NZCV bits
+    /// via a live pure native ALU/FP compare before any memory access, fault, trap, fallback, or branch.
+    pub nzcv_pure_kill_in_block: Vec<bool>,
+}
+
+/// Configuration options for CFG discovery and liveness analysis.
+#[derive(Clone, Copy, Debug)]
+pub struct CfgOptions {
+    pub max_blocks: usize,
+    pub max_insns_per_block: usize,
+    pub enable_simd: bool,
+    pub fp_trapped: bool,
+    pub enable_structured_loops: bool,
+    pub pauth_enabled: bool,
 }
 
 pub const MAX_PIC_SITES: usize = 16;
@@ -141,7 +157,7 @@ enum CfKind {
     TrapExit { seed_next: bool },
 }
 
-fn classify_cf(insn: u32, pc: u64) -> CfKind {
+fn classify_cf(insn: u32, pc: u64, pauth_enabled: bool) -> CfKind {
     if insn == 0 {
         return CfKind::TrapExit { seed_next: false };
     }
@@ -222,9 +238,27 @@ fn classify_cf(insn: u32, pc: u64) -> CfKind {
                     }
                 } else if op3 == 2 || op3 == 3 {
                     match (opc, op4) {
-                        (0, 31) | (8, _) => CfKind::Indirect { is_link: false }, // BRAAZ/BRABZ/BRAA/BRAB
-                        (1, 31) | (9, _) => CfKind::Indirect { is_link: true },  // BLRAAZ/BLRABZ/BLRAA/BLRAB
-                        (2, 31) if rn == 31 => CfKind::Indirect { is_link: false }, // RETAA/RETAB
+                        (0, 31) | (8, _) => {
+                            if pauth_enabled {
+                                CfKind::TrapExit { seed_next: false }
+                            } else {
+                                CfKind::Indirect { is_link: false } // BRAAZ/BRABZ/BRAA/BRAB
+                            }
+                        }
+                        (1, 31) | (9, _) => {
+                            if pauth_enabled {
+                                CfKind::TrapExit { seed_next: true }
+                            } else {
+                                CfKind::Indirect { is_link: true } // BLRAAZ/BLRABZ/BLRAA/BLRAB
+                            }
+                        }
+                        (2, 31) if rn == 31 => {
+                            if pauth_enabled {
+                                CfKind::TrapExit { seed_next: false }
+                            } else {
+                                CfKind::Indirect { is_link: false } // RETAA/RETAB
+                            }
+                        }
                         (4, 31) if rn == 31 => CfKind::TrapExit { seed_next: false }, // ERETAA/ERETAB
                         _ => CfKind::TrapExit { seed_next: false },
                     }
@@ -237,8 +271,41 @@ fn classify_cf(insn: u32, pc: u64) -> CfKind {
     }
 }
 
-/// Returns `(reads_nzcv, writes_nzcv, may_interp_fallback_read_nzcv)` conservatively.
-fn classify_nzcv(insn: u32, enable_simd: bool, fp_trapped: bool) -> (bool, bool) {
+/// Detailed NZCV read/kill classification separating architectural liveness from native `l_nzcv` usage.
+#[derive(Clone, Copy, Debug)]
+struct NzcvEffect {
+    /// True if this instruction (or its interpreter fallback / exception) may observe NZCV.
+    reads: bool,
+    /// True if this instruction unconditionally overwrites all 4 NZCV bits.
+    kills: bool,
+    /// True if native Kirito lowering reads `l_nzcv`.
+    native_reads: bool,
+    /// True if native Kirito lowering writes `l_nzcv` or produces non-Materialized lazy flags.
+    native_writes: bool,
+}
+
+impl NzcvEffect {
+    const NONE: Self = Self {
+        reads: false,
+        kills: false,
+        native_reads: false,
+        native_writes: false,
+    };
+    const CONSERVATIVE_READ: Self = Self {
+        reads: true,
+        kills: false,
+        native_reads: false,
+        native_writes: false,
+    };
+}
+
+fn classify_nzcv_effect(
+    insn: u32,
+    enable_simd: bool,
+    fp_trapped: bool,
+    is_kernel: bool,
+    pauth_enabled: bool,
+) -> NzcvEffect {
     let top = (insn >> 25) & 0xF;
     match top {
         0b1000 | 0b1001 => {
@@ -247,55 +314,86 @@ fn classify_nzcv(insn: u32, enable_simd: bool, fp_trapped: bool) -> (bool, bool)
                 0b010 | 0b011 => {
                     // ADD/SUB/ADDS/SUBS imm
                     let s = ((insn >> 29) & 1) != 0;
-                    (false, s)
+                    NzcvEffect {
+                        reads: false,
+                        kills: s,
+                        native_reads: false,
+                        native_writes: s,
+                    }
                 }
                 0b100 => {
                     // Logical imm: opc == 3 is ANDS
-                    let opc = (insn >> 29) & 3;
-                    (false, opc == 3)
+                    let is_ands = ((insn >> 29) & 3) == 3;
+                    NzcvEffect {
+                        reads: false,
+                        kills: is_ands,
+                        native_reads: false,
+                        native_writes: is_ands,
+                    }
                 }
-                _ => (false, false),
+                _ => NzcvEffect::NONE,
             }
         }
         0b1010 | 0b1011 => {
             let op0 = (insn >> 29) & 0x7;
             match op0 {
                 0b010 if ((insn >> 24) & 3) == 0 && ((insn >> 4) & 1) == 0 => {
-                    // B.cond
-                    (true, false)
+                    // B.cond (AL=14 / NV=15 do not read NZCV)
+                    let cond = insn & 0xF;
+                    if (cond & 0xE) == 0xE {
+                        NzcvEffect::NONE
+                    } else {
+                        NzcvEffect {
+                            reads: true,
+                            kills: false,
+                            native_reads: true,
+                            native_writes: false,
+                        }
+                    }
                 }
                 0b110 => {
                     // System / Exception / Indirect branch
                     let bit25 = (insn >> 25) & 1;
                     let bit24 = (insn >> 24) & 1;
                     if bit25 == 1 {
-                        // BR/BLR/RET: doesn't read NZCV inside itself, page exit handles live-out
-                        (false, false)
+                        if pauth_enabled && is_pauth_branch(insn) {
+                            NzcvEffect::CONSERVATIVE_READ
+                        } else {
+                            // BR/BLR/RET: doesn't read NZCV inside itself, page exit handles live-out
+                            NzcvEffect::NONE
+                        }
                     } else if bit24 == 1 {
-                        // System: hints/barriers/DC ZVA/DC maint/TPIDR reads don't touch NZCV; other MSR/MRS might!
-                        if is_pure_nop_sys(insn)
+                        // System: hints/barriers/DC ZVA/DC maint/inlined sysreg ops don't touch NZCV.
+                        if is_pure_nop_sys_ex(insn, false, pauth_enabled)
                             || is_dc_zva(insn)
                             || is_clrex(insn)
-                            || is_mrs_tpidr_el1(insn)
                             || is_mrs_tpidrro_el0(insn)
                             || is_mrs_cntvct_or_cntpct(insn)
-                            || is_mrs_fpcr(insn)
-                            || is_mrs_fpsr(insn)
+                            || (!fp_trapped && (is_mrs_fpcr(insn) || is_mrs_fpsr(insn)))
+                            || (is_kernel
+                                && (is_mrs_tpidr_el1(insn)
+                                    || is_mrs_daif(insn)
+                                    || is_msr_daifset(insn)))
                         {
-                            (false, false)
-                        } else if matches!(insn, 0xD500_401F | 0xD500_403F | 0xD500_405F) {
-                            // CFINV / XAFLAG / AXFLAG both read and write NZCV.
-                            (true, true)
+                            NzcvEffect::NONE
+                        } else if matches!(insn, 0xD500_403F | 0xD500_405F) {
+                            // XAFLAG / AXFLAG (interpreter fallback): read and overwrite all 4 NZCV bits.
+                            NzcvEffect {
+                                reads: true,
+                                kills: true,
+                                native_reads: false,
+                                native_writes: false,
+                            }
                         } else {
-                            // MSR/MRS/TLBI/etc. calls jit_interp_one -> conservatively reads NZCV!
-                            (true, false)
+                            // CFINV (preserves N/Z/V), MSR/MRS/TLBI/WFI/WFE/PAC-hint when enabled -> interp.
+                            NzcvEffect::CONSERVATIVE_READ
                         }
                     } else {
                         // SVC/HVC/BRK -> calls jit_interp_one -> reads NZCV (saved into SPSR_EL1!)
-                        (true, false)
+                        NzcvEffect::CONSERVATIVE_READ
                     }
                 }
-                _ => (false, false),
+                _ => NzcvEffect::NONE,
             }
         }
         0b0101 | 0b1101 => {
@@ -304,38 +402,87 @@ fn classify_nzcv(insn: u32, enable_simd: bool, fp_trapped: bool) -> (bool, bool)
             if op1 == 0 {
                 if (op2 & 0b1000) == 0 {
                     // Logical shifted reg
-                    let opc = (insn >> 29) & 3;
-                    (false, opc == 3)
+                    let is_ands = ((insn >> 29) & 3) == 3;
+                    NzcvEffect {
+                        reads: false,
+                        kills: is_ands,
+                        native_reads: false,
+                        native_writes: is_ands,
+                    }
                 } else {
                     // Add/Sub shifted or extended reg
                     let s = ((insn >> 29) & 1) != 0;
-                    (false, s)
+                    NzcvEffect {
+                        reads: false,
+                        kills: s,
+                        native_reads: false,
+                        native_writes: s,
+                    }
                 }
             } else if (op2 & 0b1000) != 0 {
                 // 3-source mul
-                (false, false)
+                NzcvEffect::NONE
             } else {
                 match op2 {
                     0b0000 => {
-                        // ADC/ADCS/SBC/SBCS
-                        let s = ((insn >> 29) & 1) != 0;
-                        (true, s)
+                        if ((insn >> 10) & 0x3F) != 0 {
+                            // SETF8 / SETF16 / RMIF fall back to interpreter and preserve subset of NZCV.
+                            NzcvEffect::CONSERVATIVE_READ
+                        } else {
+                            // ADC/ADCS/SBC/SBCS
+                            let s = ((insn >> 29) & 1) != 0;
+                            NzcvEffect {
+                                reads: true,
+                                kills: s,
+                                native_reads: true,
+                                native_writes: s,
+                            }
+                        }
                     }
-                    0b0010 => (true, true),  // CCMP / CCMN
-                    0b0100 => (true, false), // CSEL / CSINC / CSINV / CSNEG
-                    0b0110 => (false, false),
-                    _ => (true, false),
+                    0b0010 => NzcvEffect {
+                        reads: true,
+                        kills: true,
+                        native_reads: true,
+                        native_writes: true,
+                    }, // CCMP / CCMN
+                    0b0100 => {
+                        // CSEL / CSINC / CSINV / CSNEG (cond AL/NV do not read NZCV)
+                        let cond = (insn >> 12) & 0xF;
+                        if (cond & 0xE) == 0xE {
+                            NzcvEffect::NONE
+                        } else {
+                            NzcvEffect {
+                                reads: true,
+                                kills: false,
+                                native_reads: true,
+                                native_writes: false,
+                            }
+                        }
+                    }
+                    0b0110 => {
+                        if pauth_enabled && (is_pauth_1src_insn(insn) || is_pacga_insn(insn)) {
+                            NzcvEffect::CONSERVATIVE_READ
+                        } else {
+                            NzcvEffect::NONE
+                        }
+                    }
+                    _ => NzcvEffect::CONSERVATIVE_READ,
                 }
             }
         }
         0b0111 | 0b1111 => {
             if fp_trapped {
-                return (true, false);
+                return NzcvEffect::CONSERVATIVE_READ;
             }
             if (insn & 0x5E00_0000) == 0x1E00_0000 {
-                // FJCVTZS Wd, Dn writes NZCV (0, Z, 0, 0)
+                // FJCVTZS Wd, Dn (interpreter fallback) writes all 4 NZCV bits (0, Z, 0, 0).
                 if (insn & 0xFFFF_FC00) == 0x1E7E_0000 {
-                    return (false, true);
+                    return NzcvEffect {
+                        reads: false,
+                        kills: true,
+                        native_reads: false,
+                        native_writes: false,
+                    };
                 }
                 let m = (insn >> 31) & 1;
                 let s = (insn >> 29) & 1;
@@ -344,24 +491,47 @@ fn classify_nzcv(insn: u32, enable_simd: bool, fp_trapped: bool) -> (bool, bool)
                 if m == 0 && s == 0 && bit24 == 0 && bit21 == 1 {
                     let bits11_10 = (insn >> 10) & 3;
                     if bits11_10 == 0b11 {
-                        return (true, false); // FCSEL
+                        // FCSEL
+                        let cond = (insn >> 12) & 0xF;
+                        if (cond & 0xE) == 0xE {
+                            return NzcvEffect::NONE;
+                        }
+                        return NzcvEffect {
+                            reads: true,
+                            kills: false,
+                            native_reads: true,
+                            native_writes: false,
+                        };
                     }
                     if bits11_10 == 0b01 {
-                        return (true, true); // FCCMP / FCCMPE
+                        return NzcvEffect {
+                            reads: true,
+                            kills: true,
+                            native_reads: true,
+                            native_writes: true,
+                        }; // FCCMP / FCCMPE
                     }
                     if bits11_10 == 0b00 && ((insn >> 12) & 1) == 0 && ((insn >> 13) & 3) == 0b01 {
-                        return (false, true); // FCMP / FCMPE
+                        return NzcvEffect {
+                            reads: false,
+                            kills: true,
+                            native_reads: false,
+                            native_writes: true,
+                        }; // FCMP / FCMPE
                     }
                 }
             }
             let _ = enable_simd;
-            (false, false)
+            NzcvEffect::NONE
         }
         0b0100 | 0b0110 | 0b1100 | 0b1110 => {
+            if pauth_enabled && is_pauth_ldst(insn) {
+                return NzcvEffect::CONSERVATIVE_READ;
+            }
             // Loads/stores don't read/write NZCV directly (faults flush NZCV on slow path!)
-            (false, false)
+            NzcvEffect::NONE
         }
-        _ => (true, false),
+        _ => NzcvEffect::CONSERVATIVE_READ,
     }
 }
 
@@ -462,13 +632,61 @@ pub fn is_sha256_insn(insn: u32) -> bool {
     (insn & 0xFFE0_CC00) == 0x5E00_4000 && ((insn >> 12) & 3) <= 2
 }
 
+/// Hint-space Pointer Authentication instructions (`XPACLRI`, `PACI*`/`AUTI*`, `PACM`).
 #[inline]
-pub fn is_pure_nop_sys(insn: u32) -> bool {
-    is_pure_nop_sys_for(insn, false)
+pub fn is_pauth_hint(insn: u32) -> bool {
+    if (insn & 0xFFFF_F01F) != 0xD503_201F {
+        return false;
+    }
+    let crm = (insn >> 8) & 0xF;
+    let op2 = (insn >> 5) & 0x7;
+    matches!(
+        (crm, op2),
+        (0, 7) | (1, 0 | 2 | 4 | 6) | (3, _) | (4, 7)
+    )
+}
+
+/// 1-source Pointer Authentication instructions (`PACIA`..`AUTDZB`, `XPACI`, `XPACD`).
+#[inline]
+pub fn is_pauth_1src_insn(insn: u32) -> bool {
+    if (insn & 0xFFFF_0000) != 0xDAC1_0000 {
+        return false;
+    }
+    let opcode = (insn >> 10) & 0x3F;
+    let rn = (insn >> 5) & 0x1F;
+    opcode <= 0b000111 || ((0b001000..=0b010001).contains(&opcode) && rn == 31)
+}
+
+/// 2-source `PACGA Xd, Xn, Xm` instruction.
+#[inline]
+pub fn is_pacga_insn(insn: u32) -> bool {
+    (insn & 0xFFE0_FC00) == 0x9AC0_3000
+}
+
+/// Authenticated branch/return instructions (`BRAA*`, `BRAB*`, `BLRAA*`, `BLRAB*`, `RETAA`, `RETAB`, `ERETAA`, `ERETAB`).
+#[inline]
+pub fn is_pauth_branch(insn: u32) -> bool {
+    if (insn & 0xFE1F_0000) != 0xD61F_0000 {
+        return false;
+    }
+    let opc = (insn >> 21) & 0xF;
+    let op3 = (insn >> 10) & 0x3F;
+    let rn = (insn >> 5) & 0x1F;
+    let op4 = insn & 0x1F;
+    if op3 != 2 && op3 != 3 {
+        return false;
+    }
+    matches!((opc, rn, op4), (0 | 1, _, 31) | (8 | 9, _, _) | (2 | 4, 31, 31))
+}
+
+/// Authenticated 64-bit load (`LDRAA` / `LDRAB`).
+#[inline]
+pub fn is_pauth_ldst(insn: u32) -> bool {
+    (insn & 0xFF20_0400) == 0xF820_0400
 }
 
 #[inline]
-pub fn is_pure_nop_sys_for(insn: u32, smp: bool) -> bool {
+pub fn is_pure_nop_sys_ex(insn: u32, smp: bool, pauth_enabled: bool) -> bool {
     // System group: 0xD500_0000..0xD5FF_FFFF
     if (insn & 0xFF00_0000) != 0xD500_0000 {
         return false;
@@ -485,6 +703,9 @@ pub fn is_pure_nop_sys_for(insn: u32, smp: bool) -> bool {
             // Hints except WFI (crm=0, op2=3) and WFE (crm=0, op2=2);
             // in SMP mode, SEV (crm=0, op2=4) must wake sleeping WFE peers.
             if crm == 0 && (op2 == 2 || op2 == 3 || (smp && op2 == 4)) {
+                return false;
+            }
+            if pauth_enabled && is_pauth_hint(insn) {
                 return false;
             }
             return true;
@@ -560,6 +781,7 @@ impl MemUsage {
 #[allow(clippy::too_many_arguments)]
 fn scan_insn_usage(
     insn: u32,
+    pauth_enabled: bool,
     used_gprs: &mut u32,
     written_gprs: &mut u32,
     used_vregs: &mut u32,
@@ -720,6 +942,17 @@ fn scan_insn_usage(
                         }
                     }
                     0b0110 => {
+                        if !pauth_enabled {
+                            // 1-source PAC*/AUT*/XPAC* fold to NOP (zero register reads/writes).
+                            if is_pauth_1src_insn(insn) {
+                                return;
+                            }
+                            // PACGA writes 0 to Rd without reading Rn/Rm.
+                            if is_pacga_insn(insn) {
+                                wr_gpr(rd, used_gprs, written_gprs);
+                                return;
+                            }
+                        }
                         let op0 = (insn >> 30) & 1;
                         rd_gpr(rn, used_gprs);
                         if op0 == 0 {
@@ -1031,16 +1264,36 @@ pub fn build_page_cfg(
     fp_trapped: bool,
     enable_structured_loops: bool,
 ) -> PageCfg {
-    let limit = (code.len() as u32).min(page_size) & !3;
-    let mut cfg = build_region_cfg(
+    build_page_cfg_with_opts(
+        code,
         base_va,
         page_size,
         entry_offsets,
-        max_blocks,
-        max_insns_per_block,
-        enable_simd,
-        fp_trapped,
-        enable_structured_loops,
+        CfgOptions {
+            max_blocks,
+            max_insns_per_block,
+            enable_simd,
+            fp_trapped,
+            enable_structured_loops,
+            pauth_enabled: false,
+        },
+    )
+}
+
+/// Build the complete analyzed `PageCfg` from a single guest code page slice with explicit `CfgOptions`.
+pub fn build_page_cfg_with_opts(
+    code: &[u8],
+    base_va: u64,
+    page_size: u32,
+    entry_offsets: &[u32],
+    opts: CfgOptions,
+) -> PageCfg {
+    let limit = (code.len() as u32).min(page_size) & !3;
+    let mut cfg = build_region_cfg_with_opts(
+        base_va,
+        page_size,
+        entry_offsets,
+        opts,
         |va| in_page(va, base_va, limit).map(|off| read_insn(code, off)),
     );
     cfg.min_rel_off = 0;
@@ -1061,8 +1314,41 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
     enable_simd: bool,
     fp_trapped: bool,
     enable_structured_loops: bool,
+    fetch_insn: F,
+) -> PageCfg {
+    build_region_cfg_with_opts(
+        base_va,
+        page_size,
+        entry_offsets,
+        CfgOptions {
+            max_blocks,
+            max_insns_per_block,
+            enable_simd,
+            fp_trapped,
+            enable_structured_loops,
+            pauth_enabled: false,
+        },
+        fetch_insn,
+    )
+}
+
+/// Build an analyzed `PageCfg` over a single page or multi-page region with explicit `CfgOptions`.
+pub fn build_region_cfg_with_opts<F: FnMut(u64) -> Option<u32>>(
+    base_va: u64,
+    page_size: u32,
+    entry_offsets: &[u32],
+    opts: CfgOptions,
     mut fetch_insn: F,
 ) -> PageCfg {
+    let CfgOptions {
+        max_blocks,
+        max_insns_per_block,
+        enable_simd,
+        fp_trapped,
+        enable_structured_loops,
+        pauth_enabled,
+    } = opts;
+    let is_kernel = (base_va >> 55) != 0;
     let mut starts: BTreeSet<i32> = BTreeSet::new();
     let mut external_entries: BTreeSet<i32> = BTreeSet::new();
     let mut worklist: VecDeque<i32> = VecDeque::new();
@@ -1101,7 +1387,7 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
                 break;
             };
             count += 1;
-            match classify_cf(insn, pc) {
+            match classify_cf(insn, pc, pauth_enabled) {
                 CfKind::None => {
                     let Some(next_off) = off.checked_add(4) else {
                         break;
@@ -1212,7 +1498,6 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
     let mut uses_crc32 = false;
     let mut uses_sha256 = false;
     let mut num_pic_sites = 0usize;
-    let mut uses_nzcv = false;
     let mut min_rel_off = i32::MAX;
     let mut max_rel_end = i32::MIN;
 
@@ -1243,6 +1528,7 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
             let mut insn_used_gprs = 0u32;
             scan_insn_usage(
                 insn,
+                pauth_enabled,
                 &mut insn_used_gprs,
                 &mut written_gprs,
                 &mut used_vregs,
@@ -1262,7 +1548,7 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
             if off > max_rel_end {
                 max_rel_end = off;
             }
-            match classify_cf(insn, pc) {
+            match classify_cf(insn, pc, pauth_enabled) {
                 CfKind::None => {}
                 CfKind::BranchImm { target_va, is_bl } => {
                     break BlockTerm::BranchImm { target_va, is_bl };
@@ -1356,33 +1642,36 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
         });
     }
 
-    // Pass 3: Backward NZCV liveness dataflow across the page CFG.
+    // Pass 3: Exact backward NZCV liveness dataflow across the CFG.
+    // Iterates per-instruction backward so elided dead `ADCS`/`SBCS XZR` (`!live`) neither
+    // keeps incoming carry live nor forces `reads_nzcv_native`.
     let n = blocks.len();
-    let mut gen_nzcv = vec![false; n];
-    let mut kill_nzcv = vec![false; n];
-    for (b_idx, blk) in blocks.iter().enumerate() {
-        let mut defined = false;
-        for &insn in &blk.insns {
-            let (reads, writes) = classify_nzcv(insn, enable_simd, fp_trapped);
-            if reads || writes {
-                uses_nzcv = true;
-            }
-            if reads && !defined {
-                gen_nzcv[b_idx] = true;
-            }
-            if writes {
-                defined = true;
-            }
-        }
-        kill_nzcv[b_idx] = defined;
-    }
+    let is_adcs_sbcs_xzr = |insn: u32| -> bool {
+        let top = (insn >> 25) & 0xF;
+        (top == 0b0101 || top == 0b1101)
+            && ((insn >> 28) & 1) == 1
+            && ((insn >> 21) & 0xF) == 0b0000
+            && ((insn >> 10) & 0x3F) == 0
+            && ((insn >> 29) & 1) != 0
+            && (insn & 0x1F) == 31
+    };
+    let block_effects: Vec<Vec<(NzcvEffect, bool)>> = blocks
+        .iter()
+        .map(|blk| {
+            blk.insns
+                .iter()
+                .map(|&insn| {
+                    (
+                        classify_nzcv_effect(insn, enable_simd, fp_trapped, is_kernel, pauth_enabled),
+                        is_adcs_sbcs_xzr(insn),
+                    )
+                })
+                .collect()
+        })
+        .collect();
 
     let mut live_in = vec![false; n];
     let mut live_out = vec![false; n];
-    for b_idx in 0..n {
-        live_out[b_idx] = blocks[b_idx].can_exit_page;
-        live_in[b_idx] = gen_nzcv[b_idx] || (live_out[b_idx] && !kill_nzcv[b_idx]);
-    }
     loop {
         let mut changed = false;
         for b_idx in (0..n).rev() {
@@ -1392,10 +1681,21 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
                     out = true;
                 }
             }
-            let inp = gen_nzcv[b_idx] || (out && !kill_nzcv[b_idx]);
-            if out != live_out[b_idx] || inp != live_in[b_idx] {
+            let mut live = out;
+            for &(eff, dead_adc_xzr) in block_effects[b_idx].iter().rev() {
+                if dead_adc_xzr && !live {
+                    continue;
+                }
+                if eff.kills {
+                    live = false;
+                }
+                if eff.reads {
+                    live = true;
+                }
+            }
+            if out != live_out[b_idx] || live != live_in[b_idx] {
                 live_out[b_idx] = out;
-                live_in[b_idx] = inp;
+                live_in[b_idx] = live;
                 changed = true;
             }
         }
@@ -1403,20 +1703,48 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
             break;
         }
     }
+
+    let mut reads_nzcv_native = false;
+    let mut writes_nzcv = false;
+    let mut nzcv_pure_kill_in_block = vec![false; n];
     for (b_idx, blk) in blocks.iter_mut().enumerate() {
         blk.nzcv_live_out = live_out[b_idx];
         let mut live = live_out[b_idx];
         for i in (0..blk.insns.len()).rev() {
             blk.nzcv_live_after[i] = live;
-            let (reads, writes) = classify_nzcv(blk.insns[i], enable_simd, fp_trapped);
-            if writes {
+            let (eff, dead_adc_xzr) = block_effects[b_idx][i];
+            if dead_adc_xzr && !live {
+                continue;
+            }
+            if eff.native_reads {
+                reads_nzcv_native = true;
+            }
+            if eff.native_writes && live {
+                writes_nzcv = true;
+            }
+            if eff.kills {
                 live = false;
             }
-            if reads {
+            if eff.reads {
                 live = true;
             }
         }
+        if !live_in[b_idx] {
+            for (i, &insn) in blk.insns.iter().enumerate() {
+                match classify_pure_nzcv_step(insn, fp_trapped, pauth_enabled) {
+                    PureNzcvStep::Kill => {
+                        if blk.nzcv_live_after[i] {
+                            nzcv_pure_kill_in_block[b_idx] = true;
+                            break;
+                        }
+                    }
+                    PureNzcvStep::PurePrefix => {}
+                    PureNzcvStep::Impure => break,
+                }
+            }
+        }
     }
+    let uses_nzcv = writes_nzcv || reads_nzcv_native;
 
     // Pass 4: Detect reducible natural loops `[h..=tail]` (including multi-entry loops with
     // interior external entries such as `trigger_off` or `BL` return sites, and nested SelfLoops!).
@@ -1531,6 +1859,150 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
         uses_sha256,
         num_pic_sites,
         uses_nzcv,
+        writes_nzcv,
         nzcv_live_in: live_in,
+        nzcv_pure_kill_in_block,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PureNzcvStep {
+    Kill,
+    PurePrefix,
+    Impure,
+}
+
+/// Classify whether `insn` is a guaranteed pure native NZCV kill, a guaranteed non-faulting
+/// non-memory non-fallback prefix that does not read NZCV, or potentially faulting/observing.
+fn classify_pure_nzcv_step(insn: u32, fp_trapped: bool, pauth_enabled: bool) -> PureNzcvStep {
+    let top = (insn >> 25) & 0xF;
+    match top {
+        0b1000 | 0b1001 => {
+            let op0 = (insn >> 23) & 0x7;
+            let sf = (insn >> 31) != 0;
+            match op0 {
+                0b000 | 0b001 => PureNzcvStep::PurePrefix, // ADR / ADRP
+                0b010 | 0b011 => {
+                    if ((insn >> 22) & 3) > 1 {
+                        return PureNzcvStep::Impure;
+                    }
+                    if ((insn >> 29) & 1) != 0 {
+                        PureNzcvStep::Kill
+                    } else {
+                        PureNzcvStep::PurePrefix
+                    }
+                }
+                0b100 => {
+                    let n = (insn >> 22) & 1;
+                    let immr = (insn >> 16) & 0x3F;
+                    let imms = (insn >> 10) & 0x3F;
+                    if (!sf && n != 0) || decode_bitmasks(n, imms, immr, true).is_none() {
+                        return PureNzcvStep::Impure;
+                    }
+                    if ((insn >> 29) & 3) == 3 {
+                        PureNzcvStep::Kill
+                    } else {
+                        PureNzcvStep::PurePrefix
+                    }
+                }
+                0b101 => {
+                    let opc = (insn >> 29) & 3;
+                    let hw = (insn >> 21) & 3;
+                    if opc != 1 && (sf || hw < 2) {
+                        PureNzcvStep::PurePrefix
+                    } else {
+                        PureNzcvStep::Impure
+                    }
+                }
+                0b110 => {
+                    let opc = (insn >> 29) & 3;
+                    let n = (insn >> 22) & 1;
+                    let immr = (insn >> 16) & 0x3F;
+                    let imms = (insn >> 10) & 0x3F;
+                    if opc <= 2
+                        && (sf == (n != 0))
+                        && (sf || (immr < 32 && imms < 32))
+                        && decode_bitmasks(n, imms, immr, false).is_some()
+                    {
+                        PureNzcvStep::PurePrefix
+                    } else {
+                        PureNzcvStep::Impure
+                    }
+                }
+                _ => PureNzcvStep::Impure,
+            }
+        }
+        0b0101 | 0b1101 => {
+            let sf = (insn >> 31) != 0;
+            let op1 = (insn >> 28) & 1;
+            let op2 = (insn >> 21) & 0xF;
+            if op1 == 0 {
+                if (op2 & 0b1000) == 0 {
+                    let imm6 = (insn >> 10) & 0x3F;
+                    if !sf && imm6 >= 32 {
+                        return PureNzcvStep::Impure;
+                    }
+                    if ((insn >> 29) & 3) == 3 {
+                        PureNzcvStep::Kill
+                    } else {
+                        PureNzcvStep::PurePrefix
+                    }
+                } else if (op2 & 1) == 0 {
+                    let shift = (insn >> 22) & 3;
+                    let imm6 = (insn >> 10) & 0x3F;
+                    if shift == 3 || (!sf && imm6 >= 32) {
+                        return PureNzcvStep::Impure;
+                    }
+                    if ((insn >> 29) & 1) != 0 {
+                        PureNzcvStep::Kill
+                    } else {
+                        PureNzcvStep::PurePrefix
+                    }
+                } else {
+                    let opt = (insn >> 22) & 3;
+                    let imm3 = (insn >> 10) & 7;
+                    if opt != 0 || imm3 > 4 {
+                        return PureNzcvStep::Impure;
+                    }
+                    if ((insn >> 29) & 1) != 0 {
+                        PureNzcvStep::Kill
+                    } else {
+                        PureNzcvStep::PurePrefix
+                    }
+                }
+            } else if (op2 & 0b1000) != 0 {
+                if ((insn >> 29) & 3) == 0 && ((insn >> 21) & 7) == 0 {
+                    PureNzcvStep::PurePrefix
+                } else {
+                    PureNzcvStep::Impure
+                }
+            } else if op2 == 0b0110 && !pauth_enabled && (is_pauth_1src_insn(insn) || is_pacga_insn(insn)) {
+                PureNzcvStep::PurePrefix
+            } else {
+                PureNzcvStep::Impure
+            }
+        }
+        0b1010 | 0b1011 => {
+            if is_pure_nop_sys_ex(insn, true, pauth_enabled) {
+                PureNzcvStep::PurePrefix
+            } else {
+                PureNzcvStep::Impure
+            }
+        }
+        0b0111 | 0b1111 => {
+            if !fp_trapped && (insn & 0x5E00_0000) == 0x1E00_0000 {
+                let m = (insn >> 31) & 1;
+                let s = (insn >> 29) & 1;
+                let ftype = (insn >> 22) & 3;
+                let bit24 = (insn >> 24) & 1;
+                let bit21 = (insn >> 21) & 1;
+                let bits14_10 = (insn >> 10) & 0x1F;
+                if m == 0 && s == 0 && bit24 == 0 && bit21 == 1 && (ftype == 0 || ftype == 1) && bits14_10 == 0b01000 {
+                    return PureNzcvStep::Kill;
+                }
+            }
+            PureNzcvStep::Impure
+        }
+        _ => PureNzcvStep::Impure,
     }
 }

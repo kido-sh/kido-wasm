@@ -4,22 +4,47 @@ use std::sync::Arc;
 
 use kido_devices::memory::{RamChunkFetcher, RAM_CHUNK_SIZE};
 use kido_devices::pci::{NullShmBarBackend, SharedMemoryRegion, ShmBarConfig};
+use kido_snapshot::lz4_chunked::{
+    begin_v1_parallel_restore, begin_v2_parallel_restore, export_v1_parallel_state,
+    export_v2_parallel_state, parse_klz4_subheader, KLZ4_SUBHEADER_LEN,
+};
 use kido_snapshot::ram_cas::{
     decompress_ram_chunk_into, inspect_lazy_boot_header, is_lazy_boot_bundle,
     restore_lazy_snapshot_single, restore_lazy_snapshot_smp, CasChunkEntry, KWSB_CAS_ENTRY_BYTES,
 };
 use kido_snapshot::{
-    inspect_snapshot_header, restore_smp_snapshot_with_metal_reusing_ram,
-    restore_snapshot_with_metal_reusing_ram, transcode_kwsn_to_raw, SnapshotCompression,
-    SNAPSHOT_VERSION_V2,
+    inspect_snapshot_header, inspect_snapshot_header_bytes,
+    restore_smp_snapshot_with_metal_reusing_ram, restore_snapshot_with_metal_reusing_ram,
+    transcode_kwsn_to_raw, SnapshotCompression, HEADER_LEN, SNAPSHOT_VERSION_V2,
 };
 use kido_virtio_metal::VirtioMetal;
 
 use crate::smp::{register_smp_machine, ActiveMachine};
 use crate::{
-    checked_slice, try_with_state, WasmRamChunkFetcher, MAX_FFI_SLICE_LEN,
+    checked_slice, try_with_state, PendingParallelRestore, WasmRamChunkFetcher, MAX_FFI_SLICE_LEN,
     VM_SNAPSHOT_ERR_GENERIC, VM_SNAPSHOT_ERR_METAL_BUSY,
 };
+
+/// Distinct negative return code indicating snapshot format, header, LZ4, or CRC corruption
+/// (as opposed to `-1` for environment/OOM/WebGPU/disk-backend failures).
+const VM_SNAPSHOT_ERR_CORRUPT: i32 = -3;
+
+fn classify_restore_error(msg: &str, env_failure: bool) -> i32 {
+    if env_failure {
+        return -1;
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("out of memory")
+        || lower.contains("webgpu")
+        || lower.contains("navigator.gpu")
+        || lower.contains("overflows usize")
+        || lower.contains("failed to allocate")
+        || lower.contains("backend")
+    {
+        return -1;
+    }
+    VM_SNAPSHOT_ERR_CORRUPT
+}
 
 fn serialize_cas_entries(entries: &[CasChunkEntry]) -> Vec<u8> {
     let mut out = Vec::with_capacity(entries.len() * KWSB_CAS_ENTRY_BYTES);
@@ -72,7 +97,8 @@ pub unsafe extern "C" fn vm_restore_snapshot(
         st.release_for_restore();
 
         if snapshot_len == 0 {
-            return st.set_error("empty snapshot buffer".to_string());
+            st.set_error("empty snapshot buffer".to_string());
+            return VM_SNAPSHOT_ERR_CORRUPT;
         }
         let bytes = match unsafe { checked_slice(snapshot_ptr, snapshot_len, MAX_FFI_SLICE_LEN) } {
             Ok(s) => s,
@@ -83,13 +109,19 @@ pub unsafe extern "C" fn vm_restore_snapshot(
         let use_smp = if is_lazy {
             let lhdr = match inspect_lazy_boot_header(bytes) {
                 Ok(h) => h,
-                Err(e) => return st.set_error(e),
+                Err(e) => {
+                    st.set_error(e);
+                    return VM_SNAPSHOT_ERR_CORRUPT;
+                }
             };
             lhdr.state_version == SNAPSHOT_VERSION_V2 || lhdr.num_vcpus > 1 || st.configured_cpus > 1
         } else {
             let hdr = match inspect_snapshot_header(bytes) {
                 Ok(h) => h,
-                Err(e) => return st.set_error(e),
+                Err(e) => {
+                    st.set_error(e);
+                    return VM_SNAPSHOT_ERR_CORRUPT;
+                }
             };
             hdr.version == SNAPSHOT_VERSION_V2 || st.configured_cpus > 1
         };
@@ -111,11 +143,15 @@ pub unsafe extern "C" fn vm_restore_snapshot(
         let mut restored_host_cp: Vec<u8> = Vec::new();
         let mut reusable_ram = st.reusable_ram.take();
         let mut reusable_shm = st.reusable_metal_shm.take();
+        let mut metal_env_failure = false;
 
         let mut metal_factory = |metal_snap: &kido_devices::virtio::VirtioMetalSnapshot| {
             if metal_enabled {
                 let shm_len = usize::try_from(metal_snap.shm_size)
-                    .map_err(|_| "snapshot Metal SHM size overflows usize".to_string())?;
+                    .map_err(|_| {
+                        metal_env_failure = true;
+                        "snapshot Metal SHM size overflows usize".to_string()
+                    })?;
                 let shm = match reusable_shm.take() {
                     Some(prev) if prev.size() == metal_snap.shm_size && prev.is_unique() => {
                         prev.zero_all();
@@ -123,7 +159,9 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                     }
                     other => {
                         drop(other);
-                        SharedMemoryRegion::new(shm_len)?
+                        SharedMemoryRegion::new(shm_len).inspect_err(|_| {
+                            metal_env_failure = true;
+                        })?
                     }
                 };
                 let shm_cfg = ShmBarConfig::from_region(&shm)?;
@@ -140,6 +178,7 @@ pub unsafe extern "C" fn vm_restore_snapshot(
             } else {
                 reusable_shm = None;
                 if metal_snap.live.is_some() {
+                    metal_env_failure = true;
                     return Err(
                         "Cannot restore live GPU snapshot without WebGPU (navigator.gpu)"
                             .to_string(),
@@ -179,9 +218,11 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                         0
                     }
                     Err(e) => {
+                        let code = classify_restore_error(&e, metal_env_failure);
                         st.reusable_ram = reusable_ram;
                         st.reusable_metal_shm = reusable_shm;
-                        st.set_error(e)
+                        st.set_error(e);
+                        code
                     }
                 }
             } else {
@@ -202,9 +243,11 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                         0
                     }
                     Err(e) => {
+                        let code = classify_restore_error(&e, metal_env_failure);
                         st.reusable_ram = reusable_ram;
                         st.reusable_metal_shm = reusable_shm;
-                        st.set_error(e)
+                        st.set_error(e);
+                        code
                     }
                 }
             }
@@ -226,9 +269,11 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                     0
                 }
                 Err(e) => {
+                    let code = classify_restore_error(&e, metal_env_failure);
                     st.reusable_ram = reusable_ram;
                     st.reusable_metal_shm = reusable_shm;
-                    st.set_error(e)
+                    st.set_error(e);
+                    code
                 }
             }
         } else {
@@ -245,9 +290,11 @@ pub unsafe extern "C" fn vm_restore_snapshot(
                     0
                 }
                 Err(e) => {
+                    let code = classify_restore_error(&e, metal_env_failure);
                     st.reusable_ram = reusable_ram;
                     st.reusable_metal_shm = reusable_shm;
-                    st.set_error(e)
+                    st.set_error(e);
+                    code
                 }
             }
         }
@@ -515,5 +562,321 @@ pub extern "C" fn vm_snapshot_clear() {
         st.snapshot_staging.clear();
         st.snapshot_flat_cache.clear();
         st.snapshot_flat_cache.shrink_to_fit();
+        st.parallel_snap_meta = [0u64; 12];
     });
+}
+
+/// Export serialized, LZ4-compressed machine/device state for a parallel chunked snapshot
+/// without copying guest RAM. Call `vm_snapshot_parallel_meta` to inspect the RAM pointer
+/// and state buffer, then release with `vm_snapshot_clear` once workers finish compressing.
+#[no_mangle]
+pub extern "C" fn vm_snapshot_prepare_parallel_state(chunk_pages: u32) -> i32 {
+    try_with_state(VM_SNAPSHOT_ERR_GENERIC, |st| {
+        st.last_error.clear();
+        st.snapshot_staging.clear();
+        st.snapshot_flat_cache.clear();
+        st.snapshot_flat_cache.shrink_to_fit();
+        st.parallel_snap_meta = [0u64; 12];
+
+        let Some(ref mut machine) = st.machine else {
+            return st.set_error("no active VM instance".to_string());
+        };
+        if let Err(e) = machine.check_metal_snapshot_idle() {
+            machine.set_metal_host_checkpoint(Vec::new());
+            st.last_error = e;
+            return VM_SNAPSHOT_ERR_METAL_BUSY;
+        }
+        let exported = match machine {
+            ActiveMachine::Single(m) => export_v1_parallel_state(m, chunk_pages),
+            ActiveMachine::Smp(s) => export_v2_parallel_state(s, chunk_pages),
+        };
+        machine.set_metal_host_checkpoint(Vec::new());
+        match exported {
+            Ok(exp) => {
+                let state_stored_len = exp.state_stored.len();
+                st.snapshot_flat_cache = exp.state_stored;
+                st.parallel_snap_meta = [
+                    exp.version as u64,
+                    exp.flags as u64,
+                    exp.ram_ptr as u64,
+                    exp.ram_base,
+                    exp.ram_size as u64,
+                    exp.chunk_pages as u64,
+                    exp.num_chunks as u64,
+                    exp.state_codec as u64,
+                    exp.state_uncompressed_len as u64,
+                    state_stored_len as u64,
+                    exp.state_uncompressed_crc32 as u64,
+                    st.snapshot_flat_cache.as_ptr() as u64,
+                ];
+                0
+            }
+            Err(e) => st.set_error(e),
+        }
+    })
+}
+
+/// Write the 12 `u64` metadata words (96 bytes) produced by `vm_snapshot_prepare_parallel_state`:
+/// `[version, flags, ram_ptr, ram_base, ram_size, chunk_pages, num_chunks, state_codec,
+///   state_uncompressed_len, state_stored_len, state_uncompressed_crc32, state_stored_ptr]`.
+///
+/// # Safety
+/// `out_ptr` must be valid for 12 writable `u64` entries.
+#[no_mangle]
+pub unsafe extern "C" fn vm_snapshot_parallel_meta(out_ptr: *mut u64) -> i32 {
+    if out_ptr.is_null() {
+        return -1;
+    }
+    try_with_state(-1, |st| {
+        for (i, &val) in st.parallel_snap_meta.iter().enumerate() {
+            unsafe { out_ptr.add(i).write_unaligned(val) };
+        }
+        0
+    })
+}
+
+/// Begin a transactional parallel `Lz4Chunked` snapshot restore: validates header/subheader,
+/// restores CPU/GIC/device state, reuses or allocates `GuestRam`, and returns RAM coordinates
+/// via `out_meta_ptr` (`[ram_ptr, ram_size, reused_ram, num_vcpus, has_metal_cp, version, tx_id]`)
+/// WITHOUT exposing the VM to secondary vCPUs until `vm_restore_snapshot_parallel_commit(tx_id)`.
+///
+/// # Safety
+/// Pointer/length pairs must be valid readable slices; `out_meta_ptr` must hold 7 `u64`s.
+#[no_mangle]
+pub unsafe extern "C" fn vm_restore_snapshot_parallel_begin(
+    hdr_ptr: *const u8,
+    hdr_len: usize,
+    sub_ptr: *const u8,
+    sub_len: usize,
+    state_ptr: *const u8,
+    state_len: usize,
+    out_meta_ptr: *mut u64,
+) -> i32 {
+    if out_meta_ptr.is_null() {
+        return -1;
+    }
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        st.release_for_restore();
+
+        if hdr_len != HEADER_LEN || sub_len != KLZ4_SUBHEADER_LEN {
+            st.set_error("invalid parallel restore header/subheader length".to_string());
+            return VM_SNAPSHOT_ERR_CORRUPT;
+        }
+        let Ok(hdr_bytes) = (unsafe { checked_slice(hdr_ptr, hdr_len, HEADER_LEN) }) else {
+            return st.set_error("invalid header pointer".to_string());
+        };
+        let Ok(sub_bytes) = (unsafe { checked_slice(sub_ptr, sub_len, KLZ4_SUBHEADER_LEN) }) else {
+            return st.set_error("invalid subheader pointer".to_string());
+        };
+        let Ok(state_bytes) = (unsafe { checked_slice(state_ptr, state_len, MAX_FFI_SLICE_LEN) })
+        else {
+            return st.set_error("invalid state pointer".to_string());
+        };
+
+        let hdr = match inspect_snapshot_header_bytes(hdr_bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                st.set_error(e);
+                return VM_SNAPSHOT_ERR_CORRUPT;
+            }
+        };
+        if hdr.compression != SnapshotCompression::Lz4Chunked {
+            st.set_error(format!(
+                "parallel restore requires Lz4Chunked compression, got {}",
+                hdr.compression.name()
+            ));
+            return VM_SNAPSHOT_ERR_CORRUPT;
+        }
+        let sub = match parse_klz4_subheader(sub_bytes, &hdr) {
+            Ok(s) => s,
+            Err(e) => {
+                st.set_error(e);
+                return VM_SNAPSHOT_ERR_CORRUPT;
+            }
+        };
+
+        let mut backends = Vec::new();
+        match st.build_disk_backend() {
+            Ok(Some(b)) => backends.push(b),
+            Ok(None) => {}
+            Err(e) => return st.set_error(e),
+        }
+
+        let metal_enabled = st.metal_cfg.as_ref().is_some_and(|c| c.enabled);
+        let metal_caps = st
+            .metal_cfg
+            .as_ref()
+            .map(|c| c.caps.clone())
+            .unwrap_or_default();
+        let mut restored_shm: Option<SharedMemoryRegion> = None;
+        let mut restored_host_cp: Vec<u8> = Vec::new();
+        let mut reusable_ram = st.reusable_ram.take();
+        let mut reusable_shm = st.reusable_metal_shm.take();
+        let mut metal_env_failure = false;
+
+        let mut metal_factory = |metal_snap: &kido_devices::virtio::VirtioMetalSnapshot| {
+            if metal_enabled {
+                let shm_len = usize::try_from(metal_snap.shm_size).map_err(|_| {
+                    metal_env_failure = true;
+                    "snapshot Metal SHM size overflows usize".to_string()
+                })?;
+                let shm = match reusable_shm.take() {
+                    Some(prev) if prev.size() == metal_snap.shm_size && prev.is_unique() => {
+                        prev.zero_all();
+                        prev
+                    }
+                    other => {
+                        drop(other);
+                        SharedMemoryRegion::new(shm_len).inspect_err(|_| {
+                            metal_env_failure = true;
+                        })?
+                    }
+                };
+                let shm_cfg = ShmBarConfig::from_region(&shm)?;
+                let dev = VirtioMetal::from_snapshot_async(
+                    shm.clone(),
+                    metal_caps.clone(),
+                    metal_snap,
+                )?;
+                if let Some(ref live) = metal_snap.live {
+                    restored_host_cp = live.host_state.clone();
+                }
+                restored_shm = Some(shm);
+                Ok((
+                    Box::new(dev) as Box<dyn kido_devices::virtio::VirtioDevice>,
+                    shm_cfg,
+                ))
+            } else {
+                reusable_shm = None;
+                if metal_snap.live.is_some() {
+                    metal_env_failure = true;
+                    return Err(
+                        "Cannot restore live GPU snapshot without WebGPU (navigator.gpu)"
+                            .to_string(),
+                    );
+                }
+                let dev = VirtioMetal::new_unavailable(
+                    metal_snap.shm_size,
+                    "WebGPU (navigator.gpu) is unavailable in this browser context",
+                )?;
+                let shm_cfg =
+                    ShmBarConfig::new(metal_snap.shm_size, Arc::new(NullShmBarBackend))?;
+                Ok((
+                    Box::new(dev) as Box<dyn kido_devices::virtio::VirtioDevice>,
+                    shm_cfg,
+                ))
+            }
+        };
+
+        let use_smp = hdr.version == SNAPSHOT_VERSION_V2 || st.configured_cpus > 1;
+        let built = if use_smp {
+            begin_v2_parallel_restore(
+                &hdr,
+                &sub,
+                state_bytes,
+                st.configured_cpus,
+                backends,
+                &mut metal_factory,
+                &mut reusable_ram,
+            )
+            .map(|(smp, reused)| {
+                let ram_ptr = smp.ram.raw_ptr() as usize;
+                let ram_size = smp.ram.len();
+                let num_vcpus = smp.num_vcpus;
+                (ActiveMachine::Smp(Arc::new(smp)), ram_ptr, ram_size, reused, num_vcpus)
+            })
+        } else {
+            begin_v1_parallel_restore(
+                &hdr,
+                &sub,
+                state_bytes,
+                backends,
+                &mut metal_factory,
+                &mut reusable_ram,
+            )
+            .map(|(m, reused)| {
+                let ram_ptr = m.bus.ram.raw_ptr() as usize;
+                let ram_size = m.bus.ram.len();
+                (ActiveMachine::Single(m), ram_ptr, ram_size, reused, 1usize)
+            })
+        };
+
+        match built {
+            Ok((machine, ram_ptr, ram_size, reused, num_vcpus)) => {
+                let has_metal_cp = u64::from(!restored_host_cp.is_empty());
+                let tx_id = st.next_parallel_restore_tx_id.wrapping_add(1).max(1);
+                st.next_parallel_restore_tx_id = tx_id;
+                st.pending_parallel_restore = Some(PendingParallelRestore {
+                    tx_id,
+                    machine,
+                    metal_shm: restored_shm,
+                    metal_host_checkpoint: restored_host_cp,
+                });
+                let meta = [
+                    ram_ptr as u64,
+                    ram_size as u64,
+                    u64::from(reused),
+                    num_vcpus as u64,
+                    has_metal_cp,
+                    hdr.version as u64,
+                    tx_id as u64,
+                ];
+                for (i, v) in meta.into_iter().enumerate() {
+                    unsafe { out_meta_ptr.add(i).write_unaligned(v) };
+                }
+                0
+            }
+            Err(e) => {
+                let code = classify_restore_error(&e, metal_env_failure);
+                st.reusable_ram = reusable_ram;
+                st.reusable_metal_shm = reusable_shm;
+                st.set_error(e);
+                code
+            }
+        }
+    })
+}
+
+/// Commit a pending parallel snapshot restore matching `tx_id` after all RAM chunks pass CRC32.
+/// Registers the restored `SmpMachine` globally and installs Metal SHM/checkpoint buffers.
+#[no_mangle]
+pub extern "C" fn vm_restore_snapshot_parallel_commit(tx_id: u32) -> i32 {
+    try_with_state(-1, |st| {
+        st.last_error.clear();
+        if tx_id == 0
+            || st
+                .pending_parallel_restore
+                .as_ref()
+                .is_none_or(|p| p.tx_id != tx_id)
+        {
+            return st.set_error(format!(
+                "parallel restore transaction {tx_id} is missing or superseded"
+            ));
+        }
+        let pending = st
+            .pending_parallel_restore
+            .take()
+            .expect("pending restore verified above");
+        if let ActiveMachine::Smp(ref arc) = pending.machine {
+            arc.shared.clock.set_wall_clock_enabled(true);
+            let _ = register_smp_machine(Arc::clone(arc));
+        }
+        st.machine = Some(pending.machine);
+        st.metal_shm = pending.metal_shm;
+        st.metal_host_checkpoint = pending.metal_host_checkpoint;
+        0
+    })
+}
+
+/// Abort a pending parallel snapshot restore matching `tx_id` and park its GuestRam/SHM for reuse.
+/// No-op when `tx_id` does not match the active pending transaction.
+#[no_mangle]
+pub extern "C" fn vm_restore_snapshot_parallel_abort(tx_id: u32) -> i32 {
+    try_with_state(0, |st| {
+        if tx_id == 0 {
+            return 0;
+        }
+        i32::from(st.abort_pending_parallel_restore(Some(tx_id)))
+    })
 }

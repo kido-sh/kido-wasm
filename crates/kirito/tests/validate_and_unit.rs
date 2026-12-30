@@ -1387,3 +1387,338 @@ fn test_smp_inline_dsb_and_sev_v8_runtime_semantics() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("SMP_DSB_SEV_OK"));
 }
+
+#[test]
+fn test_pauth_hint_and_1src_folding_respects_pauth_enabled_gate() {
+    // ARM64e sequence: PACIASP, PACIBSP, AUTIASP, AUTIBSP, XPACLRI, PACM, BTI c,
+    // PACIA x16, x17; AUTIA x16, x17; XPACI x16; PACGA x18, x19, x20;
+    // LDRAA x1, [x2, #8]; RETAA
+    let insns: [u32; 13] = [
+        0xD503_233F, // paciasp
+        0xD503_237F, // pacibsp
+        0xD503_23BF, // autiasp
+        0xD503_23FF, // autibsp
+        0xD503_20FF, // xpaclri
+        0xD503_24FF, // pacm
+        0xD503_245F, // bti c
+        0xDAC1_0230, // pacia x16, x17
+        0xDAC1_1230, // autia x16, x17
+        0xDAC1_43F0, // xpaci x16
+        0x9AD4_3272, // pacga x18, x19, x20
+        0xF820_1441, // ldraa x1, [x2, #8]
+        0xD65F_0BFF, // retaa
+    ];
+    let code = pack_insns(&insns);
+
+    // 1. PAuth inactive (default): all PAC ops fold natively; 1-src PAC & PACGA inputs are not promoted.
+    let cfg_off = kido_kirito::cfg::build_page_cfg_with_opts(
+        &code,
+        0x0000_0001_0000_0000,
+        4096,
+        &[0],
+        kido_kirito::cfg::CfgOptions {
+            max_blocks: 64,
+            max_insns_per_block: 128,
+            enable_simd: true,
+            fp_trapped: false,
+            enable_structured_loops: true,
+            pauth_enabled: false,
+        },
+    );
+    assert_eq!(cfg_off.used_gprs & (1 << 16), 0, "folded pacia/autia/xpaci must not mark x16 used");
+    assert_eq!(cfg_off.used_gprs & (1 << 17), 0, "folded pacia/autia must not mark x17 used");
+    assert_eq!(cfg_off.used_gprs & (1 << 19), 0, "folded pacga must not mark rn x19 used");
+    assert_eq!(cfg_off.used_gprs & (1 << 20), 0, "folded pacga must not mark rm x20 used");
+    assert_ne!(cfg_off.written_gprs & (1 << 18), 0, "folded pacga must mark rd x18 written");
+
+    let opts_off = CompileOptions {
+        base_va: 0x0000_0001_0000_0000,
+        page_size: 4096,
+        entry_offsets: vec![0],
+        side_exit_slow_mem: true,
+        pauth_enabled: false,
+        ..Default::default()
+    };
+    let c_off = compile_page(&code, &opts_off).expect("compile pauth_enabled=false failed");
+    validate_wasm_structure(&c_off.wasm_bytes).expect("wasm invalid for pauth_enabled=false");
+    assert_eq!(c_off.stats.num_fallbacks, 0, "all PAC ops must fold with zero fallbacks when PAuth disabled");
+    assert_eq!(c_off.stats.num_pauth_nops, 10, "expected 6 hints + 3 1-src PAC + 1 PACGA counted");
+
+    // 2. PAuth active: every PAC instruction delegates to interpreter while BTI c remains native.
+    let opts_on = CompileOptions {
+        pauth_enabled: true,
+        ..opts_off.clone()
+    };
+    let c_on = compile_page(&code, &opts_on).expect("compile pauth_enabled=true failed");
+    validate_wasm_structure(&c_on.wasm_bytes).expect("wasm invalid for pauth_enabled=true");
+    assert_eq!(c_on.stats.num_pauth_nops, 0, "must never fold PAC ops when pauth_enabled=true");
+    assert_eq!(
+        c_on.stats.num_fallbacks, 12,
+        "all 12 PAC ops (6 hints + 3 1-src + PACGA + LDRAA + RETAA) must delegate when PAuth enabled"
+    );
+    assert_eq!(c_on.stats.num_native_insns, 1, "only BTI c should remain native");
+
+    // 3. Strict PAuth predicate precision: unallocated Rn != 31 on PACIZA (opcode 0b001000) and
+    //    invalid op4 != 31 on BRAAZ (opc 0) must NOT match PAuth predicates or fold.
+    let unalloc_paciza = 0xDAC1_2000u32; // opcode=0b001000, rn=0 != 31
+    assert!(
+        !kido_kirito::cfg::is_pauth_1src_insn(unalloc_paciza),
+        "PACIZA with Rn != 31 must not match is_pauth_1src_insn"
+    );
+    let invalid_braaz = 0xD61F_0800u32; // opc=0, op3=2, op4=0 != 31
+    assert!(
+        !kido_kirito::cfg::is_pauth_branch(invalid_braaz),
+        "BRAAZ with op4 != 31 must not match is_pauth_branch"
+    );
+    let unalloc_compiled =
+        compile_page(&pack_insns(&[unalloc_paciza, 0xD65F_03C0]), &opts_off).expect("compile unalloc paciza");
+    assert_eq!(unalloc_compiled.stats.num_pauth_nops, 0);
+    assert_eq!(unalloc_compiled.stats.num_fallbacks, 1);
+}
+
+#[test]
+fn test_nzcv_liveness_read_only_and_dead_xzr_flag_elision() {
+    // 1. Read-only NZCV unit (`B.NE` + `CSEL`): reads NZCV, never writes NZCV -> omits l_fl_* & pstate store!
+    let ro_insns: [u32; 4] = [
+        0x5400_0041, // b.ne +8
+        0x9A81_0000, // csel x0, x0, x1, eq
+        0x9100_0400, // add x0, x0, #1
+        0xD65F_03C0, // ret
+    ];
+    let ro_code = pack_insns(&ro_insns);
+    let ro_cfg = kido_kirito::cfg::build_page_cfg(&ro_code, 0x1_0000_0000, 4096, &[0], 64, 128, true, false, true);
+    assert!(ro_cfg.uses_nzcv, "read-only B.NE/CSEL page must still read l_nzcv");
+    assert!(!ro_cfg.writes_nzcv, "read-only B.NE/CSEL page must have writes_nzcv=false");
+
+    // 2. Partial flag writer (`CFINV` = 0xD500_401F, `SETF8` = 0x3A00_080D) must NOT falsely kill live-in NZCV!
+    let partial_insns: [u32; 3] = [
+        0xD500_401F, // cfinv (flips C only, preserves N/Z/V)
+        0x3A00_080D, // setf8 w0 (writes N/Z only, preserves C/V)
+        0xD65F_03C0, // ret
+    ];
+    let partial_cfg = kido_kirito::cfg::build_page_cfg(
+        &pack_insns(&partial_insns),
+        0x1_0000_0000,
+        4096,
+        &[0],
+        64,
+        128,
+        true,
+        false,
+        true,
+    );
+    assert!(partial_cfg.nzcv_live_in[0], "partial flag writers must keep NZCV live-in");
+
+    // 3. Dead XZR-dest flag setters followed by unconditional clobber (`SUBS x0, x1, #1`) -> 0 Wasm ops!
+    //    Placing dead `ADCS XZR` AFTER `CMP` also verifies dead `ADCS XZR` does not keep prior carry live.
+    let dead_insns: [u32; 8] = [
+        0xB100_043F, // cmn  x1, #1          (dead)
+        0xF240_003F, // tst  x1, #1          (dead)
+        0xEA02_003F, // tst  x1, x2          (dead)
+        0xAB02_043F, // cmn  x1, x2, lsl #1  (dead)
+        0xEB22_403F, // cmp  x1, w2, uxtw    (dead even before dead adcs xzr!)
+        0xBA02_003F, // adcs xzr, x1, x2     (dead; must not keep carry live!)
+        0xF100_0420, // subs x0, x1, #1      (clobbers NZCV)
+        0xD65F_03C0, // ret
+    ];
+    let dead_code = pack_insns(&dead_insns);
+    let opts = CompileOptions {
+        base_va: 0x1_0000_0000,
+        page_size: 4096,
+        entry_offsets: vec![0],
+        side_exit_slow_mem: true,
+        ..Default::default()
+    };
+    let compiled = compile_page(&dead_code, &opts).expect("dead XZR flag compile failed");
+    validate_wasm_structure(&compiled.wasm_bytes).expect("dead XZR flag wasm invalid");
+    assert_eq!(compiled.stats.num_fallbacks, 0);
+    assert_eq!(
+        compiled.stats.num_dead_nzcv_elims, 6,
+        "expected all 6 dead XZR flag elisions (including cmp before dead adcs xzr)"
+    );
+
+    // 4. EL0 `MRS TPIDR_EL1` traps via interpreter and must keep NZCV live-in, whereas EL1 inlines it.
+    let mrs_tpidr = pack_insns(&[0xD538_D080, 0xF100_0400, 0xD65F_03C0]); // mrs x0, tpidr_el1; subs x0, x0, #1; ret
+    let cfg_el0 = kido_kirito::cfg::build_page_cfg(&mrs_tpidr, 0x0000_0001_0000_0000, 4096, &[0], 64, 128, true, false, true);
+    let cfg_el1 = kido_kirito::cfg::build_page_cfg(&mrs_tpidr, 0xFFFF_FE00_0000_0000, 4096, &[0], 64, 128, true, false, true);
+    assert!(cfg_el0.nzcv_live_in[0], "EL0 MRS TPIDR_EL1 traps and must keep NZCV live-in");
+    assert!(!cfg_el1.nzcv_live_in[0], "EL1 MRS TPIDR_EL1 inlines and does not observe NZCV");
+
+    // 5. `nzcv_pure_kill_in_block` is true for pure ALU kill blocks and false when a memory op precedes the kill.
+    let pure_kill_code = pack_insns(&[0x9100_0400, 0xF100_0400, 0xD65F_03C0]); // add; subs; ret
+    let mem_kill_code = pack_insns(&[0xF940_0020, 0xF100_0400, 0xD65F_03C0]); // ldr; subs; ret
+    let cfg_pure = kido_kirito::cfg::build_page_cfg(&pure_kill_code, 0x1_0000_0000, 4096, &[0], 64, 128, true, false, true);
+    let cfg_mem = kido_kirito::cfg::build_page_cfg(&mem_kill_code, 0x1_0000_0000, 4096, &[0], 64, 128, true, false, true);
+    assert!(cfg_pure.nzcv_pure_kill_in_block[0], "pure ALU prefix + live kill must set nzcv_pure_kill_in_block");
+    assert!(!cfg_mem.nzcv_pure_kill_in_block[0], "load before kill can fault/side-exit and must clear nzcv_pure_kill_in_block");
+}
+
+#[test]
+fn test_shared_multi_pic_tail_call_and_sentinel_guard_v8() {
+    // Multi-PIC page with 3 independent functions ending in RET (triggers `use_shared_pic_tail_call`)
+    // and single-PIC page (triggers direct 2-way inline PIC with Way-0 slot!=0 guard).
+    let multi_insns: [u32; 9] = [
+        0x9100_0400, 0xD65F_03C0, 0xD503_201F, // fn0 @ +0:  add x0, x0, #1; ret; nop
+        0x9100_0800, 0xD65F_03C0, 0xD503_201F, // fn1 @ +12: add x0, x0, #2; ret; nop
+        0x9100_0C00, 0xD65F_03C0, 0xD503_201F, // fn2 @ +24: add x0, x0, #3; ret; nop
+    ];
+    let single_insns: [u32; 2] = [0x9100_0400, 0xD65F_03C0];
+
+    for &memory64 in &[false, true] {
+        let m_opts = CompileOptions {
+            base_va: 0x1_0000_0000,
+            page_size: 4096,
+            entry_offsets: vec![0, 12, 24],
+            enable_tail_call_chaining: true,
+            chain_mode: ChainMode::ExactPc,
+            side_exit_slow_mem: true,
+            memory64,
+            ..Default::default()
+        };
+        let multi = compile_page(&pack_insns(&multi_insns), &m_opts).expect("multi-PIC compile failed");
+        let single = compile_page(
+            &pack_insns(&single_insns),
+            &CompileOptions {
+                entry_offsets: vec![0],
+                ..m_opts
+            },
+        )
+        .expect("single-PIC compile failed");
+        assert_eq!(multi.stats.num_pic_sites, 3);
+        assert_eq!(single.stats.num_pic_sites, 1);
+
+        let multi_hex: String = multi.wasm_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let single_hex: String = single.wasm_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let mem_decl = if memory64 {
+            "new WebAssembly.Memory({ initial: 64n, address: 'i64' })"
+        } else {
+            "new WebAssembly.Memory({ initial: 64 })"
+        };
+        let tbl_decl = if memory64 {
+            "new WebAssembly.Table({ initial: 16n, element: 'anyfunc', address: 'i64' })"
+        } else {
+            "new WebAssembly.Table({ initial: 16, element: 'anyfunc' })"
+        };
+        let cpu_arg = if memory64 { "BigInt(CPU)" } else { "CPU" };
+        let zero_ptr = if memory64 { "0n" } else { "0" };
+
+        let script = format!(
+            r#"
+            const fromHex = (h) => Uint8Array.from(h.match(/../g).map(x => parseInt(x, 16)));
+            const memory = {mem_decl};
+            const jit_table = {tbl_decl};
+            const dv = new DataView(memory.buffer);
+            const CPU = 0x1000;
+            const CHAIN = 0x10000;
+            const env = {{
+                memory, jit_table,
+                jit_slow_load: () => 0n, jit_slow_store: () => 0,
+                jit_slow_load_v128: () => 0, jit_slow_store_v128: () => 0,
+                jit_interp_one: () => 0, jit_dc_zva: () => 0, jit_tlb_refill: () => {zero_ptr},
+            }};
+            const instMulti = new WebAssembly.Instance(new WebAssembly.Module(fromHex("{multi_hex}")), {{ env }});
+            const instSingle = new WebAssembly.Instance(new WebAssembly.Module(fromHex("{single_hex}")), {{ env }});
+            jit_table.set({slot1}, instMulti.exports.run);
+            jit_table.set({slot2}, instSingle.exports.run);
+
+            function initCpu(pc, lr, epoch) {{
+                new Uint8Array(memory.buffer, CPU, 992).fill(0);
+                dv.setBigUint64(CPU + {off_lr}, lr, true);
+                dv.setBigUint64(CPU + {off_pc}, pc, true);
+                dv.setInt32(CPU + {off_budget}, 100, true);
+                dv.setUint32(CPU + {off_epoch}, epoch, true);
+                dv.setUint32(CPU + {off_kepoch}, epoch, true);
+                dv.setUint32(CPU + {off_chain32}, CHAIN, true);
+                dv.setBigUint64(CPU + {off_chain64}, BigInt(CHAIN), true);
+            }}
+
+            // 1. Sentinel safety: RET to u64::MAX when epoch == 0 MUST exit with EXIT_BRANCH_MISS (2), never trap slot 0!
+            for (const [label, inst] of [["single", instSingle], ["multi", instMulti]]) {{
+                initCpu(0x100000000n, 0xFFFFFFFFFFFFFFFFn, 0);
+                const r = inst.exports.run({cpu_arg}, 0);
+                if (r !== 2) throw new Error(label + " sentinel expected EXIT_BRANCH_MISS(2), got " + r);
+            }}
+
+            // 2. Multi-PIC shared tail-call chaining: fn0 (add +1) -> chains via jit_chain to fn2 (add +3) -> exits!
+            const targetVa = 0x100000018n; // fn2 (+24)
+            const h = Number((((targetVa >> 2n) + (targetVa >> 14n) * 40503n) & BigInt({chain_mask})));
+            const e = CHAIN + h * 16;
+            dv.setBigUint64(e + 0, targetVa, true);
+            dv.setUint32(e + 8, 1, true); // slot 1 -> instMulti.exports.run
+            dv.setUint32(e + 12, 7, true); // epoch 7
+            // First call populates PIC site 0 via jit_chain; second call hits PIC site 0 directly!
+            for (let pass = 0; pass < 2; pass++) {{
+                if (pass === 1) dv.setBigUint64(e + 0, 0n, true); // wipe chain table to PROVE PIC hit!
+                initCpu(0x100000000n, targetVa, 7);
+                const r = instMulti.exports.run({cpu_arg}, 0);
+                // fn0 adds 1 and tail-calls fn2 via jit_chain (pass 0) or PIC site 0 (pass 1) until budget expires.
+                if (r !== 0 && r !== 2) throw new Error("pass " + pass + " unexpected reason=" + r);
+                const x0 = dv.getBigUint64(CPU + 0, true);
+                if (x0 < 4n) throw new Error("pass " + pass + " expected tail-call chain x0>=4, got " + x0);
+            }}
+            console.log("PIC_OK");
+            "#,
+            slot1 = if memory64 { "1n" } else { "1" },
+            slot2 = if memory64 { "2n" } else { "2" },
+            off_lr = off_x(30),
+            off_pc = OFF_PC,
+            off_budget = OFF_INSN_BUDGET,
+            off_epoch = OFF_JIT_EPOCH,
+            off_kepoch = OFF_JIT_KERNEL_EPOCH,
+            off_chain32 = OFF_JIT_CHAIN_PTR,
+            off_chain64 = OFF_JIT_CHAIN_PTR64,
+            chain_mask = JIT_CHAIN_MASK,
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node available for multi-PIC test");
+        assert!(
+            out.status.success(),
+            "V8 multi-PIC test (memory64={memory64}) failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("PIC_OK"));
+    }
+}
+
+#[test]
+fn test_dead_epilogue_omission_validates_all_modes() {
+    // Pure ALU halt page (zero TailCallExit, zero BudgetExit, zero SlowMemExit, zero FaultExit)
+    // and memory load/store page validated across all mode combinations in V8.
+    let alu_halt = pack_insns(&[0x9100_0400, 0xD400_0002]); // add x0, x0, #1; hvc #0
+    let mem_halt = pack_insns(&[0xF940_0020, 0xF900_0420, 0xD400_0002]); // ldr/str; hvc #0
+    let mut hexes = Vec::new();
+    for code in [&alu_halt, &mem_halt] {
+        for &side_exit in &[false, true] {
+            for &memory64 in &[false, true] {
+                for &refill in &[false, true] {
+                    let opts = CompileOptions {
+                        base_va: 0x1_0000_0000,
+                        page_size: 4096,
+                        entry_offsets: vec![0],
+                        side_exit_slow_mem: side_exit,
+                        memory64,
+                        enable_tlb_refill: refill,
+                        ..Default::default()
+                    };
+                    let c = compile_page(code, &opts).expect("epilogue mode compile failed");
+                    hexes.push(c.wasm_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                }
+            }
+        }
+    }
+    let joined = hexes.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(",");
+    let script = format!(
+        "for (const h of [{joined}]) new WebAssembly.Module(Uint8Array.from(h.match(/../g).map(x => parseInt(x, 16)))); console.log('ALL_VALID');"
+    );
+    let out = std::process::Command::new("node").arg("-e").arg(&script).output().unwrap();
+    assert!(
+        out.status.success(),
+        "V8 validation failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ALL_VALID"));
+}

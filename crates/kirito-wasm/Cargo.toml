@@ -1,0 +1,13 @@
+[package]
+name = "kido-kirito-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone pure-Rust WebAssembly entrypoint for the off-vCPU Kirito JIT compiler worker"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kido-kirito = { path = "../kirito" }

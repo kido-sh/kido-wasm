@@ -13,6 +13,8 @@ Clean-room, Apache-2.0 full-system ARMv8-A (AArch64) emulator and WebAssembly VM
 - `crates/snapshot` (`kido-snapshot`): Versioned, dual-CRC32-checksummed binary warm-boot snapshot format (`KWSN`) with sparse 4 KiB RAM page bitmap, idle `VirtioMetal` BAR4 preservation, streaming pure-Rust compression (`deflate`, `lz4`, `raw`), and sparse 256 KiB chunked disk packing with 4 KiB copy-on-write dirty overlay.
 - `crates/cli-runner` (`kido-wasm-cli` / `kido-wasm-run`): Native CLI runner supporting cold boot, `--save-snapshot` / `--snapshot-wait`, sub-200ms `--restore-snapshot`, `--pack-disk`, and native `wgpu` Metal execution (`--gpu`).
 - `crates/wasm-entry` (`kido-wasm-entry`): Raw `extern "C"` ABI WebAssembly `cdylib` targeting `wasm32-unknown-unknown` with zero `wasm-bindgen-cli` dependency, integrating warm snapshot restore, cold boot, on-demand disk chunk fetching, Wisp networking, and async WebGPU Metal bridge exports.
+- `crates/kirito-wasm` (`kido-kirito-wasm`): Standalone private-memory `wasm32-unknown-unknown` Kirito snapshot compiler (`kido_kirito_compiler.wasm`) executed on a dedicated off-vCPU Web Worker for SMP guests.
+- `crates/lz4-simd` (`kido-lz4-simd`): Wasm-SIMD128 zero-page scanner and chunked LZ4 codec (`kido_lz4_simd.wasm`) driving parallel browser snapshot save and instant resume.
 - `demos/metal-demo/`: Portable arm64 Objective-C and Metal 4 compute demo (64x64 `matmul` verification and 24-bit TrueColor Mandelbrot) packaged as a real `.metallib`.
 - `web/`: Cloudflare Pages dark-themed browser playground (`play.kido.sh`) powered by `ghostty-web` (MIT `libghostty` Wasm terminal), WebGPU Metal bridge, OPFS snapshot caching, COOP/COEP/CORP isolation headers, Instant warm-snapshot boot, Cold Boot mode, and a Wasm64 ARM64 UEFI Windows 11 BYO mode ([docs/windows11-arm64.md](docs/windows11-arm64.md)).
 - `worker/`: Optional zero-VPS Cloudflare Workers Wisp v1 TCP relay (`cloudflare:sockets`) with SSRF protection and `Origin`/port allowlists.
@@ -44,11 +46,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 node worker/test.mjs
 ```
 
-Build the native CLI runner and WebAssembly module:
+Build the native CLI runner and WebAssembly modules:
 
 ```sh
 cargo build --release -p kido-wasm-cli
-cargo build --target wasm32-unknown-unknown --release -p kido-wasm-entry
+bash scripts/build-wasm-smp.sh
 ```
 
 ## Warm Snapshots and Sparse Disk Packing
@@ -71,10 +73,12 @@ Restore natively in under 200 ms without cold-booting XNU:
 
 ## Browser Playground (`web/`)
 
-Copy the compiled Wasm module and build the static bundle (`web/dist/`):
+Copy the compiled Wasm modules (handled automatically by `bash scripts/build-wasm-smp.sh`) and build the static bundle (`web/dist/`):
 
 ```sh
 cp target/wasm32-unknown-unknown/release/kido_wasm_entry.wasm web/public/kido_wasm_entry.wasm
+cp target/wasm32-unknown-unknown/release/kido_kirito_wasm.wasm web/public/kido_kirito_compiler.wasm
+cp target/wasm32-simd/wasm32-unknown-unknown/release/kido_lz4_simd.wasm web/public/kido_lz4_simd.wasm
 cd web
 npm ci
 npm run build

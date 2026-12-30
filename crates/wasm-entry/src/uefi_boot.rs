@@ -197,6 +197,7 @@ pub unsafe extern "C" fn vm_boot_uefi(
     try_with_state(-1, |st| {
         st.last_error.clear();
         clear_smp_machine();
+        st.clear_parallel_snapshot_state();
         st.machine = None;
         st.metal_shm = None;
         st.reusable_ram = None;

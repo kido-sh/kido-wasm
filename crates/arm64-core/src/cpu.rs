@@ -542,6 +542,17 @@ impl Cpu {
         (self.sys.sctlr_el1 & 1) != 0
     }
 
+    /// Compile-time architectural `FEAT_PAuth` activity flag.
+    /// `ID_AA64ISAR1_EL1.{APA,API,GPA,GPI}` are currently 0 (direct PAuth pass-through), so
+    /// `SCTLR_EL1.{EnIA,EnIB,EnDA,EnDB}` do not sign or authenticate pointers.
+    pub const PAUTH_ACTIVE: bool = false;
+
+    /// Returns true if architectural pointer authentication (`FEAT_PAuth`) is active for the guest.
+    #[inline(always)]
+    pub const fn pauth_active(&self) -> bool {
+        Self::PAUTH_ACTIVE
+    }
+
     #[inline(always)]
     pub fn active_asid(&self) -> u16 {
         if (self.sys.tcr_el1 & (1 << 22)) != 0 {

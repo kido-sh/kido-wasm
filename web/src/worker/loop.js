@@ -3,7 +3,13 @@
 import { INITIAL_WISP_CREDITS, LocalKlMirrorHandler, encodeWispContinue } from "../kl-mirror.js";
 import { normalizeColdAutoCommand } from "../mips-hud.js";
 import { toPtr } from "../wasm64-abi.js";
-import { pollJitRuntime } from "./jit-compiler.js";
+import {
+  cancelPendingJitCompiles,
+  drainReadyCompiledJitUnits,
+  hasReadyCompiledJitUnits,
+  pollJitRuntime,
+  setJitResultsReadyHook,
+} from "./jit-compiler.js";
 import {
   drainMetalInputToWasm,
   emitGpuSurfaceState,
@@ -30,13 +36,18 @@ import {
   STATS_INTERVAL_MS,
   TARGET_BATCH_MS,
   copyIntoWasm,
+  disposeSnapshotCodecPool,
   readCpuDiagnostics,
   readJitStats,
   readStats,
   st,
   textEncoder,
 } from "./state.js";
-import { readSmpTelemetry, teardownSecondaryWorkersAsync } from "./wasm-runtime.js";
+import {
+  parkSecondaryWorkersForFastRestore,
+  readSmpTelemetry,
+  teardownSecondaryWorkersAsync,
+} from "./wasm-runtime.js";
 import {
   connectWisp,
   disconnectWisp,
@@ -66,7 +77,7 @@ export function clearColdAutoCommand() {
 
 export function pushConsoleInputBytes(bytes) {
   if (!st.running || !st.wasmExports || !bytes || bytes.byteLength === 0) return false;
-  if (st.stepInFlight) {
+  if (st.stepInFlight || st.pausedForSnapshot) {
     st.pendingConsoleInputChunks.push(new Uint8Array(bytes));
     st.interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
     st.idleSinceMs = 0;
@@ -90,8 +101,99 @@ export function pushConsoleInputBytes(bytes) {
   return true;
 }
 
+const MAX_PENDING_VIRTIO_INPUT_EVENTS = 2048;
+
+export function pushVirtioInputEvent(ev) {
+  if (!st.wasmExports || !ev) return false;
+  if (st.stepInFlight || st.pausedForSnapshot) {
+    const q = st.pendingVirtioInputEvents;
+    // Coalesce consecutive button-less absolute pointer moves while paused.
+    if (
+      ev.kind === "pointer" &&
+      ev.buttonCode === 0 &&
+      q.length > 0 &&
+      q[q.length - 1].kind === "pointer" &&
+      q[q.length - 1].buttonCode === 0
+    ) {
+      q[q.length - 1] = ev;
+      return true;
+    }
+    if (q.length < MAX_PENDING_VIRTIO_INPUT_EVENTS) {
+      q.push(ev);
+    } else {
+      // Never drop key/button releases (prevents stuck keys or buttons after snapshot save).
+      const isRelease =
+        (ev.kind === "key" && ev.pressed === 0) ||
+        (ev.kind === "pointer" && ev.buttonCode !== 0 && ev.buttonState === 0);
+      if (isRelease) {
+        const dropIdx = q.findIndex((e) => e.kind === "pointer" && e.buttonCode === 0);
+        if (dropIdx >= 0) {
+          q.splice(dropIdx, 1);
+        } else {
+          const nonRelIdx = q.findIndex(
+            (e) =>
+              !(e.kind === "key" && e.pressed === 0) &&
+              !(e.kind === "pointer" && e.buttonCode !== 0 && e.buttonState === 0),
+          );
+          q.splice(nonRelIdx >= 0 ? nonRelIdx : 0, 1);
+        }
+        q.push(ev);
+      }
+    }
+    return true;
+  }
+  if (ev.kind === "key") {
+    if (!st.wasmExports.vm_virtio_input_key) return false;
+    st.wasmExports.vm_virtio_input_key(ev.linuxCode >>> 0, ev.pressed >>> 0);
+    st.ramfbPresenter?.noteInput(performance.now());
+    st.interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
+    st.idleSinceMs = 0;
+    setJitCompilePaused(false);
+    wakeFromIdle();
+    return true;
+  }
+  if (ev.kind === "pointer") {
+    if (!st.wasmExports.vm_virtio_input_pointer_abs) return false;
+    st.wasmExports.vm_virtio_input_pointer_abs(
+      ev.xAbs >>> 0,
+      ev.yAbs >>> 0,
+      ev.buttonCode >>> 0,
+      ev.buttonState ? 1 : 0,
+    );
+    st.ramfbPresenter?.noteInput(performance.now());
+    if (ev.buttonCode !== 0 || st.lastIdle) {
+      st.interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
+    }
+    st.idleSinceMs = 0;
+    setJitCompilePaused(false);
+    wakeFromIdle();
+    return true;
+  }
+  if (ev.kind === "scroll") {
+    if (!st.wasmExports.vm_virtio_input_scroll) return false;
+    st.wasmExports.vm_virtio_input_scroll(ev.dx | 0, ev.dy | 0);
+    st.ramfbPresenter?.noteInput(performance.now());
+    st.interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
+    st.idleSinceMs = 0;
+    setJitCompilePaused(false);
+    wakeFromIdle();
+    return true;
+  }
+  return false;
+}
+
 export function flushPendingIngressToWasm() {
-  if (st.stepInFlight || !st.wasmExports) return;
+  if (st.stepInFlight || st.pausedForSnapshot || !st.wasmExports) return;
+  if (st.pendingVisibilitySync) {
+    st.pendingVisibilitySync = false;
+    st.wasmExports.vm_smp_set_hidden?.(st.pageHidden ? 1 : 0);
+    if (!st.pageHidden && st.running) {
+      pollNetworkClock(performance.now(), true);
+      st.wasmExports.vm_smp_wake_all?.();
+      wakeFromIdle();
+      scheduleStatsTick(STATS_INTERVAL_MS);
+    }
+  }
   if (st.pendingConsoleInputChunks.length > 0) {
     const chunks = st.pendingConsoleInputChunks.splice(0);
     for (const chunk of chunks) {
@@ -108,6 +210,12 @@ export function flushPendingIngressToWasm() {
     const batches = st.pendingGpuInputChunks.splice(0);
     for (const batch of batches) {
       pushInputBytesToWasm(batch);
+    }
+  }
+  if (st.pendingVirtioInputEvents.length > 0) {
+    const events = st.pendingVirtioInputEvents.splice(0);
+    for (const ev of events) {
+      pushVirtioInputEvent(ev);
     }
   }
 }
@@ -272,6 +380,13 @@ export function setPageVisibility(hidden) {
     sw.worker.postMessage({ type: "visibility", hidden: st.pageHidden });
   }
   st.metalBridge?.setDisplayHidden?.(st.pageHidden);
+  if (st.pausedForSnapshot) {
+    st.pendingVisibilitySync = true;
+    if (st.pageHidden) {
+      stopStatsTimer();
+    }
+    return;
+  }
   if (!st.stepInFlight) {
     st.wasmExports?.vm_smp_set_hidden?.(st.pageHidden ? 1 : 0);
   }
@@ -393,7 +508,7 @@ export function scheduleNextStep(idle, delayOverrideMs) {
   }, delay);
 }
 
-export function stopLoop() {
+export function stopLoop({ preserveWarmWorkers = false, disposeCodecPool = false } = {}) {
   st.running = false;
   st.pausedForSnapshot = false;
   st.idleSinceMs = 0;
@@ -402,13 +517,20 @@ export function stopLoop() {
   st.hasSampledStats = false;
   setJitCompilePaused(false);
   clearColdAutoCommand();
-  const teardownPromise = teardownSecondaryWorkersAsync(true);
+  st.metalBootGen++;
+  const stopBootGen = st.metalBootGen;
+  const teardownPromise = preserveWarmWorkers
+    ? parkSecondaryWorkersForFastRestore(stopBootGen)
+    : teardownSecondaryWorkersAsync(true);
+  if (disposeCodecPool) {
+    disposeSnapshotCodecPool();
+  }
   st.prevPerCpuInsns.fill(0n);
   st.prevSmpStatsTimeMs = 0;
   st.lastPerCpuMips = [0];
   st.lastPerCpuStates = [0];
   st.lastIdleStatsSig = "";
-  st.metalBootGen++;
+  cancelPendingJitCompiles();
   st.uefiMode = false;
   st.ramfbPresenter?.reset();
   if (st.activeMetalSurfaces.size > 0) {
@@ -434,6 +556,8 @@ export function stopLoop() {
   st.pendingConsoleInputChunks.length = 0;
   st.pendingWispIngressFrames.length = 0;
   st.pendingGpuInputChunks.length = 0;
+  st.pendingVirtioInputEvents.length = 0;
+  st.pendingVisibilitySync = false;
   if (st.stepInFlight) {
     return Promise.all([teardownPromise, waitForStepIdle(5000)]);
   }
@@ -453,15 +577,21 @@ export function wakeFromIdle() {
   }
 }
 
+setJitResultsReadyHook(wakeFromIdle);
+
 export function pumpStep() {
   if (!st.running || st.pausedForSnapshot || !st.wasmExports || st.metalPumping || st.stepInFlight) return;
   flushPendingIngressToWasm();
   drainMetalInputToWasm();
+  if (hasReadyCompiledJitUnits()) {
+    drainReadyCompiledJitUnits();
+  }
   const t0 = performance.now();
   const baseBudget =
     st.interactiveBurstRemaining > 0 ? BATCH_INSNS_INITIAL : st.currentBatchInsns;
+  const inflightCap = st.jitOffVcpuActive ? 1_000_000 : 250_000;
   const batchBudget =
-    st.jitInFlightPages.size > 0 ? Math.min(baseBudget, 250_000) : baseBudget;
+    st.jitInFlightPages.size > 0 ? Math.min(baseBudget, inflightCap) : baseBudget;
   if (st.interactiveBurstRemaining > 0) {
     st.interactiveBurstRemaining--;
   }
@@ -758,6 +888,13 @@ export function emitStats(nowMs = performance.now(), force = false) {
     jitCodeBytes: st.jitCodeBytes,
     jitEvictions: st.jitEvictions,
     jitRecompiles: st.jitRecompiles,
+    jitOffVcpuActive: st.jitOffVcpuActive,
+    jitCompileCount: st.jitCompileCount,
+    jitVcpu0CompileMs: st.jitVcpu0CompileMs,
+    jitVcpu0InstallMs: st.jitVcpu0InstallMs,
+    jitWorkerCompileMs: st.jitWorkerCompileMs,
+    jitStaleDropped: st.jitStaleDropped,
+    jitInFlight: st.jitInFlightPages.size,
     kiritoFeatureMask: st.activeKiritoFeatureMask,
     jspiEnabled: st.jspiEnabled,
     jspiDiskMisses: st.jspiDiskMisses,

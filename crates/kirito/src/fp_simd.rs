@@ -700,6 +700,7 @@ impl<'a> CompilerCtx<'a> {
                         return false;
                     }
                     if !nzcv_live_after {
+                        self.lazy_flags = LazyFlags::Materialized;
                         self.stats.num_dead_nzcv_elims += 1;
                         return true;
                     }
@@ -752,6 +753,7 @@ impl<'a> CompilerCtx<'a> {
                             return false;
                         }
                         if !nzcv_live_after {
+                            self.lazy_flags = LazyFlags::Materialized;
                             self.stats.num_dead_nzcv_elims += 1;
                             return true;
                         }
@@ -1152,7 +1154,7 @@ impl<'a> CompilerCtx<'a> {
     /// Cold inline `jit_interp_one` fallback for extreme-exponent `f64` FMA.
     fn emit_interp_fallback_inline_fp(&mut self, pc: u64) {
         self.block_mem_anchor = None;
-        use crate::abi::{OFF_EXIT_REASON, OFF_INSN_BUDGET, OFF_INSN_COUNT, OFF_PC, OFF_PSTATE, OFF_SP_ACTIVE, off_x};
+        use crate::abi::{OFF_EXIT_REASON, OFF_INSN_BUDGET, OFF_INSN_COUNT, OFF_PC, OFF_SP_ACTIVE, off_x};
         use crate::compile::FN_INTERP_ONE;
 
         let saved_lazy = self.lazy_flags;
@@ -1179,16 +1181,7 @@ impl<'a> CompilerCtx<'a> {
                 }
             }
         }
-        if let Some(l_nzcv) = self.l_nzcv {
-            self.fb.local_get(self.l_cpu);
-            self.fb.local_get(self.l_cpu);
-            self.fb.i32_load(2, OFF_PSTATE);
-            self.fb.i32_const(0x0FFF_FFFF);
-            self.fb.i32_and();
-            self.fb.local_get(l_nzcv);
-            self.fb.i32_or();
-            self.fb.i32_store(2, OFF_PSTATE);
-        }
+        self.emit_flush_nzcv();
 
         // Save original insn_count -> l_t64_d, write accurate count BEFORE this insn for jit_interp_one
         self.fb.local_get(self.l_cpu);

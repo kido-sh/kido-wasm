@@ -1,18 +1,35 @@
-/* Live KWSN/KMGP snapshot save/restore, OPFS workspace persistence, and branch/fork management. */
+/* Live KWSN/KMGP snapshot save/restore, OPFS streaming persistence, and warm-doorbell branch switching. */
 
 import { PROD_KL_MIRROR_ORIGIN, assertTrustedKlMirrorBaseUrl } from "../kl-mirror.js";
 import { canUseSharedMemory, toUnsharedBytes } from "../mips-hud.js";
 import {
+  buildBranchFileNames,
+  buildWorkspaceFileNames,
   deleteOpfsBranchSnapshot,
-  loadOpfsBranchSnapshot,
+  openWorkspaceDir,
+  probeOpfsBranchSnapshot,
   saveOpfsBranchSnapshot,
   saveOpfsWorkspace,
+  writeWorkspaceMetaSidecar,
 } from "../opfs-workspace.js";
+import {
+  KWSN_COMPRESSION_LZ4_CHUNKED,
+  KWSN_HEADER_LEN,
+  SnapshotCorruptionError,
+} from "../snapshot/format.js";
+import {
+  captureParallelSnapshot,
+  createMemorySliceReader,
+  hasParallelSnapshotFfi,
+  restoreParallelSnapshotFromReader,
+} from "../snapshot/parallel-pipeline.js";
+import { openOpfsStreamReader } from "../snapshot/opfs-stream.js";
 import { toPtr } from "../wasm64-abi.js";
 import { resetJitPoolForNewVm } from "./jit-compiler.js";
 import {
   cancelScheduledStep,
   drainConsole,
+  flushPendingIngressToWasm,
   scheduleNextStep,
   startLoop,
   stopLoop,
@@ -33,19 +50,35 @@ import {
   SNAPSHOT_ERR_METAL_BUSY,
   assertTrustedAssetsBaseUrl,
   copyIntoWasm,
+  getOrCreateSnapshotCodecPool,
   readLastError,
   readStats,
   st,
 } from "./state.js";
-import { ensureWasm, spawnSecondaryWorkers } from "./wasm-runtime.js";
+import {
+  ensureWasm,
+  resumeOrRespawnSecondaryWorkers,
+  spawnSecondaryWorkers,
+} from "./wasm-runtime.js";
 import { validateWispUrl } from "./wisp-net.js";
 
+function wantsParallelLz4(compId, legacyLz4 = false) {
+  if (legacyLz4) return false;
+  if (compId !== COMPRESSION_ID.lz4 && compId !== COMPRESSION_ID["lz4-chunked"]) {
+    return false;
+  }
+  return hasParallelSnapshotFfi(st.wasmExports);
+}
+
 export async function prepareForkWorker(msg) {
-  const stopPromise = stopLoop();
+  const stopPromise = stopLoop({ disposeCodecPool: true });
   const myBootGen = st.metalBootGen;
   await stopPromise;
   if (myBootGen !== st.metalBootGen) return null;
   st.bootMode = "fork";
+  st.jitEnabledByConfig = Boolean(msg.enableJit);
+  st.kiritoFeatureOverrides =
+    msg.kiritoFeatures && typeof msg.kiritoFeatures === "object" ? msg.kiritoFeatures : null;
   st.forceSwBcByConfig = Boolean(msg.forceSwBc);
 
   if (!msg.diskManifest || typeof msg.diskManifest !== "object") {
@@ -168,10 +201,10 @@ export async function restoreMetalHostCheckpointIfPresent() {
   return await st.metalBridge.importCheckpoint(cpBytes);
 }
 
-export async function restoreSnapshotBytesInternal(snapBytes, expectedBootGen = st.metalBootGen) {
+async function ensureQuiescedBeforeRestore(expectedBootGen) {
   await st.secondaryTeardownChain;
   if (expectedBootGen !== st.metalBootGen || !st.wasmExports) {
-    return null;
+    return false;
   }
   if (
     typeof st.wasmExports.vm_smp_active_workers === "function" &&
@@ -179,15 +212,144 @@ export async function restoreSnapshotBytesInternal(snapBytes, expectedBootGen = 
   ) {
     throw new Error("Secondary SMP workers failed to exit before snapshot restore");
   }
+  return true;
+}
+
+/**
+ * Restore a `Lz4Chunked` snapshot directly from an OPFS file handle (or already-open reader)
+ * via streaming Wasm-SIMD128 decompression into GuestRam (zero full-file copy).
+ * Falls back cleanly to legacy full-buffer restore if the file is not `Lz4Chunked`.
+ *
+ * Always returns an explicit `{ restored, cancelled, gpuSummary }` object.
+ */
+export async function restoreOpfsStreamingSnapshotInternal(
+  dir,
+  fileName,
+  expectedBootGen = st.metalBootGen,
+  existingReader = null,
+) {
+  let reader = existingReader;
+  try {
+    if (!(await ensureQuiescedBeforeRestore(expectedBootGen))) {
+      return { restored: false, cancelled: true, gpuSummary: null };
+    }
+    if (!reader) {
+      reader = await openOpfsStreamReader(dir, fileName);
+    }
+    if (!hasParallelSnapshotFfi(st.wasmExports)) {
+      const bytes = await reader.readAt(0, reader.size);
+      await reader.close();
+      reader = null;
+      return await restoreSnapshotBytesInternal(bytes, expectedBootGen);
+    }
+    const codecPool = getOrCreateSnapshotCodecPool();
+    const res = await restoreParallelSnapshotFromReader({
+      reader,
+      wasmExports: st.wasmExports,
+      wasmMemory: st.wasmMemory,
+      codecPool,
+      readLastError,
+      checkCancelled: () => expectedBootGen !== st.metalBootGen || !st.wasmExports,
+    });
+    if (res.cancelled || expectedBootGen !== st.metalBootGen || !st.wasmExports) {
+      return { restored: false, cancelled: true, gpuSummary: null };
+    }
+    if (!res.handled) {
+      const bytes = await reader.readAt(0, reader.size);
+      await reader.close();
+      reader = null;
+      return await restoreSnapshotBytesInternal(bytes, expectedBootGen);
+    }
+    st.lastSnapshotTelemetry = {
+      op: "restore",
+      streaming: true,
+      codecWorkers: res.workerCount,
+      simdActive: res.simdActive,
+      ramReused: res.ramReused,
+      codecMs: res.codecMs,
+      totalMs: res.totalMs,
+      throughputMiBs: res.throughputMiBs,
+      snapshotBytes: res.snapshotBytes,
+    };
+    st.metalLastResetGen = st.wasmExports.vm_metal_reset_gen
+      ? st.wasmExports.vm_metal_reset_gen()
+      : 0n;
+    const gpuSummary = await restoreMetalHostCheckpointIfPresent();
+    return { restored: true, cancelled: false, gpuSummary };
+  } finally {
+    if (reader) {
+      await reader.close().catch(() => {});
+    }
+  }
+}
+
+/**
+ * Restore either a `Lz4Chunked` buffer (via Wasm-SIMD128 codec pool) or any legacy
+ * `.kwsn` v1/v2 (`Raw`/`Lz4`/`Deflate`/`Zstd`) or `KWSB` lazy bundle.
+ *
+ * Always returns an explicit `{ restored, cancelled, gpuSummary }` object.
+ */
+export async function restoreSnapshotBytesInternal(snapBytes, expectedBootGen = st.metalBootGen) {
+  if (!(await ensureQuiescedBeforeRestore(expectedBootGen))) {
+    return { restored: false, cancelled: true, gpuSummary: null };
+  }
+
+  // Fast path: parallel Wasm-SIMD128 restore for Lz4Chunked payloads.
+  if (
+    snapBytes.byteLength >= KWSN_HEADER_LEN &&
+    snapBytes[0] === 0x4b &&
+    snapBytes[1] === 0x57 &&
+    snapBytes[2] === 0x53 &&
+    snapBytes[3] === 0x4e &&
+    snapBytes[12] === KWSN_COMPRESSION_LZ4_CHUNKED &&
+    hasParallelSnapshotFfi(st.wasmExports)
+  ) {
+    const codecPool = getOrCreateSnapshotCodecPool();
+    const res = await restoreParallelSnapshotFromReader({
+      reader: createMemorySliceReader(snapBytes),
+      wasmExports: st.wasmExports,
+      wasmMemory: st.wasmMemory,
+      codecPool,
+      readLastError,
+      checkCancelled: () => expectedBootGen !== st.metalBootGen || !st.wasmExports,
+    });
+    if (res.cancelled || expectedBootGen !== st.metalBootGen || !st.wasmExports) {
+      return { restored: false, cancelled: true, gpuSummary: null };
+    }
+    if (res.handled) {
+      st.lastSnapshotTelemetry = {
+        op: "restore",
+        streaming: false,
+        codecWorkers: res.workerCount,
+        simdActive: res.simdActive,
+        ramReused: res.ramReused,
+        codecMs: res.codecMs,
+        totalMs: res.totalMs,
+        throughputMiBs: res.throughputMiBs,
+        snapshotBytes: res.snapshotBytes,
+      };
+      st.metalLastResetGen = st.wasmExports.vm_metal_reset_gen
+        ? st.wasmExports.vm_metal_reset_gen()
+        : 0n;
+      const gpuSummary = await restoreMetalHostCheckpointIfPresent();
+      return { restored: true, cancelled: false, gpuSummary };
+    }
+  }
+
+  // Legacy path: 100% backward compatible `.kwsn` v1/v2 (Raw/Lz4/Deflate/Zstd) & `KWSB`.
   if (st.wasmExports.vm_release_for_restore) {
     st.wasmExports.vm_release_for_restore();
   }
   let snapPtr = 0;
   try {
     snapPtr = copyIntoWasm(snapBytes);
-    const rc = st.wasmExports.vm_restore_snapshot(snapPtr, snapBytes.byteLength);
+    const rc = st.wasmExports.vm_restore_snapshot(snapPtr, snapBytes.byteLength) | 0;
     if (rc !== 0) {
-      throw new Error(`vm_restore_snapshot failed: ${readLastError()}`);
+      const msg = `vm_restore_snapshot failed: ${readLastError()}`;
+      if (rc === -3) {
+        throw new SnapshotCorruptionError(msg);
+      }
+      throw new Error(msg);
     }
   } finally {
     if (snapPtr) {
@@ -195,18 +357,26 @@ export async function restoreSnapshotBytesInternal(snapBytes, expectedBootGen = 
     }
   }
   if (expectedBootGen !== st.metalBootGen || !st.wasmExports) {
-    return null;
+    return { restored: false, cancelled: true, gpuSummary: null };
   }
-  st.metalLastResetGen = st.wasmExports.vm_metal_reset_gen ? st.wasmExports.vm_metal_reset_gen() : 0n;
-  return await restoreMetalHostCheckpointIfPresent();
+  st.metalLastResetGen = st.wasmExports.vm_metal_reset_gen
+    ? st.wasmExports.vm_metal_reset_gen()
+    : 0n;
+  const gpuSummary = await restoreMetalHostCheckpointIfPresent();
+  return { restored: true, cancelled: false, gpuSummary };
 }
 
-export async function captureSnapshotBytesInternal(compId, myBootGen) {
+/**
+ * Pause secondary vCPUs at a clean barrier, quiesce VirtIO-Metal, stage any live WebGPU
+ * checkpoint into Wasm, invoke `captureFn({ hasGpu })`, and always resume secondary vCPUs.
+ */
+async function withPausedLiveVmForSnapshot(myBootGen, captureFn) {
+  if (!st.running || myBootGen !== st.metalBootGen || !st.wasmExports) {
+    throw new Error("VM stopped during snapshot");
+  }
   drainConsole();
   let pausedSecondaries = false;
-  let rc = -1;
   let hasGpu = false;
-  let hostCpBytes = null;
   try {
     if (st.activeVcpus > 1 && st.wasmExports.vm_smp_pause_secondaries) {
       const expectedSecondaryMask = (((1 << st.activeVcpus) - 1) & ~1) >>> 0;
@@ -222,24 +392,21 @@ export async function captureSnapshotBytesInternal(compId, myBootGen) {
       if (!settled) {
         throw new Error("Timed out pausing secondary vCPUs for snapshot");
       }
-      // Flush any console TX written by secondary vCPUs just before entering the pause barrier.
       drainConsole();
     }
     await quiesceMetalForSnapshot(myBootGen);
     if (!st.running || myBootGen !== st.metalBootGen || !st.wasmExports) {
       throw new Error("VM stopped during snapshot");
     }
+
+    let hostCpBytes = null;
     if (st.metalBridge && !st.metalBridge.isLost() && st.metalBridge.hasLiveResources()) {
       hostCpBytes = await st.metalBridge.exportCheckpoint();
     }
     if (!st.running || myBootGen !== st.metalBootGen || !st.wasmExports) {
       throw new Error("VM stopped during snapshot");
     }
-    if (
-      hostCpBytes &&
-      hostCpBytes.byteLength > 0 &&
-      st.wasmExports.vm_metal_set_host_checkpoint
-    ) {
+    if (hostCpBytes && hostCpBytes.byteLength > 0 && st.wasmExports.vm_metal_set_host_checkpoint) {
       hasGpu = true;
       let cpPtr = 0;
       try {
@@ -254,7 +421,8 @@ export async function captureSnapshotBytesInternal(compId, myBootGen) {
         }
       }
     }
-    rc = st.wasmExports.vm_save_snapshot(compId >>> 0) | 0;
+
+    return await captureFn({ hasGpu });
   } finally {
     if (
       pausedSecondaries &&
@@ -265,15 +433,9 @@ export async function captureSnapshotBytesInternal(compId, myBootGen) {
       st.wasmExports.vm_smp_resume_secondaries();
     }
   }
-  if (rc === SNAPSHOT_ERR_METAL_BUSY) {
-    const err = new Error(readLastError());
-    err.code = "metal-busy";
-    throw err;
-  }
-  if (rc !== 0) {
-    throw new Error(readLastError());
-  }
+}
 
+function readLegacySnapshotStagingBuffer() {
   let copy = null;
   try {
     const snapLen = toPtr(st.wasmExports.vm_snapshot_len());
@@ -313,7 +475,86 @@ export async function captureSnapshotBytesInternal(compId, myBootGen) {
       st.wasmExports.vm_snapshot_clear();
     }
   }
-  return { bytes: copy, hasGpu };
+  return copy;
+}
+
+export async function captureSnapshotBytesInternal(compId, myBootGen, { legacyLz4 = false } = {}) {
+  return await withPausedLiveVmForSnapshot(myBootGen, async ({ hasGpu }) => {
+    if (wantsParallelLz4(compId, legacyLz4)) {
+      const codecPool = getOrCreateSnapshotCodecPool();
+      const res = await captureParallelSnapshot({
+        wasmExports: st.wasmExports,
+        wasmMemory: st.wasmMemory,
+        codecPool,
+        readLastError,
+        opfsTarget: null,
+        checkCancelled: () => !st.running || myBootGen !== st.metalBootGen || !st.wasmExports,
+      });
+      st.lastSnapshotTelemetry = {
+        op: "save",
+        streaming: false,
+        codecWorkers: res.workerCount,
+        simdActive: res.simdActive,
+        codecMs: res.codecMs,
+        totalMs: res.totalMs,
+        throughputMiBs: res.throughputMiBs,
+        snapshotBytes: res.totalBytes,
+        presentPages: res.presentPages,
+        totalPages: res.totalPages,
+      };
+      return {
+        bytes: res.bytes,
+        hasGpu,
+        compression: "lz4-chunked",
+        telemetry: st.lastSnapshotTelemetry,
+      };
+    }
+
+    const rc = st.wasmExports.vm_save_snapshot(compId >>> 0) | 0;
+    if (rc === SNAPSHOT_ERR_METAL_BUSY) {
+      const err = new Error(readLastError());
+      err.code = "metal-busy";
+      throw err;
+    }
+    if (rc !== 0) {
+      throw new Error(readLastError());
+    }
+    return { bytes: readLegacySnapshotStagingBuffer(), hasGpu, compression: null, telemetry: null };
+  });
+}
+
+async function captureSnapshotDirectToOpfs({
+  dir,
+  finalName,
+  tmpName,
+  myBootGen,
+}) {
+  return await withPausedLiveVmForSnapshot(myBootGen, async ({ hasGpu }) => {
+    const codecPool = getOrCreateSnapshotCodecPool();
+    const res = await captureParallelSnapshot({
+      wasmExports: st.wasmExports,
+      wasmMemory: st.wasmMemory,
+      codecPool,
+      readLastError,
+      opfsTarget: { dir, finalName, tmpName },
+      checkCancelled: () => !st.running || myBootGen !== st.metalBootGen || !st.wasmExports,
+    });
+    st.lastSnapshotTelemetry = {
+      op: "save",
+      streaming: true,
+      isSyncStreaming: res.isSyncStreaming,
+      codecWorkers: res.workerCount,
+      simdActive: res.simdActive,
+      codecMs: res.codecMs,
+      writeMs: res.writeMs,
+      totalMs: res.totalMs,
+      throughputMiBs: res.throughputMiBs,
+      snapshotBytes: res.totalBytes,
+      presentPages: res.presentPages,
+      totalPages: res.totalPages,
+    };
+    return { ...res, hasGpu };
+  });
 }
 
 export async function finishForkWithSnapshot(msg) {
@@ -332,8 +573,9 @@ export async function finishForkWithSnapshot(msg) {
   }
 
   const tRestore0 = performance.now();
-  const gpuSummary = await restoreSnapshotBytesInternal(snapBytes, prep.myBootGen);
-  if (prep.myBootGen !== st.metalBootGen) return;
+  const restoreRes = await restoreSnapshotBytesInternal(snapBytes, prep.myBootGen);
+  if (restoreRes.cancelled || !restoreRes.restored || prep.myBootGen !== st.metalBootGen) return;
+  const gpuSummary = restoreRes.gpuSummary;
   const hasGpuSurfaces = Boolean(gpuSummary && gpuSummary.surfaces > 0);
   const restoreMs = performance.now() - tRestore0;
   resetJitPoolForNewVm();
@@ -378,7 +620,7 @@ export async function finishForkWithSnapshot(msg) {
 
 export async function bootFromSnapshotBuffer(msg) {
   st.pendingForkPrepare = null;
-  const stopPromise = stopLoop();
+  const stopPromise = stopLoop({ disposeCodecPool: true });
   const myBootGen = st.metalBootGen;
   await stopPromise;
   if (myBootGen !== st.metalBootGen) return;
@@ -447,8 +689,9 @@ export async function bootFromSnapshotBuffer(msg) {
   });
 
   const tRestore0 = performance.now();
-  const gpuSummary = await restoreSnapshotBytesInternal(snapBytes, myBootGen);
-  if (myBootGen !== st.metalBootGen) return;
+  const restoreRes = await restoreSnapshotBytesInternal(snapBytes, myBootGen);
+  if (restoreRes.cancelled || !restoreRes.restored || myBootGen !== st.metalBootGen) return;
+  const gpuSummary = restoreRes.gpuSummary;
   const hasGpuSurfaces = Boolean(gpuSummary && gpuSummary.surfaces > 0);
   const restoreMs = performance.now() - tRestore0;
   const totalMs = performance.now() - tTotal0;
@@ -468,7 +711,7 @@ export async function bootFromSnapshotBuffer(msg) {
     prompt: st.currentPrompt,
     restoreMs,
     downloadMs: 0,
-    totalMs: totalMs,
+    totalMs,
     cached: false,
     hasGpu: Boolean(gpuSummary),
     hasGpuSurfaces,
@@ -518,7 +761,7 @@ export async function captureLiveSnapshot(msg) {
     });
     return;
   }
-  if (st.pausedForSnapshot) {
+  if (st.snapshotOpInFlight || st.pausedForSnapshot) {
     self.postMessage({
       type: "snapshot-error",
       requestId,
@@ -530,6 +773,9 @@ export async function captureLiveSnapshot(msg) {
   }
 
   const myBootGen = st.metalBootGen;
+  const myOpId = ++st.snapshotOpSeq;
+  st.snapshotOpOwner = myOpId;
+  st.snapshotOpInFlight = true;
   st.pausedForSnapshot = true;
   cancelScheduledStep();
 
@@ -549,7 +795,14 @@ export async function captureLiveSnapshot(msg) {
     }
 
     const t0 = performance.now();
-    const { bytes: copy, hasGpu } = await captureSnapshotBytesInternal(compId, myBootGen);
+    const {
+      bytes: copy,
+      hasGpu,
+      compression: actualComp,
+      telemetry,
+    } = await captureSnapshotBytesInternal(compId, myBootGen, {
+      legacyLz4: Boolean(msg.legacyLz4),
+    });
     const captureMs = performance.now() - t0;
     const vmStats = readStats();
     self.postMessage(
@@ -560,10 +813,11 @@ export async function captureLiveSnapshot(msg) {
         data: copy,
         captureMs,
         snapshotBytes: copy.byteLength,
-        compression: compName,
+        compression: actualComp || compName,
         ramMib: vmStats.ramMib,
         dirtyBlocks: vmStats.dirtyBlocks,
         hasGpu,
+        telemetry,
       },
       [copy.buffer],
     );
@@ -576,8 +830,13 @@ export async function captureLiveSnapshot(msg) {
       message: err instanceof Error ? err.message : String(err),
     });
   } finally {
+    if (st.snapshotOpOwner === myOpId) {
+      st.snapshotOpOwner = 0;
+      st.snapshotOpInFlight = false;
+    }
     if (myBootGen === st.metalBootGen) {
       st.pausedForSnapshot = false;
+      flushPendingIngressToWasm();
       if (st.running && !st.metalPumping) {
         scheduleNextStep(false);
       }
@@ -603,7 +862,7 @@ export async function saveWorkspaceToOpfs(msg) {
     });
     return;
   }
-  if (st.pausedForSnapshot) {
+  if (st.snapshotOpInFlight || st.pausedForSnapshot) {
     self.postMessage({
       type: "workspace-error",
       requestId,
@@ -614,6 +873,11 @@ export async function saveWorkspaceToOpfs(msg) {
   }
 
   const myBootGen = st.metalBootGen;
+  const wsProfile = st.currentProfile;
+  const wsTag = st.currentWorkspaceTag;
+  const myOpId = ++st.snapshotOpSeq;
+  st.snapshotOpOwner = myOpId;
+  st.snapshotOpInFlight = true;
   st.pausedForSnapshot = true;
   cancelScheduledStep();
 
@@ -630,13 +894,101 @@ export async function saveWorkspaceToOpfs(msg) {
       });
       return;
     }
+
     const t0 = performance.now();
-    const { bytes, hasGpu } = await captureSnapshotBytesInternal(COMPRESSION_ID.lz4, myBootGen);
+    const useStreaming = wantsParallelLz4(COMPRESSION_ID.lz4, Boolean(msg.legacyLz4));
+    const wsDir = useStreaming ? await openWorkspaceDir() : null;
+
+    if (useStreaming && wsDir) {
+      const names = buildWorkspaceFileNames(wsProfile, wsTag);
+      let res = null;
+      try {
+        res = await captureSnapshotDirectToOpfs({
+          dir: wsDir,
+          finalName: names.dataFile,
+          tmpName: names.tmpFile,
+          myBootGen,
+        });
+      } catch (streamErr) {
+        if (
+          streamErr?.code === "metal-busy" ||
+          streamErr?.code === "cancelled" ||
+          !st.running ||
+          myBootGen !== st.metalBootGen
+        ) {
+          throw streamErr;
+        }
+        res = null;
+      }
+
+      if (res) {
+        if (!st.running || myBootGen !== st.metalBootGen) {
+          self.postMessage({
+            type: "workspace-error",
+            requestId,
+            code: "cancelled",
+            message: "VM state changed during workspace save",
+          });
+          return;
+        }
+        const vmStats = readStats();
+        const sidecar = await writeWorkspaceMetaSidecar({
+          dir: wsDir,
+          profile: wsProfile,
+          manifestTag: wsTag,
+          bytesLen: res.totalBytes,
+          meta: {
+            savedAt: Date.now(),
+            dirtyBlocks: vmStats.dirtyBlocks,
+            hasGpu: res.hasGpu,
+            prompt: st.currentPrompt,
+            screenText: typeof msg.screenText === "string" ? msg.screenText : "",
+            vtSnapshot: msg.vtSnapshot instanceof Uint8Array ? msg.vtSnapshot : null,
+          },
+        });
+        const totalMs = performance.now() - t0;
+        self.postMessage({
+          type: "workspace-saved",
+          requestId,
+          ok: true,
+          available: true,
+          captureMs: res.codecMs,
+          writeMs: res.writeMs,
+          totalMs,
+          bytes: res.totalBytes,
+          dirtyBlocks: vmStats.dirtyBlocks,
+          hasGpu: res.hasGpu,
+          savedAt: sidecar.savedAt,
+          fileName: sidecar.fileName,
+          profile: wsProfile,
+          auto: Boolean(msg.auto),
+          codecWorkers: res.workerCount,
+          simdActive: res.simdActive,
+          throughputMiBs: res.throughputMiBs,
+          streaming: true,
+        });
+        return;
+      }
+    }
+
+    // Legacy or streaming-error fallback.
+    const { bytes, hasGpu } = await captureSnapshotBytesInternal(COMPRESSION_ID.lz4, myBootGen, {
+      legacyLz4: Boolean(msg.legacyLz4),
+    });
+    if (!st.running || myBootGen !== st.metalBootGen) {
+      self.postMessage({
+        type: "workspace-error",
+        requestId,
+        code: "cancelled",
+        message: "VM state changed during workspace save",
+      });
+      return;
+    }
     const captureMs = performance.now() - t0;
     const vmStats = readStats();
     const saved = await saveOpfsWorkspace({
-      profile: st.currentProfile,
-      manifestTag: st.currentWorkspaceTag,
+      profile: wsProfile,
+      manifestTag: wsTag,
       snapshotBytes: bytes,
       meta: {
         savedAt: Date.now(),
@@ -661,8 +1013,9 @@ export async function saveWorkspaceToOpfs(msg) {
       hasGpu,
       savedAt: saved.savedAt || Date.now(),
       fileName: saved.fileName || "",
-      profile: st.currentProfile,
+      profile: wsProfile,
       auto: Boolean(msg.auto),
+      streaming: false,
     });
   } catch (err) {
     self.postMessage({
@@ -672,8 +1025,13 @@ export async function saveWorkspaceToOpfs(msg) {
       message: err instanceof Error ? err.message : String(err),
     });
   } finally {
+    if (st.snapshotOpOwner === myOpId) {
+      st.snapshotOpOwner = 0;
+      st.snapshotOpInFlight = false;
+    }
     if (myBootGen === st.metalBootGen) {
       st.pausedForSnapshot = false;
+      flushPendingIngressToWasm();
       if (st.running && !st.metalPumping) {
         scheduleNextStep(false);
       }
@@ -691,6 +1049,15 @@ export async function restoreSnapshotInPlace(msg) {
     });
     return;
   }
+  if (st.snapshotOpInFlight || st.pausedForSnapshot) {
+    self.postMessage({
+      type: "restore-error",
+      requestId,
+      code: "busy",
+      message: "Another snapshot or restore operation is already in progress",
+    });
+    return;
+  }
   const snapBytes =
     msg.snapshotBytes instanceof Uint8Array ? msg.snapshotBytes : new Uint8Array(msg.snapshotBytes);
   if (!snapBytes || snapBytes.byteLength === 0) {
@@ -702,23 +1069,63 @@ export async function restoreSnapshotInPlace(msg) {
     return;
   }
 
-  const stopPromise = stopLoop();
-  const myBootGen = st.metalBootGen;
+  const preStopGen = st.metalBootGen;
+  const myOpId = ++st.snapshotOpSeq;
+  st.snapshotOpOwner = myOpId;
+  st.snapshotOpInFlight = true;
+  st.pausedForSnapshot = true;
+  cancelScheduledStep();
+  let stoppedLiveVm = false;
+  let restartedLiveVm = false;
+  let myBootGen = preStopGen;
+
+  const postCancelledRestore = () => {
+    self.postMessage({
+      type: "restore-error",
+      requestId,
+      code: "cancelled",
+      message: "VM state changed during restore",
+    });
+  };
 
   try {
-    await stopPromise;
-    if (myBootGen !== st.metalBootGen) return;
+    if (st.metalPumping) {
+      await waitForMetalPumpIdle(METAL_IDLE_WAIT_MS);
+    }
+    if (myBootGen !== st.metalBootGen) {
+      postCancelledRestore();
+      return;
+    }
     if (st.metalBridge && !st.metalBridge.isLost()) {
       await st.metalBridge.waitQueue().catch(() => {});
-      st.metalBridge.reset();
-    } else if (st.metalBridge?.isLost()) {
+    }
+    if (myBootGen !== st.metalBootGen) {
+      postCancelledRestore();
+      return;
+    }
+    const stopPromise = stopLoop({ preserveWarmWorkers: true });
+    stoppedLiveVm = true;
+    myBootGen = st.metalBootGen;
+    await stopPromise;
+    if (myBootGen !== st.metalBootGen) {
+      postCancelledRestore();
+      return;
+    }
+    if (st.metalBridge?.isLost()) {
       await initWebGpuMetal();
     }
-    if (myBootGen !== st.metalBootGen) return;
+    if (myBootGen !== st.metalBootGen) {
+      postCancelledRestore();
+      return;
+    }
 
     const t0 = performance.now();
-    const gpuSummary = await restoreSnapshotBytesInternal(snapBytes, myBootGen);
-    if (myBootGen !== st.metalBootGen) return;
+    const restoreRes = await restoreSnapshotBytesInternal(snapBytes, myBootGen);
+    if (restoreRes.cancelled || !restoreRes.restored || myBootGen !== st.metalBootGen) {
+      postCancelledRestore();
+      return;
+    }
+    const gpuSummary = restoreRes.gpuSummary;
     const hasGpuSurfaces = Boolean(gpuSummary && gpuSummary.surfaces > 0);
     if (!hasGpuSurfaces && st.metalBridge && !st.metalBridge.isLost()) {
       st.metalBridge.clearDisplay();
@@ -726,9 +1133,10 @@ export async function restoreSnapshotInPlace(msg) {
     const restoreMs = performance.now() - t0;
     resetJitPoolForNewVm();
     st.activeVcpus = st.wasmExports.vm_smp_num_vcpus ? (st.wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
-    if (st.activeVcpus > 1) {
-      await spawnSecondaryWorkers(st.activeVcpus, myBootGen);
-      if (myBootGen !== st.metalBootGen) return;
+    const wakeRes = await resumeOrRespawnSecondaryWorkers(st.activeVcpus, myBootGen);
+    if (myBootGen !== st.metalBootGen) {
+      postCancelledRestore();
+      return;
     }
     const vmStats = readStats();
 
@@ -736,6 +1144,8 @@ export async function restoreSnapshotInPlace(msg) {
       type: "restored",
       requestId,
       restoreMs,
+      doorbellWakeMs: wakeRes.wakeLatencyMs,
+      warmWorkersReused: wakeRes.warmReused,
       snapshotBytes: snapBytes.byteLength,
       hasGpu: Boolean(gpuSummary),
       hasGpuSurfaces,
@@ -757,13 +1167,28 @@ export async function restoreSnapshotInPlace(msg) {
       st.currentMirrorBaseUrl ? new URL(st.currentMirrorBaseUrl) : null,
       !Boolean(gpuSummary),
     );
+    restartedLiveVm = true;
   } catch (err) {
-    stopLoop();
+    if (myBootGen === st.metalBootGen) {
+      stopLoop({ disposeCodecPool: true });
+    }
     self.postMessage({
       type: "restore-error",
       requestId,
       message: err instanceof Error ? err.message : String(err),
     });
+  } finally {
+    if (st.snapshotOpOwner === myOpId) {
+      st.snapshotOpOwner = 0;
+      st.snapshotOpInFlight = false;
+    }
+    if (!stoppedLiveVm && preStopGen === st.metalBootGen) {
+      st.pausedForSnapshot = false;
+      flushPendingIngressToWasm();
+      if (!restartedLiveVm && st.running && !st.metalPumping) {
+        scheduleNextStep(false);
+      }
+    }
   }
 }
 
@@ -788,7 +1213,7 @@ export async function captureBranchSnapshot(msg) {
     });
     return;
   }
-  if (st.pausedForSnapshot) {
+  if (st.snapshotOpInFlight || st.pausedForSnapshot) {
     self.postMessage({
       type: "branch-capture-error",
       requestId,
@@ -811,6 +1236,9 @@ export async function captureBranchSnapshot(msg) {
   }
 
   const myBootGen = st.metalBootGen;
+  const myOpId = ++st.snapshotOpSeq;
+  st.snapshotOpOwner = myOpId;
+  st.snapshotOpInFlight = true;
   st.pausedForSnapshot = true;
   cancelScheduledStep();
 
@@ -829,12 +1257,81 @@ export async function captureBranchSnapshot(msg) {
     }
 
     const t0 = performance.now();
-    const { bytes, hasGpu } = await captureSnapshotBytesInternal(compId, myBootGen);
+    const useStreaming = wantsParallelLz4(compId, Boolean(msg.legacyLz4));
+    const wsDir = useStreaming && st.currentWorkspaceTag ? await openWorkspaceDir() : null;
+
+    if (useStreaming && wsDir) {
+      const names = buildBranchFileNames(st.currentProfile, st.currentWorkspaceTag, storageKey);
+      let streamed = null;
+      try {
+        streamed = await captureSnapshotDirectToOpfs({
+          dir: wsDir,
+          finalName: names.dataFile,
+          tmpName: names.tmpFile,
+          myBootGen,
+        });
+      } catch (streamErr) {
+        // Propagate metal-busy / cancelled / VM-stopped errors; degrade storage errors cleanly below.
+        if (
+          streamErr?.code === "metal-busy" ||
+          streamErr?.code === "cancelled" ||
+          !st.running ||
+          myBootGen !== st.metalBootGen
+        ) {
+          throw streamErr;
+        }
+        streamed = null;
+      }
+
+      if (streamed) {
+        const vmStats = readStats();
+        const cowDeltaBytes = Math.max(0, Number(vmStats.dirtyBlocks || 0)) * COW_PAGE_BYTES;
+        const hasGpuSurfaces = Boolean(
+          st.metalBridge &&
+            !st.metalBridge.isLost() &&
+            st.metalBridge.graphics &&
+            st.metalBridge.graphics.surfaces.size > 0,
+        );
+        const wasmMemoryBytes = st.wasmMemory ? st.wasmMemory.buffer.byteLength : 0;
+        const totalMs = performance.now() - t0;
+        self.postMessage({
+          type: "branch-captured",
+          requestId,
+          storageKey,
+          persisted: "opfs",
+          captureMs: streamed.codecMs,
+          writeMs: streamed.writeMs,
+          totalMs,
+          snapshotBytes: streamed.totalBytes,
+          opfsBytes: streamed.totalBytes,
+          dirtyBlocks: vmStats.dirtyBlocks,
+          cowDeltaBytes,
+          ramMib: vmStats.ramMib,
+          insnCount: vmStats.insnCount,
+          wasmMemoryBytes,
+          hasGpu: streamed.hasGpu,
+          hasGpuSurfaces,
+          fileName: names.dataFile,
+          codecWorkers: streamed.workerCount,
+          simdActive: streamed.simdActive,
+          throughputMiBs: streamed.throughputMiBs,
+          streaming: true,
+        });
+        return;
+      }
+    }
+
+    const { bytes, hasGpu } = await captureSnapshotBytesInternal(compId, myBootGen, {
+      legacyLz4: Boolean(msg.legacyLz4),
+    });
     const captureMs = performance.now() - t0;
     const vmStats = readStats();
     const cowDeltaBytes = Math.max(0, Number(vmStats.dirtyBlocks || 0)) * COW_PAGE_BYTES;
     const hasGpuSurfaces = Boolean(
-      st.metalBridge && !st.metalBridge.isLost() && st.metalBridge.graphics && st.metalBridge.graphics.surfaces.size > 0,
+      st.metalBridge &&
+        !st.metalBridge.isLost() &&
+        st.metalBridge.graphics &&
+        st.metalBridge.graphics.surfaces.size > 0,
     );
     const wasmMemoryBytes = st.wasmMemory ? st.wasmMemory.buffer.byteLength : 0;
 
@@ -848,7 +1345,6 @@ export async function captureBranchSnapshot(msg) {
           snapshotBytes: bytes,
         });
       } catch {
-        // Degrade cleanly to in-memory buffer fallback if OPFS write fails.
         saved = { ok: false, available: false, writeMs: 0, bytes: 0, fileName: "" };
       }
     }
@@ -908,8 +1404,13 @@ export async function captureBranchSnapshot(msg) {
       message: err instanceof Error ? err.message : String(err),
     });
   } finally {
+    if (st.snapshotOpOwner === myOpId) {
+      st.snapshotOpOwner = 0;
+      st.snapshotOpInFlight = false;
+    }
     if (myBootGen === st.metalBootGen) {
       st.pausedForSnapshot = false;
+      flushPendingIngressToWasm();
       if (st.running && !st.metalPumping) {
         scheduleNextStep(false);
       }
@@ -929,7 +1430,7 @@ export async function restoreBranchSnapshot(msg) {
     });
     return;
   }
-  if (st.pausedForSnapshot) {
+  if (st.snapshotOpInFlight || st.pausedForSnapshot) {
     self.postMessage({
       type: "branch-restore-error",
       requestId,
@@ -941,10 +1442,15 @@ export async function restoreBranchSnapshot(msg) {
   }
 
   const preStopGen = st.metalBootGen;
+  const myOpId = ++st.snapshotOpSeq;
+  st.snapshotOpOwner = myOpId;
+  st.snapshotOpInFlight = true;
   st.pausedForSnapshot = true;
   cancelScheduledStep();
   let stoppedLiveVm = false;
   let restartedLiveVm = false;
+  let streamingProbe = null;
+  let activeBootGen = preStopGen;
 
   try {
     const tTotal0 = performance.now();
@@ -970,20 +1476,27 @@ export async function restoreBranchSnapshot(msg) {
           ? msg.snapshotBytes
           : new Uint8Array(msg.snapshotBytes);
     } else if (storageKey && st.currentWorkspaceTag) {
-      const loaded = await loadOpfsBranchSnapshot({
+      const loaded = await probeOpfsBranchSnapshot({
         profile: st.currentProfile,
         manifestTag: st.currentWorkspaceTag,
         storageKey,
+        keepReaderOpen: true,
       });
       readMs = loaded.readMs || 0;
-      if (!loaded.found || !loaded.bytes) {
+      if (!loaded.found || (!loaded.streaming && !loaded.bytes)) {
         throw new Error(
-          loaded.corrupted
-            ? `Branch snapshot corrupted: ${loaded.reason || "invalid header"}`
-            : "Branch snapshot is missing from OPFS storage",
+          loaded.locked
+            ? "Branch snapshot is currently locked by another tab"
+            : loaded.corrupted
+              ? `Branch snapshot corrupted: ${loaded.reason || "invalid header"}`
+              : "Branch snapshot is missing from OPFS storage",
         );
       }
-      snapBytes = loaded.bytes;
+      if (loaded.streaming) {
+        streamingProbe = loaded;
+      } else {
+        snapBytes = loaded.bytes;
+      }
     }
 
     if (preStopGen !== st.metalBootGen) {
@@ -995,13 +1508,26 @@ export async function restoreBranchSnapshot(msg) {
       });
       return;
     }
-    if (!snapBytes || snapBytes.byteLength === 0) {
+    if (!streamingProbe && (!snapBytes || snapBytes.byteLength === 0)) {
       throw new Error("Empty branch snapshot buffer");
     }
 
-    const stopPromise = stopLoop();
+    if (st.metalBridge && !st.metalBridge.isLost()) {
+      await st.metalBridge.waitQueue().catch(() => {});
+    }
+    if (preStopGen !== st.metalBootGen) {
+      self.postMessage({
+        type: "branch-restore-error",
+        requestId,
+        vmStopped: !st.running,
+        message: "VM state changed before branch restore began",
+      });
+      return;
+    }
+    const stopPromise = stopLoop({ preserveWarmWorkers: true });
     stoppedLiveVm = true;
     const myBootGen = st.metalBootGen;
+    activeBootGen = myBootGen;
     await stopPromise;
     if (myBootGen !== st.metalBootGen) {
       self.postMessage({
@@ -1013,10 +1539,7 @@ export async function restoreBranchSnapshot(msg) {
       return;
     }
 
-    if (st.metalBridge && !st.metalBridge.isLost()) {
-      await st.metalBridge.waitQueue().catch(() => {});
-      st.metalBridge.reset();
-    } else if (st.metalBridge?.isLost()) {
+    if (st.metalBridge?.isLost()) {
       await initWebGpuMetal();
     }
     if (myBootGen !== st.metalBootGen) {
@@ -1030,7 +1553,34 @@ export async function restoreBranchSnapshot(msg) {
     }
 
     const tRestore0 = performance.now();
-    const gpuSummary = await restoreSnapshotBytesInternal(snapBytes, myBootGen);
+    const openReader = streamingProbe ? streamingProbe.reader : null;
+    if (streamingProbe) streamingProbe.reader = null;
+    const restoreRes = streamingProbe
+      ? await restoreOpfsStreamingSnapshotInternal(
+          streamingProbe.dir,
+          streamingProbe.fileName,
+          myBootGen,
+          openReader,
+        )
+      : await restoreSnapshotBytesInternal(snapBytes, myBootGen);
+    if (restoreRes.cancelled || !restoreRes.restored || myBootGen !== st.metalBootGen) {
+      self.postMessage({
+        type: "branch-restore-error",
+        requestId,
+        vmStopped: true,
+        message: "VM state changed during branch restore",
+      });
+      return;
+    }
+    const gpuSummary = restoreRes.gpuSummary;
+    const hasGpuSurfaces = Boolean(gpuSummary && gpuSummary.surfaces > 0);
+    if (!hasGpuSurfaces && st.metalBridge && !st.metalBridge.isLost()) {
+      st.metalBridge.clearDisplay();
+    }
+    const restoreMs = performance.now() - tRestore0;
+    resetJitPoolForNewVm();
+    st.activeVcpus = st.wasmExports.vm_smp_num_vcpus ? (st.wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
+    const wakeRes = await resumeOrRespawnSecondaryWorkers(st.activeVcpus, myBootGen);
     if (myBootGen !== st.metalBootGen) {
       self.postMessage({
         type: "branch-restore-error",
@@ -1040,26 +1590,7 @@ export async function restoreBranchSnapshot(msg) {
       });
       return;
     }
-    const hasGpuSurfaces = Boolean(gpuSummary && gpuSummary.surfaces > 0);
-    if (!hasGpuSurfaces && st.metalBridge && !st.metalBridge.isLost()) {
-      st.metalBridge.clearDisplay();
-    }
-    const restoreMs = performance.now() - tRestore0;
     const totalMs = performance.now() - tTotal0;
-    resetJitPoolForNewVm();
-    st.activeVcpus = st.wasmExports.vm_smp_num_vcpus ? (st.wasmExports.vm_smp_num_vcpus() >>> 0) || 1 : 1;
-    if (st.activeVcpus > 1) {
-      await spawnSecondaryWorkers(st.activeVcpus, myBootGen);
-      if (myBootGen !== st.metalBootGen) {
-        self.postMessage({
-          type: "branch-restore-error",
-          requestId,
-          vmStopped: true,
-          message: "VM state changed during branch restore",
-        });
-        return;
-      }
-    }
     const vmStats = readStats();
     const cowDeltaBytes = Math.max(0, Number(vmStats.dirtyBlocks || 0)) * COW_PAGE_BYTES;
 
@@ -1069,8 +1600,10 @@ export async function restoreBranchSnapshot(msg) {
       storageKey,
       readMs,
       restoreMs,
+      doorbellWakeMs: wakeRes.wakeLatencyMs,
+      warmWorkersReused: wakeRes.warmReused,
       totalMs,
-      snapshotBytes: snapBytes.byteLength,
+      snapshotBytes: streamingProbe ? streamingProbe.size : snapBytes.byteLength,
       hasGpu: Boolean(gpuSummary),
       hasGpuSurfaces,
       gpuRestoreSummary: gpuSummary,
@@ -1086,6 +1619,7 @@ export async function restoreBranchSnapshot(msg) {
       dirtyBlocks: vmStats.dirtyBlocks,
       cowDeltaBytes,
       prompt: st.currentPrompt,
+      streaming: Boolean(streamingProbe),
     });
     startLoop(
       st.currentEffectiveWispUrl,
@@ -1094,8 +1628,8 @@ export async function restoreBranchSnapshot(msg) {
     );
     restartedLiveVm = true;
   } catch (err) {
-    if (stoppedLiveVm) {
-      stopLoop();
+    if (stoppedLiveVm && activeBootGen === st.metalBootGen) {
+      stopLoop({ disposeCodecPool: true });
     }
     self.postMessage({
       type: "branch-restore-error",
@@ -1104,8 +1638,17 @@ export async function restoreBranchSnapshot(msg) {
       message: err instanceof Error ? err.message : String(err),
     });
   } finally {
+    if (streamingProbe?.reader) {
+      await streamingProbe.reader.close().catch(() => {});
+      streamingProbe.reader = null;
+    }
+    if (st.snapshotOpOwner === myOpId) {
+      st.snapshotOpOwner = 0;
+      st.snapshotOpInFlight = false;
+    }
     if (!stoppedLiveVm && preStopGen === st.metalBootGen) {
       st.pausedForSnapshot = false;
+      flushPendingIngressToWasm();
       if (!restartedLiveVm && st.running && !st.metalPumping) {
         scheduleNextStep(false);
       }

@@ -16,8 +16,8 @@ import { toUnsharedBytes } from "./mips-hud.js";
 export const OPFS_BOOT_CACHE_DIR = "kido-boot-cache-v1";
 export const BOOT_CACHE_MAX_RAW_ENTRIES = 2;
 const BOOT_CACHE_FOOTER_MAGIC = 0x4353524b; // "KRSC"
-const BOOT_CACHE_FOOTER_BYTES = 40; // magic(4) + reserved(4) + rawLen(8) + sha256(32)... wait -> 4+4+8+32 = 48B!
-const FOOTER_LEN = 48;
+const FOOTER_LEN = 48; // magic(4) + reserved(4) + rawLen(8) + sha256(32)
+const SYNC_WRITE_SLAB_BYTES = 2 * 1024 * 1024;
 const INDEX_FILE = "index.json";
 const LOCK_NAME = "kido-opfs-boot-cache-v1";
 
@@ -90,12 +90,33 @@ async function withCacheLock(fn) {
 }
 
 async function writeFileBytes(fh, chunks) {
+  const isShared = (u8) =>
+    typeof SharedArrayBuffer === "function" && u8.buffer instanceof SharedArrayBuffer;
   if (typeof fh.createSyncAccessHandle === "function") {
     const access = await fh.createSyncAccessHandle();
+    let slab = null;
     try {
       access.truncate(0);
       let off = 0;
       for (const chunk of chunks) {
+        if (isShared(chunk) && chunk.byteLength > SYNC_WRITE_SLAB_BYTES) {
+          if (!slab) slab = new Uint8Array(SYNC_WRITE_SLAB_BYTES);
+          let pos = 0;
+          while (pos < chunk.byteLength) {
+            const take = Math.min(SYNC_WRITE_SLAB_BYTES, chunk.byteLength - pos);
+            const slice = slab.subarray(0, take);
+            slice.set(chunk.subarray(pos, pos + take));
+            let written = 0;
+            while (written < take) {
+              const n = access.write(slice.subarray(written), { at: off + written });
+              if (!(n > 0)) throw new Error("OPFS sync write returned 0 bytes");
+              written += n;
+            }
+            off += take;
+            pos += take;
+          }
+          continue;
+        }
         const safe = toUnsharedBytes(chunk);
         let written = 0;
         while (written < safe.byteLength) {

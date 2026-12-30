@@ -1075,3 +1075,130 @@ fn sparse_zstd_6gib_smp_snapshot_roundtrip_above_4gib() {
         .unwrap();
     assert_eq!(untouched, [0u8; 4096]);
 }
+
+#[test]
+fn lz4_chunked_v1_and_v2_roundtrip_reuses_ram_and_transcodes_to_raw() {
+    use crate::{restore_smp_snapshot_with_metal_reusing_ram, transcode_kwsn_to_raw};
+    use kido_devices::memory::GuestRam;
+    use kido_devices::SmpMachine;
+
+    let mut vm = SmpMachine::new(4, 16 * 1024 * 1024, 1_750_000_000).expect("smp machine");
+    {
+        let ram = vm.ram.as_mut_slice();
+        // Mix zero chunks, sparse pages, repeating compressible pages, and incompressible PRNG pages.
+        ram[0..4096].fill(0x5a);
+        ram[4096 * 7 + 4095] = 0x11;
+        let mut seed: u64 = 0xfeed_face_cafe_beef;
+        for b in &mut ram[4 * 1024 * 1024..4 * 1024 * 1024 + 65_536] {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = (seed >> 24) as u8;
+        }
+        ram[14 * 1024 * 1024..14 * 1024 * 1024 + 8192].fill(0xaa);
+    }
+
+    let (bytes, stats) =
+        save_smp_snapshot(&vm, SnapshotCompression::Lz4Chunked).expect("save v2 lz4-chunked");
+    assert_eq!(stats.compression, SnapshotCompression::Lz4Chunked);
+    let hdr = inspect_snapshot_header(&bytes).expect("inspect header");
+    assert_eq!(hdr.version, SNAPSHOT_VERSION_V2);
+    assert_eq!(hdr.compression, SnapshotCompression::Lz4Chunked);
+    assert_eq!(
+        hdr.compressed_crc32,
+        kido_lz4_simd::crc32_bytes(&bytes[HEADER_LEN..]),
+        "GF(2) combined compressed_crc32 must match linear CRC32 over payload"
+    );
+
+    // Restore onto fresh RAM and verify bit-exact guest RAM.
+    let (restored, _) = restore_smp_snapshot(&bytes, 4, Vec::new()).expect("restore v2 fresh");
+    assert_eq!(restored.ram.as_slice(), vm.ram.as_slice());
+
+    // Restore onto dirty reused RAM and verify absent zero pages are cleared cleanly.
+    let mut dirty_ram = GuestRam::allocate(RAM_BASE, 16 * 1024 * 1024).expect("dirty ram");
+    dirty_ram.as_mut_slice().fill(0xcc);
+    let mut reusable = Some(dirty_ram);
+    let (reused_vm, _) = restore_smp_snapshot_with_metal_reusing_ram(
+        &bytes,
+        4,
+        Vec::new(),
+        |_| Err("no metal".to_string()),
+        &mut reusable,
+    )
+    .expect("restore v2 reused");
+    assert!(reusable.is_none());
+    assert_eq!(reused_vm.ram.as_slice(), vm.ram.as_slice());
+
+    // Transcode Lz4Chunked -> Raw and verify standard Raw restore matches bit-for-bit.
+    let raw_buf = transcode_kwsn_to_raw(&bytes).expect("transcode lz4-chunked to raw");
+    let raw_bytes = raw_buf.into_vec().expect("flatten raw");
+    let raw_hdr = inspect_snapshot_header(&raw_bytes).expect("inspect raw header");
+    assert_eq!(raw_hdr.compression, SnapshotCompression::Raw);
+    let (from_raw, _) = restore_smp_snapshot(&raw_bytes, 4, Vec::new()).expect("restore raw");
+    assert_eq!(from_raw.ram.as_slice(), vm.ram.as_slice());
+
+    // Single-vCPU v1 Lz4Chunked round-trip.
+    let mut v1 = Machine::new(4 * 1024 * 1024, 1_750_000_000).expect("v1 machine");
+    v1.bus.ram.as_mut_slice()[4096 * 3..4096 * 4].fill(0x77);
+    let (v1_bytes, _) =
+        save_snapshot(&v1, SnapshotCompression::Lz4Chunked).expect("save v1 lz4-chunked");
+    let (v1_restored, v1_hdr) = restore_snapshot(&v1_bytes, Vec::new()).expect("restore v1");
+    assert_eq!(v1_hdr.version, SNAPSHOT_VERSION);
+    assert_eq!(v1_hdr.compression, SnapshotCompression::Lz4Chunked);
+    assert_eq!(v1_restored.bus.ram.as_slice(), v1.bus.ram.as_slice());
+}
+
+#[test]
+fn lz4_chunked_rejects_corrupted_header_directory_and_chunk_payloads() {
+    use kido_devices::SmpMachine;
+
+    let mut vm = SmpMachine::new(2, 4 * 1024 * 1024, 1_750_000_000).expect("smp machine");
+    vm.ram.as_mut_slice()[0..4096].fill(0x33);
+    vm.ram.as_mut_slice()[2 * 1024 * 1024..2 * 1024 * 1024 + 4096].fill(0x66);
+    let (valid, _) = save_smp_snapshot(&vm, SnapshotCompression::Lz4Chunked).expect("save");
+
+    // 1. Truncated payload.
+    assert!(restore_smp_snapshot(&valid[..valid.len() - 4], 2, Vec::new()).is_err());
+
+    // 2. Corrupted subheader magic with recomputed outer compressed_crc32.
+    let mut bad_sub = valid.clone();
+    bad_sub[HEADER_LEN] ^= 0xff;
+    let crc = kido_lz4_simd::crc32_bytes(&bad_sub[HEADER_LEN..]);
+    bad_sub[48..52].copy_from_slice(&crc.to_le_bytes());
+    assert!(restore_smp_snapshot(&bad_sub, 2, Vec::new()).is_err());
+
+    // 3. Corrupted directory reserved byte with recomputed outer compressed_crc32.
+    let mut bad_dir = valid.clone();
+    bad_dir[HEADER_LEN + crate::lz4_chunked::KLZ4_SUBHEADER_LEN + 23] = 1;
+    let crc = kido_lz4_simd::crc32_bytes(&bad_dir[HEADER_LEN..]);
+    bad_dir[48..52].copy_from_slice(&crc.to_le_bytes());
+    assert!(restore_smp_snapshot(&bad_dir, 2, Vec::new()).is_err());
+
+    // 4. Flipped byte in compressed chunk data.
+    let mut bad_chunk = valid.clone();
+    let last = bad_chunk.len() - 1;
+    bad_chunk[last] ^= 0x01;
+    assert!(restore_smp_snapshot(&bad_chunk, 2, Vec::new()).is_err());
+
+    // 5. pack_lazy_snapshot_from_kwsn rejects corrupted outer compressed_crc32.
+    let mut bad_outer_crc = valid.clone();
+    bad_outer_crc[48] ^= 0xff;
+    let tmp_dir = std::env::temp_dir().join("kido-test-pack-lazy-crc");
+    let err = crate::ram_cas::pack_lazy_snapshot_from_kwsn(&bad_outer_crc, &[], &tmp_dir, "bad")
+        .expect_err("outer compressed_crc32 mismatch must be rejected");
+    assert!(err.contains("CRC32"), "unexpected error: {err}");
+
+    // 6. default_chunk_pages & resolve_chunk_pages clamp chunk count <= MAX_LZ4_CHUNKS on >4 GiB RAM.
+    let large_ram_bytes = 8usize * 1024 * 1024 * 1024;
+    let cp = crate::lz4_chunked::default_chunk_pages(large_ram_bytes);
+    assert!(
+        (large_ram_bytes / crate::PAGE_SIZE).div_ceil(cp as usize)
+            <= crate::lz4_chunked::MAX_LZ4_CHUNKS as usize
+    );
+    let clamped = crate::lz4_chunked::resolve_chunk_pages_for_test(large_ram_bytes, 16);
+    assert!(
+        (large_ram_bytes / crate::PAGE_SIZE).div_ceil(clamped as usize)
+            <= crate::lz4_chunked::MAX_LZ4_CHUNKS as usize,
+        "explicit 16-page chunk request on 8 GiB RAM must clamp to valid chunk count"
+    );
+}

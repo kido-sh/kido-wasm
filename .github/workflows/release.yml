@@ -57,7 +57,7 @@ jobs:
       - name: Build web bundle
         run: |
           (cd web && npm run build)
-          for f in index.html win11.html kido_wasm_entry.wasm kido_wasm_entry_smp.wasm kido_wasm_entry_smp64.wasm og-image.png og-win11.png _headers; do
+          for f in index.html win11.html kido_wasm_entry.wasm kido_wasm_entry_smp.wasm kido_wasm_entry_smp64.wasm kido_kirito_compiler.wasm kido_lz4_simd.wasm og-image.png og-win11.png _headers; do
             test -s "web/dist/$f"
           done
 
@@ -83,11 +83,15 @@ jobs:
           cp web/dist/kido_wasm_entry.wasm release-artifacts/kido_wasm_entry.wasm
           cp web/dist/kido_wasm_entry_smp.wasm release-artifacts/kido_wasm_entry_smp.wasm
           cp web/dist/kido_wasm_entry_smp64.wasm release-artifacts/kido_wasm_entry_smp64.wasm
-          (cd release-artifacts && sha256sum kido_wasm_entry.wasm kido_wasm_entry_smp.wasm kido_wasm_entry_smp64.wasm > SHA256SUMS.txt)
+          cp web/dist/kido_kirito_compiler.wasm release-artifacts/kido_kirito_compiler.wasm
+          cp web/dist/kido_lz4_simd.wasm release-artifacts/kido_lz4_simd.wasm
+          (cd release-artifacts && sha256sum kido_wasm_entry.wasm kido_wasm_entry_smp.wasm kido_wasm_entry_smp64.wasm kido_kirito_compiler.wasm kido_lz4_simd.wasm > SHA256SUMS.txt)
           gh release create "${GITHUB_REF_NAME}" \
             release-artifacts/kido_wasm_entry.wasm \
             release-artifacts/kido_wasm_entry_smp.wasm \
             release-artifacts/kido_wasm_entry_smp64.wasm \
+            release-artifacts/kido_kirito_compiler.wasm \
+            release-artifacts/kido_lz4_simd.wasm \
             release-artifacts/SHA256SUMS.txt \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes

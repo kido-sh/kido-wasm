@@ -6,10 +6,9 @@ import { bootVm } from "./worker/boot.js";
 import { runJitTableSelfTest } from "./worker/jit-compiler.js";
 import {
   pushConsoleInputBytes,
-  setJitCompilePaused,
+  pushVirtioInputEvent,
   setPageVisibility,
   stopLoop,
-  wakeFromIdle,
 } from "./worker/loop.js";
 import {
   attachPendingCanvasToBridge,
@@ -28,8 +27,27 @@ import {
   restoreSnapshotInPlace,
   saveWorkspaceToOpfs,
 } from "./worker/snapshot.js";
-import { INTERACTIVE_BURST_BATCHES, readCpuDiagnostics, st } from "./worker/state.js";
+import {
+  disposeSnapshotCodecPool,
+  readCpuDiagnostics,
+  st,
+} from "./worker/state.js";
 import { bootUefi } from "./worker/uefi-loader.js";
+
+async function runBootTask(taskPromise) {
+  const myBootGen = st.metalBootGen;
+  try {
+    await taskPromise;
+  } catch (err) {
+    if (myBootGen === st.metalBootGen) {
+      stopLoop({ disposeCodecPool: true });
+      self.postMessage({
+        type: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}
 
 self.onmessage = async (event) => {
   const msg = event.data;
@@ -125,12 +143,23 @@ self.onmessage = async (event) => {
   }
 
   if (msg.type === "clear-workspace") {
+    disposeSnapshotCodecPool();
     const res = await clearOpfsWorkspace({ profile: msg.profile || st.currentProfile });
     await clearOpfsBranches({ profile: msg.profile || st.currentProfile });
     self.postMessage({
       type: "workspace-cleared",
       requestId: msg.requestId,
       ...res,
+    });
+    return;
+  }
+
+  if (msg.type === "get-snapshot-telemetry") {
+    self.postMessage({
+      type: "snapshot-telemetry",
+      requestId: msg.requestId,
+      telemetry: st.lastSnapshotTelemetry,
+      doorbellWakeMs: st.lastResumeDoorbellWakeMs,
     });
     return;
   }
@@ -177,74 +206,41 @@ self.onmessage = async (event) => {
   }
 
   if (msg.type === "finish-fork") {
-    try {
-      await finishForkWithSnapshot(msg);
-    } catch (err) {
-      stopLoop();
-      self.postMessage({
-        type: "error",
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
+    await runBootTask(finishForkWithSnapshot(msg));
     return;
   }
 
   if (msg.type === "boot-snapshot") {
-    try {
-      await bootFromSnapshotBuffer(msg);
-    } catch (err) {
-      stopLoop();
-      self.postMessage({
-        type: "error",
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
+    await runBootTask(bootFromSnapshotBuffer(msg));
     return;
   }
 
   if (msg.type === "virtio-input-key") {
-    if (st.wasmExports?.vm_virtio_input_key) {
-      st.wasmExports.vm_virtio_input_key(msg.linuxCode >>> 0, msg.pressed >>> 0);
-      st.ramfbPresenter?.noteInput(performance.now());
-      st.interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
-      st.idleSinceMs = 0;
-      setJitCompilePaused(false);
-      wakeFromIdle();
-    }
+    pushVirtioInputEvent({
+      kind: "key",
+      linuxCode: msg.linuxCode >>> 0,
+      pressed: msg.pressed >>> 0,
+    });
     return;
   }
 
   if (msg.type === "virtio-input-pointer") {
-    if (st.wasmExports?.vm_virtio_input_pointer_abs) {
-      const btnCode = (msg.buttonCode || 0) >>> 0;
-      st.wasmExports.vm_virtio_input_pointer_abs(
-        msg.xAbs >>> 0,
-        msg.yAbs >>> 0,
-        btnCode,
-        msg.buttonState ? 1 : 0,
-      );
-      st.ramfbPresenter?.noteInput(performance.now());
-      // Keep full throughput batch size during continuous mouse moves; only force short burst
-      // on button press/release or when waking from WFI idle.
-      if (btnCode !== 0 || st.lastIdle) {
-        st.interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
-      }
-      st.idleSinceMs = 0;
-      setJitCompilePaused(false);
-      wakeFromIdle();
-    }
+    pushVirtioInputEvent({
+      kind: "pointer",
+      xAbs: msg.xAbs >>> 0,
+      yAbs: msg.yAbs >>> 0,
+      buttonCode: (msg.buttonCode || 0) >>> 0,
+      buttonState: msg.buttonState ? 1 : 0,
+    });
     return;
   }
 
   if (msg.type === "virtio-input-scroll") {
-    if (st.wasmExports?.vm_virtio_input_scroll) {
-      st.wasmExports.vm_virtio_input_scroll(msg.dx | 0, msg.dy | 0);
-      st.ramfbPresenter?.noteInput(performance.now());
-      st.interactiveBurstRemaining = INTERACTIVE_BURST_BATCHES;
-      st.idleSinceMs = 0;
-      setJitCompilePaused(false);
-      wakeFromIdle();
-    }
+    pushVirtioInputEvent({
+      kind: "scroll",
+      dx: msg.dx | 0,
+      dy: msg.dy | 0,
+    });
     return;
   }
 
@@ -306,22 +302,14 @@ self.onmessage = async (event) => {
   }
 
   if (msg.type === "boot-uefi") {
-    try {
-      await bootUefi(msg);
-    } catch (err) {
-      stopLoop();
-      self.postMessage({
-        type: "error",
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
+    await runBootTask(bootUefi(msg));
     return;
   }
 
   if (msg.type === "boot-instant" || msg.type === "boot-cold") {
     const mode = msg.type === "boot-instant" ? "instant" : "cold";
-    try {
-      await bootVm(
+    await runBootTask(
+      bootVm(
         mode,
         msg.assetsBase,
         msg.wasmUrl,
@@ -342,13 +330,7 @@ self.onmessage = async (event) => {
         Boolean(msg.wasm64),
         msg.smp64WasmUrl || null,
         msg.smp64WasmModule || null,
-      );
-    } catch (err) {
-      stopLoop();
-      self.postMessage({
-        type: "error",
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
+      ),
+    );
   }
 };

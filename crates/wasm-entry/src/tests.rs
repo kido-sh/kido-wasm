@@ -1379,3 +1379,150 @@ fn uefi_extra_disk_staging_validates_id_size_block_size_and_reset() {
     assert_eq!(vm_uefi_reset(), 0);
     vm_destroy();
 }
+
+#[test]
+fn wasm_entry_parallel_lz4_snapshot_transaction_commit_and_abort() {
+    use kido_devices::memory::RAM_BASE;
+    use kido_devices::SmpMachine;
+    use kido_snapshot::lz4_chunked::{
+        parse_klz4_subheader, KLZ4_DIR_ENTRY_LEN, KLZ4_SUBHEADER_LEN,
+    };
+    use kido_snapshot::{
+        inspect_snapshot_header, save_smp_snapshot, SnapshotCompression, HEADER_LEN,
+    };
+
+    vm_destroy();
+    assert_eq!(vm_configure_cpus(4), 4);
+
+    let ram_size = 4 * 1024 * 1024;
+    let mut smp = SmpMachine::new(4, ram_size, 1_750_000_000).unwrap();
+    smp.ram.write_slice(RAM_BASE + 0x2000, &[0x7eu8; 4096]).unwrap();
+    smp.ram
+        .write_slice(RAM_BASE + 2 * 1024 * 1024, &[0x3cu8; 4096])
+        .unwrap();
+    let (snap_bytes, _stats) = save_smp_snapshot(&smp, SnapshotCompression::Lz4Chunked).unwrap();
+
+    // Restore initially via normal vm_restore_snapshot (proves Lz4Chunked works through legacy FFI too).
+    assert_eq!(
+        unsafe { vm_restore_snapshot(snap_bytes.as_ptr(), snap_bytes.len()) },
+        0
+    );
+
+    // Prepare parallel state export without copying RAM.
+    assert_eq!(vm_snapshot_prepare_parallel_state(512), 0);
+    let mut meta = [0u64; 12];
+    assert_eq!(unsafe { vm_snapshot_parallel_meta(meta.as_mut_ptr()) }, 0);
+    assert_eq!(meta[0], 2); // v2
+    assert_ne!(meta[2], 0); // ram_ptr
+    assert_eq!(meta[3], RAM_BASE);
+    assert_eq!(meta[4], ram_size as u64);
+    assert_eq!(meta[5], 512); // chunk_pages
+    assert_eq!(meta[6], 2); // num_chunks = 4 MiB / 2 MiB
+    assert!(meta[9] > 0); // state_stored_len
+    assert_ne!(meta[11], 0); // state_stored_ptr
+    vm_snapshot_clear();
+
+    // Begin parallel restore transaction, verify abort parks RAM cleanly for reuse.
+    let hdr = inspect_snapshot_header(&snap_bytes).unwrap();
+    let sub = parse_klz4_subheader(&snap_bytes[HEADER_LEN..], &hdr).unwrap();
+    let dir_bytes = (sub.num_chunks as usize) * KLZ4_DIR_ENTRY_LEN;
+    let state_start = HEADER_LEN + KLZ4_SUBHEADER_LEN + dir_bytes;
+    let state_end = state_start + sub.state_stored_len as usize;
+
+    let mut out_meta = [0u64; 7];
+    let rc_begin1 = unsafe {
+        vm_restore_snapshot_parallel_begin(
+            snap_bytes.as_ptr(),
+            HEADER_LEN,
+            snap_bytes[HEADER_LEN..].as_ptr(),
+            KLZ4_SUBHEADER_LEN,
+            snap_bytes[state_start..state_end].as_ptr(),
+            sub.state_stored_len as usize,
+            out_meta.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc_begin1, 0);
+    let ram_ptr_1 = out_meta[0];
+    let tx_id_1 = out_meta[6] as u32;
+    assert_ne!(ram_ptr_1, 0);
+    assert_ne!(tx_id_1, 0);
+    assert_eq!(out_meta[1], ram_size as u64);
+    assert_eq!(out_meta[2], 1); // reused GuestRam from active VM
+    assert_eq!(out_meta[3], 4); // 4 vCPUs
+    // Before commit, global SMP generation must be 0 (not exposed to secondary workers).
+    assert_eq!(smp::vm_smp_generation(), 0);
+
+    // Mismatched tx_id must NOT abort or commit an active pending restore.
+    assert_eq!(vm_restore_snapshot_parallel_abort(tx_id_1.wrapping_add(99)), 0);
+    assert_eq!(vm_restore_snapshot_parallel_commit(tx_id_1.wrapping_add(99)), -1);
+
+    // Matching abort returns GuestRam to reusable pool without exposing partial VM.
+    assert_eq!(vm_restore_snapshot_parallel_abort(tx_id_1), 1);
+    assert_eq!(vm_restore_snapshot_parallel_commit(tx_id_1), -1);
+
+    // Second begin gets a strictly newer tx_id and reuses the parked GuestRam buffer.
+    let mut out_meta2 = [0u64; 7];
+    let rc_begin2 = unsafe {
+        vm_restore_snapshot_parallel_begin(
+            snap_bytes.as_ptr(),
+            HEADER_LEN,
+            snap_bytes[HEADER_LEN..].as_ptr(),
+            KLZ4_SUBHEADER_LEN,
+            snap_bytes[state_start..state_end].as_ptr(),
+            sub.state_stored_len as usize,
+            out_meta2.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc_begin2, 0);
+    let tx_id_2 = out_meta2[6] as u32;
+    assert_ne!(tx_id_2, tx_id_1);
+    assert_eq!(out_meta2[0], ram_ptr_1);
+    assert_eq!(out_meta2[2], 1);
+    // Stale tx_id_1 cannot abort tx_id_2!
+    assert_eq!(vm_restore_snapshot_parallel_abort(tx_id_1), 0);
+    assert_eq!(vm_restore_snapshot_parallel_commit(tx_id_2), 0);
+    assert!(smp::vm_smp_generation() > 0);
+    assert_eq!(smp::vm_smp_num_vcpus(), 4);
+
+    // vm_destroy clears any pending parallel restore and parallel metadata cleanly.
+    let mut out_meta3 = [0u64; 7];
+    assert_eq!(
+        unsafe {
+            vm_restore_snapshot_parallel_begin(
+                snap_bytes.as_ptr(),
+                HEADER_LEN,
+                snap_bytes[HEADER_LEN..].as_ptr(),
+                KLZ4_SUBHEADER_LEN,
+                snap_bytes[state_start..state_end].as_ptr(),
+                sub.state_stored_len as usize,
+                out_meta3.as_mut_ptr(),
+            )
+        },
+        0
+    );
+    let tx_id_3 = out_meta3[6] as u32;
+    vm_destroy();
+    assert_eq!(vm_restore_snapshot_parallel_commit(tx_id_3), -1);
+
+    // Format/CRC corruption returns distinct code -3 (not -1 environment failure).
+    let mut bad_hdr = snap_bytes.clone();
+    bad_hdr[0] ^= 0xff;
+    let mut bad_meta = [0u64; 7];
+    let rc_corrupt_begin = unsafe {
+        vm_restore_snapshot_parallel_begin(
+            bad_hdr.as_ptr(),
+            HEADER_LEN,
+            snap_bytes[HEADER_LEN..].as_ptr(),
+            KLZ4_SUBHEADER_LEN,
+            snap_bytes[state_start..state_end].as_ptr(),
+            sub.state_stored_len as usize,
+            bad_meta.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc_corrupt_begin, -3);
+    assert_eq!(
+        unsafe { vm_restore_snapshot(bad_hdr.as_ptr(), bad_hdr.len()) },
+        -3
+    );
+    vm_destroy();
+}

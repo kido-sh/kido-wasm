@@ -41,6 +41,31 @@ const kidoWasmSmp64PublicSrc = path.join(
   "public",
   "kido_wasm_entry_smp64.wasm",
 );
+const kidoLz4SimdSrc = path.join(
+  repoRoot,
+  "target",
+  "wasm32-simd",
+  "wasm32-unknown-unknown",
+  "release",
+  "kido_lz4_simd.wasm",
+);
+const kidoLz4SimdPublicSrc = path.join(
+  import.meta.dirname,
+  "public",
+  "kido_lz4_simd.wasm",
+);
+const kiritoCompilerSrc = path.join(
+  repoRoot,
+  "target",
+  "wasm32-unknown-unknown",
+  "release",
+  "kido_kirito_wasm.wasm",
+);
+const kiritoCompilerPublicSrc = path.join(
+  import.meta.dirname,
+  "public",
+  "kido_kirito_compiler.wasm",
+);
 const ghosttyWasmSrc = path.join(
   import.meta.dirname,
   "vendor",
@@ -111,6 +136,20 @@ function kidoWasmPlugin() {
             return;
           }
         }
+        if (pathname === "/kido_lz4_simd.wasm") {
+          const found = pickFirstExisting(kidoLz4SimdSrc, kidoLz4SimdPublicSrc);
+          if (found) {
+            serveWasm(found);
+            return;
+          }
+        }
+        if (pathname === "/kido_kirito_compiler.wasm") {
+          const found = pickFirstExisting(kiritoCompilerSrc, kiritoCompilerPublicSrc);
+          if (found) {
+            serveWasm(found);
+            return;
+          }
+        }
         if (pathname === "/ghostty-vt.wasm" && fs.existsSync(ghosttyWasmSrc)) {
           serveWasm(ghosttyWasmSrc);
           return;
@@ -134,6 +173,14 @@ function kidoWasmPlugin() {
       const smp64Wasm = pickFirstExisting(kidoWasmSmp64Src, kidoWasmSmp64PublicSrc);
       if (smp64Wasm) {
         fs.copyFileSync(smp64Wasm, path.join(distDir, "kido_wasm_entry_smp64.wasm"));
+      }
+      const lz4SimdWasm = pickFirstExisting(kidoLz4SimdSrc, kidoLz4SimdPublicSrc);
+      if (lz4SimdWasm) {
+        fs.copyFileSync(lz4SimdWasm, path.join(distDir, "kido_lz4_simd.wasm"));
+      }
+      const kiritoWasm = pickFirstExisting(kiritoCompilerSrc, kiritoCompilerPublicSrc);
+      if (kiritoWasm) {
+        fs.copyFileSync(kiritoWasm, path.join(distDir, "kido_kirito_compiler.wasm"));
       }
       if (fs.existsSync(ghosttyWasmSrc)) {
         fs.copyFileSync(ghosttyWasmSrc, path.join(distDir, "ghostty-vt.wasm"));

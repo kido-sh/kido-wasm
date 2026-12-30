@@ -300,6 +300,13 @@ struct MetalConfig {
     shm_bytes: usize,
 }
 
+pub(crate) struct PendingParallelRestore {
+    pub(crate) tx_id: u32,
+    pub(crate) machine: ActiveMachine,
+    pub(crate) metal_shm: Option<SharedMemoryRegion>,
+    pub(crate) metal_host_checkpoint: Vec<u8>,
+}
+
 pub(crate) struct RuntimeState {
     disk_cfg: Option<DiskConfig>,
     uefi_stage: UefiStageConfig,
@@ -307,6 +314,8 @@ pub(crate) struct RuntimeState {
     configured_cpus: usize,
     counters: Option<Arc<ChunkedDiskCounters>>,
     pub(crate) machine: Option<ActiveMachine>,
+    pub(crate) pending_parallel_restore: Option<PendingParallelRestore>,
+    pub(crate) next_parallel_restore_tx_id: u32,
     metal_shm: Option<SharedMemoryRegion>,
     reusable_ram: Option<GuestRam>,
     reusable_metal_shm: Option<SharedMemoryRegion>,
@@ -320,6 +329,7 @@ pub(crate) struct RuntimeState {
     metal_host_checkpoint: Vec<u8>,
     snapshot_staging: ChunkedSnapshotBuf,
     snapshot_flat_cache: Vec<u8>,
+    pub(crate) parallel_snap_meta: [u64; 12],
     ram_cas_table: Vec<u8>,
     ram_missing_table: Vec<u8>,
     ram_reused_chunks: u32,
@@ -346,6 +356,8 @@ impl RuntimeState {
             configured_cpus: 1,
             counters: None,
             machine: None,
+            pending_parallel_restore: None,
+            next_parallel_restore_tx_id: 0,
             metal_shm: None,
             reusable_ram: None,
             reusable_metal_shm: None,
@@ -359,6 +371,7 @@ impl RuntimeState {
             metal_host_checkpoint: Vec::new(),
             snapshot_staging: ChunkedSnapshotBuf::new(),
             snapshot_flat_cache: Vec::new(),
+            parallel_snap_meta: [0u64; 12],
             ram_cas_table: Vec::new(),
             ram_missing_table: Vec::new(),
             ram_reused_chunks: 0,
@@ -379,9 +392,52 @@ impl RuntimeState {
         -1
     }
 
+    pub(crate) fn abort_pending_parallel_restore(&mut self, expected_tx_id: Option<u32>) -> bool {
+        if let Some(tx_id) = expected_tx_id {
+            if self
+                .pending_parallel_restore
+                .as_ref()
+                .is_none_or(|p| p.tx_id != tx_id)
+            {
+                return false;
+            }
+        }
+        if let Some(pending) = self.pending_parallel_restore.take() {
+            match pending.machine {
+                ActiveMachine::Single(m) => {
+                    let ram = m.into_ram();
+                    if ram.is_unique() {
+                        self.reusable_ram = Some(ram);
+                    }
+                }
+                ActiveMachine::Smp(arc) => {
+                    if let Ok(smp) = Arc::try_unwrap(arc) {
+                        let ram = smp.into_ram();
+                        if ram.is_unique() {
+                            self.reusable_ram = Some(ram);
+                        }
+                    }
+                }
+            }
+            if let Some(shm) = pending.metal_shm {
+                if shm.is_unique() {
+                    self.reusable_metal_shm = Some(shm);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn clear_parallel_snapshot_state(&mut self) {
+        self.pending_parallel_restore = None;
+        self.parallel_snap_meta = [0u64; 12];
+    }
+
     /// Release the active VM while parking uniquely owned GuestRam and VirtIO-Metal SHM
     /// buffers for zero-allocation in-place reuse in the immediately following restore.
     fn release_for_restore(&mut self) {
+        self.abort_pending_parallel_restore(None);
         clear_smp_machine();
         if let Some(machine) = self.machine.take() {
             match machine {
@@ -416,6 +472,7 @@ impl RuntimeState {
         self.snapshot_staging.clear();
         self.snapshot_flat_cache.clear();
         self.snapshot_flat_cache.shrink_to_fit();
+        self.parallel_snap_meta = [0u64; 12];
         self.ram_cas_table.clear();
         self.ram_missing_table.clear();
         self.ram_reused_chunks = 0;
@@ -639,6 +696,7 @@ pub unsafe extern "C" fn vm_cold_boot(
     try_with_state(-1, |st| {
         st.last_error.clear();
         clear_smp_machine();
+        st.clear_parallel_snapshot_state();
         st.machine = None;
         st.metal_shm = None;
         st.reusable_ram = None;
@@ -1192,6 +1250,7 @@ pub extern "C" fn vm_diag_unknown_sysreg_pc(idx: u32) -> u64 {
 pub extern "C" fn vm_destroy() {
     clear_smp_machine();
     try_with_state((), |st| {
+        st.clear_parallel_snapshot_state();
         st.machine = None;
         st.metal_shm = None;
         st.reusable_ram = None;

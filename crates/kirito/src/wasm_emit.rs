@@ -373,6 +373,10 @@ impl FuncBuilder {
         write_u32_leb(&mut self.code, default);
     }
     #[inline]
+    pub fn unreachable(&mut self) {
+        self.code.push(0x00);
+    }
+    #[inline]
     pub fn return_(&mut self) {
         self.code.push(0x0F);
     }

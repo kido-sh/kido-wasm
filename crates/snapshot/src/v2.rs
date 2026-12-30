@@ -334,6 +334,14 @@ pub(crate) fn decompress_v2_payload(
             }
             Ok(res)
         }
+        SnapshotCompression::Lz4Chunked => {
+            crate::lz4_chunked::decompress_lz4_chunked_v2_payload(
+                hdr,
+                compressed_payload,
+                ram_size,
+                reusable_ram,
+            )
+        }
     }
 }
 
@@ -344,6 +352,9 @@ pub fn save_smp_snapshot_chunked(
     vm: &SmpMachine,
     compression: SnapshotCompression,
 ) -> Result<(ChunkedSnapshotBuf, SnapshotStats), String> {
+    if compression == SnapshotCompression::Lz4Chunked {
+        return crate::lz4_chunked::save_v2_lz4_chunked(vm);
+    }
     vm.ram.materialize_all();
     let state = vm.snapshot_state()?;
     let ram = vm.ram.as_slice();
@@ -421,6 +432,7 @@ pub fn save_smp_snapshot_chunked(
                     .map_err(|e| format!("zstd finish error: {e}"))?;
                 (tp, pp, db, len, crc)
             }
+            SnapshotCompression::Lz4Chunked => unreachable!(),
         };
 
     let compressed_len = out.payload_len() as u64;
@@ -578,6 +590,14 @@ where
                     return Err("snapshot zstd stream has trailing compressed bytes".to_string());
                 }
                 res
+            }
+            SnapshotCompression::Lz4Chunked => {
+                crate::lz4_chunked::decompress_lz4_chunked_v1_payload(
+                    &hdr,
+                    compressed_payload,
+                    ram_size,
+                    reusable_ram,
+                )?
             }
         };
         (

@@ -882,9 +882,7 @@ pub fn zero_line_64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, raw_va: u64) -> bo
     let page_mask = cpu.tlb_page_mask as usize;
     match translate(cpu, bus, va, el, AccessType::Write) {
         Ok((pa, ram_off)) => {
-            if cpu.excl.valid && (pa & !0x3F) == cpu.excl.pa_granule {
-                cpu.excl.valid = false;
-            }
+            clear_excl_if_overlaps(cpu, pa, 64);
             if ram_off != usize::MAX {
                 let off = ram_off + ((pa as usize) & page_mask);
                 if bus.is_smp() {
@@ -1041,14 +1039,22 @@ pub fn load_u128<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64) -> Option<u1
 }
 
 #[inline(always)]
+fn clear_excl_if_overlaps(cpu: &mut Cpu, pa: u64, bytes: u64) {
+    if cpu.excl.valid
+        && ((pa & !0x3F) == cpu.excl.pa_granule
+            || (pa.wrapping_add(bytes - 1) & !0x3F) == cpu.excl.pa_granule)
+    {
+        cpu.excl.valid = false;
+    }
+}
+
+#[inline(always)]
 pub fn store_u8<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u8) -> bool {
     let el = cpu.current_el();
     let page_mask = cpu.tlb_page_mask as usize;
     match translate(cpu, bus, va, el, AccessType::Write) {
         Ok((pa, ram_off)) => {
-            if cpu.excl.valid && (pa & !0x3F) == cpu.excl.pa_granule {
-                cpu.excl.valid = false;
-            }
+            clear_excl_if_overlaps(cpu, pa, 1);
             if ram_off != usize::MAX {
                 bus.ram_write_u8(ram_off + ((pa as usize) & page_mask), val);
             } else {
@@ -1071,9 +1077,7 @@ pub fn store_u16<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u16) ->
     if page_off <= page_size - 2 {
         match translate(cpu, bus, va, el, AccessType::Write) {
             Ok((pa, ram_off)) => {
-                if cpu.excl.valid && (pa & !0x3F) == cpu.excl.pa_granule {
-                    cpu.excl.valid = false;
-                }
+                clear_excl_if_overlaps(cpu, pa, 2);
                 if ram_off != usize::MAX {
                     bus.ram_write_u16(ram_off + page_off, val);
                 } else {
@@ -1105,9 +1109,7 @@ pub fn store_u32<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u32) ->
     if page_off <= page_size - 4 {
         match translate(cpu, bus, va, el, AccessType::Write) {
             Ok((pa, ram_off)) => {
-                if cpu.excl.valid && (pa & !0x3F) == cpu.excl.pa_granule {
-                    cpu.excl.valid = false;
-                }
+                clear_excl_if_overlaps(cpu, pa, 4);
                 if ram_off != usize::MAX {
                     bus.ram_write_u32(ram_off + page_off, val);
                 } else {
@@ -1143,9 +1145,7 @@ pub fn store_u64<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u64) ->
     if page_off <= page_size - 8 {
         match translate(cpu, bus, va, el, AccessType::Write) {
             Ok((pa, ram_off)) => {
-                if cpu.excl.valid && (pa & !0x3F) == cpu.excl.pa_granule {
-                    cpu.excl.valid = false;
-                }
+                clear_excl_if_overlaps(cpu, pa, 8);
                 if ram_off != usize::MAX {
                     bus.ram_write_u64(ram_off + page_off, val);
                 } else {
@@ -1181,12 +1181,7 @@ pub fn store_u128<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, va: u64, val: u128) 
     if page_off <= page_size - 16 {
         match translate(cpu, bus, va, el, AccessType::Write) {
             Ok((pa, ram_off)) => {
-                if cpu.excl.valid
-                    && ((pa & !0x3F) == cpu.excl.pa_granule
-                        || (pa.wrapping_add(15) & !0x3F) == cpu.excl.pa_granule)
-                {
-                    cpu.excl.valid = false;
-                }
+                clear_excl_if_overlaps(cpu, pa, 16);
                 if ram_off != usize::MAX {
                     let off = ram_off + page_off;
                     bus.ram_write_u64(off, val as u64);

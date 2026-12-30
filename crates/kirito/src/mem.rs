@@ -62,6 +62,9 @@ impl<'a> CompilerCtx<'a> {
     /// overlaps the active 64-byte exclusive monitor granule (`OFF_EXCL_HOST_GRANULE*`), clearing
     /// `l_excl_valid` and `OFF_EXCL_VALID` inline when it matches (zero `$SlowMemExit` on
     /// unrelated writes while `l_excl_valid == 1`). Caller must guard on `l_excl_valid != 0`.
+    ///
+    /// Exact unsigned overlap identity for 64-byte-aligned `ex` and `1 <= access_bytes <= 64`:
+    /// `[a, a + k]` intersects `[ex, ex + 63]` iff `((a + k) - ex) <u (64 + k)` (`k = bytes - 1`).
     fn emit_clear_excl_granule_check_body(
         &mut self,
         host_loc: u32,
@@ -69,7 +72,9 @@ impl<'a> CompilerCtx<'a> {
         access_bytes: u32,
         known_aligned_64: bool,
     ) {
-        let check_end = access_bytes > 1 && !known_aligned_64;
+        debug_assert!((1..=64).contains(&access_bytes));
+        let end_off = delta + access_bytes - 1;
+        let span = 64 + access_bytes - 1;
         if self.opts.memory64 {
             // ex = [l_cpu + OFF_EXCL_HOST_GRANULE64] -> l_t64_d
             self.fb.local_get(self.l_cpu);
@@ -79,29 +84,22 @@ impl<'a> CompilerCtx<'a> {
             self.fb.i64_const(-1);
             self.fb.i64_eq();
 
-            // | (((host_loc + delta) & !63) == ex)
             self.fb.local_get(host_loc);
-            if delta != 0 {
-                self.fb.i64_const(delta as i64);
-                self.fb.i64_add();
-            }
-            self.fb.i64_const(!63i64);
-            self.fb.i64_and();
-            self.fb.local_get(self.l_t64_d);
-            self.fb.i64_eq();
-            self.fb.i32_or();
-
-            if check_end {
-                let end_off = delta + access_bytes - 1;
-                self.fb.local_get(host_loc);
-                self.fb.i64_const(end_off as i64);
-                self.fb.i64_add();
-                self.fb.i64_const(!63i64);
-                self.fb.i64_and();
+            if known_aligned_64 && delta == 0 {
+                // Both `host_loc` and `ex` are 64-byte aligned.
                 self.fb.local_get(self.l_t64_d);
                 self.fb.i64_eq();
-                self.fb.i32_or();
+            } else {
+                if end_off != 0 {
+                    self.fb.i64_const(end_off as i64);
+                    self.fb.i64_add();
+                }
+                self.fb.local_get(self.l_t64_d);
+                self.fb.i64_sub();
+                self.fb.i64_const(span as i64);
+                self.fb.i64_lt_u();
             }
+            self.fb.i32_or();
         } else {
             // ex = [l_cpu + OFF_EXCL_HOST_GRANULE] -> l_t32_b
             self.fb.local_get(self.l_cpu);
@@ -111,27 +109,20 @@ impl<'a> CompilerCtx<'a> {
             self.fb.i32_eq();
 
             self.fb.local_get(host_loc);
-            if delta != 0 {
-                self.fb.i32_const(delta as i32);
-                self.fb.i32_add();
-            }
-            self.fb.i32_const(!63i32);
-            self.fb.i32_and();
-            self.fb.local_get(self.l_t32_b);
-            self.fb.i32_eq();
-            self.fb.i32_or();
-
-            if check_end {
-                let end_off = delta + access_bytes - 1;
-                self.fb.local_get(host_loc);
-                self.fb.i32_const(end_off as i32);
-                self.fb.i32_add();
-                self.fb.i32_const(!63i32);
-                self.fb.i32_and();
+            if known_aligned_64 && delta == 0 {
                 self.fb.local_get(self.l_t32_b);
                 self.fb.i32_eq();
-                self.fb.i32_or();
+            } else {
+                if end_off != 0 {
+                    self.fb.i32_const(end_off as i32);
+                    self.fb.i32_add();
+                }
+                self.fb.local_get(self.l_t32_b);
+                self.fb.i32_sub();
+                self.fb.i32_const(span as i32);
+                self.fb.i32_lt_u();
             }
+            self.fb.i32_or();
         }
         self.push_if(BlockType::Void);
         self.fb.i32_const(0);
@@ -490,16 +481,7 @@ impl<'a> CompilerCtx<'a> {
                 }
             }
         }
-        if let Some(l_nzcv) = self.l_nzcv {
-            self.fb.local_get(self.l_cpu);
-            self.fb.local_get(self.l_cpu);
-            self.fb.i32_load(2, OFF_PSTATE);
-            self.fb.i32_const(0x0FFF_FFFF);
-            self.fb.i32_and();
-            self.fb.local_get(l_nzcv);
-            self.fb.i32_or();
-            self.fb.i32_store(2, OFF_PSTATE);
-        }
+        self.emit_flush_nzcv();
         // Save original insn_count -> l_t64_d, write accurate insn_count + budget + pc for potential abort!
         self.fb.local_get(self.l_cpu);
         self.fb.i64_load(3, OFF_INSN_COUNT);
@@ -532,19 +514,11 @@ impl<'a> CompilerCtx<'a> {
     /// never `x[0..30]` or other `v[0..31]`. On an actual fault, we branch to the single shared
     /// `$FaultExit` block at the end of `run()` which flushes `x[0..30]`, `v[0..31]`, and `insn_count` ONCE!
     pub(crate) fn emit_prepare_slow_mem_call_light(&mut self, pc: u64) {
-        if self.l_nzcv.is_some() {
+        if self.cfg.writes_nzcv {
             let saved_lazy = self.lazy_flags;
             self.emit_materialize_lazy_flags();
             self.lazy_flags = saved_lazy;
-            let l_nzcv = self.l_nzcv.unwrap();
-            self.fb.local_get(self.l_cpu);
-            self.fb.local_get(self.l_cpu);
-            self.fb.i32_load(2, OFF_PSTATE);
-            self.fb.i32_const(0x0FFF_FFFF);
-            self.fb.i32_and();
-            self.fb.local_get(l_nzcv);
-            self.fb.i32_or();
-            self.fb.i32_store(2, OFF_PSTATE);
+            self.emit_flush_nzcv();
         }
         if (self.cfg.written_gprs & (1u32 << 31)) != 0 {
             if let Some(sp_loc) = self.gpr_locals[31] {
@@ -560,6 +534,7 @@ impl<'a> CompilerCtx<'a> {
 
     /// Jump to the single shared `$FaultExit` block with `extra = pending_insns + 1`.
     fn emit_br_fault_exit(&mut self) {
+        self.used_fault_exit = true;
         let extra = self.pending_insns + 1;
         self.fb.i32_const(extra as i32);
         self.fb.local_set(self.l_t32_c);
@@ -668,6 +643,74 @@ impl<'a> CompilerCtx<'a> {
         self.emit_fast_tlb_addr_side_exit_opts(slot, is_write, access_bytes, check_excl, false, pc);
     }
 
+    /// Probe Fast-TLB tag and permissions at `l_tlb_entry`, loading host page base and branching
+    /// to `hit_depth` (optionally updating `cache_to_update`) on hit.
+    fn emit_fast_tlb_probe_and_branch(
+        &mut self,
+        is_write: bool,
+        hit_depth: u32,
+        cache_to_update: Option<BaseCacheLocals>,
+    ) {
+        let l_va_page = self.l_va_page.unwrap();
+        let l_tlb_entry = self.l_tlb_entry.unwrap();
+
+        self.fb.local_get(l_tlb_entry);
+        self.fb.i64_load(3, TLB_OFF_VA_PAGE);
+        self.fb.local_get(l_va_page);
+        self.fb.i64_eq();
+
+        self.fb.local_get(l_tlb_entry);
+        self.fb.i32_load(2, TLB_OFF_META);
+        self.fb.local_get(if is_write {
+            self.l_write_mask.unwrap()
+        } else {
+            self.l_read_mask.unwrap()
+        });
+        self.fb.i32_and();
+        self.fb.local_get(if is_write {
+            self.l_write_exp.unwrap()
+        } else {
+            self.l_read_exp.unwrap()
+        });
+        self.fb.i32_eq();
+        self.fb.i32_and();
+
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+        self.fb.local_get(l_tlb_entry);
+        if self.opts.memory64 {
+            self.fb.i64_load32_u(2, TLB_OFF_HOST_RAM_PTR);
+            self.fb.i64_const(12);
+            self.fb.i64_shl();
+        } else {
+            self.fb.i32_load(2, TLB_OFF_HOST_RAM_PTR);
+        }
+        if let Some(c) = cache_to_update {
+            self.fb.local_tee(c.host);
+            self.fb.local_get(l_va_page);
+            self.fb.local_set(c.page);
+        }
+        self.fb.br(hit_depth);
+        self.pop_end();
+    }
+
+    /// Invoke `env.jit_tlb_refill` for `l_va` and branch to `hit_depth` with `page_host` on hit.
+    fn emit_tlb_refill_and_branch(&mut self, is_write: bool, hit_depth: u32) {
+        let l_host = self.l_host_addr.unwrap();
+        self.fb.local_get(self.l_cpu);
+        self.fb.local_get(self.l_va.unwrap());
+        self.fb.i32_const(if is_write { 1 } else { 0 });
+        self.fb.call(FN_TLB_REFILL);
+        self.fb.local_tee(l_host);
+        if self.opts.memory64 {
+            self.fb.i64_const(0);
+            self.fb.i64_ne();
+        }
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+        self.fb.local_get(l_host);
+        self.fb.br(hit_depth);
+        self.pop_end();
+    }
+
     fn emit_fast_tlb_addr_side_exit_opts(
         &mut self,
         slot: BaseCacheSlot,
@@ -703,21 +746,17 @@ impl<'a> CompilerCtx<'a> {
         let cache = self.base_cache_for(slot, is_write);
         let need_cross_check = access_bytes > 1 && !known_aligned_64;
         let use_refill = self.opts.enable_tlb_refill;
-        let hit_depth_in_miss = if use_refill { 3 } else { 2 };
+        let need_slow_block = use_refill || need_cross_check;
+        // Depth from an inner `if` directly inside `$slow_exit` (or `$hit`) to `$hit`.
+        let hit_depth_from_if = if need_slow_block { 2 } else { 1 };
 
-        // block $hit (result i32/i64) {
-        //   [block $slow_exit {]
-        //     block $tlb_miss { ... }
-        //     [cold FN_TLB_REFILL -> br $hit on RAM refill]
-        //   [}]
-        //   <SlowMemExit>;
-        // }
+        // `block $hit (result ptr_ty)` returns the host page base; `l_page_off` is added ONCE
+        // after `$hit` instead of being duplicated across base-cache, TLB, and refill paths!
         let addr_bt = if self.opts.memory64 { BlockType::I64 } else { BlockType::I32 };
         self.push_block(LabelKind::Temp, addr_bt);
-        if use_refill {
+        if need_slow_block {
             self.push_block(LabelKind::Temp, BlockType::Void);
         }
-        self.push_block(LabelKind::Temp, BlockType::Void);
 
         if need_cross_check {
             self.fb.local_get(l_page_off);
@@ -725,7 +764,7 @@ impl<'a> CompilerCtx<'a> {
             self.fb.i32_const((access_bytes - 1) as i32);
             self.fb.i32_sub();
             self.fb.i32_gt_u();
-            self.emit_br_if_hinted(if use_refill { 1 } else { 0 }, BRANCH_HINT_UNLIKELY);
+            self.emit_br_if_hinted(0, BRANCH_HINT_UNLIKELY);
         }
 
         // 1. Dedicated SP/FP/MRU same-page host pointer cache (leave unhinted for pointer-chasing)
@@ -735,14 +774,7 @@ impl<'a> CompilerCtx<'a> {
             self.fb.i64_eq();
             self.push_if(BlockType::Void);
             self.fb.local_get(c.host);
-            self.fb.local_get(l_page_off);
-            if self.opts.memory64 {
-                self.fb.i64_extend_i32_u();
-                self.fb.i64_add();
-            } else {
-                self.fb.i32_add();
-            }
-            self.fb.br(hit_depth_in_miss);
+            self.fb.br(hit_depth_from_if);
             self.pop_end();
         }
 
@@ -762,41 +794,34 @@ impl<'a> CompilerCtx<'a> {
         }
         self.fb.local_set(l_tlb_entry);
 
-        self.fb.local_get(l_tlb_entry);
-        self.fb.i64_load(3, TLB_OFF_VA_PAGE);
-        self.fb.local_get(l_va_page);
-        self.fb.i64_eq();
+        if let Some(c) = cache.filter(|_| use_refill) {
+            // Unify base-cache writeback between Fast-TLB hit and cold `FN_TLB_REFILL` hit!
+            self.push_block(LabelKind::Temp, addr_bt); // $tlb_ok
+            self.emit_fast_tlb_probe_and_branch(is_write, 1, None);
+            self.emit_tlb_refill_and_branch(is_write, 1);
+            self.fb.br(1); // -> $slow_exit
+            self.pop_end(); // end $tlb_ok (`page_host` on stack)
 
-        self.fb.local_get(l_tlb_entry);
-        self.fb.i32_load(2, TLB_OFF_META);
-        self.fb.local_get(if is_write {
-            self.l_write_mask.unwrap()
-        } else {
-            self.l_read_mask.unwrap()
-        });
-        self.fb.i32_and();
-        self.fb.local_get(if is_write {
-            self.l_write_exp.unwrap()
-        } else {
-            self.l_read_exp.unwrap()
-        });
-        self.fb.i32_eq();
-        self.fb.i32_and();
-
-        self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
-        self.fb.local_get(l_tlb_entry);
-        if self.opts.memory64 {
-            self.fb.i64_load32_u(2, TLB_OFF_HOST_RAM_PTR);
-            self.fb.i64_const(12);
-            self.fb.i64_shl();
-        } else {
-            self.fb.i32_load(2, TLB_OFF_HOST_RAM_PTR);
-        }
-        if let Some(c) = cache {
             self.fb.local_tee(c.host);
             self.fb.local_get(l_va_page);
             self.fb.local_set(c.page);
+            self.fb.br(1); // -> $hit
+        } else {
+            self.emit_fast_tlb_probe_and_branch(is_write, hit_depth_from_if, cache);
+            if use_refill {
+                self.emit_tlb_refill_and_branch(is_write, hit_depth_from_if);
+            }
         }
+
+        if need_slow_block {
+            self.pop_end(); // End $slow_exit
+        }
+
+        // $slow_exit -> shared cold $SlowMemExit (unconditional br makes $hit result polymorphic)
+        self.emit_br_slow_mem_exit(pc);
+        self.pop_end(); // End $hit (`page_host` on stack)
+
+        // Compute `host_addr = page_host + page_off` ONCE across all hit paths!
         self.fb.local_get(l_page_off);
         if self.opts.memory64 {
             self.fb.i64_extend_i32_u();
@@ -804,52 +829,38 @@ impl<'a> CompilerCtx<'a> {
         } else {
             self.fb.i32_add();
         }
-        self.fb.br(hit_depth_in_miss);
-        self.pop_end();
-
-        // End $tlb_miss
-        self.pop_end();
-
-        if use_refill {
-            let l_host = self.l_host_addr.unwrap();
-            self.fb.local_get(self.l_cpu);
-            self.fb.local_get(l_va);
-            self.fb.i32_const(if is_write { 1 } else { 0 });
-            self.fb.call(FN_TLB_REFILL);
-            self.fb.local_tee(l_host);
-            if self.opts.memory64 {
-                self.fb.i64_const(0);
-                self.fb.i64_ne();
-            }
-            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
-            if let Some(c) = cache {
-                self.fb.local_get(l_host);
-                self.fb.local_set(c.host);
-                self.fb.local_get(l_va_page);
-                self.fb.local_set(c.page);
-            }
-            self.fb.local_get(l_host);
-            self.fb.local_get(l_page_off);
-            if self.opts.memory64 {
-                self.fb.i64_extend_i32_u();
-                self.fb.i64_add();
-            } else {
-                self.fb.i32_add();
-            }
-            self.fb.br(2);
-            self.pop_end();
-            // End $slow_exit
-            self.pop_end();
-        }
-
-        // $slow_exit -> shared cold $SlowMemExit (unconditional br makes $hit result polymorphic)
-        self.emit_br_slow_mem_exit(pc);
-        self.pop_end();
 
         if is_write && check_excl {
             let l_host = self.l_host_addr.unwrap();
             self.fb.local_tee(l_host);
             self.emit_clear_excl_if_granule_matches_inner(l_host, 0, access_bytes, known_aligned_64);
+        }
+    }
+
+    /// Translate `l_va` into `l_host_addr` for an aligned atomic/ordered access when
+    /// `side_exit_slow_mem == true`, jumping straight to `$SlowMemExit` on miss or unaligned
+    /// address without materializing lazy flags on the fast path.
+    fn emit_fast_tlb_aligned_side_exit(
+        &mut self,
+        slot: BaseCacheSlot,
+        is_write: bool,
+        bytes: u32,
+        pc: u64,
+    ) {
+        let l_host = self.l_host_addr.unwrap();
+        self.emit_fast_tlb_addr_side_exit_opts(slot, is_write, bytes, false, false, pc);
+        if bytes > 1 {
+            self.fb.local_tee(l_host);
+            if self.opts.memory64 {
+                self.fb.i32_wrap_i64();
+            }
+            self.fb.i32_const((bytes - 1) as i32);
+            self.fb.i32_and();
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
+            self.emit_br_slow_mem_exit(pc);
+            self.pop_end();
+        } else {
+            self.fb.local_set(l_host);
         }
     }
 
@@ -1074,8 +1085,9 @@ impl<'a> CompilerCtx<'a> {
 
     /// Try to reuse the active intra-block translated base pointer (`l_host_addr`, `l_page_off`)
     /// for a same-base, same-direction constant-offset access `[rn, #off]` of `access_bytes` bytes.
-    /// On match, emits a single page-boundary guard (`l_page_off > l_page_mask - (delta + size - 1)`),
-    /// pushes `l_host_addr` onto the Wasm operand stack, and returns `Some(delta)` for the Wasm memarg.
+    /// Supports both positive (`0..=2048`, folded directly into the Wasm memarg offset) and
+    /// negative (`-2048..0`, shifting `l_host_addr` and `l_page_off` down in-place for descending
+    /// stack prologues and struct accesses) deltas with exact same-page boundary guards.
     fn try_emit_anchored_addr(
         &mut self,
         rn: u32,
@@ -1092,26 +1104,73 @@ impl<'a> CompilerCtx<'a> {
             return None;
         }
         let delta = off.checked_sub(anchor.base_off)?;
-        if !(0..=2048).contains(&delta) {
+        if !(-2048..=2048).contains(&delta) {
             return None;
         }
-        let delta_u32 = delta as u32;
-        let guard_sub = delta_u32 + access_bytes - 1;
-        if guard_sub > 0 {
-            self.fb.local_get(self.l_page_off.unwrap());
+        let l_host = self.l_host_addr.unwrap();
+        let l_page_off = self.l_page_off.unwrap();
+        if delta >= 0 {
+            let delta_u32 = delta as u32;
+            let guard_sub = delta_u32 + access_bytes - 1;
+            if guard_sub > 0 {
+                self.fb.local_get(l_page_off);
+                self.fb.local_get(self.l_page_mask.unwrap());
+                self.fb.i32_const(guard_sub as i32);
+                self.fb.i32_sub();
+                self.fb.i32_gt_u();
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
+                self.emit_br_slow_mem_exit(pc);
+                self.pop_end();
+            }
+            if is_write {
+                self.emit_clear_excl_if_granule_matches(l_host, delta_u32, access_bytes);
+            }
+            self.fb.local_get(l_host);
+            return Some(delta_u32);
+        }
+
+        // Negative delta (`-2048 <= delta < 0`): guard lower page boundary (and upper bound only
+        // if `access_bytes - 1 > neg`), then shift `l_page_off` and `l_host_addr` down by `neg`
+        // so the anchor stays valid for subsequent accesses at `off`.
+        let neg = (-delta) as u32;
+        self.fb.local_get(l_page_off);
+        self.fb.i32_const(neg as i32);
+        self.fb.i32_lt_u();
+        if access_bytes - 1 > neg {
+            let over = (access_bytes - 1) - neg;
+            self.fb.local_get(l_page_off);
             self.fb.local_get(self.l_page_mask.unwrap());
-            self.fb.i32_const(guard_sub as i32);
+            self.fb.i32_const(over as i32);
             self.fb.i32_sub();
             self.fb.i32_gt_u();
-            self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
-            self.emit_br_slow_mem_exit(pc);
-            self.pop_end();
+            self.fb.i32_or();
         }
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
+        self.emit_br_slow_mem_exit(pc);
+        self.pop_end();
+
+        self.fb.local_get(l_page_off);
+        self.fb.i32_const(neg as i32);
+        self.fb.i32_sub();
+        self.fb.local_set(l_page_off);
+
+        self.fb.local_get(l_host);
+        if self.opts.memory64 {
+            self.fb.i64_const(neg as i64);
+            self.fb.i64_sub();
+        } else {
+            self.fb.i32_const(neg as i32);
+            self.fb.i32_sub();
+        }
+        self.fb.local_tee(l_host);
+        self.block_mem_anchor = Some(BlockMemAnchor {
+            base_off: off,
+            ..anchor
+        });
         if is_write {
-            self.emit_clear_excl_if_granule_matches(self.l_host_addr.unwrap(), delta_u32, access_bytes);
+            self.emit_clear_excl_if_granule_matches(l_host, 0, access_bytes);
         }
-        self.fb.local_get(self.l_host_addr.unwrap());
-        Some(delta_u32)
+        Some(0)
     }
 
     /// Look ahead within the current basic block to decide whether seeding `block_mem_anchor`
@@ -1122,6 +1181,7 @@ impl<'a> CompilerCtx<'a> {
         rn: u32,
         base_off: i64,
         is_write: bool,
+        pauth_enabled: bool,
     ) -> bool {
         let end = (idx + 9).min(blk.insns.len());
         for &w in &blk.insns[idx + 1..end] {
@@ -1141,14 +1201,26 @@ impl<'a> CompilerCtx<'a> {
                             match (opc, !w_write) { (0, _) => 2, (1, true) => 2, (2, _) => 3, _ => return false }
                         };
                         let off2 = sign_extend(((w >> 15) & 0x7F) as u64, 7).wrapping_shl(scale) as i64;
-                        if w_write == is_write && (0..=2048).contains(&(off2.wrapping_sub(base_off))) {
+                        if w_write == is_write && (-2048..=2048).contains(&(off2.wrapping_sub(base_off))) {
                             return true;
                         }
                     }
                     return false;
                 }
-                // LDR / STR (uimm or LDUR/STUR)
+                // LDR / STR (uimm, LDUR/STUR, or non-writeback LDRAA/LDRAB when PAuth disabled)
                 if (w & 0x3B00_0000) == 0x3800_0000 || (w & 0x3B00_0000) == 0x3900_0000 {
+                    if !pauth_enabled && (w & 0xFF20_0400) == 0xF820_0400 {
+                        let wb = ((w >> 11) & 1) != 0;
+                        if !wb && w_rn == rn && !is_write {
+                            let sbit = ((w >> 22) & 1) as u64;
+                            let imm9 = ((w >> 12) & 0x1FF) as u64;
+                            let off2 = sign_extend((sbit << 9) | imm9, 10).wrapping_shl(3) as i64;
+                            if (-2048..=2048).contains(&(off2.wrapping_sub(base_off))) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
                     let is_simd = ((w >> 26) & 1) != 0;
                     let is_uimm = ((w >> 24) & 1) != 0;
                     let opc = (w >> 22) & 3;
@@ -1168,7 +1240,7 @@ impl<'a> CompilerCtx<'a> {
                         } else {
                             sign_extend(((w >> 12) & 0x1FF) as u64, 9) as i64
                         };
-                        if w_write == is_write && (0..=2048).contains(&(off2.wrapping_sub(base_off))) {
+                        if w_write == is_write && (-2048..=2048).contains(&(off2.wrapping_sub(base_off))) {
                             return true;
                         }
                     }
@@ -1243,10 +1315,15 @@ impl<'a> CompilerCtx<'a> {
                 let l_host = self.l_host_addr.unwrap();
                 self.emit_read_gpr_sp(rn);
                 self.fb.local_set(self.l_va.unwrap());
-                self.emit_materialize_lazy_flags();
-                self.emit_fast_tlb_lookup_inner(slot, l == 0, bytes, false);
-                self.emit_host_aligned_and(l_host, bytes);
-                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+                let side_exit = self.opts.side_exit_slow_mem;
+                if side_exit {
+                    self.emit_fast_tlb_aligned_side_exit(slot, l == 0, bytes, pc);
+                } else {
+                    self.emit_materialize_lazy_flags();
+                    self.emit_fast_tlb_lookup_inner(slot, l == 0, bytes, false);
+                    self.emit_host_aligned_and(l_host, bytes);
+                    self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+                }
                 if l == 1 {
                     self.fb.local_get(l_host);
                     match bytes {
@@ -1287,9 +1364,11 @@ impl<'a> CompilerCtx<'a> {
                     // Wake any vCPU parked in `smp_wfe` (ticket-lock handoff!) via 1-cycle predictable check.
                     self.emit_smp_wake_wfe_waiters();
                 }
-                self.fb.else_();
-                self.emit_interp_fallback_inline(pc);
-                self.pop_end();
+                if !side_exit {
+                    self.fb.else_();
+                    self.emit_interp_fallback_inline(pc);
+                    self.pop_end();
+                }
                 return true;
             }
             self.emit_read_gpr_sp(rn);
@@ -1316,10 +1395,15 @@ impl<'a> CompilerCtx<'a> {
                 }
                 self.emit_read_gpr_sp(rn);
                 self.fb.local_set(self.l_va.unwrap());
-                self.emit_materialize_lazy_flags();
-                self.emit_fast_tlb_lookup_inner(slot, true, bytes, false);
-                self.emit_host_aligned_and(l_host, bytes);
-                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+                let side_exit = self.opts.side_exit_slow_mem;
+                if side_exit {
+                    self.emit_fast_tlb_aligned_side_exit(slot, true, bytes, pc);
+                } else {
+                    self.emit_materialize_lazy_flags();
+                    self.emit_fast_tlb_lookup_inner(slot, true, bytes, false);
+                    self.emit_host_aligned_and(l_host, bytes);
+                    self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+                }
                 self.emit_clear_excl_if_granule_matches(l_host, 0, bytes);
                 // expected (masked for subword comparison) -> l_t64_b
                 self.emit_read_gpr(rs);
@@ -1371,17 +1455,25 @@ impl<'a> CompilerCtx<'a> {
                 self.push_if(BlockType::Void);
                 self.emit_smp_wake_wfe_waiters();
                 self.pop_end();
-                self.fb.else_();
-                self.emit_interp_fallback_inline(pc);
-                self.pop_end();
+                if !side_exit {
+                    self.fb.else_();
+                    self.emit_interp_fallback_inline(pc);
+                    self.pop_end();
+                }
                 return true;
             }
             self.emit_read_gpr_sp(rn);
             self.fb.local_set(self.l_va.unwrap());
 
-            self.emit_materialize_lazy_flags();
-            self.emit_fast_tlb_lookup(slot, true, bytes);
-            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+            let side_exit = self.opts.side_exit_slow_mem;
+            if side_exit {
+                self.emit_fast_tlb_addr_side_exit(slot, true, bytes, true, pc);
+                self.fb.local_set(l_host);
+            } else {
+                self.emit_materialize_lazy_flags();
+                self.emit_fast_tlb_lookup(slot, true, bytes);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+            }
             self.fb.local_get(l_host);
             match bytes {
                 1 => self.fb.i64_load8_u(0),
@@ -1409,9 +1501,11 @@ impl<'a> CompilerCtx<'a> {
             self.pop_end();
             self.fb.local_get(self.l_t64_a);
             self.emit_write_gpr(rs);
-            self.fb.else_();
-            self.emit_interp_fallback_inline(pc);
-            self.pop_end();
+            if !side_exit {
+                self.fb.else_();
+                self.emit_interp_fallback_inline(pc);
+                self.pop_end();
+            }
             return true;
         }
 
@@ -1423,11 +1517,19 @@ impl<'a> CompilerCtx<'a> {
             let l_excl = self.l_excl_valid.unwrap();
             self.emit_read_gpr_sp(rn);
             self.fb.local_set(self.l_va.unwrap());
-            self.emit_materialize_lazy_flags();
+            let side_exit = self.opts.side_exit_slow_mem;
+            if !side_exit {
+                self.emit_materialize_lazy_flags();
+            }
 
             if l == 1 {
-                self.emit_fast_tlb_lookup_inner(slot, false, bytes, false);
-                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+                if side_exit {
+                    self.emit_fast_tlb_addr_side_exit(slot, false, bytes, false, pc);
+                    self.fb.local_set(l_host);
+                } else {
+                    self.emit_fast_tlb_lookup_inner(slot, false, bytes, false);
+                    self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+                }
                 self.fb.local_get(l_host);
                 match bytes {
                     1 => self.fb.i64_load8_u(0),
@@ -1452,13 +1554,20 @@ impl<'a> CompilerCtx<'a> {
                     self.fb.i32_and();
                     self.fb.i32_store(2, OFF_EXCL_HOST_GRANULE);
                 }
-                self.fb.else_();
-                self.emit_interp_fallback_inline(pc);
-                self.pop_end();
+                if !side_exit {
+                    self.fb.else_();
+                    self.emit_interp_fallback_inline(pc);
+                    self.pop_end();
+                }
             } else {
                 // `STXR`/`STLXR`: check write permissions & !SMC (skipping `excl_valid != 0` guard!).
-                self.emit_fast_tlb_lookup_inner(slot, true, bytes, false);
-                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+                if side_exit {
+                    self.emit_fast_tlb_addr_side_exit(slot, true, bytes, false, pc);
+                    self.fb.local_set(l_host);
+                } else {
+                    self.emit_fast_tlb_lookup_inner(slot, true, bytes, false);
+                    self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+                }
                 self.fb.local_get(l_excl);
                 self.fb.local_get(l_host);
                 if self.opts.memory64 {
@@ -1475,7 +1584,7 @@ impl<'a> CompilerCtx<'a> {
                     self.fb.i32_eq();
                 }
                 self.fb.i32_and();
-                self.push_if(BlockType::Void);
+                self.push_if(BlockType::I64);
                 self.fb.local_get(l_host);
                 self.emit_read_gpr(rt);
                 match bytes {
@@ -1485,19 +1594,21 @@ impl<'a> CompilerCtx<'a> {
                     _ => self.fb.i64_store(0, 0),
                 }
                 self.fb.i64_const(0);
-                self.emit_write_gpr(rs);
                 self.fb.else_();
                 self.fb.i64_const(1);
-                self.emit_write_gpr(rs);
                 self.pop_end();
+                // Unconditional write after join keeps `detach_lazy_if_uses(rs)` consistent across both arms!
+                self.emit_write_gpr(rs);
                 self.fb.i32_const(0);
                 self.fb.local_set(l_excl);
                 self.fb.local_get(self.l_cpu);
                 self.fb.i32_const(0);
                 self.fb.i32_store(2, OFF_EXCL_VALID);
-                self.fb.else_();
-                self.emit_interp_fallback_inline(pc);
-                self.pop_end();
+                if !side_exit {
+                    self.fb.else_();
+                    self.emit_interp_fallback_inline(pc);
+                    self.pop_end();
+                }
             }
             return true;
         }
@@ -1570,10 +1681,15 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.i64_add();
             }
             self.fb.local_set(self.l_va.unwrap());
-            self.emit_materialize_lazy_flags();
-            self.emit_fast_tlb_lookup_inner(slot, opc == 0, bytes, false);
-            self.emit_host_aligned_and(l_host, bytes);
-            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+            let side_exit = self.opts.side_exit_slow_mem;
+            if side_exit {
+                self.emit_fast_tlb_aligned_side_exit(slot, opc == 0, bytes, pc);
+            } else {
+                self.emit_materialize_lazy_flags();
+                self.emit_fast_tlb_lookup_inner(slot, opc == 0, bytes, false);
+                self.emit_host_aligned_and(l_host, bytes);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+            }
             if opc == 0 {
                 self.emit_clear_excl_if_granule_matches(l_host, 0, bytes);
                 self.fb.local_get(l_host);
@@ -1614,9 +1730,11 @@ impl<'a> CompilerCtx<'a> {
                 self.apply_load_sign_ext(size, opc);
                 self.emit_write_gpr(rt);
             }
-            self.fb.else_();
-            self.emit_interp_fallback_inline(pc);
-            self.pop_end();
+            if !side_exit {
+                self.fb.else_();
+                self.emit_interp_fallback_inline(pc);
+                self.pop_end();
+            }
             return true;
         }
 
@@ -1747,7 +1865,7 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.local_set(l_va);
                 self.emit_fast_tlb_addr_side_exit(slot, !is_load, total_bytes, true, pc);
                 self.fb.local_tee(l_host);
-                if Self::has_same_base_mem_ahead(blk, idx, rn, off_i64, !is_load) {
+                if Self::has_same_base_mem_ahead(blk, idx, rn, off_i64, !is_load, self.opts.pauth_enabled) {
                     self.block_mem_anchor = Some(BlockMemAnchor {
                         rn,
                         rn_local: self.gpr_locals[rn as usize],
@@ -1971,6 +2089,16 @@ impl<'a> CompilerCtx<'a> {
                     self.fb.i64_const(offset as i64);
                     self.fb.i64_add();
                     self.emit_write_gpr_sp(rn);
+                    if mode == 3
+                        && Self::has_same_base_mem_ahead(blk, idx, rn, 0, !is_load, self.opts.pauth_enabled)
+                    {
+                        self.block_mem_anchor = Some(BlockMemAnchor {
+                            rn,
+                            rn_local: self.gpr_locals[rn as usize],
+                            base_off: 0,
+                            is_write: !is_load,
+                        });
+                    }
                 }
                 return true;
             }
@@ -2124,6 +2252,18 @@ impl<'a> CompilerCtx<'a> {
                     self.emit_write_gpr(rt);
                     self.fb.local_get(self.l_t64_c);
                     self.emit_write_gpr(rt2);
+                    if mode == 3
+                        && rn != rt
+                        && rn != rt2
+                        && Self::has_same_base_mem_ahead(blk, idx, rn, 0, false, self.opts.pauth_enabled)
+                    {
+                        self.block_mem_anchor = Some(BlockMemAnchor {
+                            rn,
+                            rn_local: self.gpr_locals[rn as usize],
+                            base_off: 0,
+                            is_write: false,
+                        });
+                    }
                 }
                 return true;
             }
@@ -2193,6 +2333,16 @@ impl<'a> CompilerCtx<'a> {
                     self.fb.i64_const(offset as i64);
                     self.fb.i64_add();
                     self.emit_write_gpr_sp(rn);
+                    if mode == 3
+                        && Self::has_same_base_mem_ahead(blk, idx, rn, 0, true, self.opts.pauth_enabled)
+                    {
+                        self.block_mem_anchor = Some(BlockMemAnchor {
+                            rn,
+                            rn_local: self.gpr_locals[rn as usize],
+                            base_off: 0,
+                            is_write: true,
+                        });
+                    }
                 }
                 return true;
             }
@@ -2238,15 +2388,49 @@ impl<'a> CompilerCtx<'a> {
         let opc = (insn >> 22) & 3;
         let rn = (insn >> 5) & 0x1F;
         let rt = insn & 0x1F;
+        // Immediate PRFM is a pure no-op and does not allocate `l_va` in `cfg.rs`.
+        if !is_simd && is_uimm && size == 3 && opc == 2 {
+            return true;
+        }
         let slot = Self::base_slot_for_reg(rn);
         let l_va = self.l_va.unwrap();
 
-        // LDRAA / LDRAB (ARMv8.3-PAuth authenticated 64-bit load, direct pass-through)
+        // LDRAA / LDRAB (ARMv8.3-PAuth authenticated 64-bit load, direct pass-through when PAuth disabled)
         if (insn & 0xFF20_0400) == 0xF820_0400 {
+            if self.opts.pauth_enabled {
+                return false;
+            }
             let sbit = ((insn >> 22) & 1) as u64;
             let imm9 = ((insn >> 12) & 0x1FF) as u64;
             let wb = ((insn >> 11) & 1) != 0;
             let off = sign_extend((sbit << 9) | imm9, 10).wrapping_shl(3);
+            if !wb && self.opts.side_exit_slow_mem {
+                let off_i64 = off as i64;
+                let mem_off = if let Some(delta) = self.try_emit_anchored_addr(rn, off_i64, false, 8, pc) {
+                    delta
+                } else {
+                    self.emit_read_gpr_sp(rn);
+                    if off_i64 != 0 {
+                        self.fb.i64_const(off_i64);
+                        self.fb.i64_add();
+                    }
+                    self.fb.local_set(l_va);
+                    self.emit_fast_tlb_addr_side_exit(slot, false, 8, true, pc);
+                    if Self::has_same_base_mem_ahead(blk, idx, rn, off_i64, false, false) {
+                        self.fb.local_tee(self.l_host_addr.unwrap());
+                        self.block_mem_anchor = Some(BlockMemAnchor {
+                            rn,
+                            rn_local: self.gpr_locals[rn as usize],
+                            base_off: off_i64,
+                            is_write: false,
+                        });
+                    }
+                    0u32
+                };
+                self.fb.i64_load(0, mem_off);
+                self.emit_write_gpr(rt);
+                return true;
+            }
             self.emit_read_gpr_sp(rn);
             if off != 0 {
                 self.fb.i64_const(off as i64);
@@ -2272,10 +2456,15 @@ impl<'a> CompilerCtx<'a> {
                 let l_host = self.l_host_addr.unwrap();
                 self.emit_read_gpr_sp(rn);
                 self.fb.local_set(l_va);
-                self.emit_materialize_lazy_flags();
-                self.emit_fast_tlb_lookup(slot, false, bytes);
-                self.emit_host_aligned_and(l_host, bytes);
-                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+                let side_exit = self.opts.side_exit_slow_mem;
+                if side_exit {
+                    self.emit_fast_tlb_aligned_side_exit(slot, false, bytes, pc);
+                } else {
+                    self.emit_materialize_lazy_flags();
+                    self.emit_fast_tlb_lookup(slot, false, bytes);
+                    self.emit_host_aligned_and(l_host, bytes);
+                    self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+                }
                 self.fb.local_get(l_host);
                 match bytes {
                     1 => {
@@ -2293,9 +2482,11 @@ impl<'a> CompilerCtx<'a> {
                     _ => self.fb.i64_atomic_load(0),
                 }
                 self.emit_write_gpr(rt);
-                self.fb.else_();
-                self.emit_interp_fallback_inline(pc);
-                self.pop_end();
+                if !side_exit {
+                    self.fb.else_();
+                    self.emit_interp_fallback_inline(pc);
+                    self.pop_end();
+                }
                 return true;
             }
             self.emit_read_gpr_sp(rn);
@@ -2363,7 +2554,7 @@ impl<'a> CompilerCtx<'a> {
                     }
                     self.fb.local_set(l_va);
                     self.emit_fast_tlb_addr_side_exit(slot, is_write, bytes, true, pc);
-                    if Self::has_same_base_mem_ahead(blk, idx, rn, off_i64, is_write) {
+                    if Self::has_same_base_mem_ahead(blk, idx, rn, off_i64, is_write, self.opts.pauth_enabled) {
                         self.fb.local_tee(self.l_host_addr.unwrap());
                         self.block_mem_anchor = Some(BlockMemAnchor {
                             rn,
@@ -2608,10 +2799,15 @@ impl<'a> CompilerCtx<'a> {
             }
             self.emit_read_gpr_sp(rn);
             self.fb.local_set(self.l_va.unwrap());
-            self.emit_materialize_lazy_flags();
-            self.emit_fast_tlb_lookup_inner(slot, true, bytes, false);
-            self.emit_host_aligned_and(l_host, bytes);
-            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+            let side_exit = self.opts.side_exit_slow_mem;
+            if side_exit {
+                self.emit_fast_tlb_aligned_side_exit(slot, true, bytes, pc);
+            } else {
+                self.emit_materialize_lazy_flags();
+                self.emit_fast_tlb_lookup_inner(slot, true, bytes, false);
+                self.emit_host_aligned_and(l_host, bytes);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+            }
             self.emit_clear_excl_if_granule_matches(l_host, 0, bytes);
             self.fb.local_get(l_host);
             self.emit_read_gpr(rs);
@@ -2648,18 +2844,26 @@ impl<'a> CompilerCtx<'a> {
             }
             self.emit_write_gpr(rt);
             self.emit_smp_wake_wfe_waiters();
-            self.fb.else_();
-            self.emit_interp_fallback_inline(pc);
-            self.pop_end();
+            if !side_exit {
+                self.fb.else_();
+                self.emit_interp_fallback_inline(pc);
+                self.pop_end();
+            }
             return true;
         }
 
         self.emit_read_gpr_sp(rn);
         self.fb.local_set(self.l_va.unwrap());
 
-        self.emit_materialize_lazy_flags();
-        self.emit_fast_tlb_lookup(slot, true, bytes);
-        self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+        let side_exit = self.opts.side_exit_slow_mem;
+        if side_exit {
+            self.emit_fast_tlb_addr_side_exit(slot, true, bytes, true, pc);
+            self.fb.local_set(l_host);
+        } else {
+            self.emit_materialize_lazy_flags();
+            self.emit_fast_tlb_lookup(slot, true, bytes);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+        }
 
         // old -> l_t64_a
         self.fb.local_get(l_host);
@@ -2755,9 +2959,11 @@ impl<'a> CompilerCtx<'a> {
         self.fb.local_get(self.l_t64_a);
         self.emit_write_gpr(rt);
 
-        self.fb.else_();
-        self.emit_interp_fallback_inline(pc);
-        self.pop_end();
+        if !side_exit {
+            self.fb.else_();
+            self.emit_interp_fallback_inline(pc);
+            self.pop_end();
+        }
         true
     }
 
@@ -2796,10 +3002,15 @@ impl<'a> CompilerCtx<'a> {
             self.fb.local_tee(self.l_t64_a);
             self.fb.local_set(l_va);
 
-            self.emit_materialize_lazy_flags();
-            self.emit_fast_tlb_lookup(slot, false, esize);
-            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
-            self.fb.local_get(l_host);
+            let side_exit = self.opts.side_exit_slow_mem;
+            if side_exit {
+                self.emit_fast_tlb_addr_side_exit(slot, false, esize, true, pc);
+            } else {
+                self.emit_materialize_lazy_flags();
+                self.emit_fast_tlb_lookup(slot, false, esize);
+                self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+                self.fb.local_get(l_host);
+            }
             match size {
                 0 => {
                     self.fb.i32_load8_u(0);
@@ -2830,9 +3041,11 @@ impl<'a> CompilerCtx<'a> {
                 self.fb.i64_add();
                 self.emit_write_gpr_sp(rn);
             }
-            self.fb.else_();
-            self.emit_interp_fallback_inline(pc);
-            self.pop_end();
+            if !side_exit {
+                self.fb.else_();
+                self.emit_interp_fallback_inline(pc);
+                self.pop_end();
+            }
             return true;
         }
         if ((insn >> 21) & 1) != 0 {
@@ -2856,9 +3069,15 @@ impl<'a> CompilerCtx<'a> {
         self.fb.local_tee(self.l_t64_a);
         self.fb.local_set(l_va);
 
-        self.emit_materialize_lazy_flags();
-        self.emit_fast_tlb_lookup(slot, !is_load, total_bytes);
-        self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+        let side_exit = self.opts.side_exit_slow_mem;
+        if side_exit {
+            self.emit_fast_tlb_addr_side_exit(slot, !is_load, total_bytes, true, pc);
+            self.fb.local_set(l_host);
+        } else {
+            self.emit_materialize_lazy_flags();
+            self.emit_fast_tlb_lookup(slot, !is_load, total_bytes);
+            self.push_if_hinted(BlockType::Void, BRANCH_HINT_LIKELY);
+        }
         for r in 0..nregs {
             let vreg = (rt + r) & 31;
             let byte_off = r * datasize;
@@ -2914,9 +3133,11 @@ impl<'a> CompilerCtx<'a> {
             self.fb.i64_add();
             self.emit_write_gpr_sp(rn);
         }
-        self.fb.else_();
-        self.emit_interp_fallback_inline(pc);
-        self.pop_end();
+        if !side_exit {
+            self.fb.else_();
+            self.emit_interp_fallback_inline(pc);
+            self.pop_end();
+        }
         true
     }
 }

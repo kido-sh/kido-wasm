@@ -333,12 +333,35 @@ function analyzeModule(filePath) {
 
 test("worker ES modules have zero local declarations shadowing module imports and zero undeclared identifiers", () => {
   const workerDir = path.join(SRC_ROOT, "worker");
-  const workerFiles = fs
-    .readdirSync(workerDir)
-    .filter((f) => f.endsWith(".js"))
-    .map((f) => path.join(workerDir, f));
+  const jitDir = path.join(workerDir, "jit");
+  const workerFiles = [
+    ...fs
+      .readdirSync(workerDir)
+      .filter((f) => f.endsWith(".js"))
+      .map((f) => path.join(workerDir, f)),
+    ...fs
+      .readdirSync(jitDir)
+      .filter((f) => f.endsWith(".js"))
+      .map((f) => path.join(jitDir, f)),
+    path.join(SRC_ROOT, "kirito-compiler-worker.js"),
+  ];
   assert.ok(workerFiles.length > 0);
   for (const file of workerFiles) {
+    const rel = path.relative(SRC_ROOT, file);
+    const { shadows, undeclared } = analyzeModule(file);
+    assert.deepEqual(shadows, [], `${rel} shadows imported bindings: ${shadows.join(", ")}`);
+    assert.deepEqual(undeclared, [], `${rel} has undeclared identifiers: ${undeclared.join(", ")}`);
+  }
+});
+
+test("snapshot ES modules have zero local declarations shadowing module imports and zero undeclared identifiers", () => {
+  const snapDir = path.join(SRC_ROOT, "snapshot");
+  const snapFiles = fs
+    .readdirSync(snapDir)
+    .filter((f) => f.endsWith(".js"))
+    .map((f) => path.join(snapDir, f));
+  assert.ok(snapFiles.length > 0);
+  for (const file of snapFiles) {
     const rel = path.relative(SRC_ROOT, file);
     const { shadows, undeclared } = analyzeModule(file);
     assert.deepEqual(shadows, [], `${rel} shadows imported bindings: ${shadows.join(", ")}`);

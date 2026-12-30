@@ -207,10 +207,7 @@ pub fn hash16_to_hex(hash: &[u8; 16]) -> String {
 
 #[inline]
 pub fn is_chunk_all_zero(chunk: &[u8]) -> bool {
-    let (prefix, aligned, suffix) = unsafe { chunk.align_to::<u64>() };
-    prefix.iter().all(|&b| b == 0)
-        && aligned.iter().all(|&w| w == 0)
-        && suffix.iter().all(|&b| b == 0)
+    kido_lz4_simd::is_zero_slice(chunk)
 }
 
 #[inline]
@@ -643,6 +640,13 @@ pub fn pack_lazy_snapshot_from_kwsn(
 ) -> Result<LazyPackStats, String> {
     let hdr = inspect_snapshot_header(kwsn_bytes)?;
     let compressed_payload = &kwsn_bytes[HEADER_LEN..];
+    let actual_comp_crc = crc32fast::hash(compressed_payload);
+    if actual_comp_crc != hdr.compressed_crc32 {
+        return Err(format!(
+            "snapshot compressed CRC32 mismatch: expected {:#010x}, got {actual_comp_crc:#010x}",
+            hdr.compressed_crc32
+        ));
+    }
     let ram_size =
         usize::try_from(hdr.ram_size).map_err(|_| "snapshot ram_size overflows usize".to_string())?;
     if !ram_size.is_multiple_of(RAM_CHUNK_SIZE) {
@@ -694,6 +698,14 @@ pub fn pack_lazy_snapshot_from_kwsn(
                     let res = read_payload(&mut r, hdr.ram_base, ram_size, hdr.flags, &mut no_reuse)?;
                     r.finish_and_verify(hdr.uncompressed_crc32)?;
                     res
+                }
+                SnapshotCompression::Lz4Chunked => {
+                    crate::lz4_chunked::decompress_lz4_chunked_v1_payload(
+                        &hdr,
+                        compressed_payload,
+                        ram_size,
+                        &mut no_reuse,
+                    )?
                 }
             };
             let fl = state_snapshot_flags(&v1_state.pci);
