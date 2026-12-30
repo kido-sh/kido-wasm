@@ -7,12 +7,17 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub const RAM_BASE: u64 = 0x4000_0000;
-pub const MIN_RAM_SIZE: usize = 64 * 1024 * 1024;
 pub const MAX_RAM_SIZE: usize = 2 * 1024 * 1024 * 1024;
+/// Maximum contiguous guest RAM on 64-bit targets (`12 GiB`, leaving 4 GiB headroom inside the
+/// 16 GiB browser `wasm64` `SharedArrayBuffer` limit for Metal SHM, snapshots, and worker stacks).
+#[cfg(target_pointer_width = "64")]
+pub const MAX_RAM_SIZE_64: usize = 12 * 1024 * 1024 * 1024;
 /// Maximum contiguous guest RAM on wasm32 (`2046 MiB`, 2 MiB aligned, strictly `< isize::MAX`).
 #[cfg(target_arch = "wasm32")]
 pub const PLATFORM_MAX_RAM_SIZE: usize = 2046 * 1024 * 1024;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), target_pointer_width = "64"))]
+pub const PLATFORM_MAX_RAM_SIZE: usize = MAX_RAM_SIZE_64;
+#[cfg(all(not(target_arch = "wasm32"), not(target_pointer_width = "64")))]
 pub const PLATFORM_MAX_RAM_SIZE: usize = MAX_RAM_SIZE;
 
 /// Content-addressed demand-paging chunk granularity (64 KiB).
@@ -441,11 +446,6 @@ impl GuestRam {
     /// Attach an access tracker to record touched 64 KiB chunks.
     pub fn set_access_tracker(&mut self, tracker: Option<Arc<RamAccessTracker>>) {
         self.tracker = tracker;
-    }
-
-    #[inline(always)]
-    pub fn access_tracker(&self) -> Option<&Arc<RamAccessTracker>> {
-        self.tracker.as_ref()
     }
 
     /// Snapshot current chunk content hashes + clean/present state for in-place reuse before

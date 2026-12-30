@@ -44,10 +44,6 @@ impl Pl031 {
         }
     }
 
-    pub fn set_base_epoch(&mut self, epoch_secs: i64) {
-        self.base_epoch_secs = epoch_secs;
-    }
-
     pub fn read(&self, offset: u64, elapsed_secs: u64) -> u64 {
         if (0xfe0..=0xffc).contains(&offset) && (offset & 3) == 0 {
             let idx = ((offset - 0xfe0) >> 2) as usize;

@@ -462,6 +462,7 @@ dependencies = [
  "kido-virtio-metal",
  "kido-virtio-net",
  "lz4_flex",
+ "zstd-native",
 ]
 
 [[package]]
@@ -1467,3 +1468,9 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "zstd-native"
+version = "0.5.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7bdd18fb12c7730d1be38643fa9e668450ec98bce3e9084c239e3f86d6aeb3f"

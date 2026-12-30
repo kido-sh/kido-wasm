@@ -32,8 +32,18 @@ pub struct FuncType {
 
 pub enum ImportDesc {
     Func(u32),
-    Memory { min: u32, max: Option<u32>, shared: bool },
-    Table { elem: ValType, min: u32, max: Option<u32> },
+    Memory {
+        min: u64,
+        max: Option<u64>,
+        shared: bool,
+        memory64: bool,
+    },
+    Table {
+        elem: ValType,
+        min: u64,
+        max: Option<u64>,
+        table64: bool,
+    },
 }
 
 pub struct ImportEntry {
@@ -66,6 +76,22 @@ pub struct ExportEntry {
 /// Write an unsigned LEB128 u32.
 #[inline]
 pub fn write_u32_leb(out: &mut Vec<u8>, mut val: u32) {
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+/// Write an unsigned LEB128 u64.
+#[inline]
+pub fn write_u64_leb(out: &mut Vec<u8>, mut val: u64) {
     loop {
         let mut byte = (val & 0x7F) as u8;
         val >>= 7;
@@ -112,28 +138,30 @@ fn write_name(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn write_limits(out: &mut Vec<u8>, min: u32, max: Option<u32>) {
+fn write_limits(out: &mut Vec<u8>, min: u64, max: Option<u64>, is64: bool) {
+    let flag_64 = if is64 { 0x04u8 } else { 0x00u8 };
     match max {
         Some(m) => {
-            out.push(0x01);
-            write_u32_leb(out, min);
-            write_u32_leb(out, m);
+            out.push(0x01 | flag_64);
+            write_u64_leb(out, min);
+            write_u64_leb(out, m);
         }
         None => {
-            out.push(0x00);
-            write_u32_leb(out, min);
+            out.push(flag_64);
+            write_u64_leb(out, min);
         }
     }
 }
 
-fn write_memory_limits(out: &mut Vec<u8>, min: u32, max: Option<u32>, shared: bool) {
+fn write_memory_limits(out: &mut Vec<u8>, min: u64, max: Option<u64>, shared: bool, memory64: bool) {
+    let flag_64 = if memory64 { 0x04u8 } else { 0x00u8 };
     match (shared, max) {
         (true, Some(m)) => {
-            out.push(0x03);
-            write_u32_leb(out, min);
-            write_u32_leb(out, m);
+            out.push(0x03 | flag_64);
+            write_u64_leb(out, min);
+            write_u64_leb(out, m);
         }
-        _ => write_limits(out, min, max),
+        _ => write_limits(out, min, max, memory64),
     }
 }
 
@@ -289,14 +317,6 @@ impl FuncBuilder {
 
     // ---- Control flow ----
     #[inline]
-    pub fn unreachable(&mut self) {
-        self.code.push(0x00);
-    }
-    #[inline]
-    pub fn nop(&mut self) {
-        self.code.push(0x01);
-    }
-    #[inline]
     pub fn block(&mut self, bt: BlockType) {
         self.code.push(0x02);
         self.code.push(bt as u8);
@@ -368,11 +388,6 @@ impl FuncBuilder {
         write_u32_leb(&mut self.code, table_idx);
     }
     #[inline]
-    pub fn return_call(&mut self, func_idx: u32) {
-        self.code.push(0x12);
-        write_u32_leb(&mut self.code, func_idx);
-    }
-    #[inline]
     pub fn return_call_indirect(&mut self, type_idx: u32, table_idx: u32) {
         self.code.push(0x13);
         write_u32_leb(&mut self.code, type_idx);
@@ -388,12 +403,6 @@ impl FuncBuilder {
     #[inline]
     pub fn select(&mut self) {
         self.code.push(0x1B);
-    }
-    #[inline]
-    pub fn select_t(&mut self, ty: ValType) {
-        self.code.push(0x1C);
-        self.code.push(0x01);
-        self.code.push(ty as u8);
     }
 
     // ---- Variable access ----
@@ -453,32 +462,16 @@ impl FuncBuilder {
         self.memop(0x2B, align, offset);
     }
     #[inline]
-    pub fn i32_load8_s(&mut self, offset: u32) {
-        self.memop(0x2C, 0, offset);
-    }
-    #[inline]
     pub fn i32_load8_u(&mut self, offset: u32) {
         self.memop(0x2D, 0, offset);
-    }
-    #[inline]
-    pub fn i32_load16_s(&mut self, align: u32, offset: u32) {
-        self.memop(0x2E, align, offset);
     }
     #[inline]
     pub fn i32_load16_u(&mut self, align: u32, offset: u32) {
         self.memop(0x2F, align, offset);
     }
     #[inline]
-    pub fn i64_load8_s(&mut self, offset: u32) {
-        self.memop(0x30, 0, offset);
-    }
-    #[inline]
     pub fn i64_load8_u(&mut self, offset: u32) {
         self.memop(0x31, 0, offset);
-    }
-    #[inline]
-    pub fn i64_load16_s(&mut self, align: u32, offset: u32) {
-        self.memop(0x32, align, offset);
     }
     #[inline]
     pub fn i64_load16_u(&mut self, align: u32, offset: u32) {
@@ -509,14 +502,6 @@ impl FuncBuilder {
         self.memop(0x39, align, offset);
     }
     #[inline]
-    pub fn i32_store8(&mut self, offset: u32) {
-        self.memop(0x3A, 0, offset);
-    }
-    #[inline]
-    pub fn i32_store16(&mut self, align: u32, offset: u32) {
-        self.memop(0x3B, align, offset);
-    }
-    #[inline]
     pub fn i64_store8(&mut self, offset: u32) {
         self.memop(0x3C, 0, offset);
     }
@@ -530,13 +515,6 @@ impl FuncBuilder {
     }
 
     // ---- Bulk memory (0xFC) ----
-    #[inline]
-    pub fn memory_copy(&mut self) {
-        self.code.push(0xFC);
-        write_u32_leb(&mut self.code, 10);
-        self.code.push(0x00);
-        self.code.push(0x00);
-    }
     #[inline]
     pub fn memory_fill(&mut self) {
         self.code.push(0xFC);
@@ -620,8 +598,6 @@ impl FuncBuilder {
 
     // ---- i32 arithmetic & bitwise ----
     #[inline] pub fn i32_clz(&mut self) { self.code.push(0x67); }
-    #[inline] pub fn i32_ctz(&mut self) { self.code.push(0x68); }
-    #[inline] pub fn i32_popcnt(&mut self) { self.code.push(0x69); }
     #[inline] pub fn i32_add(&mut self) { self.code.push(0x6A); }
     #[inline] pub fn i32_sub(&mut self) { self.code.push(0x6B); }
     #[inline] pub fn i32_mul(&mut self) { self.code.push(0x6C); }
@@ -633,13 +609,10 @@ impl FuncBuilder {
     #[inline] pub fn i32_shl(&mut self) { self.code.push(0x74); }
     #[inline] pub fn i32_shr_s(&mut self) { self.code.push(0x75); }
     #[inline] pub fn i32_shr_u(&mut self) { self.code.push(0x76); }
-    #[inline] pub fn i32_rotl(&mut self) { self.code.push(0x77); }
     #[inline] pub fn i32_rotr(&mut self) { self.code.push(0x78); }
 
     // ---- i64 arithmetic & bitwise ----
     #[inline] pub fn i64_clz(&mut self) { self.code.push(0x79); }
-    #[inline] pub fn i64_ctz(&mut self) { self.code.push(0x7A); }
-    #[inline] pub fn i64_popcnt(&mut self) { self.code.push(0x7B); }
     #[inline] pub fn i64_add(&mut self) { self.code.push(0x7C); }
     #[inline] pub fn i64_sub(&mut self) { self.code.push(0x7D); }
     #[inline] pub fn i64_mul(&mut self) { self.code.push(0x7E); }
@@ -651,7 +624,6 @@ impl FuncBuilder {
     #[inline] pub fn i64_shl(&mut self) { self.code.push(0x86); }
     #[inline] pub fn i64_shr_s(&mut self) { self.code.push(0x87); }
     #[inline] pub fn i64_shr_u(&mut self) { self.code.push(0x88); }
-    #[inline] pub fn i64_rotl(&mut self) { self.code.push(0x89); }
     #[inline] pub fn i64_rotr(&mut self) { self.code.push(0x8A); }
 
     // ---- f32 ops ----
@@ -668,7 +640,6 @@ impl FuncBuilder {
     #[inline] pub fn f32_div(&mut self) { self.code.push(0x95); }
     #[inline] pub fn f32_min(&mut self) { self.code.push(0x96); }
     #[inline] pub fn f32_max(&mut self) { self.code.push(0x97); }
-    #[inline] pub fn f32_copysign(&mut self) { self.code.push(0x98); }
 
     // ---- f64 ops ----
     #[inline] pub fn f64_abs(&mut self) { self.code.push(0x99); }
@@ -684,7 +655,6 @@ impl FuncBuilder {
     #[inline] pub fn f64_div(&mut self) { self.code.push(0xA3); }
     #[inline] pub fn f64_min(&mut self) { self.code.push(0xA4); }
     #[inline] pub fn f64_max(&mut self) { self.code.push(0xA5); }
-    #[inline] pub fn f64_copysign(&mut self) { self.code.push(0xA6); }
 
     // ---- Conversions & reinterprets ----
     #[inline] pub fn i32_wrap_i64(&mut self) { self.code.push(0xA7); }
@@ -700,9 +670,7 @@ impl FuncBuilder {
     #[inline] pub fn f64_convert_i64_s(&mut self) { self.code.push(0xB9); }
     #[inline] pub fn f64_convert_i64_u(&mut self) { self.code.push(0xBA); }
     #[inline] pub fn f64_promote_f32(&mut self) { self.code.push(0xBB); }
-    #[inline] pub fn i32_reinterpret_f32(&mut self) { self.code.push(0xBC); }
     #[inline] pub fn i64_reinterpret_f64(&mut self) { self.code.push(0xBD); }
-    #[inline] pub fn f32_reinterpret_i32(&mut self) { self.code.push(0xBE); }
     #[inline] pub fn f64_reinterpret_i64(&mut self) { self.code.push(0xBF); }
 
     // ---- Sign-extension ops (0xC0..0xC4) ----
@@ -727,9 +695,7 @@ impl FuncBuilder {
     #[inline] pub fn i64_trunc_sat_f64_s(&mut self) { self.fc_op(6); }
     #[inline] pub fn i64_trunc_sat_f64_u(&mut self) { self.fc_op(7); }
 
-    // ---- Wide arithmetic (0xFC 0x13..0x16) ----
-    #[inline] pub fn i64_add128(&mut self) { self.fc_op(0x13); }
-    #[inline] pub fn i64_sub128(&mut self) { self.fc_op(0x14); }
+    // ---- Wide arithmetic (0xFC 0x15..0x16) ----
     #[inline] pub fn i64_mul_wide_s(&mut self) { self.fc_op(0x15); }
     #[inline] pub fn i64_mul_wide_u(&mut self) { self.fc_op(0x16); }
 
@@ -808,6 +774,7 @@ impl FuncBuilder {
     #[inline] pub fn i16x8_eq(&mut self) { self.simd_op(0x2D); }
     #[inline] pub fn i16x8_ne(&mut self) { self.simd_op(0x2E); }
     #[inline] pub fn i16x8_lt_s(&mut self) { self.simd_op(0x2F); }
+    #[inline] pub fn i16x8_lt_u(&mut self) { self.simd_op(0x30); }
     #[inline] pub fn i16x8_gt_s(&mut self) { self.simd_op(0x31); }
     #[inline] pub fn i16x8_gt_u(&mut self) { self.simd_op(0x32); }
     #[inline] pub fn i16x8_le_s(&mut self) { self.simd_op(0x33); }
@@ -817,6 +784,7 @@ impl FuncBuilder {
     #[inline] pub fn i32x4_eq(&mut self) { self.simd_op(0x37); }
     #[inline] pub fn i32x4_ne(&mut self) { self.simd_op(0x38); }
     #[inline] pub fn i32x4_lt_s(&mut self) { self.simd_op(0x39); }
+    #[inline] pub fn i32x4_lt_u(&mut self) { self.simd_op(0x3A); }
     #[inline] pub fn i32x4_gt_s(&mut self) { self.simd_op(0x3B); }
     #[inline] pub fn i32x4_gt_u(&mut self) { self.simd_op(0x3C); }
     #[inline] pub fn i32x4_le_s(&mut self) { self.simd_op(0x3D); }
@@ -849,20 +817,35 @@ impl FuncBuilder {
     #[inline] pub fn v128_or(&mut self) { self.simd_op(0x50); }
     #[inline] pub fn v128_xor(&mut self) { self.simd_op(0x51); }
     #[inline] pub fn v128_bitselect(&mut self) { self.simd_op(0x52); }
+    #[inline] pub fn v128_any_true(&mut self) { self.simd_op(0x53); }
 
     // SIMD integer lanes
     #[inline] pub fn i8x16_abs(&mut self) { self.simd_op(0x60); }
     #[inline] pub fn i8x16_neg(&mut self) { self.simd_op(0x61); }
     #[inline] pub fn i8x16_popcnt(&mut self) { self.simd_op(0x62); }
+    #[inline] pub fn i8x16_narrow_i16x8_s(&mut self) { self.simd_op(0x65); }
+    #[inline] pub fn i8x16_narrow_i16x8_u(&mut self) { self.simd_op(0x66); }
+    #[inline] pub fn f32x4_ceil(&mut self) { self.simd_op(0x67); }
+    #[inline] pub fn f32x4_floor(&mut self) { self.simd_op(0x68); }
+    #[inline] pub fn f32x4_trunc(&mut self) { self.simd_op(0x69); }
+    #[inline] pub fn f32x4_nearest(&mut self) { self.simd_op(0x6A); }
     #[inline] pub fn i8x16_shl(&mut self) { self.simd_op(0x6B); }
     #[inline] pub fn i8x16_shr_s(&mut self) { self.simd_op(0x6C); }
     #[inline] pub fn i8x16_shr_u(&mut self) { self.simd_op(0x6D); }
     #[inline] pub fn i8x16_add(&mut self) { self.simd_op(0x6E); }
+    #[inline] pub fn i8x16_add_sat_s(&mut self) { self.simd_op(0x6F); }
+    #[inline] pub fn i8x16_add_sat_u(&mut self) { self.simd_op(0x70); }
     #[inline] pub fn i8x16_sub(&mut self) { self.simd_op(0x71); }
+    #[inline] pub fn i8x16_sub_sat_s(&mut self) { self.simd_op(0x72); }
+    #[inline] pub fn i8x16_sub_sat_u(&mut self) { self.simd_op(0x73); }
+    #[inline] pub fn f64x2_ceil(&mut self) { self.simd_op(0x74); }
+    #[inline] pub fn f64x2_floor(&mut self) { self.simd_op(0x75); }
     #[inline] pub fn i8x16_min_s(&mut self) { self.simd_op(0x76); }
     #[inline] pub fn i8x16_min_u(&mut self) { self.simd_op(0x77); }
     #[inline] pub fn i8x16_max_s(&mut self) { self.simd_op(0x78); }
     #[inline] pub fn i8x16_max_u(&mut self) { self.simd_op(0x79); }
+    #[inline] pub fn f64x2_trunc(&mut self) { self.simd_op(0x7A); }
+    #[inline] pub fn i8x16_avgr_u(&mut self) { self.simd_op(0x7B); }
 
     #[inline] pub fn i16x8_extadd_pairwise_i8x16_s(&mut self) { self.simd_op(0x7C); }
     #[inline] pub fn i16x8_extadd_pairwise_i8x16_u(&mut self) { self.simd_op(0x7D); }
@@ -871,16 +854,29 @@ impl FuncBuilder {
 
     #[inline] pub fn i16x8_abs(&mut self) { self.simd_op(0x80); }
     #[inline] pub fn i16x8_neg(&mut self) { self.simd_op(0x81); }
+    #[inline] pub fn i16x8_q15mulr_sat_s(&mut self) { self.simd_op(0x82); }
+    #[inline] pub fn i16x8_narrow_i32x4_s(&mut self) { self.simd_op(0x85); }
+    #[inline] pub fn i16x8_narrow_i32x4_u(&mut self) { self.simd_op(0x86); }
+    #[inline] pub fn i16x8_extend_low_i8x16_s(&mut self) { self.simd_op(0x87); }
+    #[inline] pub fn i16x8_extend_high_i8x16_s(&mut self) { self.simd_op(0x88); }
+    #[inline] pub fn i16x8_extend_low_i8x16_u(&mut self) { self.simd_op(0x89); }
+    #[inline] pub fn i16x8_extend_high_i8x16_u(&mut self) { self.simd_op(0x8A); }
     #[inline] pub fn i16x8_shl(&mut self) { self.simd_op(0x8B); }
     #[inline] pub fn i16x8_shr_s(&mut self) { self.simd_op(0x8C); }
     #[inline] pub fn i16x8_shr_u(&mut self) { self.simd_op(0x8D); }
     #[inline] pub fn i16x8_add(&mut self) { self.simd_op(0x8E); }
+    #[inline] pub fn i16x8_add_sat_s(&mut self) { self.simd_op(0x8F); }
+    #[inline] pub fn i16x8_add_sat_u(&mut self) { self.simd_op(0x90); }
     #[inline] pub fn i16x8_sub(&mut self) { self.simd_op(0x91); }
+    #[inline] pub fn i16x8_sub_sat_s(&mut self) { self.simd_op(0x92); }
+    #[inline] pub fn i16x8_sub_sat_u(&mut self) { self.simd_op(0x93); }
+    #[inline] pub fn f64x2_nearest(&mut self) { self.simd_op(0x94); }
     #[inline] pub fn i16x8_mul(&mut self) { self.simd_op(0x95); }
     #[inline] pub fn i16x8_min_s(&mut self) { self.simd_op(0x96); }
     #[inline] pub fn i16x8_min_u(&mut self) { self.simd_op(0x97); }
     #[inline] pub fn i16x8_max_s(&mut self) { self.simd_op(0x98); }
     #[inline] pub fn i16x8_max_u(&mut self) { self.simd_op(0x99); }
+    #[inline] pub fn i16x8_avgr_u(&mut self) { self.simd_op(0x9B); }
     #[inline] pub fn i16x8_extmul_low_i8x16_s(&mut self) { self.simd_op(0x9C); }
     #[inline] pub fn i16x8_extmul_high_i8x16_s(&mut self) { self.simd_op(0x9D); }
     #[inline] pub fn i16x8_extmul_low_i8x16_u(&mut self) { self.simd_op(0x9E); }
@@ -888,6 +884,10 @@ impl FuncBuilder {
 
     #[inline] pub fn i32x4_abs(&mut self) { self.simd_op(0xA0); }
     #[inline] pub fn i32x4_neg(&mut self) { self.simd_op(0xA1); }
+    #[inline] pub fn i32x4_extend_low_i16x8_s(&mut self) { self.simd_op(0xA7); }
+    #[inline] pub fn i32x4_extend_high_i16x8_s(&mut self) { self.simd_op(0xA8); }
+    #[inline] pub fn i32x4_extend_low_i16x8_u(&mut self) { self.simd_op(0xA9); }
+    #[inline] pub fn i32x4_extend_high_i16x8_u(&mut self) { self.simd_op(0xAA); }
     #[inline] pub fn i32x4_shl(&mut self) { self.simd_op(0xAB); }
     #[inline] pub fn i32x4_shr_s(&mut self) { self.simd_op(0xAC); }
     #[inline] pub fn i32x4_shr_u(&mut self) { self.simd_op(0xAD); }
@@ -941,6 +941,12 @@ impl FuncBuilder {
     #[inline] pub fn f64x2_div(&mut self) { self.simd_op(0xF3); }
     #[inline] pub fn f64x2_min(&mut self) { self.simd_op(0xF4); }
     #[inline] pub fn f64x2_max(&mut self) { self.simd_op(0xF5); }
+    #[inline] pub fn i32x4_trunc_sat_f32x4_s(&mut self) { self.simd_op(0xF8); }
+    #[inline] pub fn i32x4_trunc_sat_f32x4_u(&mut self) { self.simd_op(0xF9); }
+    #[inline] pub fn f32x4_convert_i32x4_s(&mut self) { self.simd_op(0xFA); }
+    #[inline] pub fn f32x4_convert_i32x4_u(&mut self) { self.simd_op(0xFB); }
+    #[inline] pub fn f32x4_demote_f64x2_zero(&mut self) { self.simd_op(0x5E); }
+    #[inline] pub fn f64x2_promote_low_f32x4(&mut self) { self.simd_op(0x5F); }
 
     // Relaxed SIMD FMA (`0xFD` + ULEB128 `0x105..0x108`)
     #[inline] pub fn f32x4_relaxed_madd(&mut self) { self.simd_op(0x105); }
@@ -1057,7 +1063,12 @@ impl ModuleBuilder {
         self.imports.push(ImportEntry {
             module,
             name,
-            desc: ImportDesc::Memory { min, max, shared: false },
+            desc: ImportDesc::Memory {
+                min: u64::from(min),
+                max: max.map(u64::from),
+                shared: false,
+                memory64: false,
+            },
         });
     }
 
@@ -1066,18 +1077,89 @@ impl ModuleBuilder {
             module,
             name,
             desc: ImportDesc::Memory {
-                min,
-                max: Some(max),
+                min: u64::from(min),
+                max: Some(u64::from(max)),
                 shared: true,
+                memory64: false,
             },
         });
     }
 
-    pub fn import_table(&mut self, module: &'static str, name: &'static str, elem: ValType, min: u32, max: Option<u32>) {
+    pub fn import_memory64(
+        &mut self,
+        module: &'static str,
+        name: &'static str,
+        min: u64,
+        max: Option<u64>,
+    ) {
         self.imports.push(ImportEntry {
             module,
             name,
-            desc: ImportDesc::Table { elem, min, max },
+            desc: ImportDesc::Memory {
+                min,
+                max,
+                shared: false,
+                memory64: true,
+            },
+        });
+    }
+
+    pub fn import_memory64_shared(
+        &mut self,
+        module: &'static str,
+        name: &'static str,
+        min: u64,
+        max: u64,
+    ) {
+        self.imports.push(ImportEntry {
+            module,
+            name,
+            desc: ImportDesc::Memory {
+                min,
+                max: Some(max),
+                shared: true,
+                memory64: true,
+            },
+        });
+    }
+
+    pub fn import_table(
+        &mut self,
+        module: &'static str,
+        name: &'static str,
+        elem: ValType,
+        min: u32,
+        max: Option<u32>,
+    ) {
+        self.imports.push(ImportEntry {
+            module,
+            name,
+            desc: ImportDesc::Table {
+                elem,
+                min: u64::from(min),
+                max: max.map(u64::from),
+                table64: false,
+            },
+        });
+    }
+
+    pub fn import_table64(
+        &mut self,
+        module: &'static str,
+        name: &'static str,
+        elem: ValType,
+        min: u64,
+        max: Option<u64>,
+    ) {
+        self.imports.push(ImportEntry {
+            module,
+            name,
+            desc: ImportDesc::Table {
+                elem,
+                min,
+                max,
+                table64: true,
+            },
         });
     }
 
@@ -1167,14 +1249,24 @@ impl ModuleBuilder {
                         sec.push(0x00);
                         write_u32_leb(&mut sec, type_idx);
                     }
-                    ImportDesc::Table { elem, min, max } => {
+                    ImportDesc::Table {
+                        elem,
+                        min,
+                        max,
+                        table64,
+                    } => {
                         sec.push(0x01);
                         sec.push(elem as u8);
-                        write_limits(&mut sec, min, max);
+                        write_limits(&mut sec, min, max, table64);
                     }
-                    ImportDesc::Memory { min, max, shared } => {
+                    ImportDesc::Memory {
+                        min,
+                        max,
+                        shared,
+                        memory64,
+                    } => {
                         sec.push(0x02);
-                        write_memory_limits(&mut sec, min, max, shared);
+                        write_memory_limits(&mut sec, min, max, shared, memory64);
                     }
                 }
             }

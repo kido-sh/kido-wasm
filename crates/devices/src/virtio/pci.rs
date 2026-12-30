@@ -1,7 +1,13 @@
+use std::sync::Arc;
+
 use crate::memory::GuestRam;
 use crate::pci::{
     VIRTIO_COMMON_LEN, VIRTIO_COMMON_OFF, VIRTIO_DEVICE_LEN, VIRTIO_DEVICE_OFF, VIRTIO_ISR_LEN,
     VIRTIO_ISR_OFF, VIRTIO_NOTIFY_LEN, VIRTIO_NOTIFY_MULT, VIRTIO_NOTIFY_OFF,
+};
+use crate::pci_msi::{
+    MsixState, PAGE16K_BAR0_COMMON_OFF, PAGE16K_BAR0_DEVICE_OFF, PAGE16K_BAR0_ISR_OFF,
+    PAGE16K_BAR0_NOTIFY_OFF, PAGE16K_BAR0_STRIDE,
 };
 use crate::virtio::blk::{BlockBackend, VirtioBlk};
 use crate::virtio::queue::{VirtQueue, VirtQueueSnapshot};
@@ -42,6 +48,8 @@ pub struct VirtioPciSnapshot {
     pub isr_status: u8,
     pub intx_disabled: bool,
     pub bus_master: bool,
+    pub msix_config_vector: u16,
+    pub queue_msix_vectors: Vec<u16>,
     pub queues: Vec<VirtQueueSnapshot>,
     pub device: VirtioDeviceSnapshot,
 }
@@ -57,15 +65,19 @@ pub struct VirtioPciDevice {
     intx_disabled: bool,
     bus_master: bool,
     queues: Vec<VirtQueue>,
+    msix: Option<Arc<MsixState>>,
+    msix_config_vector: u16,
+    queue_msix_vectors: Vec<u16>,
 }
 
 impl VirtioPciDevice {
     pub fn new(device: Box<dyn VirtioDevice>) -> Self {
-        let queues = device
+        let queues: Vec<VirtQueue> = device
             .queue_max_sizes()
             .iter()
             .map(|&max| VirtQueue::new(max))
             .collect();
+        let queue_msix_vectors = vec![MSIX_NO_VECTOR; queues.len()];
         Self {
             device,
             device_feature_select: 0,
@@ -77,7 +89,40 @@ impl VirtioPciDevice {
             intx_disabled: false,
             bus_master: true,
             queues,
+            msix: None,
+            msix_config_vector: MSIX_NO_VECTOR,
+            queue_msix_vectors,
         }
+    }
+
+    pub fn attach_msix(&mut self, msix: Arc<MsixState>) {
+        let max_vec = msix.num_vectors();
+        if self.msix_config_vector >= max_vec {
+            self.msix_config_vector = MSIX_NO_VECTOR;
+        }
+        for vec in &mut self.queue_msix_vectors {
+            if *vec >= max_vec {
+                *vec = MSIX_NO_VECTOR;
+            }
+        }
+        self.msix = Some(msix);
+    }
+
+    fn raise_queue_irq(&mut self, queue_index: usize) {
+        if let Some(ref msix) = self.msix {
+            if msix.enabled() {
+                let vec = self
+                    .queue_msix_vectors
+                    .get(queue_index)
+                    .copied()
+                    .unwrap_or(MSIX_NO_VECTOR);
+                if vec != MSIX_NO_VECTOR {
+                    let _ = msix.fire(vec);
+                }
+                return;
+            }
+        }
+        self.isr_status |= 1;
     }
 
     pub fn pci_device_id(&self) -> u16 {
@@ -92,10 +137,6 @@ impl VirtioPciDevice {
         self.device.pci_class_code()
     }
 
-    pub fn flush(&mut self) {
-        self.device.flush();
-    }
-
     #[inline]
     pub fn isr_pending(&self) -> bool {
         self.isr_status != 0
@@ -103,6 +144,9 @@ impl VirtioPciDevice {
 
     #[inline]
     pub fn irq_asserted(&self) -> bool {
+        if self.msix.as_ref().is_some_and(|m| m.enabled()) {
+            return false;
+        }
         self.isr_status != 0 && !self.intx_disabled
     }
 
@@ -121,10 +165,42 @@ impl VirtioPciDevice {
         self.device_status = 0;
         self.queue_select = 0;
         self.isr_status = 0;
+        self.msix_config_vector = MSIX_NO_VECTOR;
+        self.queue_msix_vectors.fill(MSIX_NO_VECTOR);
+        if let Some(ref msix) = self.msix {
+            msix.reset_pba();
+        }
         for q in &mut self.queues {
             q.reset();
         }
         self.device.reset();
+    }
+
+    #[inline]
+    fn cap_regions(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+        if self.msix.is_some() {
+            (
+                PAGE16K_BAR0_COMMON_OFF as u64,
+                VIRTIO_COMMON_LEN as u64,
+                PAGE16K_BAR0_ISR_OFF as u64,
+                VIRTIO_ISR_LEN as u64,
+                PAGE16K_BAR0_DEVICE_OFF as u64,
+                PAGE16K_BAR0_STRIDE as u64,
+                PAGE16K_BAR0_NOTIFY_OFF as u64,
+                PAGE16K_BAR0_STRIDE as u64,
+            )
+        } else {
+            (
+                VIRTIO_COMMON_OFF as u64,
+                VIRTIO_COMMON_LEN as u64,
+                VIRTIO_ISR_OFF as u64,
+                VIRTIO_ISR_LEN as u64,
+                VIRTIO_DEVICE_OFF as u64,
+                VIRTIO_DEVICE_LEN as u64,
+                VIRTIO_NOTIFY_OFF as u64,
+                VIRTIO_NOTIFY_LEN as u64,
+            )
+        }
     }
 
     pub fn bar_read(&mut self, offset: u64, data: &mut [u8]) {
@@ -132,24 +208,18 @@ impl VirtioPciDevice {
             data.fill(0);
             return;
         };
-        if offset >= VIRTIO_COMMON_OFF as u64
-            && end <= (VIRTIO_COMMON_OFF + VIRTIO_COMMON_LEN) as u64
-        {
-            self.read_common_cfg(offset - VIRTIO_COMMON_OFF as u64, data);
-        } else if offset >= VIRTIO_ISR_OFF as u64
-            && end <= (VIRTIO_ISR_OFF + VIRTIO_ISR_LEN) as u64
-        {
+        let (common_off, common_len, isr_off, isr_len, dev_off, dev_len, _, _) = self.cap_regions();
+        if offset >= common_off && end <= common_off + common_len {
+            self.read_common_cfg(offset - common_off, data);
+        } else if offset >= isr_off && end <= isr_off + isr_len {
             data.fill(0);
-            if offset == VIRTIO_ISR_OFF as u64 && !data.is_empty() {
+            if offset == isr_off && !data.is_empty() {
                 let old = self.isr_status;
                 self.isr_status = 0;
                 data[0] = old;
             }
-        } else if offset >= VIRTIO_DEVICE_OFF as u64
-            && end <= (VIRTIO_DEVICE_OFF + VIRTIO_DEVICE_LEN) as u64
-        {
-            self.device
-                .read_config(offset - VIRTIO_DEVICE_OFF as u64, data);
+        } else if offset >= dev_off && end <= dev_off + dev_len {
+            self.device.read_config(offset - dev_off, data);
         } else {
             data.fill(0);
         }
@@ -159,16 +229,16 @@ impl VirtioPciDevice {
         let Some(end) = offset.checked_add(data.len() as u64) else {
             return;
         };
-        if offset >= VIRTIO_COMMON_OFF as u64
-            && end <= (VIRTIO_COMMON_OFF + VIRTIO_COMMON_LEN) as u64
-        {
-            self.write_common_cfg(offset - VIRTIO_COMMON_OFF as u64, data, mem);
-        } else if offset >= VIRTIO_NOTIFY_OFF as u64
-            && end <= (VIRTIO_NOTIFY_OFF + VIRTIO_NOTIFY_LEN) as u64
-        {
-            let rel = offset - VIRTIO_NOTIFY_OFF as u64;
+        let (common_off, common_len, _, _, dev_off, dev_len, notify_off, notify_len) =
+            self.cap_regions();
+        if offset >= common_off && end <= common_off + common_len {
+            self.write_common_cfg(offset - common_off, data, mem);
+        } else if offset >= notify_off && end <= notify_off + notify_len {
+            let rel = offset - notify_off;
             let q_idx = (rel / VIRTIO_NOTIFY_MULT as u64) as u16;
             self.handle_notify(q_idx, mem);
+        } else if offset >= dev_off && end <= dev_off + dev_len {
+            self.device.write_config(offset - dev_off, data);
         }
     }
 
@@ -199,7 +269,7 @@ impl VirtioPciDevice {
                 data.copy_from_slice(&word.to_le_bytes());
             }
             (COMMON_MSIX_CONFIG, 2) => {
-                data.copy_from_slice(&MSIX_NO_VECTOR.to_le_bytes());
+                data.copy_from_slice(&self.msix_config_vector.to_le_bytes());
             }
             (COMMON_NUM_QUEUES, 2) => {
                 data.copy_from_slice(&(self.queues.len() as u16).to_le_bytes());
@@ -214,7 +284,12 @@ impl VirtioPciDevice {
                 data.copy_from_slice(&sz.to_le_bytes());
             }
             (COMMON_QUEUE_MSIX_VECTOR, 2) => {
-                data.copy_from_slice(&MSIX_NO_VECTOR.to_le_bytes());
+                let vec = self
+                    .queue_msix_vectors
+                    .get(self.queue_select as usize)
+                    .copied()
+                    .unwrap_or(MSIX_NO_VECTOR);
+                data.copy_from_slice(&vec.to_le_bytes());
             }
             (COMMON_QUEUE_ENABLE, 2) => {
                 let en = u16::from(q.is_some_and(VirtQueue::enabled));
@@ -290,6 +365,13 @@ impl VirtioPciDevice {
                     _ => {}
                 }
             }
+            (COMMON_MSIX_CONFIG, 2) => {
+                let vec = u16::from_le_bytes(data.try_into().unwrap());
+                self.msix_config_vector = match self.msix {
+                    Some(ref m) if vec < m.num_vectors() => vec,
+                    _ => MSIX_NO_VECTOR,
+                };
+            }
             (COMMON_DEVICE_STATUS, 1) => {
                 let mut status = data[0];
                 if status == 0 {
@@ -322,11 +404,20 @@ impl VirtioPciDevice {
                     q.set_size(sz);
                 }
             }
+            (COMMON_QUEUE_MSIX_VECTOR, 2) => {
+                let vec = u16::from_le_bytes(data.try_into().unwrap());
+                if let Some(slot) = self.queue_msix_vectors.get_mut(q_sel) {
+                    *slot = match self.msix {
+                        Some(ref m) if vec < m.num_vectors() => vec,
+                        _ => MSIX_NO_VECTOR,
+                    };
+                }
+            }
             (COMMON_QUEUE_ENABLE, 2) => {
                 let val = u16::from_le_bytes(data.try_into().unwrap());
                 if val == 1 {
                     if let Some(q) = self.queues.get_mut(q_sel) {
-                        q.enable(mem);
+                        let _ = q.enable(mem);
                     }
                 }
             }
@@ -410,7 +501,7 @@ impl VirtioPciDevice {
             self.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
         }
         if outcome.raise_irq {
-            self.isr_status |= 1;
+            self.raise_queue_irq(queue_index as usize);
         }
         if queue_index == 1 && !outcome.needs_reset && self.device.has_pending_rx() {
             if let Some(rxq) = self.queues.get_mut(0) {
@@ -420,7 +511,7 @@ impl VirtioPciDevice {
                         self.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
                     }
                     if rx_out.raise_irq {
-                        self.isr_status |= 1;
+                        self.raise_queue_irq(0);
                     }
                 }
             }
@@ -439,7 +530,7 @@ impl VirtioPciDevice {
                     self.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
                 }
                 if rx_out.raise_irq {
-                    self.isr_status |= 1;
+                    self.raise_queue_irq(0);
                 }
             }
         }
@@ -485,6 +576,31 @@ impl VirtioPciDevice {
         self.device.metal_push_input_events(raw_events)
     }
 
+    pub fn push_virtio_input_events(
+        &mut self,
+        profile: u8,
+        events: &[crate::virtio::VirtioInputEvent],
+        mem: &mut GuestRam,
+    ) -> bool {
+        if !self.device.push_virtio_input_events(profile, events) {
+            return false;
+        }
+        if self.is_ready() && self.device.has_pending_rx() {
+            if let Some(rxq) = self.queues.get_mut(0) {
+                if rxq.enabled() {
+                    let out = self.device.process_queue(0, rxq, mem);
+                    if out.needs_reset {
+                        self.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
+                    }
+                    if out.raise_irq {
+                        self.raise_queue_irq(0);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn metal_set_input_caps(&mut self, tier: u32, source_max_hz: u32, cap_flags: u32) {
         self.device
             .metal_set_input_caps(tier, source_max_hz, cap_flags);
@@ -505,7 +621,7 @@ impl VirtioPciDevice {
                     self.device_status |= VIRTIO_STATUS_DEVICE_NEEDS_RESET;
                 }
                 if out.raise_irq {
-                    self.isr_status |= 1;
+                    self.raise_queue_irq(0);
                 }
             }
         }
@@ -563,6 +679,8 @@ impl VirtioPciDevice {
             isr_status: self.isr_status,
             intx_disabled: self.intx_disabled,
             bus_master: self.bus_master,
+            msix_config_vector: self.msix_config_vector,
+            queue_msix_vectors: self.queue_msix_vectors.clone(),
             queues: self.queues.iter().map(VirtQueue::snapshot).collect(),
             device,
         })
@@ -603,14 +721,28 @@ impl VirtioPciDevice {
         }
         let mut queues = Vec::with_capacity(snap.queues.len());
         for (&qsnap, &max_sz) in snap.queues.iter().zip(expected_queues.iter()) {
-            if qsnap.max_size != max_sz {
+            if qsnap.max_size == 0
+                || !qsnap.max_size.is_power_of_two()
+                || qsnap.max_size > max_sz
+            {
                 return Err(format!(
-                    "virtqueue max_size mismatch: snapshot has {}, expected {max_sz}",
+                    "virtqueue max_size mismatch: snapshot has {}, max allowed {max_sz}",
                     qsnap.max_size
                 ));
             }
             queues.push(VirtQueue::from_snapshot(qsnap, mem)?);
         }
+        let queue_msix_vectors = if snap.queue_msix_vectors.is_empty() {
+            vec![MSIX_NO_VECTOR; queues.len()]
+        } else if snap.queue_msix_vectors.len() == queues.len() {
+            snap.queue_msix_vectors.clone()
+        } else {
+            return Err(format!(
+                "virtio queue_msix_vectors length mismatch: snapshot has {}, expected {}",
+                snap.queue_msix_vectors.len(),
+                queues.len()
+            ));
+        };
         Ok(Self {
             device,
             device_feature_select: snap.device_feature_select,
@@ -622,6 +754,9 @@ impl VirtioPciDevice {
             intx_disabled: snap.intx_disabled,
             bus_master: snap.bus_master,
             queues,
+            msix: None,
+            msix_config_vector: snap.msix_config_vector,
+            queue_msix_vectors,
         })
     }
 }

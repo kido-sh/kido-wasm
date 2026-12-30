@@ -32,21 +32,23 @@ jobs:
       - name: Cargo tests (including air2-naga and WebGPU E2E)
         run: cargo test --workspace --locked
 
-      - name: Worker Wisp, kl mirror, and WebGPU bridge tests
-        run: |
-          node worker/test.mjs
-          node web/test/kl-mirror.test.mjs
-          node web/test/webgpu-metal-bridge.test.mjs
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
 
       - name: Build release Wasm binary
         run: |
           cargo build --target wasm32-unknown-unknown --release --locked -p kido-wasm-entry
           cp target/wasm32-unknown-unknown/release/kido_wasm_entry.wasm web/public/kido_wasm_entry.wasm
 
+      - name: Run worker and web test suites
+        run: |
+          node worker/test.mjs
+          npm --prefix web test
+
       - name: Build web frontend
         working-directory: web
         run: |
-          npm ci
           npm run build
           test -s dist/index.html
           test -s dist/kido_wasm_entry.wasm

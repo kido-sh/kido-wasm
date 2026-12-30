@@ -24,6 +24,7 @@ pub const DEFAULT_NET_PCI_SLOT: u8 = 2;
 
 const VIRTIO_NET_F_MTU: u64 = 1 << 3;
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
+const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
 
 pub const VIRTIO_NET_HDR_LEN: usize = 12;
 pub const VIRTIO_NET_MAX_FRAME: usize = 2048;
@@ -60,16 +61,8 @@ impl VirtioNet {
         Ok(Self::new(snap.mac))
     }
 
-    pub fn mac(&self) -> [u8; 6] {
-        self.mac
-    }
-
     pub fn stack(&self) -> &NetStack {
         &self.stack
-    }
-
-    pub fn stack_mut(&mut self) -> &mut NetStack {
-        &mut self.stack
     }
 
     fn process_rx(&mut self, queue: &mut VirtQueue, mem: &mut GuestRam) -> QueueOutcome {
@@ -263,7 +256,7 @@ impl VirtioDevice for VirtioNet {
     }
 
     fn features(&self) -> u64 {
-        VIRTIO_F_VERSION_1 | VIRTIO_NET_F_MAC | VIRTIO_NET_F_MTU
+        VIRTIO_F_VERSION_1 | VIRTIO_NET_F_MAC | VIRTIO_NET_F_MTU | VIRTIO_NET_F_STATUS
     }
 
     fn queue_max_sizes(&self) -> &[u16] {

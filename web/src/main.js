@@ -1,3 +1,9 @@
+import {
+  DISPLAY_MODE,
+  computeFittedCanvasSize,
+  computeGpuDisplayUiState,
+  parseDisplayModeParam,
+} from "./display-layout.js";
 import { GhosttyTerminal } from "./ghostty-vt-terminal.js";
 import {
   ForkTreeStore,
@@ -28,6 +34,34 @@ import {
   eventModifierFlags,
 } from "./metal-input-ring.js";
 import {
+  VirtioInputSession,
+  computeCanvasAbsTablet,
+  getCanvasContentBox,
+} from "./virtio-input.js";
+import { listOpfsSyncDisks, removeOpfsSyncDisk } from "./opfs-sync-disk.js";
+import {
+  WIN11_DEFAULT_RESOLUTION_ID,
+  buildWin11ByoBootPlan,
+  clampWin11RamGb,
+  classifyVirtioDriverFile,
+  classifyWin11ImageFile,
+  formatBytesHuman,
+  formatWin11TopbarStats,
+  getWin11RamWarning,
+  normalizeWin11Resolution,
+  normalizeWin11Vcpus,
+  resolveWin11DefaultVcpus,
+  win11RamMibToGb,
+} from "./win11-byo.js";
+import {
+  WASM64_DEFAULT_RAM_MIB,
+  applyWasmAbiToUrl,
+  computeWasmAbiToggleState,
+  probeWasmMemory64Shared,
+  resolveInitialWasmAbi,
+  supportsWasm64SharedMemory,
+} from "./wasm64-abi.js";
+import {
   PLAYGROUND_PROFILE,
   buildWebGpuTierPopover,
   canSaveWorkspace,
@@ -36,6 +70,7 @@ import {
   canStartSnapshot,
   computeToolbarState,
   detectBrowserFamily,
+  formatBrowserProcessorName,
   formatMiB,
   formatMs,
   formatOpfsResumeBadge,
@@ -130,8 +165,63 @@ const elOverlayForkSub = document.getElementById("overlay-fork-sub");
 const elOverlayForkCache = document.getElementById("overlay-fork-cache");
 const elOverlayForkError = document.getElementById("overlay-fork-error");
 
-const btnModeMinimal = document.getElementById("btn-mode-minimal");
-const btnModeEmlx = document.getElementById("btn-mode-emlx");
+const elSelectProfile = document.getElementById("select-profile");
+const elWin11TopbarRight = document.getElementById("win11-topbar-right");
+const elWin11RunningTelemetry = document.getElementById("win11-running-telemetry");
+const elWin11StatSys = document.getElementById("win11-stat-sys");
+const elWin11StatDisp = document.getElementById("win11-stat-disp");
+const elWin11SetupEnvPill = document.getElementById("win11-setup-env-pill");
+const elWin11RunningActions = document.getElementById("win11-running-actions");
+const btnWin11Console = document.getElementById("btn-win11-console");
+const btnWin11LockMouse = document.getElementById("btn-win11-lock-mouse");
+const btnWin11Fullscreen = document.getElementById("btn-win11-fullscreen");
+const btnWin11Restart = document.getElementById("btn-win11-restart");
+const btnWin11Setup = document.getElementById("btn-win11-setup");
+const btnWin11Back = document.getElementById("btn-win11-back");
+
+const elWin11SetupView = document.getElementById("win11-setup-view");
+const elWin11OpfsBanner = document.getElementById("win11-opfs-banner");
+const elWin11OpfsDetail = document.getElementById("win11-opfs-detail");
+const btnWin11Resume = document.getElementById("btn-win11-resume");
+const btnWin11ResetDisk = document.getElementById("btn-win11-reset-disk");
+const elWin11DropPrimary = document.getElementById("win11-drop-primary");
+const elWin11FilePrimary = document.getElementById("win11-file-primary");
+const elWin11PrimaryEmpty = document.getElementById("win11-primary-empty");
+const elWin11PrimarySelected = document.getElementById("win11-primary-selected");
+const elWin11PrimaryName = document.getElementById("win11-primary-name");
+const elWin11PrimaryInfo = document.getElementById("win11-primary-info");
+const btnWin11ClearPrimary = document.getElementById("btn-win11-clear-primary");
+const elWin11DropVirtio = document.getElementById("win11-drop-virtio");
+const elWin11FileVirtio = document.getElementById("win11-file-virtio");
+const elWin11VirtioEmpty = document.getElementById("win11-virtio-empty");
+const elWin11VirtioSelected = document.getElementById("win11-virtio-selected");
+const elWin11VirtioName = document.getElementById("win11-virtio-name");
+const elWin11VirtioInfo = document.getElementById("win11-virtio-info");
+const btnWin11ClearVirtio = document.getElementById("btn-win11-clear-virtio");
+const elWin11RamInput = document.getElementById("win11-ram-input");
+const elWin11RamWarning = document.getElementById("win11-ram-warning");
+const elWin11CpuHint = document.getElementById("win11-cpu-hint");
+const elWin11NetToggle = document.getElementById("win11-net-toggle");
+const elWin11WispUrl = document.getElementById("win11-wisp-url");
+const elWin11NetHint = document.getElementById("win11-net-hint");
+const elWin11SetupError = document.getElementById("win11-setup-error");
+const btnWin11Boot = document.getElementById("btn-win11-boot");
+const win11RamPresetBtns = Array.from(document.querySelectorAll("[data-win11-ram]"));
+const win11CpuPresetBtns = Array.from(document.querySelectorAll("[data-win11-cpus]"));
+const win11ResPresetBtns = Array.from(document.querySelectorAll("[data-win11-res]"));
+
+const elWin11BootOverlay = document.getElementById("win11-boot-overlay");
+const elWin11BootLabel = document.getElementById("win11-boot-label");
+const elWin11BootPct = document.getElementById("win11-boot-pct");
+const elWin11BootTrack = document.getElementById("win11-boot-track");
+const elWin11BootFill = document.getElementById("win11-boot-fill");
+const elWin11BootSub = document.getElementById("win11-boot-sub");
+const elWin11BootMeta = document.getElementById("win11-boot-meta");
+const elWin11BootError = document.getElementById("win11-boot-error");
+
+const elWasmAbiSwitch = document.getElementById("wasm-abi-switch");
+const btnAbiWasm32 = document.getElementById("btn-abi-wasm32");
+const btnAbiWasm64 = document.getElementById("btn-abi-wasm64");
 const elGpuTierWrap = document.getElementById("gpu-tier-wrap");
 const btnGpuTier = document.getElementById("btn-gpu-tier");
 const elGpuPopover = document.getElementById("gpu-popover");
@@ -146,6 +236,9 @@ const elGpuCanvasWrap = document.getElementById("gpu-canvas-wrap");
 const elGpuCanvasControls = document.getElementById("gpu-canvas-controls");
 const elGpuCanvasFps = document.getElementById("gpu-canvas-fps");
 const elGpuCanvasRes = document.getElementById("gpu-canvas-res");
+const btnExpandGpuCanvas = document.getElementById("btn-expand-gpu-canvas");
+const btnLockMouseGpuCanvas = document.getElementById("btn-lock-mouse-gpu-canvas");
+const btnFullscreenGpuCanvas = document.getElementById("btn-fullscreen-gpu-canvas");
 const btnHideGpuCanvas = document.getElementById("btn-hide-gpu-canvas");
 const btnShowGpuCanvas = document.getElementById("btn-show-gpu-canvas");
 const btnTermCols = document.getElementById("btn-term-cols");
@@ -208,6 +301,7 @@ const cmdChips = Array.from(document.querySelectorAll(".chip"));
 
 let wasmModulePromise = null;
 let smpWasmModulePromise = null;
+let smp64WasmModulePromise = null;
 let ghosttyWasmModule = null;
 const sabAvailable = canUseSharedMemory(window);
 const hostCoreCount = Math.max(1, Math.floor(Number(navigator.hardwareConcurrency) || 4));
@@ -228,11 +322,51 @@ const kiritoFeatureOverrides = {
 };
 const forceSwBcTextures = parseOptionalBoolParam("swbc") === true;
 let cpuPlan = parseCpuParam(window.location.search, hostCoreCount, sabAvailable);
-let selectedRamMib = parseRamParam(window.location.search);
+const enableUefiLocal = parseOptionalBoolParam("uefi") === true;
+const uefiLocalManifest = String(urlParams.get("uefi_manifest") || "/uefi-local/manifest.json");
+const initialUrlResolution = urlParams.get("res") || "";
+const initialUrlNetDisabled = parseOptionalBoolParam("net") === false;
+const isWin11ProfileActive = () => activeProfile === PLAYGROUND_PROFILE.WIN11;
+const isVirtioInputActive = () =>
+  enableUefiLocal || activeProfile === PLAYGROUND_PROFILE.WIN11;
+const wasm64Supported =
+  sabAvailable && supportsWasm64SharedMemory(window) && probeWasmMemory64Shared();
+const initialWasmAbi = resolveInitialWasmAbi({
+  search: enableUefiLocal && !urlParams.has("wasm64")
+    ? `${window.location.search}${window.location.search ? "&" : "?"}wasm64=1`
+    : window.location.search,
+  supported: wasm64Supported,
+  parsedRamMib: parseRamParam(window.location.search),
+});
+let selectedRamMib = initialWasmAbi.ramMib;
+let enableWasm64 = initialWasmAbi.wasm64;
+let activeWasm64Mode = false;
+let activeWasmMemoryMaxPages = 0;
 let maxGuestRamMib = 2046;
 let availableRamMibs = [512, 1024, 2046];
 let workerSmpFlavor = null;
+let workerWasm64Flavor = null;
 let mipsHud = null;
+
+let win11ViewState = "setup"; // "setup" | "running"
+let win11VmStarted = false;
+let win11ConsoleOpen = false;
+let win11LastBootRequest = null;
+const win11Config = {
+  primaryFile: null,
+  primaryMeta: null,
+  virtioFile: null,
+  virtioMeta: null,
+  opfsDisks: [],
+  ramGb: urlParams.has("ram") ? win11RamMibToGb(selectedRamMib) : 8,
+  cpus: urlParams.has("cpus")
+    ? normalizeWin11Vcpus(cpuPlan.effectiveVcpus, hostCoreCount)
+    : resolveWin11DefaultVcpus(hostCoreCount),
+  resolutionId: normalizeWin11Resolution(initialUrlResolution).id,
+  netEnabled: !initialUrlNetDisabled,
+  customWispUrl: "",
+  error: "",
+};
 
 class TranscriptRing {
   constructor(maxChars = 131072, trimTarget = 65536) {
@@ -338,6 +472,12 @@ let wgslRecentKernels = [];
 const MAX_WGSL_FEED_ITEMS = 12;
 let gpuCanvasVisible = false;
 let gpuCanvasUserHidden = false;
+let gpuCanvasExpanded = parseDisplayModeParam(window.location.search) === DISPLAY_MODE.EXPAND;
+let gpuCanvasFullscreen = false;
+let gpuPointerLocked = false;
+let fullscreenAutoLockArmed = false;
+let activeVirtioInputSession = null;
+let lastFittedGpuCanvas = { width: 0, height: 0, scale: 0 };
 let hasMetal3dDemo = false;
 let metal3dInteractive = false;
 let metalSurfaceVmGen = -1;
@@ -678,7 +818,10 @@ function updateGpuResBadge(width, height, scaleMilli) {
   const cssW = Math.max(1, Math.round(width / scale));
   const cssH = Math.max(1, Math.round(height / scale));
   const scaleLabel = formatScaleFactor(effScaleMilli);
-  elGpuCanvasRes.textContent = `${width}x${height} @ ${scaleLabel}`;
+  elGpuCanvasRes.textContent =
+    isWin11ProfileActive() && effScaleMilli === 1000
+      ? `${width}x${height}`
+      : `${width}x${height} @ ${scaleLabel}`;
   elGpuCanvasRes.title = `${width}x${height} backing px (${cssW}x${cssH} CSS @ ${scaleLabel})`;
 }
 
@@ -686,7 +829,7 @@ function setMetal3dInteractive(active) {
   const next = Boolean(active);
   metal3dInteractive = next;
   if (elGpuCanvasControls) {
-    elGpuCanvasControls.hidden = !next;
+    elGpuCanvasControls.hidden = !next || isWin11ProfileActive();
   }
   if (elGpuCanvasWrap) {
     elGpuCanvasWrap.classList.toggle("is-interactive", next);
@@ -741,10 +884,349 @@ function syncGpuCanvasGeometryToWorker(force = false) {
   });
 }
 
+function isGpuFullscreenSupported() {
+  return Boolean(
+    elPaneGpuCanvas &&
+      (typeof elPaneGpuCanvas.requestFullscreen === "function" ||
+        typeof elPaneGpuCanvas.webkitRequestFullscreen === "function"),
+  );
+}
+
+function getActiveFullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function isGpuPointerLockSupported() {
+  return Boolean(
+    elGpuCanvasWrap &&
+      (typeof elGpuCanvasWrap.requestPointerLock === "function" ||
+        typeof elGpuCanvasWrap.webkitRequestPointerLock === "function"),
+  );
+}
+
+function getActivePointerLockElement() {
+  return document.pointerLockElement || document.webkitPointerLockElement || null;
+}
+
+function isGpuPointerLocked() {
+  return Boolean(elGpuCanvasWrap && getActivePointerLockElement() === elGpuCanvasWrap);
+}
+
+function requestGpuPointerLock() {
+  if (!isVirtioInputActive() || !gpuCanvasVisible || !isGpuPointerLockSupported()) {
+    return false;
+  }
+  if (isGpuPointerLocked()) {
+    return true;
+  }
+  elGpuCanvasWrap.focus({ preventScroll: true });
+  activeVirtioInputSession?.enterPointerLock();
+  try {
+    const reqFn =
+      elGpuCanvasWrap.requestPointerLock || elGpuCanvasWrap.webkitRequestPointerLock;
+    if (typeof reqFn === "function") {
+      const p = reqFn.call(elGpuCanvasWrap);
+      if (p && typeof p.catch === "function") {
+        p.catch(() => {});
+      }
+      return true;
+    }
+  } catch {
+    // Ignore pointer lock failure (for example, missing user gesture).
+  }
+  return false;
+}
+
+function exitGpuPointerLockIfActive() {
+  if (!isGpuPointerLocked()) {
+    return;
+  }
+  try {
+    const exitFn = document.exitPointerLock || document.webkitExitPointerLock;
+    if (typeof exitFn === "function") {
+      const p = exitFn.call(document);
+      if (p && typeof p.catch === "function") {
+        p.catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore pointer lock exit failure.
+  }
+}
+
+function toggleGpuPointerLock() {
+  if (!isVirtioInputActive() || !gpuCanvasVisible || !isGpuPointerLockSupported()) {
+    return;
+  }
+  if (isGpuPointerLocked()) {
+    fullscreenAutoLockArmed = false;
+    exitGpuPointerLockIfActive();
+    return;
+  }
+  requestGpuPointerLock();
+}
+
+function syncGpuPointerLockState() {
+  const wasLocked = gpuPointerLocked;
+  gpuPointerLocked = isGpuPointerLocked();
+  if (!wasLocked && gpuPointerLocked) {
+    activeVirtioInputSession?.enterPointerLock();
+  } else if (wasLocked && !gpuPointerLocked) {
+    activeVirtioInputSession?.releaseAllButtons();
+    if (gpuCanvasFullscreen) {
+      fullscreenAutoLockArmed = false;
+    }
+  }
+  renderGpuDisplayControls();
+}
+
+function exitGpuFullscreenIfActive() {
+  fullscreenAutoLockArmed = false;
+  exitGpuPointerLockIfActive();
+  if (!elPaneGpuCanvas || getActiveFullscreenElement() !== elPaneGpuCanvas) {
+    return;
+  }
+  try {
+    const exitFn = document.exitFullscreen || document.webkitExitFullscreen;
+    if (typeof exitFn === "function") {
+      const p = exitFn.call(document);
+      if (p && typeof p.catch === "function") {
+        p.catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore fullscreen exit failure.
+  }
+}
+
+function renderGpuDisplayControls() {
+  const ui = computeGpuDisplayUiState({
+    visible: gpuCanvasVisible,
+    expanded: gpuCanvasExpanded,
+    fullscreen: gpuCanvasFullscreen,
+    fullscreenSupported: isGpuFullscreenSupported(),
+    virtioInput: isVirtioInputActive(),
+    hasFrames: gpuCanvasState.hasFrames,
+    pointerLocked: gpuPointerLocked,
+    pointerLockSupported: isGpuPointerLockSupported(),
+  });
+  if (elStage) {
+    elStage.classList.toggle("is-gpu-expanded", ui.stageExpandedClass);
+  }
+  if (elApp) {
+    elApp.classList.toggle("is-gpu-expanded", ui.appExpandedClass);
+  }
+  if (elGpuCanvasWrap) {
+    elGpuCanvasWrap.classList.toggle("is-guest-cursor", ui.hideHostCursor);
+    elGpuCanvasWrap.classList.toggle("is-pointer-locked", ui.effectivePointerLocked);
+  }
+  if (btnExpandGpuCanvas) {
+    btnExpandGpuCanvas.textContent = ui.expandButton.label;
+    btnExpandGpuCanvas.classList.toggle("is-active", ui.expandButton.active);
+    btnExpandGpuCanvas.setAttribute("aria-pressed", String(ui.expandButton.ariaPressed));
+    btnExpandGpuCanvas.title = ui.expandButton.title;
+    btnExpandGpuCanvas.setAttribute("aria-label", ui.expandButton.ariaLabel);
+  }
+  if (btnLockMouseGpuCanvas) {
+    btnLockMouseGpuCanvas.hidden = ui.pointerLockButton.hidden;
+    btnLockMouseGpuCanvas.textContent = ui.pointerLockButton.label;
+    btnLockMouseGpuCanvas.classList.toggle("is-active", ui.pointerLockButton.active);
+    btnLockMouseGpuCanvas.setAttribute("aria-pressed", String(ui.pointerLockButton.ariaPressed));
+    btnLockMouseGpuCanvas.title = ui.pointerLockButton.title;
+    btnLockMouseGpuCanvas.setAttribute("aria-label", ui.pointerLockButton.ariaLabel);
+  }
+  if (btnWin11LockMouse) {
+    btnWin11LockMouse.hidden = ui.pointerLockButton.hidden;
+    btnWin11LockMouse.textContent = ui.pointerLockButton.label;
+    btnWin11LockMouse.classList.toggle("is-active", ui.pointerLockButton.active);
+    btnWin11LockMouse.setAttribute("aria-pressed", String(ui.pointerLockButton.ariaPressed));
+    btnWin11LockMouse.title = ui.pointerLockButton.title;
+    btnWin11LockMouse.setAttribute("aria-label", ui.pointerLockButton.ariaLabel);
+  }
+  if (btnFullscreenGpuCanvas) {
+    btnFullscreenGpuCanvas.hidden = ui.fullscreenButton.hidden;
+    btnFullscreenGpuCanvas.textContent = ui.fullscreenButton.label;
+    btnFullscreenGpuCanvas.classList.toggle("is-active", ui.fullscreenButton.active);
+    btnFullscreenGpuCanvas.setAttribute("aria-pressed", String(ui.fullscreenButton.ariaPressed));
+    btnFullscreenGpuCanvas.title = ui.fullscreenButton.title;
+    btnFullscreenGpuCanvas.setAttribute("aria-label", ui.fullscreenButton.ariaLabel);
+  }
+  if (btnWin11Fullscreen) {
+    btnWin11Fullscreen.hidden = ui.fullscreenButton.hidden;
+    btnWin11Fullscreen.textContent = ui.fullscreenButton.label;
+    btnWin11Fullscreen.classList.toggle("is-active", ui.fullscreenButton.active);
+    btnWin11Fullscreen.setAttribute("aria-pressed", String(ui.fullscreenButton.ariaPressed));
+    btnWin11Fullscreen.title = ui.fullscreenButton.title;
+    btnWin11Fullscreen.setAttribute("aria-label", ui.fullscreenButton.ariaLabel);
+  }
+  return ui;
+}
+
+function layoutGpuCanvasElement() {
+  if (!elGpuCanvasWrap || !gpuCanvasVisible) return null;
+  const canvasEl = elGpuCanvasWrap.querySelector("canvas");
+  if (!canvasEl) return null;
+
+  const fbW = Number(gpuCanvasState.width) || Number(canvasEl.width) || 0;
+  const fbH = Number(gpuCanvasState.height) || Number(canvasEl.height) || 0;
+  if (fbW <= 0 || fbH <= 0) {
+    canvasEl.style.width = "";
+    canvasEl.style.height = "";
+    lastFittedGpuCanvas = { width: 0, height: 0, scale: 0 };
+    return null;
+  }
+
+  const scale = isVirtioInputActive()
+    ? 1
+    : Math.max(1, (Number(gpuCanvasState.scaleMilli) || 1000) / 1000);
+  const contentWidth = fbW / scale;
+  const contentHeight = fbH / scale;
+
+  const wrapStyle =
+    typeof window.getComputedStyle === "function"
+      ? window.getComputedStyle(elGpuCanvasWrap)
+      : null;
+  const padX = wrapStyle
+    ? (parseFloat(wrapStyle.paddingLeft) || 0) + (parseFloat(wrapStyle.paddingRight) || 0)
+    : 0;
+  const padY = wrapStyle
+    ? (parseFloat(wrapStyle.paddingTop) || 0) + (parseFloat(wrapStyle.paddingBottom) || 0)
+    : 0;
+  const canvasStyle =
+    typeof window.getComputedStyle === "function"
+      ? window.getComputedStyle(canvasEl)
+      : null;
+  const borderX = canvasStyle
+    ? (parseFloat(canvasStyle.borderLeftWidth) || 0) +
+      (parseFloat(canvasStyle.borderRightWidth) || 0)
+    : 0;
+  const borderY = canvasStyle
+    ? (parseFloat(canvasStyle.borderTopWidth) || 0) +
+      (parseFloat(canvasStyle.borderBottomWidth) || 0)
+    : 0;
+
+  const containerWidth = Math.max(0, elGpuCanvasWrap.clientWidth - padX - borderX);
+  const containerHeight = Math.max(0, elGpuCanvasWrap.clientHeight - padY - borderY);
+  const allowUpscale = Boolean(isVirtioInputActive() || gpuCanvasExpanded || gpuCanvasFullscreen);
+  const fitted = computeFittedCanvasSize({
+    containerWidth,
+    containerHeight,
+    contentWidth,
+    contentHeight,
+    allowUpscale,
+  });
+  if (fitted.width > 0 && fitted.height > 0) {
+    canvasEl.style.width = `${fitted.width}px`;
+    canvasEl.style.height = `${fitted.height}px`;
+    lastFittedGpuCanvas = fitted;
+  }
+  return fitted;
+}
+
+function getGpuCanvasLayoutSummary() {
+  const canvasEl = elGpuCanvasWrap?.querySelector("canvas") || null;
+  const rect = canvasEl ? canvasEl.getBoundingClientRect() : null;
+  return {
+    visible: gpuCanvasVisible,
+    expanded: gpuCanvasExpanded,
+    fullscreen: gpuCanvasFullscreen,
+    framebufferWidth: gpuCanvasState.width,
+    framebufferHeight: gpuCanvasState.height,
+    fittedWidth: lastFittedGpuCanvas.width,
+    fittedHeight: lastFittedGpuCanvas.height,
+    scale: lastFittedGpuCanvas.scale,
+    clientWidth: canvasEl ? canvasEl.clientWidth : 0,
+    clientHeight: canvasEl ? canvasEl.clientHeight : 0,
+    rect: rect
+      ? {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+        }
+      : null,
+  };
+}
+
+function setGpuCanvasExpanded(expanded) {
+  gpuCanvasExpanded = Boolean(expanded);
+  renderGpuDisplayControls();
+  layoutGpuCanvasElement();
+  requestAnimationFrame(() => {
+    layoutGpuCanvasElement();
+    if (!gpuCanvasExpanded) {
+      refitAllTerminals();
+    }
+    if (gpuCanvasVisible && !isVirtioInputActive()) {
+      syncGpuCanvasGeometryToWorker(false);
+    }
+  });
+}
+
+function syncGpuFullscreenState() {
+  const wasFullscreen = gpuCanvasFullscreen;
+  gpuCanvasFullscreen = Boolean(
+    elPaneGpuCanvas && getActiveFullscreenElement() === elPaneGpuCanvas,
+  );
+  if (wasFullscreen && !gpuCanvasFullscreen) {
+    fullscreenAutoLockArmed = false;
+    exitGpuPointerLockIfActive();
+  } else if (
+    !wasFullscreen &&
+    gpuCanvasFullscreen &&
+    fullscreenAutoLockArmed &&
+    isVirtioInputActive() &&
+    !isGpuPointerLocked()
+  ) {
+    requestGpuPointerLock();
+  }
+  renderGpuDisplayControls();
+  layoutGpuCanvasElement();
+  requestAnimationFrame(() => {
+    layoutGpuCanvasElement();
+    if (!gpuCanvasFullscreen) {
+      refitAllTerminals();
+    }
+    if (gpuCanvasVisible && !isVirtioInputActive()) {
+      syncGpuCanvasGeometryToWorker(false);
+    }
+  });
+}
+
+function toggleGpuCanvasFullscreen() {
+  if (!elPaneGpuCanvas || !isGpuFullscreenSupported()) return;
+  if (getActiveFullscreenElement() === elPaneGpuCanvas) {
+    exitGpuFullscreenIfActive();
+    return;
+  }
+  if (isVirtioInputActive()) {
+    fullscreenAutoLockArmed = true;
+  }
+  try {
+    const reqFn = elPaneGpuCanvas.requestFullscreen || elPaneGpuCanvas.webkitRequestFullscreen;
+    if (typeof reqFn === "function") {
+      const p = reqFn.call(elPaneGpuCanvas);
+      if (p && typeof p.catch === "function") {
+        p.catch(() => {
+          fullscreenAutoLockArmed = false;
+        });
+      }
+    }
+  } catch {
+    fullscreenAutoLockArmed = false;
+  }
+}
+
 function setGpuCanvasVisible(visible, { userAction = false } = {}) {
   const next = Boolean(visible);
   if (userAction) {
     gpuCanvasUserHidden = !next;
+    if (!next) {
+      gpuCanvasExpanded = false;
+    }
+  }
+  if (!next) {
+    exitGpuFullscreenIfActive();
   }
   gpuCanvasVisible = next;
   if (elPaneGpuCanvas) {
@@ -759,10 +1241,17 @@ function setGpuCanvasVisible(visible, { userAction = false } = {}) {
   if (elApp) {
     elApp.classList.toggle("has-gpu-canvas", next);
   }
+  renderGpuDisplayControls();
+  if (next) {
+    layoutGpuCanvasElement();
+  }
   requestAnimationFrame(() => {
     refitAllTerminals();
     if (next) {
-      syncGpuCanvasGeometryToWorker(false);
+      layoutGpuCanvasElement();
+      if (!isVirtioInputActive()) {
+        syncGpuCanvasGeometryToWorker(false);
+      }
     }
   });
 }
@@ -818,6 +1307,8 @@ function syncGpuCanvasAfterRestore(res) {
 
 function resetGpuCanvasUi() {
   gpuCanvasUserHidden = false;
+  lastFittedGpuCanvas = { width: 0, height: 0, scale: 0 };
+  exitGpuFullscreenIfActive();
   hasMetal3dDemo = false;
   if (metal3dInteractive) {
     metalInputWriter.releaseAllOnFocusOut(true);
@@ -851,8 +1342,14 @@ function attachFreshOffscreenCanvas(targetWorker) {
   fresh.className = "gpu-canvas";
   fresh.width = geom.width;
   fresh.height = geom.height;
-  fresh.setAttribute("aria-label", "Live WebGPU 3D output");
-  elGpuCanvasWrap.replaceChildren(fresh);
+  fresh.setAttribute("aria-label", isWin11ProfileActive() ? "Windows 11 ARM64 display" : "Live WebGPU 3D output");
+  const prevCanvas = elGpuCanvasWrap.querySelector("canvas");
+  if (prevCanvas) {
+    prevCanvas.replaceWith(fresh);
+  } else {
+    elGpuCanvasWrap.prepend(fresh);
+  }
+  layoutGpuCanvasElement();
   if (typeof fresh.transferControlToOffscreen !== "function") {
     return;
   }
@@ -897,6 +1394,9 @@ function handleGpuFramePresented(msg) {
   const frameCount = Number(msg.frameCount || gpuCanvasState.frameCount + 1);
   const drawCalls = Number(msg.drawCalls || gpuCanvasState.drawCalls || 0);
   const frameDrawCalls = Number(msg.frameDrawCalls || 0);
+  const prevWidth = gpuCanvasState.width;
+  const prevHeight = gpuCanvasState.height;
+  const prevHasFrames = gpuCanvasState.hasFrames;
   gpuCanvasState = {
     hasFrames: true,
     width,
@@ -914,15 +1414,33 @@ function handleGpuFramePresented(msg) {
   if (elGpuCanvasFps) {
     elGpuCanvasFps.textContent = `${Math.max(1, Math.round(fps))} fps`;
   }
+  if (isWin11ProfileActive()) {
+    hideWin11BootOverlay();
+  }
   updateGpuResBadge(width, height, scaleMilli);
   if (!gpuCanvasUserHidden && !gpuCanvasVisible) {
     setGpuCanvasVisible(true);
-  } else if (btnShowGpuCanvas) {
-    btnShowGpuCanvas.hidden = gpuCanvasVisible;
+  } else {
+    if (!prevHasFrames) {
+      renderGpuDisplayControls();
+    }
+    if (btnShowGpuCanvas) {
+      btnShowGpuCanvas.hidden = gpuCanvasVisible;
+    }
+    if (
+      gpuCanvasVisible &&
+      (width !== prevWidth ||
+        height !== prevHeight ||
+        lastFittedGpuCanvas.width <= 0 ||
+        lastFittedGpuCanvas.height <= 0)
+    ) {
+      layoutGpuCanvasElement();
+    }
   }
   updateMetal3dChipVisibility();
   noteActiveBranchLiveActivity({ gpuFrame: true });
   renderTelemetryStrip();
+  renderWin11TopbarStats();
 }
 
 function recordWgslKernel(msg) {
@@ -971,30 +1489,319 @@ function renderWgslFeed() {
   }
 }
 
+function resolveWin11FirmwareBaseUrl() {
+  const envFw = import.meta.env.VITE_UEFI_FIRMWARE_BASE;
+  if (typeof envFw === "string" && envFw.trim().length > 0) {
+    return envFw.trim().endsWith("/") ? envFw.trim() : `${envFw.trim()}/`;
+  }
+  if (isLoopbackHost(window.location.hostname)) {
+    return new URL("/uefi-local/edk2/usr/share/AAVMF/", window.location.href).href;
+  }
+  return `${PROD_ASSETS_ORIGIN}/uefi/`;
+}
+
+function resolveWin11DefaultWispUrl() {
+  const explicit = resolveWispUrl();
+  if (explicit === "off") return null;
+  if (explicit) return explicit;
+  if (isLoopbackHost(window.location.hostname)) {
+    return "ws://127.0.0.1:8787/";
+  }
+  return PROD_WISP_URL;
+}
+
+function showWin11BootOverlay(label, sub, pct = 0) {
+  if (!elWin11BootOverlay) return;
+  if (elWin11BootError) {
+    elWin11BootError.hidden = true;
+    elWin11BootError.textContent = "";
+  }
+  if (elWin11BootLabel) elWin11BootLabel.textContent = label || "Starting Windows 11 ARM64...";
+  if (elWin11BootSub) elWin11BootSub.textContent = sub || "Preparing ARM64 UEFI runtime";
+  if (elWin11BootMeta) elWin11BootMeta.textContent = "";
+  setWin11BootProgress(pct);
+  elWin11BootOverlay.classList.remove("is-hidden");
+}
+
+function setWin11BootProgress(pct, label = null, meta = null) {
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  if (elWin11BootFill) elWin11BootFill.style.width = `${clamped}%`;
+  if (elWin11BootPct) elWin11BootPct.textContent = `${clamped}%`;
+  if (elWin11BootTrack) elWin11BootTrack.setAttribute("aria-valuenow", String(clamped));
+  if (label !== null && elWin11BootLabel) elWin11BootLabel.textContent = label;
+  if (meta !== null && elWin11BootMeta) elWin11BootMeta.textContent = meta;
+}
+
+function showWin11BootError(message) {
+  if (!elWin11BootOverlay) return;
+  if (elWin11BootLabel) elWin11BootLabel.textContent = "Failed to start Windows 11 ARM64";
+  if (elWin11BootSub) elWin11BootSub.textContent = "Open Setup to check image or firmware settings";
+  if (elWin11BootError) {
+    elWin11BootError.textContent = String(message || "Unknown error");
+    elWin11BootError.hidden = false;
+  }
+  elWin11BootOverlay.classList.remove("is-hidden");
+}
+
+function hideWin11BootOverlay() {
+  if (elWin11BootOverlay) {
+    elWin11BootOverlay.classList.add("is-hidden");
+  }
+}
+
+function renderWin11TopbarStats() {
+  if (!isWin11ProfileActive()) return;
+  const preset = normalizeWin11Resolution(
+    win11LastBootRequest?.resolutionId || win11Config.resolutionId,
+  );
+  const w = gpuCanvasState.width > 0 ? gpuCanvasState.width : preset.width;
+  const h = gpuCanvasState.height > 0 ? gpuCanvasState.height : preset.height;
+  const formatted = formatWin11TopbarStats({
+    cpus: latestStats.numVcpus || win11LastBootRequest?.cpus || win11Config.cpus,
+    ramMib: latestStats.ramMib || win11LastBootRequest?.ramMib || win11Config.ramGb * 1024,
+    mips: latestStats.mips,
+    peakMips: Math.max(latestStats.maxMips || 0, mipsHud?.peakTotalMips || 0),
+    sabAvailable,
+    width: w,
+    height: h,
+    fps: gpuCanvasState.fps || latestStats.gpuFps || 0,
+    hasFrames: gpuCanvasState.hasFrames,
+  });
+  if (elWin11StatSys && elWin11StatSys.textContent !== formatted.sysText) {
+    elWin11StatSys.textContent = formatted.sysText;
+  }
+  if (elWin11StatDisp && elWin11StatDisp.textContent !== formatted.dispText) {
+    elWin11StatDisp.textContent = formatted.dispText;
+  }
+}
+
+function renderWin11SetupUi() {
+  const ramGb = clampWin11RamGb(win11Config.ramGb);
+  win11Config.ramGb = ramGb;
+  for (const btn of win11RamPresetBtns) {
+    const val = Number(btn.dataset.win11Ram || 0);
+    const active = val === ramGb;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  }
+  if (elWin11RamInput && Number(elWin11RamInput.value) !== ramGb) {
+    elWin11RamInput.value = String(ramGb);
+  }
+  const ramWarn = getWin11RamWarning(ramGb);
+  if (elWin11RamWarning) {
+    elWin11RamWarning.textContent = ramWarn;
+    elWin11RamWarning.hidden = !ramWarn;
+  }
+
+  const cpus = normalizeWin11Vcpus(win11Config.cpus, hostCoreCount);
+  win11Config.cpus = cpus;
+  for (const btn of win11CpuPresetBtns) {
+    const val = Number(btn.dataset.win11Cpus || 0);
+    const active = val === cpus;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  }
+  if (elWin11CpuHint) {
+    elWin11CpuHint.textContent = `${Math.min(8, hostCoreCount)} of ${hostCoreCount} host cores`;
+  }
+
+  const resPreset = normalizeWin11Resolution(win11Config.resolutionId);
+  win11Config.resolutionId = resPreset.id;
+  for (const btn of win11ResPresetBtns) {
+    const active = btn.dataset.win11Res === resPreset.id;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  }
+
+  const defaultWisp = resolveWin11DefaultWispUrl();
+  if (elWin11NetToggle) {
+    elWin11NetToggle.checked = Boolean(win11Config.netEnabled);
+  }
+  if (elWin11WispUrl) {
+    elWin11WispUrl.disabled = !win11Config.netEnabled;
+    elWin11WispUrl.placeholder = defaultWisp
+      ? `Default: ${defaultWisp}`
+      : "wss://wisp.play.kido.sh/";
+  }
+  if (elWin11NetHint) {
+    elWin11NetHint.textContent = win11Config.netEnabled
+      ? defaultWisp || win11Config.customWispUrl
+        ? "VirtIO-Net via Wisp"
+        : "Enter Wisp relay URL"
+      : "Offline";
+  }
+
+  if (elWin11DropPrimary && elWin11PrimaryEmpty && elWin11PrimarySelected) {
+    const hasPrimary = Boolean(win11Config.primaryFile && win11Config.primaryMeta);
+    elWin11DropPrimary.classList.toggle("has-file", hasPrimary);
+    elWin11PrimaryEmpty.hidden = hasPrimary;
+    elWin11PrimarySelected.hidden = !hasPrimary;
+    if (hasPrimary) {
+      if (elWin11PrimaryName) elWin11PrimaryName.textContent = win11Config.primaryMeta.name;
+      if (elWin11PrimaryInfo) elWin11PrimaryInfo.textContent = win11Config.primaryMeta.summary;
+    }
+  }
+
+  if (elWin11DropVirtio && elWin11VirtioEmpty && elWin11VirtioSelected) {
+    const hasVirtio = Boolean(win11Config.virtioFile && win11Config.virtioMeta);
+    elWin11DropVirtio.classList.toggle("has-file", hasVirtio);
+    elWin11VirtioEmpty.hidden = hasVirtio;
+    elWin11VirtioSelected.hidden = !hasVirtio;
+    if (hasVirtio) {
+      if (elWin11VirtioName) elWin11VirtioName.textContent = win11Config.virtioMeta.name;
+      if (elWin11VirtioInfo) elWin11VirtioInfo.textContent = win11Config.virtioMeta.summary;
+    }
+  }
+
+  const savedDisk = win11Config.opfsDisks[0] || null;
+  if (elWin11OpfsBanner) {
+    elWin11OpfsBanner.hidden = !savedDisk;
+    if (savedDisk && elWin11OpfsDetail) {
+      elWin11OpfsDetail.textContent = `${savedDisk.fileName} (${formatBytesHuman(savedDisk.sizeBytes)})`;
+    }
+  }
+
+  if (elWin11SetupError) {
+    elWin11SetupError.textContent = win11Config.error || "";
+    elWin11SetupError.hidden = !win11Config.error;
+  }
+
+  if (btnWin11Boot) {
+    const canBoot = Boolean(wasm64Supported && win11Config.primaryFile && win11Config.primaryMeta);
+    btnWin11Boot.disabled = !canBoot;
+    btnWin11Boot.title = !wasm64Supported
+      ? "Wasm64 shared Memory64 and SharedArrayBuffer are required for Windows 11"
+      : canBoot
+        ? "Boot selected local Windows 11 ARM64 image"
+        : "Drop or select a Windows 11 ARM64 .iso or .img file first";
+  }
+  if (btnWin11Resume) {
+    btnWin11Resume.disabled = !wasm64Supported || !savedDisk;
+  }
+}
+
+async function refreshWin11OpfsDisks() {
+  const all = await listOpfsSyncDisks();
+  win11Config.opfsDisks = all.filter((d) => !d.fileName.toLowerCase().includes("iso"));
+  renderWin11SetupUi();
+}
+
+function syncWin11ModeUi() {
+  const isWin11 = isWin11ProfileActive();
+  const isRunning = isWin11 && win11ViewState === "running";
+  const isSetup = isWin11 && win11ViewState === "setup";
+
+  if (elApp) {
+    elApp.classList.toggle("is-win11-mode", isWin11);
+    elApp.classList.toggle("is-win11-running", isRunning);
+    elApp.classList.toggle("is-win11-console-open", isRunning && win11ConsoleOpen);
+  }
+  if (elWin11TopbarRight) {
+    elWin11TopbarRight.hidden = !isWin11;
+  }
+  if (elWin11SetupView) {
+    elWin11SetupView.hidden = !isSetup;
+  }
+  if (elWin11RunningTelemetry) {
+    elWin11RunningTelemetry.hidden = !isRunning;
+  }
+  if (elWin11RunningActions) {
+    elWin11RunningActions.hidden = !isRunning;
+  }
+  if (elWin11SetupEnvPill) {
+    elWin11SetupEnvPill.hidden = !isSetup;
+    const ready = Boolean(wasm64Supported && sabAvailable);
+    elWin11SetupEnvPill.classList.toggle("is-ok", ready);
+    elWin11SetupEnvPill.textContent = ready
+      ? "Wasm64 Ready | SAB ON"
+      : sabAvailable
+        ? "Wasm32 Only | SAB ON"
+        : "SAB OFF";
+  }
+  if (btnWin11Back) {
+    btnWin11Back.hidden = !(isSetup && win11VmStarted && worker);
+  }
+  if (btnWin11Console) {
+    btnWin11Console.classList.toggle("is-active", win11ConsoleOpen);
+    btnWin11Console.setAttribute("aria-pressed", String(win11ConsoleOpen));
+  }
+  if (isSetup) {
+    exitGpuFullscreenIfActive();
+    if (elPaneGpuCanvas) elPaneGpuCanvas.hidden = true;
+    document.title = "kido play: Windows 11 ARM64";
+    renderWin11SetupUi();
+  } else if (isRunning) {
+    if (elPaneGpuCanvas) {
+      elPaneGpuCanvas.hidden = false;
+      elPaneGpuCanvas.style.flex = "";
+    }
+    gpuCanvasVisible = true;
+    renderGpuDisplayControls();
+    renderWin11TopbarStats();
+    requestAnimationFrame(() => {
+      layoutGpuCanvasElement();
+      if (win11ConsoleOpen) {
+        refitAllTerminals();
+      }
+    });
+  }
+}
+
+function setWin11ConsoleOpen(open) {
+  win11ConsoleOpen = Boolean(open);
+  syncWin11ModeUi();
+  requestAnimationFrame(() => {
+    layoutGpuCanvasElement();
+    if (win11ConsoleOpen) {
+      refitAllTerminals();
+    }
+  });
+}
+
+function openWin11SetupView() {
+  win11ViewState = "setup";
+  win11Config.error = "";
+  syncWin11ModeUi();
+  void refreshWin11OpfsDisks();
+}
+
 function applyProfileUi(profile, { updateUrl = false } = {}) {
   activeProfile = normalizePlaygroundProfile(profile);
   const isEmlx = activeProfile === PLAYGROUND_PROFILE.EMLX;
+  const isWin11 = activeProfile === PLAYGROUND_PROFILE.WIN11;
 
-  if (btnModeMinimal) {
-    btnModeMinimal.classList.toggle("is-active", !isEmlx);
-    btnModeMinimal.setAttribute("aria-pressed", String(!isEmlx));
+  if (elSelectProfile && elSelectProfile.value !== activeProfile) {
+    elSelectProfile.value = activeProfile;
   }
-  if (btnModeEmlx) {
-    btnModeEmlx.classList.toggle("is-active", isEmlx);
-    btnModeEmlx.setAttribute("aria-pressed", String(isEmlx));
-  }
-  if (elCmdChipsMinimal) elCmdChipsMinimal.hidden = isEmlx;
+  if (elCmdChipsMinimal) elCmdChipsMinimal.hidden = isEmlx || isWin11;
   if (elCmdChipsEmlx) elCmdChipsEmlx.hidden = !isEmlx;
   if (elCmdbarLabel) elCmdbarLabel.textContent = isEmlx ? "Demos" : "Try";
+  if (!isWin11) {
+    document.title = "kido play: Real arm64 Darwin and Apple Metal in your browser";
+    const quickBarEl = document.querySelector(".cmdbar");
+    if (quickBarEl) quickBarEl.hidden = false;
+  }
+  syncWin11ModeUi();
   renderWgslFeed();
   updateMetal3dChipVisibility();
 
   if (updateUrl && typeof window.history?.replaceState === "function") {
     const url = new URL(window.location.href);
-    if (isEmlx) {
-      url.searchParams.set("mode", PLAYGROUND_PROFILE.EMLX);
-    } else if (url.searchParams.get("mode") === PLAYGROUND_PROFILE.EMLX) {
+    if (isWin11) {
+      url.searchParams.set("profile", PLAYGROUND_PROFILE.WIN11);
       url.searchParams.delete("mode");
+    } else {
+      if (url.pathname === "/win11" || url.pathname === "/win11/") {
+        url.pathname = "/";
+      }
+      url.searchParams.delete("profile");
+      url.searchParams.delete("uefi");
+      url.searchParams.delete("uefi_manifest");
+      if (isEmlx) {
+        url.searchParams.set("mode", PLAYGROUND_PROFILE.EMLX);
+      } else {
+        url.searchParams.delete("mode");
+      }
     }
     window.history.replaceState(null, "", url.toString());
   }
@@ -1006,6 +1813,10 @@ function resolveWasmUrl() {
 
 function resolveSmpWasmUrl() {
   return new URL("./kido_wasm_entry_smp.wasm", window.location.href).href;
+}
+
+function resolveSmp64WasmUrl() {
+  return new URL("./kido_wasm_entry_smp64.wasm", window.location.href).href;
 }
 
 function getPrecompiledWasmModule() {
@@ -1055,6 +1866,31 @@ function getPrecompiledSmpWasmModule() {
     })();
   }
   return smpWasmModulePromise;
+}
+
+function getPrecompiledSmp64WasmModule() {
+  if (!sabAvailable || !wasm64Supported || !enableWasm64) return Promise.resolve(null);
+  if (!smp64WasmModulePromise) {
+    const smp64Url = resolveSmp64WasmUrl();
+    smp64WasmModulePromise = (async () => {
+      try {
+        const res = await fetch(smp64Url);
+        if (!res.ok) return null;
+        if (typeof WebAssembly.compileStreaming === "function") {
+          try {
+            return await WebAssembly.compileStreaming(res.clone());
+          } catch {
+            // Fall through to ArrayBuffer compile.
+          }
+        }
+        const buf = await res.arrayBuffer();
+        return await WebAssembly.compile(buf);
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return smp64WasmModulePromise;
 }
 
 function isLoopbackHost(hostname) {
@@ -1513,6 +2349,9 @@ function showError(message) {
   elOverlayError.textContent = message;
   elOverlayError.hidden = false;
   elOverlay.classList.remove("is-hidden");
+  if (isWin11ProfileActive()) {
+    showWin11BootError(message);
+  }
   updateActionButtons();
 }
 
@@ -2203,6 +3042,8 @@ async function handleForkClick() {
   const forkCpus = Math.max(1, Number(latestStats.numVcpus || 1));
   const precompiledSmpWasm =
     forkCpus > 1 && sabAvailable ? await getPrecompiledSmpWasmModule() : null;
+  const precompiledSmp64Wasm =
+    activeWasm64Mode && sabAvailable ? await getPrecompiledSmp64WasmModule() : null;
   fw.postMessage({ type: "visibility", hidden: document.visibilityState === "hidden" });
   fw.postMessage({
     type: "prepare-fork",
@@ -2213,10 +3054,13 @@ async function handleForkClick() {
     assetsBase: primaryBootInfo.assetsBase,
     wasmUrl: resolveWasmUrl(),
     smpWasmUrl: resolveSmpWasmUrl(),
+    smp64WasmUrl: resolveSmp64WasmUrl(),
     wispUrl: primaryBootInfo.wispUrl || "off",
     klMirrorBase: primaryBootInfo.klMirrorBase,
     wasmModule: precompiledWasm,
     smpWasmModule: precompiledSmpWasm,
+    smp64WasmModule: precompiledSmp64Wasm,
+    wasm64: activeWasm64Mode,
     cpus: forkCpus,
     forceSwBc: forceSwBcTextures,
   });
@@ -3522,7 +4366,23 @@ function handleTreeVerifyClick() {
   if (term) term.focus();
 }
 
-async function spawnBoot(mode, { resetWorkspace = false } = {}) {
+function stopPrimaryWorkerOnly(reason = "VM stopped") {
+  bootGeneration++;
+  rejectPendingMap(pendingPrimaryRequests, reason);
+  cancelPrimaryConsoleWaiters(reason);
+  vmReady = false;
+  vmOpInFlight = null;
+  if (worker) {
+    worker.onmessage = null;
+    worker.onerror = null;
+    worker.terminate();
+    worker = null;
+    workerSmpFlavor = null;
+    workerWasm64Flavor = null;
+  }
+}
+
+async function spawnBoot(mode, { resetWorkspace = false, win11Plan = null } = {}) {
   const gen = ++bootGeneration;
   rejectPendingMap(pendingPrimaryRequests, "VM rebooted");
   cancelPrimaryConsoleWaiters("VM rebooted");
@@ -3546,11 +4406,16 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
   }
   primaryTranscriptRing.clear();
   decoder = new TextDecoder("utf-8", { fatal: false });
-  const targetCpus = cpuPlan.effectiveVcpus;
+  const isWin11UefiBoot = Boolean(
+    win11Plan || (enableUefiLocal && isLoopbackHost(window.location.hostname) && isWin11ProfileActive()),
+  );
+  const targetCpus = win11Plan
+    ? Math.max(1, Math.min(16, Math.floor(Number(win11Plan.cpus) || 8)))
+    : cpuPlan.effectiveVcpus;
   const wantSmp = targetCpus > 1 && sabAvailable;
   const knownSmpSnapCpus = Number(knownSmpSnapshotCpusByProfile[activeProfile] || 0);
   const expectedVcpus =
-    mode === "cold"
+    mode === "cold" || isWin11UefiBoot
       ? targetCpus
       : wantSmp
         ? knownSmpSnapCpus >= 2 && (cpuPlan.selection === "auto" || targetCpus === knownSmpSnapCpus)
@@ -3558,6 +4423,9 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           : targetCpus
         : 1;
   const expectedSmp = expectedVcpus > 1 && sabAvailable;
+  if (isWin11UefiBoot && wasm64Supported) {
+    enableWasm64 = true;
+  }
   latestStats = {
     ...latestStats,
     ready: false,
@@ -3601,13 +4469,19 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     closeFork({ refitPrimary: false });
   }
 
-  const canReuseWorker = Boolean(worker && workerSmpFlavor === expectedSmp);
+  const expectedWasm64 = Boolean(enableWasm64 && wasm64Supported);
+  const canReuseWorker = Boolean(
+    worker &&
+      workerSmpFlavor === expectedSmp &&
+      workerWasm64Flavor === expectedWasm64,
+  );
   if (worker && !canReuseWorker) {
     worker.onmessage = null;
     worker.onerror = null;
     worker.terminate();
     worker = null;
     workerSmpFlavor = null;
+    workerWasm64Flavor = null;
   }
 
   elStatMips.textContent = "0.0 MIPS";
@@ -3626,6 +4500,18 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
 
   recreatePrimaryTerminal();
 
+  if (isWin11UefiBoot) {
+    win11VmStarted = true;
+    win11ViewState = "running";
+    gpuCanvasExpanded = false;
+    syncWin11ModeUi();
+    showWin11BootOverlay(
+      "Starting Windows 11 ARM64...",
+      `Initializing ${expectedVcpus} vCPUs on Wasm64`,
+      6,
+    );
+  }
+
   if (mode === "instant") {
     if (activeProfile === PLAYGROUND_PROFILE.EMLX) {
       showOverlay(
@@ -3638,21 +4524,26 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
     }
   } else {
     showOverlay(
-      targetCpus > 1
-        ? `Cold booting ${targetCpus}-vCPU Apple XNU...`
-        : "Loading XNU kernel and initrd...",
-      targetCpus > 1
-        ? `Booting unmodified arm64 Darwin SMP across ${targetCpus} Web Workers`
-        : "Booting unmodified Apple XNU from instruction 0",
+      isWin11UefiBoot
+        ? `Booting Windows 11 ARM64 (${expectedVcpus} vCPUs)...`
+        : targetCpus > 1
+          ? `Cold booting ${targetCpus}-vCPU Apple XNU...`
+          : "Loading XNU kernel and initrd...",
+      isWin11UefiBoot
+        ? "Loading EDK2 ARM64 UEFI firmware and VirtIO devices"
+        : targetCpus > 1
+          ? `Booting unmodified arm64 Darwin SMP across ${targetCpus} Web Workers`
+          : "Booting unmodified Apple XNU from instruction 0",
       4,
     );
   }
 
-  const [precompiledWasm, precompiledSmpWasm] = canReuseWorker
-    ? [null, null]
+  const [precompiledWasm, precompiledSmpWasm, precompiledSmp64Wasm] = canReuseWorker
+    ? [null, null, null]
     : await Promise.all([
         getPrecompiledWasmModule(),
-        wantSmp ? getPrecompiledSmpWasmModule() : Promise.resolve(null),
+        wantSmp && !expectedWasm64 ? getPrecompiledSmpWasmModule() : Promise.resolve(null),
+        expectedWasm64 ? getPrecompiledSmp64WasmModule() : Promise.resolve(null),
       ]);
   if (gen !== bootGeneration) return;
 
@@ -3661,6 +4552,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
       type: "module",
     });
     workerSmpFlavor = expectedSmp;
+    workerWasm64Flavor = expectedWasm64;
   }
 
   worker.onmessage = (event) => {
@@ -3674,6 +4566,10 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         if (msg.sub) {
           elOverlaySub.textContent = msg.sub;
         }
+        if (isWin11ProfileActive()) {
+          if (elWin11BootLabel) elWin11BootLabel.textContent = msg.message || "Starting Windows 11 ARM64...";
+          if (msg.sub && elWin11BootSub) elWin11BootSub.textContent = msg.sub;
+        }
         if (msg.mode === "cold") {
           latestStats.mode = "cold";
           if (Number(msg.numVcpus) > 0) {
@@ -3681,14 +4577,19 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
             latestStats.smpMode = Boolean(msg.smpMode && latestStats.numVcpus > 1);
             mipsHud?.setCpuPlan(cpuPlan, latestStats.numVcpus, latestStats.smpMode);
           }
+          renderWin11TopbarStats();
         }
         break;
       }
       case "progress": {
         const pct = msg.total > 0 ? (msg.loaded / msg.total) * 100 : 100;
         setProgress(pct);
-        elOverlayLabel.textContent = `${msg.label}: ${formatMiB(msg.loaded)} / ${formatMiB(msg.total)}`;
+        const pLabel = `${msg.label}: ${formatMiB(msg.loaded)} / ${formatMiB(msg.total)}`;
+        elOverlayLabel.textContent = pLabel;
         elOverlayCache.textContent = msg.cached ? "OPFS cache hit" : "";
+        if (isWin11ProfileActive()) {
+          setWin11BootProgress(pct, pLabel, msg.cached ? "OPFS cache hit" : "");
+        }
         break;
       }
       case "metal-info": {
@@ -3784,6 +4685,8 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           : [2];
         latestStats.jitTableCapacity = Number(msg.jitTableCapacity || 0);
         latestStats.ramMib = Number(msg.ramMib || 512);
+        activeWasm64Mode = Boolean(msg.wasm64Mode);
+        activeWasmMemoryMaxPages = Number(msg.wasmMemoryMaxPages || 0);
         if (Number(msg.maxGuestRamMib) >= 512) {
           maxGuestRamMib = Number(msg.maxGuestRamMib);
         }
@@ -3791,14 +4694,23 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
           availableRamMibs = msg.availableRamMibs;
         }
         if (latestStats.ramMib >= 512) {
-          selectedRamMib = latestStats.ramMib >= 2000 ? 2046 : latestStats.ramMib >= 1024 ? 1024 : 512;
+          selectedRamMib =
+            latestStats.ramMib > 2046
+              ? latestStats.ramMib
+              : latestStats.ramMib >= 2000
+                ? 2046
+                : latestStats.ramMib >= 1024
+                  ? 1024
+                  : 512;
         }
         mipsHud?.setRamPlan({
           selectedRamMib,
           activeRamMib: latestStats.ramMib,
           maxGuestRamMib,
           availableRamMibs,
+          wasm64Supported,
         });
+        syncWasmAbiUi();
         if (smpCpusList.length > 0 || typeof msg.smpSnapshotCpus === "number") {
           knownSmpSnapshotCpusByProfile[activeProfile] =
             smpCpusList.length > 0 ? smpCpusList : latestStats.smpSnapshotCpus;
@@ -3870,6 +4782,30 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         updateActionButtons();
         renderForkTree();
         renderTelemetryStrip();
+        if (msg.uefi && window.__kidoUefi) {
+          window.__kidoUefi.status = "ready";
+          if (msg.guestName) {
+            document.title = `kido play: ${msg.guestName} on Wasm64`;
+          }
+          window.__kidoUefi.readyInfo = {
+            mode: msg.mode,
+            guestName: msg.guestName,
+            restoreMs: msg.restoreMs,
+            downloadMs: msg.downloadMs,
+            totalMs: msg.totalMs,
+            ramMib: msg.ramMib,
+            wasm64Mode: msg.wasm64Mode,
+            wasmMemoryBytes: msg.wasmMemoryBytes,
+            numVcpus: msg.numVcpus,
+            netEnabled: Boolean(msg.netEnabled),
+            wispUrl: msg.wispUrl || null,
+            opfsSyncDiskStats: msg.opfsSyncDiskStats || null,
+          };
+          if (isWin11ProfileActive()) {
+            setWin11BootProgress(100, "Waiting for UEFI display...", msg.netEnabled ? "Network ON" : "Offline");
+            renderWin11TopbarStats();
+          }
+        }
         setActivePane("primary");
         break;
       }
@@ -3953,6 +4889,7 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         }
         mipsHud?.update(msg);
         renderTelemetryStrip();
+        renderWin11TopbarStats();
         break;
       }
       case "jit-self-test-result": {
@@ -4065,7 +5002,11 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
         break;
       }
       case "branch-deleted":
-      case "branch-cleared": {
+      case "branch-cleared":
+      case "opfs-disk-stats":
+      case "ramfb-stats":
+      case "cpu-diagnostics":
+      case "gpu-stats": {
         const pending = pendingPrimaryRequests.get(msg.requestId);
         if (pending) {
           pendingPrimaryRequests.delete(msg.requestId);
@@ -4114,15 +5055,122 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
   }
   worker.postMessage({ type: "visibility", hidden: document.visibilityState === "hidden" });
 
+  if (isWin11UefiBoot) {
+    const plan = win11Plan || {
+      manifestUrl: uefiLocalManifest,
+      cpus: urlParams.has("cpus") ? targetCpus : resolveWin11DefaultVcpus(hostCoreCount),
+      ramMib: urlParams.has("ram") ? selectedRamMib : 8192,
+      resolutionId: initialUrlResolution || WIN11_DEFAULT_RESOLUTION_ID,
+      resolutionOverride: initialUrlResolution || null,
+      enableNet: !initialUrlNetDisabled,
+      wispUrl: resolveWin11DefaultWispUrl(),
+      allowCustomWispHost: Boolean(urlParams.get("wisp")),
+    };
+    win11LastBootRequest = plan;
+    document.title = "kido play: Windows 11 ARM64 on Wasm64";
+    const gpuTitleEl = elPaneGpuCanvas?.querySelector(".gpu-pane-title");
+    if (gpuTitleEl) gpuTitleEl.textContent = "UEFI GOP Display";
+    setForkTreeVisible(false);
+    syncWin11ModeUi();
+    window.__kidoUefi = {
+      status: "booting",
+      readyInfo: null,
+      getTranscript: () => primaryTranscriptRing.toString(),
+      sendInput: (str) => {
+        if (!worker || typeof str !== "string") return false;
+        const bytes = new TextEncoder().encode(str);
+        worker.postMessage({ type: "input", data: bytes }, [bytes.buffer]);
+        return true;
+      },
+      sendKey: (linuxCode, pressed) => {
+        if (!worker) return false;
+        worker.postMessage({ type: "virtio-input-key", linuxCode, pressed: pressed ? 1 : 0 });
+        return true;
+      },
+      sendPointer: (xAbs, yAbs, buttonCode = 0, buttonState = 0) => {
+        if (!worker) return false;
+        worker.postMessage({ type: "virtio-input-pointer", xAbs, yAbs, buttonCode, buttonState });
+        return true;
+      },
+      sendScroll: (dx, dy) => {
+        if (!worker) return false;
+        worker.postMessage({ type: "virtio-input-scroll", dx, dy });
+        return true;
+      },
+      getLatestStats: () => ({ ...latestStats }),
+      getGpuCanvasState: () => ({
+        ...gpuCanvasState,
+        visible: gpuCanvasVisible,
+        expanded: gpuCanvasExpanded,
+        fullscreen: gpuCanvasFullscreen,
+      }),
+      getCanvasLayout: () => getGpuCanvasLayoutSummary(),
+      setDisplayExpanded: (expanded) => setGpuCanvasExpanded(expanded),
+      toggleFullscreen: () => toggleGpuCanvasFullscreen(),
+      setConsoleOpen: (open) => setWin11ConsoleOpen(open),
+      openSetup: () => openWin11SetupView(),
+      getRamfbStats: () =>
+        requestPrimaryWorker({ type: "get-ramfb-stats" })
+          .then((m) => m.stats || null)
+          .catch(() => null),
+      getCpuDiagnostics: () =>
+        requestPrimaryWorker({ type: "get-cpu-diagnostics" })
+          .then((m) => m.stats || null)
+          .catch(() => null),
+      getOpfsDiskStats: () =>
+        requestPrimaryWorker({ type: "get-opfs-disk-stats" })
+          .then((m) => m.stats || null)
+          .catch(() => null),
+    };
+    worker.postMessage({
+      type: "boot-uefi",
+      manifestUrl: plan.manifestUrl || null,
+      firmwareUrl: plan.firmwareUrl || null,
+      varsUrl: plan.varsUrl || null,
+      resolution: plan.resolutionOverride || null,
+      guestName: plan.guestName || null,
+      diskFile: plan.diskFile || null,
+      diskBytes: plan.diskBytes || 0,
+      diskReadOnly: plan.diskReadOnly,
+      blockSize: plan.blockSize || 0,
+      opfsDiskName: plan.opfsDiskName || null,
+      directLocalFile: Boolean(plan.directLocalFile),
+      resetDisk: plan.resetDisk,
+      extraDisks: Array.isArray(plan.extraDisks) ? plan.extraDisks : [],
+      enableNet: plan.enableNet,
+      wispUrl: plan.wispUrl || null,
+      allowCustomWispHost: Boolean(plan.allowCustomWispHost),
+      klMirrorBase: resolveKlMirrorBase(),
+      wasmUrl: resolveWasmUrl(),
+      smpWasmUrl: resolveSmpWasmUrl(),
+      smp64WasmUrl: resolveSmp64WasmUrl(),
+      wasmModule: precompiledWasm,
+      smpWasmModule: precompiledSmpWasm,
+      smp64WasmModule: precompiledSmp64Wasm,
+      wasm64: expectedWasm64,
+      userAgent: navigator.userAgent,
+      processorName: formatBrowserProcessorName(navigator.userAgent, expectedWasm64),
+      cpus: plan.cpus,
+      ramMib: plan.ramMib,
+      enableJit: enableKiritoJit,
+      kiritoFeatures: kiritoFeatureOverrides,
+      forceSwBc: forceSwBcTextures,
+    });
+    return;
+  }
+
   worker.postMessage({
     type: mode === "instant" ? "boot-instant" : "boot-cold",
     assetsBase: resolveAssetsBase(),
     wasmUrl: resolveWasmUrl(),
     smpWasmUrl: resolveSmpWasmUrl(),
+    smp64WasmUrl: resolveSmp64WasmUrl(),
     wispUrl: resolveWispUrl(),
     klMirrorBase: resolveKlMirrorBase(),
     wasmModule: precompiledWasm,
     smpWasmModule: precompiledSmpWasm,
+    smp64WasmModule: precompiledSmp64Wasm,
+    wasm64: expectedWasm64,
     cpus: targetCpus,
     cpuSelection: cpuPlan.selection,
     ramMib: selectedRamMib,
@@ -4135,24 +5183,98 @@ async function spawnBoot(mode, { resetWorkspace = false } = {}) {
   });
 }
 
-function handleRamSelectionChange(nextRamMib, { updateUrl = true, boot = true } = {}) {
-  const clamped = nextRamMib >= 2000 ? 2046 : nextRamMib >= 1024 ? 1024 : 512;
-  if (clamped > maxGuestRamMib) return;
-  selectedRamMib = clamped;
-  if (updateUrl && typeof window.history?.replaceState === "function") {
-    const url = new URL(window.location.href);
-    if (selectedRamMib === 512) {
-      url.searchParams.delete("ram");
-    } else {
-      url.searchParams.set("ram", String(selectedRamMib));
-    }
-    window.history.replaceState(null, "", url.toString());
+function syncWasmAbiUi() {
+  const ui = computeWasmAbiToggleState({
+    supported: wasm64Supported,
+    wasm64: enableWasm64,
+    active: activeWasm64Mode,
+    ramMib: latestStats.ramMib || selectedRamMib,
+    maxPages: activeWasmMemoryMaxPages,
+  });
+  if (elWasmAbiSwitch) {
+    elWasmAbiSwitch.hidden = !ui.visible;
   }
+  if (btnAbiWasm32) {
+    const is32 = ui.activeAbi === "wasm32";
+    btnAbiWasm32.classList.toggle("is-active", is32);
+    btnAbiWasm32.setAttribute("aria-pressed", String(is32));
+    btnAbiWasm32.title = ui.wasm32Title;
+  }
+  if (btnAbiWasm64) {
+    const is64 = ui.activeAbi === "wasm64";
+    btnAbiWasm64.classList.toggle("is-active", is64);
+    btnAbiWasm64.setAttribute("aria-pressed", String(is64));
+    btnAbiWasm64.disabled = ui.wasm64Disabled;
+    btnAbiWasm64.title = ui.wasm64Title;
+  }
+  mipsHud?.setWasmAbiPlan({
+    supported: wasm64Supported,
+    wasm64: enableWasm64,
+    active: activeWasm64Mode,
+    activeRamMib: latestStats.ramMib || selectedRamMib,
+    maxPages: activeWasmMemoryMaxPages,
+  });
+}
+
+function handleWasmAbiChange(nextWasm64, { updateUrl = true, boot = true } = {}) {
+  const want64 = Boolean(nextWasm64);
+  if (want64 && !wasm64Supported) return;
+  if (want64 === enableWasm64 && (!want64 || selectedRamMib > 2046)) {
+    syncWasmAbiUi();
+    return;
+  }
+  enableWasm64 = want64;
+  if (enableWasm64) {
+    selectedRamMib = selectedRamMib > 2046 ? selectedRamMib : WASM64_DEFAULT_RAM_MIB;
+  } else if (selectedRamMib > 2046) {
+    selectedRamMib = 512;
+  }
+  if (updateUrl && typeof window.history?.replaceState === "function") {
+    const nextHref = applyWasmAbiToUrl(window.location.href, {
+      wasm64: enableWasm64,
+      ramMib: selectedRamMib,
+    });
+    window.history.replaceState(null, "", nextHref);
+  }
+  syncWasmAbiUi();
   mipsHud?.setRamPlan({
     selectedRamMib,
     activeRamMib: selectedRamMib,
-    maxGuestRamMib,
+    maxGuestRamMib: enableWasm64 ? Math.max(maxGuestRamMib, selectedRamMib) : Math.min(maxGuestRamMib, 2046),
     availableRamMibs,
+    wasm64Supported,
+  });
+  if (boot) {
+    void spawnBoot("instant");
+  }
+}
+
+function handleRamSelectionChange(nextRamMib, { updateUrl = true, boot = true } = {}) {
+  const raw = Math.floor(Number(nextRamMib) || 512);
+  let clamped;
+  if (raw > 2046) {
+    if (!wasm64Supported) return;
+    clamped = Math.min(12288, raw);
+    enableWasm64 = true;
+  } else {
+    clamped = raw >= 2000 ? 2046 : raw >= 1024 ? 1024 : 512;
+    if (clamped > maxGuestRamMib) return;
+  }
+  selectedRamMib = clamped;
+  if (updateUrl && typeof window.history?.replaceState === "function") {
+    const nextHref = applyWasmAbiToUrl(window.location.href, {
+      wasm64: enableWasm64,
+      ramMib: selectedRamMib,
+    });
+    window.history.replaceState(null, "", nextHref);
+  }
+  syncWasmAbiUi();
+  mipsHud?.setRamPlan({
+    selectedRamMib,
+    activeRamMib: selectedRamMib,
+    maxGuestRamMib: enableWasm64 ? Math.max(maxGuestRamMib, selectedRamMib) : maxGuestRamMib,
+    availableRamMibs,
+    wasm64Supported,
   });
   if (boot) {
     void spawnBoot("instant");
@@ -4361,6 +5483,32 @@ async function bootUi() {
     closeFork();
   });
 
+  if (btnExpandGpuCanvas) {
+    btnExpandGpuCanvas.addEventListener("click", () => {
+      setGpuCanvasExpanded(!gpuCanvasExpanded);
+    });
+  }
+
+  if (btnLockMouseGpuCanvas) {
+    btnLockMouseGpuCanvas.addEventListener("click", () => {
+      toggleGpuPointerLock();
+    });
+  }
+
+  if (btnFullscreenGpuCanvas) {
+    btnFullscreenGpuCanvas.addEventListener("click", () => {
+      toggleGpuCanvasFullscreen();
+    });
+  }
+
+  document.addEventListener("fullscreenchange", syncGpuFullscreenState);
+  document.addEventListener("webkitfullscreenchange", syncGpuFullscreenState);
+  document.addEventListener("pointerlockchange", syncGpuPointerLockState);
+  document.addEventListener("webkitpointerlockchange", syncGpuPointerLockState);
+  document.addEventListener("pointerlockerror", syncGpuPointerLockState);
+  document.addEventListener("webkitpointerlockerror", syncGpuPointerLockState);
+  renderGpuDisplayControls();
+
   if (btnHideGpuCanvas) {
     btnHideGpuCanvas.addEventListener("click", () => {
       setGpuCanvasVisible(false, { userAction: true });
@@ -4411,18 +5559,248 @@ async function bootUi() {
 
   const handleProfileSwitch = (nextProfile) => {
     const normalized = normalizePlaygroundProfile(nextProfile);
+    if (normalized === PLAYGROUND_PROFILE.WIN11) {
+      if (activeProfile !== PLAYGROUND_PROFILE.WIN11) {
+        stopPrimaryWorkerOnly("Switched to Windows 11 setup");
+        win11VmStarted = false;
+        win11LastBootRequest = null;
+        win11ConsoleOpen = false;
+      }
+      applyProfileUi(PLAYGROUND_PROFILE.WIN11, { updateUrl: true });
+      openWin11SetupView();
+      return;
+    }
     if (normalized === activeProfile && worker) return;
+    if (activeProfile === PLAYGROUND_PROFILE.WIN11) {
+      stopPrimaryWorkerOnly("Switched from Windows 11");
+      win11VmStarted = false;
+      win11LastBootRequest = null;
+      win11ConsoleOpen = false;
+      if (selectedRamMib > 2046 && !initialWasmAbi.wasm64) {
+        enableWasm64 = false;
+        selectedRamMib = 512;
+      }
+    }
     term?.setMinCols(0);
     syncTermColsBadge();
     applyProfileUi(normalized, { updateUrl: true });
     void spawnBoot("instant");
   };
 
-  if (btnModeMinimal) {
-    btnModeMinimal.addEventListener("click", () => handleProfileSwitch(PLAYGROUND_PROFILE.MINIMAL));
+  if (elSelectProfile) {
+    elSelectProfile.addEventListener("change", () => {
+      handleProfileSwitch(elSelectProfile.value);
+    });
   }
-  if (btnModeEmlx) {
-    btnModeEmlx.addEventListener("click", () => handleProfileSwitch(PLAYGROUND_PROFILE.EMLX));
+
+  const handleWin11PrimaryFile = (file) => {
+    if (!file) return;
+    const res = classifyWin11ImageFile(file);
+    if (!res.ok) {
+      win11Config.error = res.error;
+      renderWin11SetupUi();
+      return;
+    }
+    win11Config.primaryFile = file;
+    win11Config.primaryMeta = res;
+    win11Config.error = "";
+    renderWin11SetupUi();
+  };
+
+  const handleWin11VirtioFile = (file) => {
+    if (!file) return;
+    const res = classifyVirtioDriverFile(file);
+    if (!res.ok) {
+      win11Config.error = res.error;
+      renderWin11SetupUi();
+      return;
+    }
+    win11Config.virtioFile = file;
+    win11Config.virtioMeta = res;
+    win11Config.error = "";
+    renderWin11SetupUi();
+  };
+
+  const wireDropzone = (zoneEl, inputEl, onFile) => {
+    if (!zoneEl || !inputEl) return;
+    zoneEl.addEventListener("click", (ev) => {
+      if (ev.target instanceof Element && ev.target.closest("button, a")) return;
+      inputEl.click();
+    });
+    zoneEl.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        inputEl.click();
+      }
+    });
+    zoneEl.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      zoneEl.classList.add("is-dragover");
+    });
+    zoneEl.addEventListener("dragleave", () => {
+      zoneEl.classList.remove("is-dragover");
+    });
+    zoneEl.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      zoneEl.classList.remove("is-dragover");
+      const file = ev.dataTransfer?.files?.[0] || null;
+      if (file) onFile(file);
+    });
+    inputEl.addEventListener("change", () => {
+      const file = inputEl.files?.[0] || null;
+      if (file) onFile(file);
+      inputEl.value = "";
+    });
+  };
+
+  wireDropzone(elWin11DropPrimary, elWin11FilePrimary, handleWin11PrimaryFile);
+  wireDropzone(elWin11DropVirtio, elWin11FileVirtio, handleWin11VirtioFile);
+
+  if (btnWin11ClearPrimary) {
+    btnWin11ClearPrimary.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      win11Config.primaryFile = null;
+      win11Config.primaryMeta = null;
+      win11Config.error = "";
+      renderWin11SetupUi();
+    });
+  }
+  if (btnWin11ClearVirtio) {
+    btnWin11ClearVirtio.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      win11Config.virtioFile = null;
+      win11Config.virtioMeta = null;
+      win11Config.error = "";
+      renderWin11SetupUi();
+    });
+  }
+
+  for (const btn of win11RamPresetBtns) {
+    btn.addEventListener("click", () => {
+      win11Config.ramGb = clampWin11RamGb(btn.dataset.win11Ram);
+      renderWin11SetupUi();
+    });
+  }
+  if (elWin11RamInput) {
+    const commitRamInput = () => {
+      win11Config.ramGb = clampWin11RamGb(elWin11RamInput.value);
+      renderWin11SetupUi();
+    };
+    elWin11RamInput.addEventListener("change", commitRamInput);
+    elWin11RamInput.addEventListener("blur", commitRamInput);
+  }
+  for (const btn of win11CpuPresetBtns) {
+    btn.addEventListener("click", () => {
+      win11Config.cpus = normalizeWin11Vcpus(btn.dataset.win11Cpus, hostCoreCount);
+      renderWin11SetupUi();
+    });
+  }
+  for (const btn of win11ResPresetBtns) {
+    btn.addEventListener("click", () => {
+      win11Config.resolutionId = normalizeWin11Resolution(btn.dataset.win11Res).id;
+      renderWin11SetupUi();
+    });
+  }
+  if (elWin11NetToggle) {
+    elWin11NetToggle.addEventListener("change", () => {
+      win11Config.netEnabled = Boolean(elWin11NetToggle.checked);
+      win11Config.error = "";
+      renderWin11SetupUi();
+    });
+  }
+  if (elWin11WispUrl) {
+    elWin11WispUrl.addEventListener("input", () => {
+      win11Config.customWispUrl = elWin11WispUrl.value;
+      win11Config.error = "";
+      renderWin11SetupUi();
+    });
+  }
+
+  const launchWin11FromSetup = (mode) => {
+    if (!wasm64Supported) {
+      win11Config.error = "Wasm64 shared Memory64 and SharedArrayBuffer are required.";
+      renderWin11SetupUi();
+      return;
+    }
+    const plan = buildWin11ByoBootPlan({
+      primaryFile: win11Config.primaryFile,
+      virtioFile: win11Config.virtioFile,
+      resumeOpfsDisk: win11Config.opfsDisks[0] || null,
+      mode,
+      ramGb: win11Config.ramGb,
+      cpus: win11Config.cpus,
+      resolutionId: win11Config.resolutionId,
+      firmwareBaseUrl: resolveWin11FirmwareBaseUrl(),
+      netEnabled: win11Config.netEnabled,
+      customWispUrl: win11Config.customWispUrl,
+      defaultWispUrl: resolveWin11DefaultWispUrl(),
+      pageProtocol: window.location.protocol,
+      hardwareConcurrency: hostCoreCount,
+      resetDisk: false,
+    });
+    if (!plan.ok) {
+      win11Config.error = plan.error;
+      renderWin11SetupUi();
+      return;
+    }
+    win11Config.error = "";
+    void spawnBoot("cold", { win11Plan: plan });
+  };
+
+  if (btnWin11Boot) {
+    btnWin11Boot.addEventListener("click", () => launchWin11FromSetup("boot"));
+  }
+  if (btnWin11Resume) {
+    btnWin11Resume.addEventListener("click", () => launchWin11FromSetup("resume"));
+  }
+  if (btnWin11ResetDisk) {
+    btnWin11ResetDisk.addEventListener("click", async () => {
+      const target = win11Config.opfsDisks[0];
+      if (!target) return;
+      if (win11VmStarted && worker) {
+        stopPrimaryWorkerOnly("Resetting Windows 11 OPFS disk");
+        win11VmStarted = false;
+      }
+      await removeOpfsSyncDisk(target.fileName);
+      await refreshWin11OpfsDisks();
+    });
+  }
+  if (btnWin11Console) {
+    btnWin11Console.addEventListener("click", () => {
+      setWin11ConsoleOpen(!win11ConsoleOpen);
+    });
+  }
+  if (btnWin11LockMouse) {
+    btnWin11LockMouse.addEventListener("click", () => {
+      toggleGpuPointerLock();
+    });
+  }
+  if (btnWin11Fullscreen) {
+    btnWin11Fullscreen.addEventListener("click", () => {
+      toggleGpuCanvasFullscreen();
+    });
+  }
+  if (btnWin11Restart) {
+    btnWin11Restart.addEventListener("click", () => {
+      if (win11LastBootRequest) {
+        void spawnBoot("cold", { win11Plan: win11LastBootRequest });
+      } else {
+        openWin11SetupView();
+      }
+    });
+  }
+  if (btnWin11Setup) {
+    btnWin11Setup.addEventListener("click", () => {
+      openWin11SetupView();
+    });
+  }
+  if (btnWin11Back) {
+    btnWin11Back.addEventListener("click", () => {
+      if (win11VmStarted && worker) {
+        win11ViewState = "running";
+        syncWin11ModeUi();
+      }
+    });
   }
 
   if (elGpuCanvasWrap) {
@@ -4449,7 +5827,65 @@ async function bootUi() {
       return { x, y, dpr };
     };
 
+    const DOM_CODE_TO_LINUX_KEY = Object.freeze({
+      Escape: 1, Digit1: 2, Digit2: 3, Digit3: 4, Digit4: 5, Digit5: 6, Digit6: 7,
+      Digit7: 8, Digit8: 9, Digit9: 10, Digit0: 11, Minus: 12, Equal: 13, Backspace: 14,
+      Tab: 15, KeyQ: 16, KeyW: 17, KeyE: 18, KeyR: 19, KeyT: 20, KeyY: 21, KeyU: 22,
+      KeyI: 23, KeyO: 24, KeyP: 25, BracketLeft: 26, BracketRight: 27, Enter: 28,
+      ControlLeft: 29, KeyA: 30, KeyS: 31, KeyD: 32, KeyF: 33, KeyG: 34, KeyH: 35,
+      KeyJ: 36, KeyK: 37, KeyL: 38, Semicolon: 39, Quote: 40, Backquote: 41,
+      ShiftLeft: 42, Backslash: 43, KeyZ: 44, KeyX: 45, KeyC: 46, KeyV: 47, KeyB: 48,
+      KeyN: 49, KeyM: 50, Comma: 51, Period: 52, Slash: 53, ShiftRight: 54,
+      AltLeft: 56, Space: 57, CapsLock: 58, F1: 59, F2: 60, F3: 61, F4: 62, F5: 63,
+      F6: 64, F7: 65, F8: 66, F9: 67, F10: 68, F11: 87, F12: 88, ControlRight: 97,
+      AltRight: 100, Home: 102, ArrowUp: 103, PageUp: 104, ArrowLeft: 105,
+      ArrowRight: 106, End: 107, ArrowDown: 108, PageDown: 109, Insert: 110,
+      Delete: 111, MetaLeft: 125, MetaRight: 126,
+    });
+
+    const canvasAbsTablet = (ev) => {
+      const canvasEl = elGpuCanvasWrap.querySelector("canvas") || elGpuCanvasWrap;
+      return computeCanvasAbsTablet(canvasEl, ev.clientX, ev.clientY);
+    };
+
+    const virtioInput = new VirtioInputSession((payload) => {
+      if (isVirtioInputActive() && gpuCanvasVisible && worker) {
+        worker.postMessage(payload);
+      }
+    });
+    activeVirtioInputSession = virtioInput;
+    let activeVirtioPointerId = null;
+
+    elGpuCanvasWrap.addEventListener("contextmenu", (ev) => {
+      if (isVirtioInputActive() && gpuCanvasVisible) {
+        ev.preventDefault();
+      }
+    });
+
     elGpuCanvasWrap.addEventListener("pointerdown", (ev) => {
+      if (isVirtioInputActive() && gpuCanvasVisible && worker) {
+        if (activeVirtioPointerId !== null && activeVirtioPointerId !== ev.pointerId) {
+          ev.preventDefault();
+          return;
+        }
+        activeVirtioPointerId = ev.pointerId;
+        elGpuCanvasWrap.focus({ preventScroll: true });
+        if (gpuCanvasFullscreen && fullscreenAutoLockArmed && !isGpuPointerLocked()) {
+          requestGpuPointerLock();
+        }
+        const locked = isGpuPointerLocked();
+        if (!locked) {
+          try {
+            elGpuCanvasWrap.setPointerCapture(ev.pointerId);
+          } catch {
+            // Ignore capture failure.
+          }
+        }
+        const { xAbs, yAbs } = locked ? virtioInput.getLockedPosition() : canvasAbsTablet(ev);
+        virtioInput.handlePointerDown(xAbs, yAbs, ev.button, { locked });
+        ev.preventDefault();
+        return;
+      }
       if (!metal3dInteractive) return;
       elGpuCanvasWrap.focus({ preventScroll: true });
       const { x, y } = canvasCoords(ev);
@@ -4470,6 +5906,27 @@ async function bootUi() {
     });
 
     elGpuCanvasWrap.addEventListener("pointermove", (ev) => {
+      if (isVirtioInputActive() && gpuCanvasVisible && worker) {
+        if (activeVirtioPointerId !== null && activeVirtioPointerId !== ev.pointerId) {
+          return;
+        }
+        const locked = isGpuPointerLocked();
+        if (locked) {
+          const canvasEl = elGpuCanvasWrap.querySelector("canvas") || elGpuCanvasWrap;
+          const { width, height } = getCanvasContentBox(canvasEl);
+          const { xAbs, yAbs } = virtioInput.advancePointerLock(
+            ev.movementX,
+            ev.movementY,
+            width,
+            height,
+          );
+          virtioInput.handlePointerMove(xAbs, yAbs, ev.buttons, ev.button, { locked: true });
+        } else {
+          const { xAbs, yAbs } = canvasAbsTablet(ev);
+          virtioInput.handlePointerMove(xAbs, yAbs, ev.buttons, ev.button);
+        }
+        return;
+      }
       if (!metal3dInteractive) return;
       const samples =
         typeof ev.getCoalescedEvents === "function" ? ev.getCoalescedEvents() : null;
@@ -4496,7 +5953,28 @@ async function bootUi() {
       scheduleInputFlush();
     });
 
-    const endPointer = (ev) => {
+    const endPointer = (ev, isCancel = false) => {
+      if (isVirtioInputActive() && gpuCanvasVisible && worker) {
+        if (activeVirtioPointerId !== null && activeVirtioPointerId !== ev.pointerId) {
+          return;
+        }
+        activeVirtioPointerId = null;
+        const locked = isGpuPointerLocked();
+        if (!locked) {
+          try {
+            elGpuCanvasWrap.releasePointerCapture(ev.pointerId);
+          } catch {
+            // Ignore capture release failure.
+          }
+        }
+        const { xAbs, yAbs } = locked ? virtioInput.getLockedPosition() : canvasAbsTablet(ev);
+        if (isCancel) {
+          virtioInput.releaseAllButtons(xAbs, yAbs);
+        } else {
+          virtioInput.handlePointerUp(xAbs, yAbs, ev.button, { locked });
+        }
+        return;
+      }
       if (!metal3dInteractive && activePointerId === null) return;
       const { x, y } = canvasCoords(ev);
       metalInputWriter.pushButtonUp(ev.button, x, y, eventModifierFlags(ev));
@@ -4510,17 +5988,32 @@ async function bootUi() {
         }
       }
     };
-    elGpuCanvasWrap.addEventListener("pointerup", endPointer);
+    elGpuCanvasWrap.addEventListener("pointerup", (ev) => endPointer(ev, false));
     elGpuCanvasWrap.addEventListener("pointercancel", (ev) => {
-      endPointer(ev);
+      endPointer(ev, true);
       if (metal3dInteractive) {
         metalInputWriter.releaseAllOnFocusOut(true);
+      }
+    });
+    elGpuCanvasWrap.addEventListener("lostpointercapture", (ev) => {
+      if (isVirtioInputActive() && gpuCanvasVisible && worker) {
+        if (activeVirtioPointerId === null || activeVirtioPointerId === ev.pointerId) {
+          activeVirtioPointerId = null;
+          virtioInput.releaseAllButtons();
+        }
       }
     });
 
     elGpuCanvasWrap.addEventListener(
       "wheel",
       (ev) => {
+        if (isVirtioInputActive() && gpuCanvasVisible && worker) {
+          ev.preventDefault();
+          const dy = ev.deltaY === 0 ? 0 : ev.deltaY > 0 ? -1 : 1;
+          const dx = ev.deltaX === 0 ? 0 : ev.deltaX > 0 ? 1 : -1;
+          worker.postMessage({ type: "virtio-input-scroll", dx, dy });
+          return;
+        }
         if (!metal3dInteractive) return;
         ev.preventDefault();
         const { x, y } = canvasCoords(ev);
@@ -4543,6 +6036,17 @@ async function bootUi() {
     });
 
     elGpuCanvasWrap.addEventListener("keydown", (ev) => {
+      if (isVirtioInputActive() && gpuCanvasVisible && worker) {
+        const linuxCode = DOM_CODE_TO_LINUX_KEY[ev.code];
+        if (!linuxCode) return;
+        if ((ev.metaKey || ev.ctrlKey) && (ev.code === "KeyR" || ev.code === "KeyI")) {
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        virtioInput.handleKeyDown(linuxCode, ev.repeat);
+        return;
+      }
       if (!metal3dInteractive) return;
       const hid = domCodeToHid(ev.code);
       if (!hid) return;
@@ -4556,6 +6060,14 @@ async function bootUi() {
     });
 
     elGpuCanvasWrap.addEventListener("keyup", (ev) => {
+      if (isVirtioInputActive() && gpuCanvasVisible && worker) {
+        const linuxCode = DOM_CODE_TO_LINUX_KEY[ev.code];
+        if (!linuxCode) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        virtioInput.handleKeyUp(linuxCode);
+        return;
+      }
       if (!metal3dInteractive) return;
       const hid = domCodeToHid(ev.code);
       if (!hid) return;
@@ -4566,7 +6078,9 @@ async function bootUi() {
 
     elGpuCanvasWrap.addEventListener("blur", () => {
       activePointerId = null;
+      activeVirtioPointerId = null;
       elGpuCanvasWrap.classList.remove("is-dragging");
+      virtioInput.releaseAll();
       if (metal3dInteractive) {
         metalInputWriter.releaseAllOnFocusOut(true);
       }
@@ -4574,19 +6088,41 @@ async function bootUi() {
 
     window.addEventListener("blur", () => {
       activePointerId = null;
+      activeVirtioPointerId = null;
       elGpuCanvasWrap.classList.remove("is-dragging");
+      virtioInput.releaseAll();
       if (metal3dInteractive) {
         metalInputWriter.releaseAllOnFocusOut(true);
       }
     });
 
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden && metal3dInteractive) {
-        activePointerId = null;
-        elGpuCanvasWrap.classList.remove("is-dragging");
-        metalInputWriter.releaseAllOnFocusOut(true);
+      if (document.hidden) {
+        activeVirtioPointerId = null;
+        virtioInput.releaseAll();
+        if (metal3dInteractive) {
+          activePointerId = null;
+          elGpuCanvasWrap.classList.remove("is-dragging");
+          metalInputWriter.releaseAllOnFocusOut(true);
+        }
       }
     });
+
+    const releaseInputOnFullscreenExit = () => {
+      if (!getActiveFullscreenElement()) {
+        activeVirtioPointerId = null;
+        virtioInput.releaseAll();
+      }
+    };
+    const releasePointerIdOnLockExit = () => {
+      if (!isGpuPointerLocked()) {
+        activeVirtioPointerId = null;
+      }
+    };
+    document.addEventListener("fullscreenchange", releaseInputOnFullscreenExit);
+    document.addEventListener("webkitfullscreenchange", releaseInputOnFullscreenExit);
+    document.addEventListener("pointerlockchange", releasePointerIdOnLockExit);
+    document.addEventListener("webkitpointerlockchange", releasePointerIdOnLockExit);
 
     if (typeof ResizeObserver === "function") {
       let resizeDebounce = null;
@@ -4594,6 +6130,8 @@ async function bootUi() {
       let lastObservedH = 0;
       const gpuRo = new ResizeObserver((entries) => {
         if (!gpuCanvasVisible) return;
+        layoutGpuCanvasElement();
+        if (isVirtioInputActive()) return;
         const rect = entries?.[0]?.contentRect;
         if (rect) {
           const w = Math.round(rect.width);
@@ -4614,7 +6152,10 @@ async function bootUi() {
     }
     window.addEventListener("resize", () => {
       if (gpuCanvasVisible) {
-        syncGpuCanvasGeometryToWorker(false);
+        layoutGpuCanvasElement();
+        if (!isVirtioInputActive()) {
+          syncGpuCanvasGeometryToWorker(false);
+        }
       }
     });
   }
@@ -4705,6 +6246,7 @@ async function bootUi() {
     appEl: elApp,
     onSelectCpus: (sel) => handleCpuSelectionChange(sel),
     onSelectRam: (ram) => handleRamSelectionChange(ram),
+    onSelectWasmAbi: (use64) => handleWasmAbiChange(use64),
     onVisibilityChange: () => {
       requestAnimationFrame(() => {
         refitAllTerminals();
@@ -4717,7 +6259,15 @@ async function bootUi() {
     activeRamMib: selectedRamMib,
     maxGuestRamMib,
     availableRamMibs,
+    wasm64Supported,
   });
+  syncWasmAbiUi();
+  if (btnAbiWasm32) {
+    btnAbiWasm32.addEventListener("click", () => handleWasmAbiChange(false));
+  }
+  if (btnAbiWasm64) {
+    btnAbiWasm64.addEventListener("click", () => handleWasmAbiChange(true));
+  }
   mipsHud.setVisible(false);
 
   if (btnToggleForkTree) {
@@ -4858,7 +6408,33 @@ async function bootUi() {
       };
     },
     getBenchmarkMarkdown: () => formatBenchmarkMarkdown(buildTelemetrySnapshot()),
-    getGpuCanvasState: () => ({ ...gpuCanvasState, visible: gpuCanvasVisible }),
+    getWasm64State: () => ({
+      supported: wasm64Supported,
+      requested: enableWasm64,
+      active: activeWasm64Mode,
+      maxPages: activeWasmMemoryMaxPages,
+      ramMib: latestStats.ramMib,
+      maxGuestRamMib,
+    }),
+    setWasm64: (enabled) => handleWasmAbiChange(Boolean(enabled)),
+    captureRawSnapshot: (compression = "zstd") =>
+      requestPrimaryWorker({
+        type: "capture-snapshot",
+        purpose: "snapshot",
+        compression,
+      }),
+    getGpuCanvasState: () => ({
+      ...gpuCanvasState,
+      visible: gpuCanvasVisible,
+      expanded: gpuCanvasExpanded,
+      fullscreen: gpuCanvasFullscreen,
+      pointerLocked: gpuPointerLocked,
+      hideHostCursor: Boolean(elGpuCanvasWrap?.classList.contains("is-guest-cursor")),
+    }),
+    getCanvasLayout: () => getGpuCanvasLayoutSummary(),
+    setDisplayExpanded: (expanded) => setGpuCanvasExpanded(expanded),
+    toggleFullscreen: () => toggleGpuCanvasFullscreen(),
+    togglePointerLock: () => toggleGpuPointerLock(),
     setFocusedVm: (vmId) => setFocusedVm(vmId),
     setProfile: (profile) => handleProfileSwitch(profile),
     setCpus: (sel) => handleCpuSelectionChange(sel),
@@ -4881,9 +6457,38 @@ async function bootUi() {
     runDivergentDemo: () => handleDemoDivergentUniversesClick(),
   };
 
-  const initial = resolveInitialUrlConfig(window.location.search);
+  window.__kidoWin11 = {
+    getState: () => ({
+      profile: activeProfile,
+      viewState: win11ViewState,
+      vmStarted: win11VmStarted,
+      consoleOpen: win11ConsoleOpen,
+      ramGb: win11Config.ramGb,
+      cpus: win11Config.cpus,
+      resolutionId: win11Config.resolutionId,
+      netEnabled: win11Config.netEnabled,
+      customWispUrl: win11Config.customWispUrl,
+      primaryFileName: win11Config.primaryMeta?.name || null,
+      virtioFileName: win11Config.virtioMeta?.name || null,
+      opfsDisks: win11Config.opfsDisks.map((d) => ({ ...d })),
+    }),
+    openSetup: () => openWin11SetupView(),
+    setConsoleOpen: (open) => setWin11ConsoleOpen(open),
+  };
+
+  const initial = resolveInitialUrlConfig(window.location.search, window.location.pathname);
   applyProfileUi(initial.profile, { updateUrl: false });
-  void spawnBoot(initial.bootMode);
+  if (initial.profile === PLAYGROUND_PROFILE.WIN11) {
+    const autoBootLocalManifest =
+      enableUefiLocal && isLoopbackHost(window.location.hostname);
+    if (autoBootLocalManifest) {
+      void spawnBoot("cold");
+    } else {
+      openWin11SetupView();
+    }
+  } else {
+    void spawnBoot(initial.bootMode);
+  }
 }
 
 void bootUi();

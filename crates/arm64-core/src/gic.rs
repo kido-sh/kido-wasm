@@ -300,6 +300,18 @@ impl GicV2 {
         self.set_irq_level(spi + 32, asserted);
     }
 
+    /// Latch an edge-triggered SPI (0-based -> INTID = spi + 32), used by GICv2m MSI-X `SETSPI_NS`.
+    pub fn pulse_spi(&mut self, spi: u32) {
+        let id = (spi + 32) as usize;
+        if id >= GIC_NUM_IRQS {
+            return;
+        }
+        let w = id / 32;
+        let bit = 1u32 << (id % 32);
+        self.pending[w] |= bit;
+        self.recompute_irq();
+    }
+
     pub fn read_dist(&self, offset: u64, size: usize) -> u64 {
         if (0x6000..0x8000).contains(&offset) {
             let idx = ((offset - 0x6000) / 8) as usize;

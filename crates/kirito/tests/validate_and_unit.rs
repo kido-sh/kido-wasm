@@ -109,7 +109,7 @@ fn pack_insns(insns: &[u32]) -> Vec<u8> {
 
 #[test]
 fn test_abi_layout_constants() {
-    assert_eq!(core::mem::size_of::<JitCpuState>(), 928);
+    assert_eq!(core::mem::size_of::<JitCpuState>(), 992);
     assert_eq!(core::mem::align_of::<JitCpuState>(), 16);
     assert_eq!(core::mem::size_of::<FastTlbEntry>(), 16);
     assert_eq!(core::mem::size_of::<JitChainEntry>(), 16);
@@ -135,6 +135,7 @@ fn test_abi_layout_constants() {
     assert_eq!(OFF_EXIT_ARG, 848);
     assert_eq!(OFF_JIT_CHAIN_PTR, 856);
     assert_eq!(OFF_JIT_EPOCH, 860);
+    assert_eq!(OFF_JIT_KERNEL_EPOCH, 984);
     assert_eq!(OFF_FPCR, 864);
     assert_eq!(OFF_FPSR, 868);
     assert_eq!(OFF_EXCL_VALID, 872);
@@ -247,8 +248,8 @@ fn test_smp_shared_memory_atomics_and_output_cap() {
         0xC8DF_FC20, // ldar x0, [x1]
         0xC89F_FC20, // stlr x0, [x1]
         0xD503_3BBF, // dmb ish
-        0xD503_3B9F, // dsb ish (delegates to jit_interp_one in SMP)
-        0xD503_209F, // sev (delegates to jit_interp_one in SMP)
+        0xD503_3B9F, // dsb ish (inlined fence + pending_tlbi_ish trap in SMP)
+        0xD503_209F, // sev (inlined fence + wfe_waiters notify in SMP)
         0xC8A2_7C23, // cas x2, x3, [x1] (inlined via i64.atomic.rmw.cmpxchg)
         0xF822_0023, // ldadd x2, x3, [x1] (inlined via i64.atomic.rmw.add)
         0xC85F_7C24, // ldxr x4, [x1] (delegates to jit_interp_one in SMP)
@@ -266,17 +267,23 @@ fn test_smp_shared_memory_atomics_and_output_cap() {
     };
     let page = compile_page(&code, &opts).unwrap();
     validate_wasm_structure(&page.wasm_bytes).unwrap();
-    // DSB + SEV + LDXR delegate to jit_interp_one, while CAS & LDADD are inlined as atomic RMW.
+    // LDXR delegates to jit_interp_one while DMB/DSB/SEV/CAS/LDADD are inlined with Wasm atomics.
     assert!(
-        page.stats.num_fallbacks >= 3,
-        "expected >=3 SMP fallbacks (DSB/SEV/LDXR), got {}",
+        page.stats.num_fallbacks >= 1,
+        "expected >=1 SMP fallback (LDXR), got {}",
         page.stats.num_fallbacks
     );
     // Verify emitted Wasm uses atomic.fence (0xFE 0x03 0x00), i64.atomic.rmw.cmpxchg (0xFE 0x49),
-    // and i64.atomic.rmw.add (0xFE 0x1F).
+    // i64.atomic.rmw.add (0xFE 0x1F), and memory.atomic.notify (0xFE 0x00).
+    let fence_count = page
+        .wasm_bytes
+        .windows(3)
+        .filter(|w| *w == [0xFE, 0x03, 0x00])
+        .count();
     assert!(
-        page.wasm_bytes.windows(3).any(|w| w == [0xFE, 0x03, 0x00]),
-        "expected Wasm atomic.fence for DMB ISH in SMP mode"
+        fence_count >= 3,
+        "expected >=3 Wasm atomic.fence ops (DMB/DSB/SEV) in SMP mode, got {}",
+        fence_count
     );
     assert!(
         page.wasm_bytes.windows(2).any(|w| w == [0xFE, 0x49]),
@@ -285,6 +292,10 @@ fn test_smp_shared_memory_atomics_and_output_cap() {
     assert!(
         page.wasm_bytes.windows(2).any(|w| w == [0xFE, 0x1F]),
         "expected Wasm i64.atomic.rmw.add for LDADD in SMP mode"
+    );
+    assert!(
+        page.wasm_bytes.windows(2).any(|w| w == [0xFE, 0x00]),
+        "expected Wasm memory.atomic.notify for inline SEV in SMP mode"
     );
 
     // Verify real Node V8 WebAssembly.validate & instantiation with SharedArrayBuffer memory!
@@ -967,4 +978,412 @@ fn test_local_compaction_and_direction_aware_memory_prologue() {
         "read-only memory loop should compact unused write/FP locals (got {})",
         ro.stats.num_locals
     );
+}
+
+#[test]
+fn test_wasm64_smp_memory_atomics_chaining_and_above_4gib_v8_execution() {
+    // Compile two ARM64 pages in `memory64: true` + `smp: true` + `shared_memory_max_pages: Some(131072)` (8 GiB SAB):
+    // Page A:
+    //   - LDP/STP scalar loads & stores (anchored memarg + Fast-TLB hit + base cache)
+    //   - AdvSIMD Q load/store (`LDR Q0, [x1]`, `STR Q0, [x1, #16]`)
+    //   - `DC ZVA x2` (64B `memory.fill` with i64 len)
+    //   - `LDADDAL x3, x4, [x5]` (atomic RMW + WFE notify via 64-bit `wfe_waiters_ptr64`/`sev_epoch_ptr64`)
+    //   - `CASAL x6, x7, [x5]` (64-bit atomic cmpxchg)
+    //   - `MRS x8, CNTVCT_EL0` (64-bit atomic load via `smp_cnt_ptr64`)
+    //   - `BL +0x1000` -> cross-page `return_call_indirect` over `table64` into Page B!
+    // Page B:
+    //   - `ADD x0, x0, #0x55`
+    //   - `RET` (chains back via `table64` or exits cleanly)
+    let page_a_insns = pack_insns(&[
+        0xA940_2C29, // ldp x9, x11, [x1]
+        0x8B0B_0120, // add x0, x9, x11
+        0xA902_2C29, // stp x9, x11, [x1, #32]
+        0x3DC0_0020, // ldr q0, [x1]
+        0x3D80_0420, // str q0, [x1, #16]
+        0xD50B_7422, // dc zva, x2
+        0xF8E3_00A4, // ldaddal x3, x4, [x5]
+        0xC8E6_FCA7, // casal x6, x7, [x5]
+        0xD53B_E048, // mrs x8, cntvct_el0
+        0x9400_0400, // bl +0x1000 (Page B @ +0x1000 from this insn -> off 0x24)
+        0xD503_201F, // nop
+        0xD65F_03C0, // ret
+    ]);
+    let page_b_insns = pack_insns(&[
+        0x9101_5400, // add x0, x0, #0x55
+        0xD65F_03C0, // ret
+    ]);
+
+    let opts_a = CompileOptions {
+        base_va: 0x0000_0001_0000_0000,
+        page_size: 4096,
+        entry_offsets: vec![0, 40],
+        enable_simd: true,
+        enable_tail_call_chaining: true,
+        chain_mode: ChainMode::ExactPc,
+        enable_base_cache: true,
+        enable_structured_loops: true,
+        side_exit_slow_mem: false,
+        enable_tlb_refill: true,
+        enable_branch_hints: true,
+        smp: true,
+        shared_memory_max_pages: Some(131072), // 8 GiB max SAB
+        memory64: true,
+        ..Default::default()
+    };
+    let opts_b = CompileOptions {
+        base_va: 0x0000_0001_0000_1000,
+        entry_offsets: vec![0x24],
+        ..opts_a.clone()
+    };
+    // Place Page B code at offset 0x24 so `BL +0x1000` from offset 0x24 lands on Page B offset 0x24.
+    let mut page_b_buf = vec![0u8; 4096];
+    page_b_buf[0x24..0x24 + page_b_insns.len()].copy_from_slice(&page_b_insns);
+
+    let comp_a = compile_page(&page_a_insns, &opts_a).expect("wasm64 page A compile failed");
+    let comp_b = compile_page(&page_b_buf, &opts_b).expect("wasm64 page B compile failed");
+    validate_wasm_structure(&comp_a.wasm_bytes).expect("wasm64 page A validation failed");
+    validate_wasm_structure(&comp_b.wasm_bytes).expect("wasm64 page B validation failed");
+
+    // Verify real execution in Node.js V8 with ALL structures and guest RAM placed ABOVE 4 GiB!
+    let node_ok = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !node_ok {
+        return;
+    }
+
+    let hex_a: String = comp_a.wasm_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let hex_b: String = comp_b.wasm_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let js = format!(
+        r#"
+const bytesA = Uint8Array.from("{hex_a}".match(/../g).map(h => parseInt(h, 16)));
+const bytesB = Uint8Array.from("{hex_b}".match(/../g).map(h => parseInt(h, 16)));
+
+// Allocate an 8 GiB-max shared Memory64 and grow past 5 GiB (82000 * 64 KiB = 5.005 GiB)!
+const mem = new WebAssembly.Memory({{ initial: 82000n, maximum: 131072n, shared: true, address: "i64" }});
+const tbl = new WebAssembly.Table({{ element: "anyfunc", initial: 16n, address: "i64" }});
+const dv = new DataView(mem.buffer);
+const u8 = new Uint8Array(mem.buffer);
+
+// Place EVERYTHING strictly above the 4 GiB wasm32 wall!
+const CPU_PTR   = 0x1_0001_0000; // 4 GiB + 64 KiB
+const TLB_PTR   = 0x1_0002_0000; // 4 GiB + 128 KiB
+const CHAIN_PTR = 0x1_0004_0000; // 4 GiB + 256 KiB
+const SMP_PTR   = 0x1_0010_0000; // 4 GiB + 1 MiB (wfe_waiters, sev_epoch, cntvct)
+const RAM_PAGE  = 0x1_4000_0000; // 5 GiB (4 KiB aligned; PFN = 0x140000)
+
+const WFE_PTR = SMP_PTR + 0;
+const SEV_PTR = SMP_PTR + 4;
+const CNT_PTR = SMP_PTR + 8;
+
+dv.setUint32(WFE_PTR, 1, true);           // 1 waiter parked in WFE -> triggers atomic_rmw_add + notify!
+dv.setUint32(SEV_PTR, 10, true);
+dv.setBigUint64(CNT_PTR, 0x1234_5678_9ABCn, true);
+
+// Populate guest data page at 5 GiB:
+//   +0x00: 0x1111_2222_3333_4444
+//   +0x08: 0x0102_0304_0506_0708
+//   +0x40..+0x80: 0xCC (will be zeroed by DC ZVA!)
+//   +0x80: 100 (atomic target for LDADDAL +10 -> 110, then CASAL 110 -> 999)
+dv.setBigUint64(RAM_PAGE + 0x00, 0x1111222233334444n, true);
+dv.setBigUint64(RAM_PAGE + 0x08, 0x0102030405060708n, true);
+u8.fill(0xCC, RAM_PAGE + 0x40, RAM_PAGE + 0x80);
+dv.setBigUint64(RAM_PAGE + 0x80, 100n, true);
+
+// Initialize empty Fast-TLB (2048 * 16B) and populate guest VA page 0x2_0000_0000 >> 14 -> 5 GiB PFN!
+for (let i = 0; i < 2048; i++) {{
+  dv.setBigUint64(TLB_PTR + i * 16, 0xFFFFFFFFFFFFFFFFn, true);
+}}
+const GUEST_VA = 0x0000_0002_0000_0000n;
+const VA_PAGE = GUEST_VA >> 14n;
+const tlbIdx = Number(VA_PAGE & 2047n);
+// Leave TLB slot initially EMPTY to ALSO verify `env.jit_tlb_refill` returning 64-bit `RAM_PAGE` (>4 GiB)!
+let refillCalls = 0;
+
+// Initialize JitChain table (32768 * 16B) and register Page B @ 0x1_0000_1024 -> slot 2, Page A @ 0x1_0000_0028 -> slot 1!
+for (let i = 0; i < 32768; i++) {{
+  dv.setBigUint64(CHAIN_PTR + i * 16, 0xFFFFFFFFFFFFFFFFn, true);
+}}
+function chainIdx(va) {{
+  const lo = Number((va >> 2n) & 0xFFFFFFFFn) >>> 0;
+  const hi = Number((va >> 14n) & 0xFFFFFFFFn) >>> 0;
+  return ((lo + Math.imul(hi, 40503)) >>> 0) & 32767;
+}}
+function putChain(va, slot, epoch) {{
+  const off = CHAIN_PTR + chainIdx(va) * 16;
+  dv.setBigUint64(off, va, true);
+  dv.setUint32(off + 8, slot, true);
+  dv.setUint32(off + 12, epoch, true);
+}}
+putChain(0x100001024n, 2, 7);
+putChain(0x100000028n, 1, 7);
+
+// Initialize JitCpuState at CPU_PTR (> 4 GiB!)
+u8.fill(0, CPU_PTR, CPU_PTR + 992);
+dv.setBigUint64(CPU_PTR + 1 * 8, GUEST_VA, true);        // x1 = data ptr
+dv.setBigUint64(CPU_PTR + 2 * 8, GUEST_VA + 0x40n, true);// x2 = dc zva ptr
+dv.setBigUint64(CPU_PTR + 3 * 8, 10n, true);             // x3 = ldaddal delta
+dv.setBigUint64(CPU_PTR + 5 * 8, GUEST_VA + 0x80n, true);// x5 = atomic ptr
+dv.setBigUint64(CPU_PTR + 6 * 8, 110n, true);            // x6 = casal expected
+dv.setBigUint64(CPU_PTR + 7 * 8, 999n, true);            // x7 = casal desired
+dv.setBigUint64(CPU_PTR + 30 * 8, 0x100000028n, true);   // x30 = LR
+dv.setBigUint64(CPU_PTR + 272, 0x100000000n, true);      // pc
+dv.setInt32(CPU_PTR + 808, 1000, true);                  // insn_budget
+dv.setUint32(CPU_PTR + 812, 1 << 8, true);               // tlb_gen_shifted
+dv.setUint32(CPU_PTR + 820, 2047, true);                 // tlb_mask
+dv.setUint32(CPU_PTR + 824, 14, true);                   // tlb_page_shift (16 KiB)
+dv.setUint32(CPU_PTR + 832, 1, true);                    // el_perm_read
+dv.setUint32(CPU_PTR + 836, 2, true);                    // el_perm_write
+dv.setUint32(CPU_PTR + 860, 7, true);                    // jit_epoch
+dv.setUint32(CPU_PTR + 872, 1, true);                    // excl_valid = 1 (unrelated granule -> must stay inline!)
+// 64-bit host pointers at offsets 928..988:
+dv.setBigUint64(CPU_PTR + 928, BigInt(TLB_PTR), true);   // tlb_ptr64
+dv.setBigUint64(CPU_PTR + 936, BigInt(RAM_PAGE), true);  // ram_base_ptr64
+dv.setBigUint64(CPU_PTR + 944, BigInt(CHAIN_PTR), true); // jit_chain_ptr64
+dv.setBigUint64(CPU_PTR + 952, BigInt(RAM_PAGE + 0x200), true);// excl_host_granule64 (unrelated 64B line)
+dv.setBigUint64(CPU_PTR + 960, BigInt(WFE_PTR), true);   // wfe_waiters_ptr64
+dv.setBigUint64(CPU_PTR + 968, BigInt(SEV_PTR), true);   // sev_epoch_ptr64
+dv.setBigUint64(CPU_PTR + 976, BigInt(CNT_PTR), true);   // smp_cnt_ptr64
+dv.setUint32(CPU_PTR + 984, 0x80000001, true);           // jit_kernel_epoch
+
+const env = {{
+  memory: mem,
+  jit_table: tbl,
+  jit_slow_load: () => {{ throw new Error("unexpected slow_load"); }},
+  jit_slow_store: () => {{ throw new Error("unexpected slow_store"); }},
+  jit_slow_load_v128: () => {{ throw new Error("unexpected slow_load_v128"); }},
+  jit_slow_store_v128: () => {{ throw new Error("unexpected slow_store_v128"); }},
+  jit_interp_one: () => {{ throw new Error("unexpected interp_one"); }},
+  jit_dc_zva: () => {{ throw new Error("unexpected dc_zva"); }},
+  jit_tlb_refill: (cpuPtr, va, isWrite) => {{
+    refillCalls++;
+    if (cpuPtr !== BigInt(CPU_PTR)) throw new Error("bad cpuPtr in refill: " + cpuPtr);
+    const e = TLB_PTR + tlbIdx * 16;
+    dv.setBigUint64(e, VA_PAGE, true);
+    dv.setUint32(e + 8, RAM_PAGE / 4096, true); // 4 KiB PFN!
+    dv.setUint32(e + 12, (1 << 8) | 3, true);   // gen=1 | R | W
+    return BigInt(RAM_PAGE);
+  }},
+}};
+
+const instA = new WebAssembly.Instance(new WebAssembly.Module(bytesA), {{ env }});
+const instB = new WebAssembly.Instance(new WebAssembly.Module(bytesB), {{ env }});
+tbl.set(1n, instA.exports.run);
+tbl.set(2n, instB.exports.run);
+
+const exit = instA.exports.run(BigInt(CPU_PTR), 0);
+const x0 = dv.getBigUint64(CPU_PTR + 0, true);
+const x4 = dv.getBigUint64(CPU_PTR + 4 * 8, true);
+const x6 = dv.getBigUint64(CPU_PTR + 6 * 8, true);
+const x8 = dv.getBigUint64(CPU_PTR + 8 * 8, true);
+const stp0 = dv.getBigUint64(RAM_PAGE + 32, true);
+const stp1 = dv.getBigUint64(RAM_PAGE + 40, true);
+const q0lo = dv.getBigUint64(RAM_PAGE + 16, true);
+const q0hi = dv.getBigUint64(RAM_PAGE + 24, true);
+const zvaNonZero = u8.slice(RAM_PAGE + 0x40, RAM_PAGE + 0x80).some(b => b !== 0);
+const atomFinal = dv.getBigUint64(RAM_PAGE + 0x80, true);
+const sevAfter = dv.getUint32(SEV_PTR, true);
+
+const expX0 = (0x1111222233334444n + 0x0102030405060708n + 0x55n) & 0xFFFFFFFFFFFFFFFFn;
+if (x0 !== expX0) throw new Error(`x0 mismatch: ${{x0}} != ${{expX0}}`);
+if (x4 !== 100n) throw new Error(`ldaddal old mismatch: ${{x4}}`);
+if (x6 !== 110n) throw new Error(`casal old mismatch: ${{x6}}`);
+if (x8 !== 0x1234_5678_9ABCn) throw new Error(`cntvct mismatch: ${{x8}}`);
+if (stp0 !== 0x1111222233334444n || stp1 !== 0x0102030405060708n) throw new Error("stp mismatch");
+if (q0lo !== 0x1111222233334444n || q0hi !== 0x0102030405060708n) throw new Error("v128 str q0 mismatch");
+if (zvaNonZero) throw new Error("dc zva did not zero 64 bytes above 5 GiB");
+if (atomFinal !== 999n) throw new Error(`atomic final mismatch: ${{atomFinal}}`);
+if (sevAfter !== 12) throw new Error(`expected 2 WFE notifies (sev=12), got ${{sevAfter}}`);
+if (refillCalls !== 1) throw new Error(`expected 1 tlb refill, got ${{refillCalls}}`);
+if (dv.getUint32(CPU_PTR + 872, true) !== 1) throw new Error("unrelated write above 4 GiB unexpectedly cleared excl_valid");
+console.log("WASM64_V8_OK", {{ exit, refillCalls, sevAfter }});
+"#
+    );
+
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&js)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out.status.success(),
+        "node wasm64 test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("WASM64_V8_OK"),
+        "missing WASM64_V8_OK marker"
+    );
+}
+
+#[test]
+fn armv83_pauth_ldraa_pacga_ecv_and_flagm_compile_valid() {
+    let insns: [u32; 9] = [
+        0x9AC5_3083, // pacga x3, x4, x5
+        0xF820_1481, // ldraa x1, [x4, #8]
+        0xF87F_EC82, // ldraa x2, [x4, #-16]!
+        0xF8A0_3C86, // ldrab x6, [x4, #24]!
+        0xD53B_E0C7, // mrs x7, cntvctss_el0
+        0xD53B_E0A8, // mrs x8, cntpctss_el0
+        0x1E7E_0089, // fjcvtzs w9, d4 (falls back cleanly to interp_one)
+        0xD500_401F, // cfinv (falls back cleanly to interp_one)
+        0xD65F_0BFF, // retaa
+    ];
+    let page = pack_insns(&insns);
+    for memory64 in [false, true] {
+        let opts = CompileOptions {
+            base_va: 0xFFFF_FE00_0700_0000,
+            page_size: 4096,
+            entry_offsets: vec![0],
+            memory64,
+            ..Default::default()
+        };
+        let compiled = compile_page(&page, &opts).expect("compile_page failed");
+        validate_wasm_structure(&compiled.wasm_bytes).expect("structural validation failed");
+        // PACGA, LDRAA, LDRAA!, LDRAB!, CNTVCTSS_EL0, CNTPCTSS_EL0, RETAA are native (7/9);
+        // FJCVTZS and CFINV cleanly delegate to jit_interp_one (2/9).
+        assert_eq!(compiled.stats.num_native_insns, 7);
+        assert_eq!(compiled.stats.num_fallbacks, 2);
+    }
+}
+
+#[test]
+fn advsimd_fmov_f16_and_unaligned_64b_st1_compile_and_check_bounds() {
+    // 1. AdvSIMD FP16 FMOV V0.8H, #1.0 (o2=1) and unallocated o2=1 cmode=0x0 fallback.
+    let fmov_8h_1 = 0x4F00_FC00u32 | (0b011 << 16) | (0b10000 << 5);
+    let unalloc_o2 = 0x4F00_0C00u32;
+    let insns_fmov: [u32; 3] = [fmov_8h_1, unalloc_o2, 0xD65F_03C0];
+    let page_fmov = pack_insns(&insns_fmov);
+    let opts = CompileOptions {
+        base_va: 0x0000_0001_0000_0000,
+        page_size: 4096,
+        entry_offsets: vec![0],
+        ..Default::default()
+    };
+    let compiled_fmov = compile_page(&page_fmov, &opts).expect("fmov f16 compile failed");
+    validate_wasm_structure(&compiled_fmov.wasm_bytes).expect("fmov f16 wasm invalid");
+    // FMOV.8H and RET compile natively; unallocated o2=1 cleanly falls back to interpreter.
+    assert_eq!(compiled_fmov.stats.num_native_insns, 2);
+    assert_eq!(compiled_fmov.stats.num_fallbacks, 1);
+
+    // 2. 4-register ST1 {V0.16B-V3.16B}, [X0] (64 bytes, unaligned) MUST emit page-cross
+    //    and 2nd exclusive-granule checks (unlike 64B-aligned DC ZVA).
+    // ST1 {V0.16B-V3.16B}, [X0]: 0 Q=1 0011000 L=0 000000 opcode=0010 size=00 Rn=0 Rt=0 = 0x4C00_2000
+    let st1_64b: [u32; 2] = [0x4C00_2000, 0xD65F_03C0];
+    let compiled_st1 = compile_page(&pack_insns(&st1_64b), &opts).expect("st1 64b compile failed");
+    validate_wasm_structure(&compiled_st1.wasm_bytes).expect("st1 64b wasm invalid");
+    assert_eq!(compiled_st1.stats.num_native_insns, 2);
+    // Page-crossing guard subtracts (64 - 1) = 63 (`i32.const 63` = [0x41, 0x3F]) and checks i32.gt_u (0x4B).
+    assert!(
+        find_subslice(&compiled_st1.wasm_bytes, &[0x41, 0x3F, 0x6B, 0x4B]),
+        "64-byte ST1 must emit page-crossing check (page_off > page_mask - 63)"
+    );
+}
+
+#[test]
+fn test_smp_inline_dsb_and_sev_v8_runtime_semantics() {
+    // DSB ISH; SEV; RET
+    let code = pack_insns(&[
+        0xD503_3B9F, // dsb ish
+        0xD503_209F, // sev
+        0xD65F_03C0, // ret
+    ]);
+    let opts = CompileOptions {
+        base_va: 0x0000_0001_0000_0000,
+        page_size: 4096,
+        entry_offsets: vec![0],
+        smp: true,
+        shared_memory_max_pages: Some(16384),
+        side_exit_slow_mem: false,
+        ..Default::default()
+    };
+    let page = compile_page(&code, &opts).expect("compile_page failed");
+    validate_wasm_structure(&page.wasm_bytes).expect("wasm validation failed");
+    assert_eq!(page.stats.num_fallbacks, 0);
+
+    let bytes_js: Vec<String> = page.wasm_bytes.iter().map(|b| b.to_string()).collect();
+    let script = format!(
+        r#"
+        const bytes = new Uint8Array([{}]);
+        const memory = new WebAssembly.Memory({{ initial: 16, maximum: 16384, shared: true }});
+        const jit_table = new WebAssembly.Table({{ initial: 16, element: "anyfunc" }});
+        let interpCalls = 0;
+        const cpu = 4096;
+        const wfePtr = 8192;
+        const sevPtr = 8196;
+        const dv = new DataView(memory.buffer);
+        const u32 = new Uint32Array(memory.buffer);
+        const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {{
+            env: {{
+                memory,
+                jit_table,
+                jit_slow_load: () => 0n,
+                jit_slow_store: () => 0,
+                jit_slow_load_v128: () => 0,
+                jit_slow_store_v128: () => 0,
+                jit_interp_one: (c, pc) => {{
+                    interpCalls++;
+                    dv.setUint32(c + 988, 0, true);
+                    return 0;
+                }},
+                jit_dc_zva: () => 0,
+                jit_tlb_refill: () => 0,
+            }},
+        }});
+
+        function setup(pendingTlbi, waiters) {{
+            new Uint8Array(memory.buffer, cpu, 992).fill(0);
+            dv.setBigUint64(cpu + {off_pc}, 0x100000000n, true);
+            dv.setBigUint64(cpu + {off_lr}, 0x200000000n, true);
+            dv.setInt32(cpu + {off_budget}, 100, true);
+            dv.setUint32(cpu + {off_wfe}, wfePtr, true);
+            dv.setUint32(cpu + {off_sev}, sevPtr, true);
+            dv.setUint32(cpu + {off_pending}, pendingTlbi, true);
+            Atomics.store(u32, wfePtr >> 2, waiters);
+            Atomics.store(u32, sevPtr >> 2, 10);
+            interpCalls = 0;
+        }}
+
+        // Case 1: pending_tlbi_ish=0, wfe_waiters=0 -> 0 fallbacks, sev_epoch unchanged
+        setup(0, 0);
+        inst.exports.run(cpu, 0);
+        if (interpCalls !== 0) throw new Error("Case 1 expected 0 interpCalls, got " + interpCalls);
+        if (Atomics.load(u32, sevPtr >> 2) !== 10) throw new Error("Case 1 expected sev_epoch=10");
+
+        // Case 2: pending_tlbi_ish=0, wfe_waiters=1 -> 0 fallbacks, sev_epoch bumped to 11
+        setup(0, 1);
+        inst.exports.run(cpu, 0);
+        if (interpCalls !== 0) throw new Error("Case 2 expected 0 interpCalls, got " + interpCalls);
+        if (Atomics.load(u32, sevPtr >> 2) !== 11) throw new Error("Case 2 expected sev_epoch=11");
+
+        // Case 3: pending_tlbi_ish=1, wfe_waiters=1 -> 1 fallback for DSB, sev_epoch bumped to 11
+        setup(1, 1);
+        inst.exports.run(cpu, 0);
+        if (interpCalls !== 1) throw new Error("Case 3 expected 1 interpCalls, got " + interpCalls);
+        if (Atomics.load(u32, sevPtr >> 2) !== 11) throw new Error("Case 3 expected sev_epoch=11");
+        console.log("SMP_DSB_SEV_OK");
+        "#,
+        bytes_js.join(","),
+        off_pc = OFF_PC,
+        off_lr = off_x(30),
+        off_budget = OFF_INSN_BUDGET,
+        off_wfe = OFF_WFE_WAITERS_PTR,
+        off_sev = OFF_SEV_EPOCH_PTR,
+        off_pending = OFF_PENDING_TLBI_ISH,
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node available for SMP DSB/SEV test");
+    assert!(
+        out.status.success(),
+        "V8 SMP DSB/SEV test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("SMP_DSB_SEV_OK"));
 }

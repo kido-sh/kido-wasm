@@ -1,3 +1,5 @@
+use std::sync::atomic::{fence, Ordering};
+
 use crate::memory::GuestRam;
 
 pub const VRING_DESC_F_NEXT: u16 = 1;
@@ -11,8 +13,11 @@ const AVAIL_ELEM_SIZE: u64 = 2;
 const USED_HDR_SIZE: u64 = 4;
 const USED_ELEM_SIZE: u64 = 8;
 
-pub const MAX_CHAIN_BYTES: u64 = 66 * 1024 * 1024;
-pub const MAX_INDIRECT_DESCS: u32 = 32_768;
+// 2 GiB cap accommodates single-request UEFI firmware reads of large ramdisk
+// images (for example Windows 11 ARM64 `sources/boot.wim` at ~600+ MiB) while
+// remaining safely bounded inside 32-bit virtqueue `used.len` accounting.
+pub const MAX_CHAIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_INDIRECT_DESCS: u32 = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Descriptor {
@@ -241,6 +246,9 @@ impl VirtQueue {
         let avail_idx = mem
             .load_u16_le(avail_idx_gpa)
             .map_err(|_| QueueError::OutOfBounds(avail_idx_gpa, 2))?;
+        // Acquire barrier: ensure descriptor table and guest payload writes published
+        // before avail.idx advance are visible to this vCPU/host worker under SMP.
+        fence(Ordering::Acquire);
         let pending = avail_idx.wrapping_sub(self.next_avail);
         if pending == 0 {
             return Ok(None);
@@ -371,7 +379,11 @@ impl VirtQueue {
         let _ = mem.store_u32_le(elem_gpa, head_index as u32);
         let _ = mem.store_u32_le(len_gpa, written_len);
         self.next_used = self.next_used.wrapping_add(1);
+        // Release barrier: make device payload writes and used.ring[slot] visible before used.idx.
+        fence(Ordering::Release);
         let _ = mem.store_u16_le(used_idx_gpa, self.next_used);
+        // Full barrier before reading avail.flags to prevent missed interrupts under SMP.
+        fence(Ordering::SeqCst);
         let avail_flags = mem.load_u16_le(self.avail_ring).unwrap_or(0);
         (avail_flags & VRING_AVAIL_F_NO_INTERRUPT) == 0
     }

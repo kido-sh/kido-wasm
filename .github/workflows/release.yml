@@ -35,7 +35,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Add wasm32 target and nightly toolchain for SMP build
+      - name: Add wasm32 target and nightly toolchain for SMP and Wasm64 builds
         run: |
           rustup target add wasm32-unknown-unknown
           rustup toolchain install nightly --profile minimal --component rust-src --target wasm32-unknown-unknown
@@ -45,19 +45,19 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
 
-      - name: Verify Wisp worker, kl mirror, and WebGPU bridge tests
-        run: |
-          node worker/test.mjs
-          node web/test/kl-mirror.test.mjs
-          node web/test/mips-hud.test.mjs
-          node web/test/opfs-ram-pool.test.mjs
-          node web/test/webgpu-metal-bridge.test.mjs
+      - name: Build release Wasm (1c + SMP + Wasm64)
+        run: bash scripts/build-wasm-smp.sh
 
-      - name: Build release Wasm (1c + SMP) and web bundle
+      - name: Install web dependencies and run worker and web test suites
         run: |
-          bash scripts/build-wasm-smp.sh
-          (cd web && npm ci && npm run build)
-          for f in index.html kido_wasm_entry.wasm kido_wasm_entry_smp.wasm og-image.png _headers; do
+          (cd web && npm ci)
+          node worker/test.mjs
+          npm --prefix web test
+
+      - name: Build web bundle
+        run: |
+          (cd web && npm run build)
+          for f in index.html win11.html kido_wasm_entry.wasm kido_wasm_entry_smp.wasm kido_wasm_entry_smp64.wasm og-image.png og-win11.png _headers; do
             test -s "web/dist/$f"
           done
 
@@ -82,10 +82,12 @@ jobs:
           mkdir -p release-artifacts
           cp web/dist/kido_wasm_entry.wasm release-artifacts/kido_wasm_entry.wasm
           cp web/dist/kido_wasm_entry_smp.wasm release-artifacts/kido_wasm_entry_smp.wasm
-          (cd release-artifacts && sha256sum kido_wasm_entry.wasm kido_wasm_entry_smp.wasm > SHA256SUMS.txt)
+          cp web/dist/kido_wasm_entry_smp64.wasm release-artifacts/kido_wasm_entry_smp64.wasm
+          (cd release-artifacts && sha256sum kido_wasm_entry.wasm kido_wasm_entry_smp.wasm kido_wasm_entry_smp64.wasm > SHA256SUMS.txt)
           gh release create "${GITHUB_REF_NAME}" \
             release-artifacts/kido_wasm_entry.wasm \
             release-artifacts/kido_wasm_entry_smp.wasm \
+            release-artifacts/kido_wasm_entry_smp64.wasm \
             release-artifacts/SHA256SUMS.txt \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes

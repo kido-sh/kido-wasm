@@ -89,6 +89,8 @@ pub struct PageCfg {
     pub uses_fma_f64: bool,
     /// Whether the page uses ARMv8 `CRC32*` / `CRC32C*` instructions.
     pub uses_crc32: bool,
+    /// Whether the page uses ARMv8 `SHA256H` / `SHA256H2` / `SHA256SU0` / `SHA256SU1`.
+    pub uses_sha256: bool,
     /// Number of indirect branch PIC sites allocated (capped at `MAX_PIC_SITES`).
     pub num_pic_sites: usize,
     /// Whether any instruction reads or writes NZCV.
@@ -281,6 +283,9 @@ fn classify_nzcv(insn: u32, enable_simd: bool, fp_trapped: bool) -> (bool, bool)
                             || is_mrs_fpsr(insn)
                         {
                             (false, false)
+                        } else if matches!(insn, 0xD500_401F | 0xD500_403F | 0xD500_405F) {
+                            // CFINV / XAFLAG / AXFLAG both read and write NZCV.
+                            (true, true)
                         } else {
                             // MSR/MRS/TLBI/etc. calls jit_interp_one -> conservatively reads NZCV!
                             (true, false)
@@ -328,6 +333,10 @@ fn classify_nzcv(insn: u32, enable_simd: bool, fp_trapped: bool) -> (bool, bool)
                 return (true, false);
             }
             if (insn & 0x5E00_0000) == 0x1E00_0000 {
+                // FJCVTZS Wd, Dn writes NZCV (0, Z, 0, 0)
+                if (insn & 0xFFFF_FC00) == 0x1E7E_0000 {
+                    return (false, true);
+                }
                 let m = (insn >> 31) & 1;
                 let s = (insn >> 29) & 1;
                 let bit24 = (insn >> 24) & 1;
@@ -399,7 +408,10 @@ pub fn is_mrs_daif(insn: u32) -> bool {
 #[inline]
 pub fn is_mrs_cntvct_or_cntpct(insn: u32) -> bool {
     let masked = insn & 0xFFFF_FFE0;
-    masked == 0xD53B_E040 || masked == 0xD53B_E020
+    masked == 0xD53B_E040
+        || masked == 0xD53B_E020
+        || masked == 0xD53B_E0C0
+        || masked == 0xD53B_E0A0
 }
 
 #[inline]
@@ -438,6 +450,16 @@ pub fn is_crc32_insn(insn: u32) -> bool {
         0b010011 | 0b010111 => sf,
         _ => false,
     }
+}
+
+#[inline]
+pub fn is_sha256_insn(insn: u32) -> bool {
+    // SHA256SU0: 01011110 00101000 001010 Rn Rd
+    if (insn & 0xFFFF_FC00) == 0x5E28_2800 {
+        return true;
+    }
+    // SHA256H (op=0), SHA256H2 (op=1), SHA256SU1 (op=2): 01011110 000 Rm 01 op 00 Rn Rd
+    (insn & 0xFFE0_CC00) == 0x5E00_4000 && ((insn >> 12) & 3) <= 2
 }
 
 #[inline]
@@ -481,59 +503,6 @@ pub fn is_pure_nop_sys_for(insn: u32, smp: bool) -> bool {
         return matches!(crm, 6 | 10 | 11 | 12 | 13 | 14);
     }
     false
-}
-
-/// Scan a guest ARM64 code page to seed `trigger_off` plus likely function prologues
-/// (`PACIBSP`/`PACIASP`/`BTI` and post-`RET` stack-frame prologues) so a single page
-/// compile covers multiple hot functions sharing a 4 KiB page.
-pub fn discover_page_entries(
-    code: &[u8],
-    page_size: u32,
-    trigger_off: u32,
-    extra_entries: &[u32],
-    max_entries: usize,
-) -> Vec<u32> {
-    let limit = (code.len() as u32).min(page_size) & !3;
-    let mut entries = Vec::with_capacity(max_entries.min(64));
-    let mut seen = BTreeSet::new();
-
-    let mut push = |off: u32| {
-        if off < limit && (off & 3) == 0 && entries.len() < max_entries && seen.insert(off) {
-            entries.push(off);
-        }
-    };
-
-    push(trigger_off & !3);
-    for &off in extra_entries {
-        push(off & !3);
-    }
-
-    let mut prev_was_boundary = true;
-    let mut off = 0u32;
-    while off < limit && seen.len() < max_entries {
-        let w = read_insn(code, off);
-        let is_pac_or_bti = w == 0xD503_237F // PACIBSP
-            || w == 0xD503_233F // PACIASP
-            || (w & 0xFFFF_FF3F) == 0xD503_241F; // BTI
-        let is_prologue_stack = (w & 0xFFC0_03FF) == 0xD100_03FF // SUB SP, SP, #imm
-            || (w & 0xFFC0_03E0) == 0xA980_03E0 // STP Xt1, Xt2, [SP, #imm]!
-            || (w & 0xFFC0_7FFF) == 0xA900_7BFD; // STP X29, X30, [SP, #imm]
-        if (is_pac_or_bti || (prev_was_boundary && is_prologue_stack))
-            && seen.insert(off)
-        {
-            entries.push(off);
-        }
-        prev_was_boundary = w == 0
-            || w == 0xD65F_03C0 // RET
-            || w == 0xD65F_0BFF // RETAA
-            || w == 0xD65F_0FFF // RETAB
-            || w == 0xD503_201F // NOP (alignment pad)
-            || (w & 0xFC00_0000) == 0x1400_0000 // B
-            || (w & 0xFFE0_001F) == 0xD420_0000; // BRK
-        off += 4;
-    }
-
-    entries
 }
 
 /// Direction- and base-register-aware memory usage summary for one compiled unit.
@@ -729,7 +698,17 @@ fn scan_insn_usage(
                 wr_gpr(rd, used_gprs, written_gprs);
             } else {
                 match op2 {
-                    0b0000 | 0b0100 => {
+                    0b0000 => {
+                        if (insn & 0xFFFF_BC1F) == 0x3A00_080D || (insn & 0xFFE0_7C10) == 0xBA00_0400 {
+                            // SETF8 / SETF16 / RMIF read Rn only (do not write Rd)
+                            rd_gpr(rn, used_gprs);
+                        } else {
+                            rd_gpr(rn, used_gprs);
+                            rd_gpr(rm, used_gprs);
+                            wr_gpr(rd, used_gprs, written_gprs);
+                        }
+                    }
+                    0b0100 => {
                         rd_gpr(rn, used_gprs);
                         rd_gpr(rm, used_gprs);
                         wr_gpr(rd, used_gprs, written_gprs);
@@ -857,6 +836,16 @@ fn scan_insn_usage(
                 let is_uimm = ((insn >> 24) & 1) != 0;
                 let opc = (insn >> 22) & 3;
                 let size = (insn >> 30) & 3;
+                // LDRAA / LDRAB (ARMv8.3-PAuth authenticated 64-bit load)
+                if (insn & 0xFF20_0400) == 0xF820_0400 {
+                    rd_sp(rn, used_gprs);
+                    mem.note_read(rn);
+                    if ((insn >> 11) & 1) != 0 {
+                        wr_sp(rn, used_gprs, written_gprs);
+                    }
+                    wr_gpr(rt, used_gprs, written_gprs);
+                    return;
+                }
                 // PRFM -> no memory touch needed
                 if !is_simd && size == 3 && opc == 2 && is_uimm {
                     return;
@@ -956,7 +945,19 @@ fn scan_insn_usage(
                 }
             } else {
                 // AdvSIMD (vector and scalar)
-                if (insn & 0x9FE0_8400) == 0x0E00_0400 {
+                if (insn & 0xBFE0_8C00) == 0x0E00_0000 {
+                    // TBL / TBX: reads Vm, {Vn .. V(n+len-1)}, and (for TBX) Vd; writes Vd.
+                    let len = ((insn >> 13) & 3) + 1;
+                    for k in 0..len {
+                        *used_vregs |= 1u32 << ((rn + k) & 31);
+                    }
+                    *used_vregs |= (1u32 << rm) | (1u32 << rd);
+                    *written_vregs |= 1u32 << rd;
+                } else if (insn & 0xFFFF_FC00) == 0x5E28_2800 {
+                    // SHA256SU0 Vd.4S, Vn.4S (2-reg; bits [20:16] are fixed 0b01000, not Rm)
+                    *used_vregs |= (1u32 << rn) | (1u32 << rd);
+                    *written_vregs |= 1u32 << rd;
+                } else if (insn & 0x9FE0_8400) == 0x0E00_0400 {
                     // Copy: DUP/INS/UMOV/SMOV
                     let op = ((insn >> 29) & 1) != 0;
                     let imm4 = (insn >> 11) & 0xF;
@@ -995,10 +996,13 @@ fn scan_insn_usage(
                     } else if (insn & 0x9F00_0400) == 0x0F00_0000
                         || (insn & 0xDF00_0400) == 0x5F00_0000
                     {
-                        // AdvSIMD vector/scalar by-element FMLA/FMLS (u == 0, opcode == 0b0001 | 0b0101)
+                        // AdvSIMD vector/scalar by-element (H/FP16 uses 4-bit Rm in bits [19:16])
                         let u = ((insn >> 29) & 1) != 0;
                         let opcode = (insn >> 12) & 0xF;
                         let size = (insn >> 22) & 3;
+                        if size <= 1 {
+                            *used_vregs |= 1u32 << (rm & 0xF);
+                        }
                         if !u && (opcode == 0b0001 || opcode == 0b0101) {
                             if size == 2 {
                                 *uses_fma_f32 = true;
@@ -1206,6 +1210,7 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
     let mut uses_fma_f32 = false;
     let mut uses_fma_f64 = false;
     let mut uses_crc32 = false;
+    let mut uses_sha256 = false;
     let mut num_pic_sites = 0usize;
     let mut uses_nzcv = false;
     let mut min_rel_off = i32::MAX;
@@ -1231,6 +1236,9 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
             insns.push(insn);
             if is_crc32_insn(insn) {
                 uses_crc32 = true;
+            }
+            if is_sha256_insn(insn) {
+                uses_sha256 = true;
             }
             let mut insn_used_gprs = 0u32;
             scan_insn_usage(
@@ -1520,6 +1528,7 @@ pub fn build_region_cfg<F: FnMut(u64) -> Option<u32>>(
         uses_fma_f32,
         uses_fma_f64,
         uses_crc32,
+        uses_sha256,
         num_pic_sites,
         uses_nzcv,
         nzcv_live_in: live_in,

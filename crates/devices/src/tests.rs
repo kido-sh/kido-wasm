@@ -397,3 +397,96 @@ fn pl011_rx_drain_triggers_early_tx_yield_without_throttling_bulk_tx() {
     vm.bus.mmio_write(PL011_BASE, 4, b'y' as u64);
     assert!(!vm.bus.should_yield_batch());
 }
+
+#[test]
+fn smp_should_yield_batch_does_not_prematurely_clear_jit_compile_hint() {
+    use std::sync::atomic::Ordering;
+    use kido_arm64_core::SystemBus;
+
+    let smp = crate::smp::SmpMachine::new(2, 64 * 1024 * 1024, 1_700_000_000).unwrap();
+    smp.shared.jit_compile_yield_hint.store(1, Ordering::Release);
+    let slot0 = smp.vcpus[0].lock().unwrap();
+    assert!(slot0.bus.should_yield_batch());
+    assert!(
+        slot0.bus.should_yield_batch(),
+        "repeated should_yield_batch checks must not clear jit_compile_yield_hint before returning to JS"
+    );
+    drop(slot0);
+    // Stepping vCPU 0 clears the hint once control returns to the caller.
+    let _ = smp.step_vcpu(0, 1, 0);
+    assert_eq!(smp.shared.jit_compile_yield_hint.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn virtio_devices_advertise_page_aligned_queue_sizes_for_16k_guests() {
+    use crate::virtio::rng::VirtioRng;
+    use crate::virtio::{VirtioDevice, VirtioInput};
+    use crate::VirtioBlk;
+
+    // Split-virtqueue total allocation bytes for 4 KiB used-ring alignment:
+    // align_up(qsize * 18 + 6, 4096) + qsize * 8 + 6.
+    // On 16 KiB-page ARM64 kernels, sub-page slab zones extend up to 8192 bytes,
+    // where right-aligned allocations can place avail_ring across a 4 KiB boundary.
+    let split_vring_alloc_bytes = |qsize: u16| -> usize {
+        let q = qsize as usize;
+        let used_off = (q * 18 + 6 + 4095) & !4095;
+        used_off + q * 8 + 6
+    };
+
+    let blk = VirtioBlk::new(Box::new(MemoryDisk::new(vec![0u8; 4096], false)), 0).unwrap();
+    let rng = VirtioRng::new(1);
+    let kbd = VirtioInput::keyboard();
+
+    for (name, sizes) in [
+        ("virtio-blk", blk.queue_max_sizes()),
+        ("virtio-rng", rng.queue_max_sizes()),
+        ("virtio-input", kbd.queue_max_sizes()),
+    ] {
+        assert!(!sizes.is_empty(), "{name} must expose at least one queue");
+        for &sz in sizes {
+            assert!(sz.is_power_of_two(), "{name} queue size {sz} must be power of two");
+            assert!(
+                sz >= 256,
+                "{name} queue size {sz} must be >= 256 to stay above 8 KiB sub-page slabs"
+            );
+            assert!(
+                split_vring_alloc_bytes(sz) > 8192,
+                "{name} vring allocation must exceed 8192 bytes"
+            );
+        }
+    }
+}
+
+#[test]
+fn virtio_pci_snapshot_accepts_legacy_smaller_queue_max_size() {
+    use crate::{VirtioBlk, VirtioPciDevice};
+
+    let ram = GuestRam::allocate(RAM_BASE, 64 * 1024 * 1024).unwrap();
+    let blk = VirtioBlk::new(Box::new(MemoryDisk::new(vec![0u8; 4096], false)), 0).unwrap();
+    let pci = VirtioPciDevice::new(Box::new(blk));
+    let mut snap = pci.snapshot().unwrap();
+    assert_eq!(snap.queues[0].max_size, 256);
+
+    // Legacy snapshot captured with max_size=128 must still restore cleanly.
+    snap.queues[0].max_size = 128;
+    snap.queues[0].size = 128;
+    let restored = VirtioPciDevice::from_snapshot(
+        &snap,
+        Box::new(MemoryDisk::new(vec![0u8; 4096], false)),
+        &ram,
+    )
+    .expect("legacy max_size=128 snapshot must restore");
+    assert_eq!(restored.snapshot().unwrap().queues[0].max_size, 128);
+
+    // Oversized or non-power-of-two max_size must be rejected.
+    snap.queues[0].max_size = 512;
+    snap.queues[0].size = 256;
+    assert!(
+        VirtioPciDevice::from_snapshot(
+            &snap,
+            Box::new(MemoryDisk::new(vec![0u8; 4096], false)),
+            &ram,
+        )
+        .is_err()
+    );
+}

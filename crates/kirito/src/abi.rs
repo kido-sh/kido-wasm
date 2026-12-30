@@ -6,6 +6,9 @@
 use core::mem::{align_of, offset_of, size_of};
 
 /// Default direct-mapped fast TLB slot count (must be a power of two).
+#[cfg(target_pointer_width = "64")]
+pub const FAST_TLB_SIZE: usize = 4096;
+#[cfg(not(target_pointer_width = "64"))]
 pub const FAST_TLB_SIZE: usize = 2048;
 pub const FAST_TLB_MASK: u32 = (FAST_TLB_SIZE as u32) - 1;
 
@@ -35,14 +38,6 @@ pub const PERM_EL0_R: u32 = 1 << 3;
 pub const PERM_EL0_W: u32 = 1 << 4;
 pub const PERM_EL0_X: u32 = 1 << 5;
 pub const PERM_PAN_BLOCK: u32 = 1 << 6;
-
-// `size_flags` encoding passed to `env.jit_slow_load` / `env.jit_slow_store`.
-// Low 4 bits hold byte width (`1`, `2`, `4`, or `8`).
-// The JIT always requests unsigned loads (`1 | 2 | 4 | 8`) and applies sign-extension inline
-// in Wasm, while exporting optional flag masks for callers that share this ABI.
-pub const SIZE_FLAGS_WIDTH_MASK: i32 = 0x0F;
-pub const SIZE_FLAGS_SIGN_EXT: i32 = 0x10;
-pub const SIZE_FLAGS_UNPRIV: i32 = 0x20;
 
 // Fixed byte offsets within `JitCpuState`.
 pub const OFF_X: u32 = 0;
@@ -77,7 +72,16 @@ pub const OFF_CNT_SHIFT: u32 = 912;
 pub const OFF_WFE_WAITERS_PTR: u32 = 916;
 pub const OFF_SEV_EPOCH_PTR: u32 = 920;
 pub const OFF_SMP_CNT_PTR: u32 = 924;
-pub const JIT_CPU_STATE_SIZE: usize = 928;
+pub const OFF_TLB_PTR64: u32 = 928;
+pub const OFF_RAM_BASE_PTR64: u32 = 936;
+pub const OFF_JIT_CHAIN_PTR64: u32 = 944;
+pub const OFF_EXCL_HOST_GRANULE64: u32 = 952;
+pub const OFF_WFE_WAITERS_PTR64: u32 = 960;
+pub const OFF_SEV_EPOCH_PTR64: u32 = 968;
+pub const OFF_SMP_CNT_PTR64: u32 = 976;
+pub const OFF_JIT_KERNEL_EPOCH: u32 = 984;
+pub const OFF_PENDING_TLBI_ISH: u32 = 988;
+pub const JIT_CPU_STATE_SIZE: usize = 992;
 
 // Fixed byte offsets within `FastTlbEntry` (16 bytes).
 pub const TLB_OFF_VA_PAGE: u32 = 0;
@@ -128,6 +132,15 @@ pub struct JitCpuState {
     pub wfe_waiters_ptr: u32,
     pub sev_epoch_ptr: u32,
     pub smp_cnt_ptr: u32,
+    pub tlb_ptr64: u64,
+    pub ram_base_ptr64: u64,
+    pub jit_chain_ptr64: u64,
+    pub excl_host_granule64: u64,
+    pub wfe_waiters_ptr64: u64,
+    pub sev_epoch_ptr64: u64,
+    pub smp_cnt_ptr64: u64,
+    pub jit_kernel_epoch: u32,
+    pub pending_tlbi_ish: u32,
 }
 
 impl Default for JitCpuState {
@@ -166,6 +179,15 @@ impl Default for JitCpuState {
             wfe_waiters_ptr: 0,
             sev_epoch_ptr: 0,
             smp_cnt_ptr: 0,
+            tlb_ptr64: 0,
+            ram_base_ptr64: 0,
+            jit_chain_ptr64: 0,
+            excl_host_granule64: u64::MAX,
+            wfe_waiters_ptr64: 0,
+            sev_epoch_ptr64: 0,
+            smp_cnt_ptr64: 0,
+            jit_kernel_epoch: 1,
+            pending_tlbi_ish: 0,
         }
     }
 }
@@ -189,13 +211,6 @@ impl FastTlbEntry {
             host_ram_ptr: 0,
             meta: 0,
         }
-    }
-
-    #[inline(always)]
-    pub const fn make_meta(tlb_gen: u32, has_jit_code: bool, perms: u32) -> u32 {
-        ((tlb_gen & 0x00FF_FFFF) << 8)
-            | (if has_jit_code { TLB_META_HAS_JIT_CODE } else { 0 })
-            | (perms & TLB_META_PERMS_MASK)
     }
 }
 
@@ -227,12 +242,6 @@ impl JitChainEntry {
 pub const fn jit_chain_index_pc(va: u64) -> usize {
     (((va >> 2) as u32).wrapping_add(((va >> 14) as u32).wrapping_mul(40503)) as usize)
         & (JIT_CHAIN_SIZE - 1)
-}
-
-/// Direct-mapped index into `[JitChainEntry; JIT_CHAIN_SIZE]` for page-base chaining.
-#[inline(always)]
-pub const fn jit_chain_index_page(va: u64, page_shift: u32) -> usize {
-    ((va >> page_shift) as usize) & (JIT_CHAIN_SIZE - 1)
 }
 
 /// Byte offset of GPR `r` (`0..31`) in `JitCpuState`.
@@ -281,6 +290,15 @@ const _: () = {
     assert!(offset_of!(JitCpuState, wfe_waiters_ptr) == OFF_WFE_WAITERS_PTR as usize);
     assert!(offset_of!(JitCpuState, sev_epoch_ptr) == OFF_SEV_EPOCH_PTR as usize);
     assert!(offset_of!(JitCpuState, smp_cnt_ptr) == OFF_SMP_CNT_PTR as usize);
+    assert!(offset_of!(JitCpuState, tlb_ptr64) == OFF_TLB_PTR64 as usize);
+    assert!(offset_of!(JitCpuState, ram_base_ptr64) == OFF_RAM_BASE_PTR64 as usize);
+    assert!(offset_of!(JitCpuState, jit_chain_ptr64) == OFF_JIT_CHAIN_PTR64 as usize);
+    assert!(offset_of!(JitCpuState, excl_host_granule64) == OFF_EXCL_HOST_GRANULE64 as usize);
+    assert!(offset_of!(JitCpuState, wfe_waiters_ptr64) == OFF_WFE_WAITERS_PTR64 as usize);
+    assert!(offset_of!(JitCpuState, sev_epoch_ptr64) == OFF_SEV_EPOCH_PTR64 as usize);
+    assert!(offset_of!(JitCpuState, smp_cnt_ptr64) == OFF_SMP_CNT_PTR64 as usize);
+    assert!(offset_of!(JitCpuState, jit_kernel_epoch) == OFF_JIT_KERNEL_EPOCH as usize);
+    assert!(offset_of!(JitCpuState, pending_tlbi_ish) == OFF_PENDING_TLBI_ISH as usize);
 
     assert!(size_of::<FastTlbEntry>() == FAST_TLB_ENTRY_SIZE as usize);
     assert!(offset_of!(FastTlbEntry, va_page) == TLB_OFF_VA_PAGE as usize);

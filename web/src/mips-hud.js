@@ -1,5 +1,7 @@
 /* Live Multi-Core MIPS & JIT Telemetry HUD + vCPU config + Safari SAB helpers. */
 
+import { computeWasmAbiToggleState } from "./wasm64-abi.js";
+
 export const MAX_SMP_VCPUS = 16;
 export const CPU_SELECTOR_OPTIONS = Object.freeze(["auto", 1, 2, 4, 8, 16]);
 
@@ -185,13 +187,28 @@ export const VALID_RAM_MIBS = [512, 1024, 2046];
 export function parseRamParam(search) {
   const params = new URLSearchParams(search || "");
   const raw = String(params.get("ram") || "").trim().toLowerCase();
-  if (raw === "2g" || raw === "2048" || raw === "2046") return 2046;
-  if (raw === "1g" || raw === "1024") return 1024;
+  if (!raw) return 512;
+  const gibMatch = /^(\d+(?:\.\d+)?)g(?:ib|b)?$/.exec(raw);
+  if (gibMatch) {
+    const mib = Math.round(Number(gibMatch[1]) * 1024);
+    if (mib === 2048) return 2046;
+    if (mib >= 512 && mib <= 12288) return mib;
+  }
+  if (raw === "2048" || raw === "2046") return 2046;
+  if (raw === "1024") return 1024;
+  const num = Math.floor(Number(raw));
+  if (Number.isFinite(num) && num >= 512 && num <= 12288) {
+    return num === 2048 ? 2046 : num;
+  }
   return 512;
 }
 
 export function formatRamLabel(ramMib) {
   const n = Math.floor(Number(ramMib) || 512);
+  if (n >= 2048) {
+    const gib = n / 1024;
+    return Number.isInteger(gib) ? `${gib} GiB` : `${gib.toFixed(1)} GiB`;
+  }
   if (n >= 2000) return "2 GiB";
   if (n >= 1024) return "1 GiB";
   return `${n} MiB`;
@@ -470,6 +487,7 @@ export class MipsHudController {
     this.appEl = opts.appEl || null;
     this.onSelectCpus = typeof opts.onSelectCpus === "function" ? opts.onSelectCpus : null;
     this.onSelectRam = typeof opts.onSelectRam === "function" ? opts.onSelectRam : null;
+    this.onSelectWasmAbi = typeof opts.onSelectWasmAbi === "function" ? opts.onSelectWasmAbi : null;
     this.onVisibilityChange =
       typeof opts.onVisibilityChange === "function" ? opts.onVisibilityChange : null;
 
@@ -484,6 +502,8 @@ export class MipsHudController {
     this.selectedRamMib = 512;
     this.maxGuestRamMib = 2046;
     this.availableRamMibs = [512];
+    this.wasm64Supported = false;
+    this.wasm64Selected = false;
     this._lastStats = null;
     this._domCache = Object.create(null);
 
@@ -492,9 +512,15 @@ export class MipsHudController {
     this.elModeBadge = this.root?.querySelector("#hud-mode-badge") || null;
     this.elOnlineLabel = this.root?.querySelector("#hud-online-label") || null;
     this.elHostNote = this.root?.querySelector("#hud-host-note") || null;
+    this.elWasmAbiSection = this.root?.querySelector("#hud-wasm-abi-section") || null;
+    this.elWasmAbiNote = this.root?.querySelector("#hud-wasm-abi-note") || null;
     this.elRamNote = this.root?.querySelector("#hud-ram-note") || null;
+    this.elRamSelector = this.root?.querySelector("#hud-ram-selector") || null;
     this.elCpuButtons = this.root
       ? Array.from(this.root.querySelectorAll(".hud-cpu-btn"))
+      : [];
+    this.elAbiButtons = this.root
+      ? Array.from(this.root.querySelectorAll(".hud-abi-btn"))
       : [];
     this.elRamButtons = this.root
       ? Array.from(this.root.querySelectorAll(".hud-ram-btn"))
@@ -528,6 +554,16 @@ export class MipsHudController {
         }
       });
     }
+    for (const btn of this.elAbiButtons) {
+      btn.addEventListener("click", () => {
+        const abi = btn.dataset.wasmAbi;
+        if (abi !== "wasm32" && abi !== "wasm64") return;
+        if (abi === "wasm64" && !this.wasm64Supported) return;
+        if (this.onSelectWasmAbi) {
+          this.onSelectWasmAbi(abi === "wasm64");
+        }
+      });
+    }
     for (const btn of this.elRamButtons) {
       btn.addEventListener("click", () => {
         const val = Number.parseInt(btn.dataset.ram || "", 10);
@@ -539,28 +575,75 @@ export class MipsHudController {
     }
   }
 
+  setWasmAbiPlan({
+    supported = this.wasm64Supported,
+    wasm64 = this.wasm64Selected,
+    active = false,
+    activeRamMib = this.selectedRamMib,
+    maxPages = 0,
+  } = {}) {
+    this.wasm64Supported = Boolean(supported);
+    this.wasm64Selected = Boolean(supported && wasm64);
+    const ui = computeWasmAbiToggleState({
+      supported: this.wasm64Supported,
+      wasm64: this.wasm64Selected,
+      active,
+      ramMib: activeRamMib,
+      maxPages,
+    });
+    if (this.elWasmAbiSection) {
+      this.elWasmAbiSection.hidden = !ui.visible;
+    }
+    if (this.elWasmAbiNote) {
+      this.elWasmAbiNote.textContent = ui.noteText;
+    }
+    for (const btn of this.elAbiButtons) {
+      const abi = btn.dataset.wasmAbi;
+      const isActive = abi === ui.activeAbi;
+      btn.classList.toggle("is-active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
+      btn.disabled = abi === "wasm64" ? ui.wasm64Disabled : false;
+      btn.title = abi === "wasm64" ? ui.wasm64Title : ui.wasm32Title;
+    }
+  }
+
   setRamPlan({
     selectedRamMib = this.selectedRamMib,
     activeRamMib = selectedRamMib,
     maxGuestRamMib = this.maxGuestRamMib,
     availableRamMibs = this.availableRamMibs,
+    wasm64Supported = this.wasm64Supported,
   } = {}) {
     this.selectedRamMib = Number(selectedRamMib) || 512;
     this.maxGuestRamMib = Math.max(512, Number(maxGuestRamMib) || 512);
+    this.wasm64Supported = Boolean(wasm64Supported);
     if (Array.isArray(availableRamMibs) && availableRamMibs.length > 0) {
       this.availableRamMibs = availableRamMibs;
     }
     const availSet = new Set(this.availableRamMibs);
+    if (this.elRamSelector) {
+      this.elRamSelector.classList.toggle("has-6g", this.wasm64Supported);
+    }
     for (const btn of this.elRamButtons) {
       const val = Number.parseInt(btn.dataset.ram || "512", 10);
-      const supported = val <= this.maxGuestRamMib && availSet.has(val);
-      const isSelected = val === this.selectedRamMib || (val === 2046 && this.selectedRamMib >= 2000);
+      if (val > 2046) {
+        btn.hidden = !this.wasm64Supported;
+      }
+      const supported =
+        val > 2046
+          ? this.wasm64Supported && (val <= this.maxGuestRamMib || !this.wasm64Selected)
+          : val <= this.maxGuestRamMib && availSet.has(val);
+      const isSelected =
+        val === this.selectedRamMib ||
+        (val === 2046 && this.selectedRamMib >= 2000 && this.selectedRamMib <= 2048);
       btn.classList.toggle("is-active", isSelected);
       btn.setAttribute("aria-pressed", String(isSelected));
       btn.disabled = !supported;
-      if (val > this.maxGuestRamMib) {
+      if (val > 2046 && !this.wasm64Supported) {
+        btn.title = "Requires WebAssembly Memory64 (Wasm64)";
+      } else if (val > this.maxGuestRamMib && (val <= 2046 || this.wasm64Selected)) {
         btn.title = `Exceeds browser Wasm linear memory limit (max ${formatRamLabel(this.maxGuestRamMib)})`;
-      } else if (!availSet.has(val)) {
+      } else if (val <= 2046 && !availSet.has(val)) {
         btn.title = `Not available in this profile`;
       } else {
         btn.title = `Boot Darwin with ${formatRamLabel(val)} guest RAM`;

@@ -58,16 +58,56 @@ pub const JIT_EXIT_BUDGET: u32 = 0;
 pub const JIT_EXIT_INTERP_ONE: u32 = 1;
 pub const JIT_EXIT_FALLBACK: u32 = JIT_EXIT_INTERP_ONE;
 pub const JIT_EXIT_BRANCH_MISS: u32 = 2;
-pub const JIT_EXIT_CHAIN_MISS: u32 = JIT_EXIT_BRANCH_MISS;
 pub const JIT_EXIT_FAULT: u32 = 3;
-pub const JIT_EXIT_EXCEPTION: u32 = JIT_EXIT_FAULT;
 pub const JIT_EXIT_SMC: u32 = 4;
 pub const JIT_EXIT_WFI: u32 = 5;
 pub const JIT_EXIT_YIELD: u32 = 6;
 
 /// Function signature of compiled JIT page entrypoints stored in Wasm
 /// `__indirect_function_table`: `(cpu_state_ptr, entry_pc_offset) -> exit_reason`.
-pub type JitEntryFn = extern "C" fn(u32, u32) -> u32;
+pub type JitEntryFn = extern "C" fn(usize, u32) -> u32;
+
+/// Encode a guest RAM page base pointer into `FastTlbEntry::host_ram_ptr` (`u32`).
+/// On 64-bit targets (`wasm64` and native 64-bit hosts), stores the 4 KiB page frame index
+/// (`addr >> 12`, covering up to 16 TiB while keeping `FastTlbEntry` 16 bytes / 32 KiB L1d).
+/// On 32-bit targets (`wasm32`), stores the 32-bit byte address.
+#[inline(always)]
+pub fn encode_fast_tlb_host_ptr(ram_raw_ptr: *mut u8, ram_off: usize) -> u32 {
+    let addr = (ram_raw_ptr as usize).wrapping_add(ram_off);
+    #[cfg(target_pointer_width = "64")]
+    {
+        debug_assert_eq!(
+            ram_off & 0xFFF,
+            0,
+            "64-bit FastTlbEntry guest RAM offset must be 4 KiB aligned"
+        );
+        #[cfg(target_arch = "wasm64")]
+        debug_assert_eq!(
+            addr & 0xFFF,
+            0,
+            "wasm64 FastTlbEntry host pointer must be 4 KiB aligned"
+        );
+        (addr >> 12) as u32
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        addr as u32
+    }
+}
+
+/// Recover guest RAM byte offset (`ram_off`) from `FastTlbEntry::host_ram_ptr`.
+#[inline(always)]
+pub fn decode_fast_tlb_ram_off(host_ram_ptr: u32, ram_raw_ptr: *mut u8) -> usize {
+    #[cfg(target_pointer_width = "64")]
+    {
+        let base_pfn = ((ram_raw_ptr as usize) >> 12) as u32;
+        (host_ram_ptr.wrapping_sub(base_pfn) as usize) << 12
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        host_ram_ptr.wrapping_sub(ram_raw_ptr as usize as u32) as usize
+    }
+}
 
 /// 16-byte software TLB entry shared directly between Rust and inline Wasm JIT
 /// load/store fast paths (2048 entries = 32 KiB, fits in L1d).
@@ -117,8 +157,9 @@ impl JitChainEntry {
     }
 }
 
-/// Flat 896-byte 16-byte-aligned CPU state struct passed by linear-memory pointer
-/// to compiled Wasm JIT modules.
+/// Flat 992-byte 16-byte-aligned CPU state struct passed by linear-memory pointer
+/// to compiled Wasm JIT modules (offsets `0..928` are byte-for-byte invariant across `wasm32`,
+/// `wasm64`, and native hosts; offsets `928..992` hold full 64-bit host pointers for `wasm64`).
 #[repr(C, align(16))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JitCpuState {
@@ -155,6 +196,15 @@ pub struct JitCpuState {
     pub wfe_waiters_ptr: u32,
     pub sev_epoch_ptr: u32,
     pub smp_cnt_ptr: u32,
+    pub tlb_ptr64: u64,
+    pub ram_base_ptr64: u64,
+    pub jit_chain_ptr64: u64,
+    pub excl_host_granule64: u64,
+    pub wfe_waiters_ptr64: u64,
+    pub sev_epoch_ptr64: u64,
+    pub smp_cnt_ptr64: u64,
+    pub jit_kernel_epoch: u32,
+    pub pending_tlbi_ish: u32,
 }
 
 impl Default for JitCpuState {
@@ -199,6 +249,15 @@ impl JitCpuState {
             wfe_waiters_ptr: 0,
             sev_epoch_ptr: 0,
             smp_cnt_ptr: 0,
+            tlb_ptr64: 0,
+            ram_base_ptr64: 0,
+            jit_chain_ptr64: 0,
+            excl_host_granule64: u64::MAX,
+            wfe_waiters_ptr64: 0,
+            sev_epoch_ptr64: 0,
+            smp_cnt_ptr64: 0,
+            jit_kernel_epoch: 1,
+            pending_tlbi_ish: 0,
         }
     }
 }
@@ -217,7 +276,7 @@ const _: () = {
     assert!(offset_of!(JitChainEntry, slot) == 8);
     assert!(offset_of!(JitChainEntry, epoch) == 12);
 
-    assert!(size_of::<JitCpuState>() == 928);
+    assert!(size_of::<JitCpuState>() == 992);
     assert!(align_of::<JitCpuState>() == 16);
     assert!(offset_of!(JitCpuState, x) == 0);
     assert!(offset_of!(JitCpuState, sp_el0) == 248);
@@ -252,4 +311,12 @@ const _: () = {
     assert!(offset_of!(JitCpuState, wfe_waiters_ptr) == 916);
     assert!(offset_of!(JitCpuState, sev_epoch_ptr) == 920);
     assert!(offset_of!(JitCpuState, smp_cnt_ptr) == 924);
+    assert!(offset_of!(JitCpuState, tlb_ptr64) == 928);
+    assert!(offset_of!(JitCpuState, ram_base_ptr64) == 936);
+    assert!(offset_of!(JitCpuState, jit_chain_ptr64) == 944);
+    assert!(offset_of!(JitCpuState, excl_host_granule64) == 952);
+    assert!(offset_of!(JitCpuState, wfe_waiters_ptr64) == 960);
+    assert!(offset_of!(JitCpuState, sev_epoch_ptr64) == 968);
+    assert!(offset_of!(JitCpuState, smp_cnt_ptr64) == 976);
+    assert!(offset_of!(JitCpuState, jit_kernel_epoch) == 984);
 };

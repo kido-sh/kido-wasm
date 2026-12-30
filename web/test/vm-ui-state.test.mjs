@@ -15,6 +15,7 @@ import {
   canStartSnapshot,
   computeToolbarState,
   detectBrowserFamily,
+  formatBrowserProcessorName,
   formatOpfsResumeBadge,
   formatOpfsSavedBadge,
   formatSnapshotFilename,
@@ -331,6 +332,52 @@ const wsResumeBadge = formatOpfsResumeBadge(184.6);
 assert.equal(wsResumeBadge, "Resumed from local OPFS in 185 ms");
 const wsSavedBadge = formatOpfsSavedBadge(25 * 1024 * 1024, 210);
 assert.equal(wsSavedBadge, "Saved OPFS (25.0 MB)");
+
+// 10b. Browser-branded SMBIOS Type 4 processor name formatting.
+assert.equal(
+  formatBrowserProcessorName(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.113 Safari/537.36",
+    true,
+  ),
+  "Google Chrome 159 (Kido Wasm64)",
+);
+assert.equal(
+  formatBrowserProcessorName(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36 Edg/145.0.0.0",
+    true,
+  ),
+  "Microsoft Edge 145 (Kido Wasm64)",
+);
+assert.equal(
+  formatBrowserProcessorName(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 OPR/120.0.0.0",
+    true,
+  ),
+  "Opera 120 (Kido Wasm64)",
+);
+assert.equal(
+  formatBrowserProcessorName(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:140.0) Gecko/20100101 Firefox/140.0",
+    true,
+  ),
+  "Mozilla Firefox 140 (Kido Wasm64)",
+);
+assert.equal(
+  formatBrowserProcessorName(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.2 Safari/605.1.15",
+    true,
+  ),
+  "Safari 26 (Kido Wasm64)",
+);
+assert.equal(
+  formatBrowserProcessorName(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+    false,
+  ),
+  "Google Chrome 146 (Kido Wasm32)",
+);
+assert.equal(formatBrowserProcessorName("CustomAgent/1.0", true), "Web Browser (Kido Wasm64)");
+assert.equal(formatBrowserProcessorName("", false), "Web Browser (Kido Wasm32)");
 
 // 11. Plain ASCII punctuation check on UI strings (no em-dash, en-dash, or middle dot).
 const forbiddenRe = /[\u2013\u2014\u00b7]/;

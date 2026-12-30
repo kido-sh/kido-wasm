@@ -633,6 +633,7 @@ function parseCliArgs(argv) {
     port: 8787,
     allowedOriginsRaw: process.env.ALLOWED_ORIGINS || "https://play.kido.sh,http://localhost:4173,http://127.0.0.1:4173",
     allowedPortsRaw: process.env.ALLOWED_PORTS || "80,443",
+    maxStreams: MAX_CONCURRENT_STREAMS,
     allowLoopbackTest: false,
     allowAllPorts: false,
     allowAnyOrigin: false,
@@ -657,6 +658,11 @@ function parseCliArgs(argv) {
         opts.allowAllPorts = true;
       } else {
         opts.allowedPortsRaw = v;
+      }
+    } else if (arg === "--max-streams" && i + 1 < argv.length) {
+      const n = Number(argv[++i]);
+      if (Number.isInteger(n) && n >= 1 && n <= 256) {
+        opts.maxStreams = n;
       }
     } else if (arg === "--map-host" && i + 1 < argv.length) {
       const pair = argv[++i];

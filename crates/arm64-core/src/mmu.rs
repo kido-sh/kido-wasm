@@ -5,6 +5,9 @@ use crate::jit_abi::{
 };
 use crate::SystemBus;
 
+#[cfg(target_pointer_width = "64")]
+pub const TLB_SIZE: usize = 4096;
+#[cfg(not(target_pointer_width = "64"))]
 pub const TLB_SIZE: usize = 2048;
 pub const TLB_MASK: usize = TLB_SIZE - 1;
 
@@ -27,7 +30,7 @@ pub struct TlbAux {
     pub asid: u16,
     pub perms: u8,
     pub global: bool,
-    pub is_block: bool,
+    pub block_shift: u8,
 }
 
 impl TlbAux {
@@ -40,7 +43,7 @@ impl TlbAux {
             asid: 0,
             perms: 0,
             global: false,
-            is_block: false,
+            block_shift: 0,
         }
     }
 }
@@ -356,8 +359,7 @@ pub fn translate_va_to_pa_nofault<B: SystemBus>(
     let idx = (va_vpn as usize) & TLB_MASK;
     let entry = cpu.fast_tlb[idx];
     if entry.va_page == va_vpn && (entry.meta & FAST_TLB_GEN_MASK) == (cpu.tlb_gen << 8) {
-        let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
-        let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
+        let ram_off = crate::jit_abi::decode_fast_tlb_ram_off(entry.host_ram_ptr, bus.ram_raw_ptr());
         return Some(
             bus.ram_base()
                 .wrapping_add(ram_off as u64)
@@ -392,8 +394,7 @@ pub fn translate_va_to_pa_exec_nofault<B: SystemBus>(
     if entry.va_page == va_vpn
         && (entry.meta & (FAST_TLB_GEN_MASK | exec_perm)) == ((cpu.tlb_gen << 8) | exec_perm)
     {
-        let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
-        let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
+        let ram_off = crate::jit_abi::decode_fast_tlb_ram_off(entry.host_ram_ptr, bus.ram_raw_ptr());
         return Some(
             bus.ram_base()
                 .wrapping_add(ram_off as u64)
@@ -475,8 +476,7 @@ pub fn translate<B: SystemBus>(
     let expected = tlb_gen_shifted | fast_req;
 
     if entry.va_page == va_vpn && (entry.meta & check_mask) == expected {
-        let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
-        let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
+        let ram_off = crate::jit_abi::decode_fast_tlb_ram_off(entry.host_ram_ptr, bus.ram_raw_ptr());
         let pa = bus
             .ram_base()
             .wrapping_add(ram_off as u64)
@@ -486,6 +486,51 @@ pub fn translate<B: SystemBus>(
 
     let va_page = va & !page_mask;
     translate_slow(cpu, bus, raw_va, va, va_page, va_vpn, idx, el, access, pan_active)
+}
+
+#[inline]
+fn smp_tlb_epoch_changed<B: SystemBus>(bus: &B, start_ep: Option<u64>) -> bool {
+    start_ep.is_some_and(|ep| {
+        bus.smp_shared().is_some_and(|s| {
+            s.tlb_global_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != ep
+        })
+    })
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn record_tlb_aux_metadata(
+    cpu: &mut Cpu,
+    idx: usize,
+    va_page: u64,
+    pa_page: u64,
+    ram_off: usize,
+    asid: u16,
+    perms: u8,
+    global: bool,
+    block_shift: u8,
+) {
+    cpu.tlb_aux[idx] = TlbAux {
+        va_page,
+        pa_page,
+        ram_off,
+        gen: cpu.tlb_gen,
+        asid,
+        perms,
+        global,
+        block_shift,
+    };
+    if block_shift > 0 {
+        cpu.note_tlb_block(block_shift, va_page, global);
+    }
+    cpu.set_non_global_tlb_slot(idx, !global);
+    if !global && (va_page >> 55) != 0 {
+        cpu.has_non_global_kernel_tlb = true;
+    } else if global && (va_page >> 55) == 0 {
+        cpu.has_global_user_tlb = true;
+    }
 }
 
 #[cold]
@@ -516,8 +561,7 @@ fn translate_slow<B: SystemBus>(
             && (entry.meta & smc_mask) == (tlb_gen_shifted | fast_req)
             && (entry.meta & FAST_TLB_FLAG_HAS_JIT_CODE) != 0
         {
-            let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
-            let ram_off = entry.host_ram_ptr.wrapping_sub(ram_base_ptr) as usize;
+            let ram_off = crate::jit_abi::decode_fast_tlb_ram_off(entry.host_ram_ptr, bus.ram_raw_ptr());
             let pa_page = bus.ram_base().wrapping_add(ram_off as u64);
             let pa = pa_page.wrapping_add(va & page_mask);
             cpu.invalidate_jit_code_pa_with_bus(bus, pa);
@@ -543,6 +587,13 @@ fn translate_slow<B: SystemBus>(
     }
 
     // 3. True TLB miss -> full Stage-1 page table walk.
+    let start_tlbi_epoch = bus.smp_shared().map(|s| {
+        s.tlb_global_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    });
+    let mut can_cache_tlb = !bus.needs_immediate_safepoint()
+        && start_tlbi_epoch.is_none_or(|ep| ep == cpu.local_tlb_epoch);
+
     cpu.tlb_misses += 1;
     if let Some(shared) = bus.smp_shared() {
         shared
@@ -553,37 +604,52 @@ fn translate_slow<B: SystemBus>(
     let pa_page = res.pa & !page_mask;
     let ram_off = bus.ram_offset(pa_page, page_size).unwrap_or(usize::MAX);
 
-    cpu.tlb_aux[idx] = TlbAux {
-        va_page,
-        pa_page,
-        ram_off,
-        gen: cpu.tlb_gen,
-        asid,
-        perms: res.perms,
-        global: res.global,
-        is_block: res.block_shift > page_shift,
+    let block_shift = if res.block_shift > page_shift {
+        res.block_shift as u8
+    } else {
+        0
     };
-    cpu.set_non_global_tlb_slot(idx, !res.global);
 
-    if ram_off != usize::MAX {
+    let has_jit = if ram_off != usize::MAX {
         if access == AccessType::Write {
             bus.mark_ram_dirty(ram_off, page_size);
             cpu.invalidate_jit_code_pa_with_bus(bus, res.pa);
         } else if (res.perms & (PERM_EL1_W | PERM_EL0_W)) != 0 {
             bus.mark_ram_dirty(ram_off, page_size);
         }
-        let has_jit = cpu.pa_page_has_jit_code_with_bus(bus, pa_page, page_shift);
-        let host_ram_ptr = (bus.ram_raw_ptr() as usize).wrapping_add(ram_off) as u32;
-        let meta = tlb_gen_shifted
-            | if has_jit { FAST_TLB_FLAG_HAS_JIT_CODE } else { 0 }
-            | encode_fast_tlb_perms(res.perms);
-        cpu.fast_tlb[idx] = FastTlbEntry {
-            va_page: va_vpn,
-            host_ram_ptr,
-            meta,
-        };
+        cpu.pa_page_has_jit_code_with_bus(bus, pa_page, page_shift)
     } else {
-        cpu.fast_tlb[idx] = FastTlbEntry::empty();
+        false
+    };
+
+    if can_cache_tlb && smp_tlb_epoch_changed(bus, start_tlbi_epoch) {
+        can_cache_tlb = false;
+    }
+    if can_cache_tlb {
+        record_tlb_aux_metadata(
+            cpu,
+            idx,
+            va_page,
+            pa_page,
+            ram_off,
+            asid,
+            res.perms,
+            res.global,
+            block_shift,
+        );
+        cpu.fast_tlb[idx] = if ram_off != usize::MAX {
+            let host_ram_ptr = crate::jit_abi::encode_fast_tlb_host_ptr(bus.ram_raw_ptr(), ram_off);
+            let meta = tlb_gen_shifted
+                | if has_jit { FAST_TLB_FLAG_HAS_JIT_CODE } else { 0 }
+                | encode_fast_tlb_perms(res.perms);
+            FastTlbEntry {
+                va_page: va_vpn,
+                host_ram_ptr,
+                meta,
+            }
+        } else {
+            FastTlbEntry::empty()
+        };
     }
 
     Ok((res.pa, ram_off))
@@ -600,8 +666,8 @@ pub fn refill_fast_tlb_nofault<B: SystemBus>(
     bus: &mut B,
     raw_va: u64,
     is_write: bool,
-) -> u32 {
-    if !cpu.mmu_enabled() {
+) -> usize {
+    if !cpu.mmu_enabled() || bus.needs_immediate_safepoint() {
         return 0;
     }
     let el = cpu.current_el();
@@ -670,71 +736,71 @@ pub fn refill_fast_tlb_nofault<B: SystemBus>(
     let Ok(res) = walk_stage1(cpu, bus, raw_va, el, access) else {
         return 0;
     };
-    if let Some(ep) = start_tlbi_epoch {
-        if bus.smp_shared().is_some_and(|s| {
-            s.tlb_global_epoch
-                .load(std::sync::atomic::Ordering::Acquire)
-                != ep
-        }) {
-            return 0;
-        }
-    }
+    let block_shift = if res.block_shift > page_shift {
+        res.block_shift as u8
+    } else {
+        0
+    };
     let pa_page = res.pa & !page_mask;
     let ram_off = bus.ram_offset(pa_page, page_size).unwrap_or(usize::MAX);
     if ram_off == usize::MAX {
-        cpu.tlb_aux[idx] = TlbAux {
+        if smp_tlb_epoch_changed(bus, start_tlbi_epoch) {
+            return 0;
+        }
+        record_tlb_aux_metadata(
+            cpu,
+            idx,
             va_page,
             pa_page,
-            ram_off: usize::MAX,
-            gen: cpu.tlb_gen,
+            usize::MAX,
             asid,
-            perms: res.perms,
-            global: res.global,
-            is_block: res.block_shift > page_shift,
-        };
-        cpu.set_non_global_tlb_slot(idx, !res.global);
+            res.perms,
+            res.global,
+            block_shift,
+        );
         cpu.fast_tlb[idx] = FastTlbEntry::empty();
         return 0;
     }
 
     let has_jit = cpu.pa_page_has_jit_code_with_bus(bus, pa_page, page_shift);
+    if smp_tlb_epoch_changed(bus, start_tlbi_epoch) {
+        return 0;
+    }
     if is_write && has_jit {
         // Must trap to exact SMC invalidation path outside the JIT block.
         return 0;
     }
 
-    // On a load miss, install read-only permissions into FastTlbEntry and defer
-    // dirty-page marking until an actual write miss occurs (preserves COW and SMC
-    // write traps while avoiding false dirty marks on read-only pages).
-    let fast_perms = if is_write {
+    // Mark writable RAM pages dirty immediately on first TLB fill (matching `translate_slow`)
+    // so subsequent stores to the same page hit Fast-TLB without a second page-table walk,
+    // while keeping `!HAS_JIT_CODE` SMC write traps intact.
+    if is_write || (res.perms & (PERM_EL0_W | PERM_EL1_W)) != 0 {
         bus.mark_ram_dirty(ram_off, page_size);
-        res.perms
-    } else {
-        res.perms & !(PERM_EL0_W | PERM_EL1_W)
-    };
+    }
 
-    cpu.tlb_aux[idx] = TlbAux {
+    record_tlb_aux_metadata(
+        cpu,
+        idx,
         va_page,
         pa_page,
         ram_off,
-        gen: cpu.tlb_gen,
         asid,
-        perms: res.perms,
-        global: res.global,
-        is_block: res.block_shift > page_shift,
-    };
-    cpu.set_non_global_tlb_slot(idx, !res.global);
+        res.perms,
+        res.global,
+        block_shift,
+    );
 
-    let host_ram_ptr = (bus.ram_raw_ptr() as usize).wrapping_add(ram_off) as u32;
+    let host_ram_addr = (bus.ram_raw_ptr() as usize).wrapping_add(ram_off);
+    let host_ram_ptr = crate::jit_abi::encode_fast_tlb_host_ptr(bus.ram_raw_ptr(), ram_off);
     let meta = tlb_gen_shifted
         | if has_jit { FAST_TLB_FLAG_HAS_JIT_CODE } else { 0 }
-        | encode_fast_tlb_perms(fast_perms);
+        | encode_fast_tlb_perms(res.perms);
     cpu.fast_tlb[idx] = FastTlbEntry {
         va_page: va_vpn,
         host_ram_ptr,
         meta,
     };
-    host_ram_ptr
+    host_ram_addr
 }
 
 #[cold]
@@ -745,6 +811,12 @@ pub fn fetch_insn_slow<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, pc: u64) -> Opt
     }
     let el = cpu.current_el();
     let tlb_mask = cpu.tlb_page_mask;
+    let start_tlbi_epoch = bus.smp_shared().map(|s| {
+        s.tlb_global_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    });
+    let mut can_cache_fetch = !bus.needs_immediate_safepoint()
+        && start_tlbi_epoch.is_none_or(|ep| ep == cpu.local_tlb_epoch);
     match translate(cpu, bus, pc, el, AccessType::Exec) {
         Ok((pa, ram_off)) => {
             if ram_off != usize::MAX {
@@ -758,15 +830,23 @@ pub fn fetch_insn_slow<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, pc: u64) -> Opt
                 } else {
                     tlb_mask
                 };
-                let sub_off = ((pa & tlb_mask) & !fmask) as usize;
-                cpu.fetch_page_mask = fmask;
-                cpu.fetch_va_page = pc & !fmask;
-                cpu.fetch_pa_page = pa & !fmask;
-                cpu.fetch_ram_off = ram_off + sub_off;
-                cpu.fetch_gen = cpu.tlb_gen;
-                cpu.fetch_el = el;
+                if can_cache_fetch && smp_tlb_epoch_changed(bus, start_tlbi_epoch) {
+                    can_cache_fetch = false;
+                }
                 let off = ram_off + (pc & tlb_mask) as usize;
-                Some(bus.ram_read_u32(off))
+                let word = bus.ram_read_u32(off);
+                if can_cache_fetch {
+                    let sub_off = ((pa & tlb_mask) & !fmask) as usize;
+                    cpu.fetch_page_mask = fmask;
+                    cpu.fetch_va_page = pc & !fmask;
+                    cpu.fetch_pa_page = pa & !fmask;
+                    cpu.fetch_ram_off = ram_off + sub_off;
+                    cpu.fetch_gen = cpu.tlb_gen;
+                    cpu.fetch_el = el;
+                } else {
+                    cpu.invalidate_fetch_cache();
+                }
+                Some(word)
             } else {
                 Some(bus.read_phys_u32(pa))
             }

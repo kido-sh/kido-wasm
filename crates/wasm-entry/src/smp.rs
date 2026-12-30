@@ -95,13 +95,6 @@ pub enum ActiveMachine {
 }
 
 impl ActiveMachine {
-    pub fn num_vcpus(&self) -> usize {
-        match self {
-            Self::Single(_) => 1,
-            Self::Smp(s) => s.num_vcpus,
-        }
-    }
-
     pub fn pc(&self) -> u64 {
         match self {
             Self::Single(m) => m.cpu.pc,
@@ -121,6 +114,21 @@ impl ActiveMachine {
             Self::Single(m) => m.bus.ram.len(),
             Self::Smp(s) => s.ram.len(),
         }
+    }
+
+    pub fn ramfb_direct_view(&self) -> Option<(kido_devices::uefi::RamfbConfig, usize, usize)> {
+        let (fb, ram) = match self {
+            Self::Single(m) => (m.ramfb()?, &m.bus.ram),
+            Self::Smp(s) => (s.ramfb()?, &s.ram),
+        };
+        let byte_len = fb.byte_len()?;
+        let off = usize::try_from(fb.addr.checked_sub(ram.base())?).ok()?;
+        let end = off.checked_add(byte_len)?;
+        if end > ram.len() {
+            return None;
+        }
+        let host_ptr = (ram.raw_ptr() as usize).checked_add(off)?;
+        Some((fb, host_ptr, byte_len))
     }
 
     pub fn step_batch(&mut self, max_steps: u64) -> StepOutcome {
@@ -232,6 +240,17 @@ impl ActiveMachine {
         match self {
             Self::Single(m) => m.metal_push_input_events(raw_events),
             Self::Smp(s) => s.metal_push_input_events(raw_events),
+        }
+    }
+
+    pub fn push_virtio_input_events(
+        &mut self,
+        profile: u8,
+        events: &[kido_devices::virtio::VirtioInputEvent],
+    ) -> bool {
+        match self {
+            Self::Single(m) => m.push_virtio_input_events(profile, events),
+            Self::Smp(s) => s.push_virtio_input_events(profile, events),
         }
     }
 

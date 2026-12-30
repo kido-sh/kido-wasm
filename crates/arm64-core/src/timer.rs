@@ -275,10 +275,6 @@ impl GenericTimer {
         self.virt.read_ctl(self.counter(insn_count))
     }
 
-    pub fn virt_tval(&self, insn_count: u64) -> u64 {
-        self.virt.read_tval(self.counter(insn_count))
-    }
-
     pub fn virt_cval(&self) -> u64 {
         self.virt.cval
     }
@@ -296,25 +292,12 @@ impl GenericTimer {
         self.virt.cval = val;
     }
 
-    pub fn phys_ctl(&self, insn_count: u64) -> u64 {
-        self.phys.read_ctl(self.counter(insn_count))
-    }
-
-    pub fn phys_tval(&self, insn_count: u64) -> u64 {
-        self.phys.read_tval(self.counter(insn_count))
-    }
-
     pub fn phys_cval(&self) -> u64 {
         self.phys.cval
     }
 
     pub fn write_phys_ctl(&mut self, val: u64) {
         self.phys.write_ctl(val);
-    }
-
-    pub fn write_phys_tval(&mut self, insn_count: u64, val: u64) {
-        let now = self.counter(insn_count);
-        self.phys.write_tval(now, val);
     }
 
     pub fn write_phys_cval(&mut self, val: u64) {

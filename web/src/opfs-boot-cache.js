@@ -247,9 +247,10 @@ export class OpfsBootCache {
 
   /**
    * Concurrently-safe read of a verified immutable raw-sparse KWSN snapshot.
-   * Returns `{ bytes: Uint8Array, readMs: number }` or `null` on miss/corruption.
+   * Rejects and evicts entries larger than `maxBytes` without reading them into memory.
+   * Returns `{ bytes: Uint8Array, readMs: number }` or `null` on miss/corruption/oversize.
    */
-  async readRawSnapshot(cacheKey) {
+  async readRawSnapshot(cacheKey, maxBytes = Infinity) {
     if (!this.dir) return null;
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     const key = sanitizeTag(cacheKey);
@@ -257,6 +258,10 @@ export class OpfsBootCache {
       const idx = await this._readIndexUnlocked();
       const rec = idx.entries[key];
       if (!rec || typeof rec.fileName !== "string" || !(rec.rawLen > 56)) {
+        return null;
+      }
+      if (Number.isFinite(maxBytes) && rec.rawLen > maxBytes) {
+        await this.deleteRawSnapshot(cacheKey);
         return null;
       }
       const fh = await this.dir.getFileHandle(rec.fileName);
@@ -285,6 +290,35 @@ export class OpfsBootCache {
       };
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Atomically evict a single raw-sparse KWSN snapshot entry from `index.json`
+   * and best-effort remove its underlying `.raw.kwsn` file if unreferenced.
+   */
+  async deleteRawSnapshot(cacheKey) {
+    if (!this.dir) return false;
+    const key = sanitizeTag(cacheKey);
+    try {
+      await withCacheLock(async () => {
+        const idx = await this._readIndexUnlocked();
+        const rec = idx.entries[key];
+        if (!rec) return;
+        delete idx.entries[key];
+        await this._writeIndexUnlocked(idx);
+        const referenced = new Set(Object.values(idx.entries).map((e) => e.fileName));
+        if (rec.fileName && !referenced.has(rec.fileName)) {
+          try {
+            await this.dir.removeEntry(rec.fileName);
+          } catch {
+            // Another tab may still hold an open read handle; next GC pass will remove it.
+          }
+        }
+      });
+      return true;
+    } catch {
+      return false;
     }
   }
 

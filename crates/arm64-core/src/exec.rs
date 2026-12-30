@@ -741,6 +741,35 @@ fn exec_dp_reg(cpu: &mut Cpu, insn: u32) {
     // op1 == 1, op2[3] == 0
     match op2 {
         0b0000 => {
+            // FlagM: SETF8 / SETF16 (0011_1010_0000_0000_0 sz 00_10_Rn_01101)
+            if (insn & 0xFFFF_BC1F) == 0x3A00_080D {
+                let rn = (insn >> 5) & 0x1F;
+                let xn = cpu.reg(rn);
+                let top = if (insn & 0x4000) != 0 { 15u32 } else { 7u32 };
+                let sign = ((xn >> top) & 1) != 0;
+                let next = ((xn >> (top + 1)) & 1) != 0;
+                let is_zero = (xn & ((2u64 << top) - 1)) == 0;
+                cpu.set_nzcv(sign, is_zero, cpu.flag_c(), sign ^ next);
+                cpu.pc = cpu.pc.wrapping_add(4);
+                return;
+            }
+            // FlagM: RMIF Xn, #shift, #mask (1011_1010_000_imm6_00001_Rn_0_mask4)
+            if (insn & 0xFFE0_7C10) == 0xBA00_0400 {
+                let rn = (insn >> 5) & 0x1F;
+                let shift = (insn >> 15) & 63;
+                let mask = insn & 0xF;
+                let rot = cpu.reg(rn).rotate_right(shift) as u32;
+                let old_nzcv = ((cpu.pstate >> 28) as u32) & 0xF;
+                let new_nzcv = (old_nzcv & !mask) | (rot & mask);
+                cpu.set_nzcv(
+                    (new_nzcv & 8) != 0,
+                    (new_nzcv & 4) != 0,
+                    (new_nzcv & 2) != 0,
+                    (new_nzcv & 1) != 0,
+                );
+                cpu.pc = cpu.pc.wrapping_add(4);
+                return;
+            }
             // Add/subtract with carry: ADC / ADCS / SBC / SBCS
             if ((insn >> 10) & 0x3F) != 0 {
                 undefined_insn(cpu, insn);
@@ -901,6 +930,7 @@ fn exec_dp_reg(cpu: &mut Cpu, insn: u32) {
                     0b001001 => shift_reg(lhs, 1, rhs as u32, sf), // LSRV
                     0b001010 => shift_reg(lhs, 2, rhs as u32, sf), // ASRV
                     0b001011 => shift_reg(lhs, 3, rhs as u32, sf), // RORV
+                    0b001100 if sf => 0,                           // PACGA pass-through (PAC disabled)
                     // CRC32B/H/W/X & CRC32CB/CH/CW/CX
                     0b010000..=0b010111 => {
                         let castagnoli = (opcode & 4) != 0;
@@ -1317,6 +1347,22 @@ fn exec_ldst_reg<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) {
     let rn = (insn >> 5) & 0x1F;
     let rt = insn & 0x1F;
 
+    // Check LDRAA / LDRAB (ARMv8.3-PAuth authenticated 64-bit load: 1111_1000_0M1S_imm9_W1_Rn_Rt)
+    if (insn & 0xFF20_0400) == 0xF820_0400 {
+        let sbit = ((insn >> 22) & 1) as u64;
+        let imm9 = ((insn >> 12) & 0x1FF) as u64;
+        let wb = ((insn >> 11) & 1) != 0;
+        let simm = sign_extend((sbit << 9) | imm9, 10);
+        let addr = cpu.reg_sp(rn).wrapping_add(simm.wrapping_shl(3));
+        let Some(val) = mmu::load_u64(cpu, bus, addr) else { return };
+        if wb {
+            cpu.set_reg_sp(rn, addr);
+        }
+        cpu.set_reg(rt, val);
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
     // Check LDAPR (ARMv8.3-RCPC: size 111000 101 11111 110000 Rn Rt) BEFORE LSE atomics!
     if !is_simd && !is_unsigned_imm && (insn & 0x3FFF_FC00) == 0x38BF_C000 {
         let addr = cpu.reg_sp(rn);
@@ -1342,7 +1388,7 @@ fn exec_ldst_reg<B: SystemBus>(cpu: &mut Cpu, bus: &mut B, insn: u32) {
         return;
     }
 
-    // Check LDAPUR / STLUR (ARMv8.4-RCPC2: size 011001 opc 0 imm9 00 Rn Rt) — not in this block
+    // Check LDAPUR / STLUR (ARMv8.4-RCPC2: size 011001 opc 0 imm9 00 Rn Rt) - not in this block
     if is_simd && cpu.check_fp_trapped() {
         return;
     }

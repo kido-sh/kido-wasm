@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   KIRITO_FEATURE,
   createJspiChunkFetcher,
+  detectBrowserChipName,
   probeRuntimeWasmFeatures,
   probeWasmJspi,
   probeWasmRelaxedSimdFma,
@@ -213,4 +214,54 @@ test("createJspiChunkFetcher integrates live with WebAssembly.Suspending and Web
   } finally {
     suspending = false;
   }
+});
+
+test("detectBrowserChipName resolves Client Hints fullVersionList and userAgent fallbacks", async () => {
+  const chromeChip = await detectBrowserChipName({
+    userAgentData: {
+      async getHighEntropyValues(keys) {
+        assert.deepEqual(keys, ["fullVersionList"]);
+        return {
+          fullVersionList: [
+            { brand: "Not/A)Brand", version: "8.0.0.0" },
+            { brand: "Chromium", version: "159.0.7200.12" },
+            { brand: "Google Chrome", version: "159.0.7200.12" },
+          ],
+        };
+      },
+    },
+    userAgent: "Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36",
+  });
+  assert.equal(chromeChip, "Google Chrome 159.0.7200.12");
+
+  const headlessChip = await detectBrowserChipName({
+    userAgentData: {
+      async getHighEntropyValues() {
+        return {
+          fullVersionList: [
+            { brand: "HeadlessChrome", version: "159.0.7200.5" },
+          ],
+        };
+      },
+    },
+  });
+  assert.equal(headlessChip, "Google Chrome 159.0.7200.5");
+
+  const edgeChip = await detectBrowserChipName({
+    userAgent: "Mozilla/5.0 Chrome/135.0.0.0 Safari/537.36 Edg/135.0.3179.54",
+  });
+  assert.equal(edgeChip, "Microsoft Edge 135.0.3179.54");
+
+  const safariChip = await detectBrowserChipName({
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.3 Safari/605.1.15",
+  });
+  assert.equal(safariChip, "Safari 19.3");
+
+  const firefoxChip = await detectBrowserChipName({
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:138.0) Gecko/20100101 Firefox/138.0",
+  });
+  assert.equal(firefoxChip, "Firefox 138.0");
+
+  const fallbackChip = await detectBrowserChipName({});
+  assert.equal(fallbackChip, "WebAssembly 64-bit");
 });

@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::sync::Condvar;
 use std::sync::{Mutex, OnceLock};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::time::{Duration, Instant};
 
 use crate::gic::{GicVersion, GIC_NUM_IRQS};
@@ -36,11 +36,13 @@ const SMP_WALL_QUANTUM_NS: u64 = 100_000;
 const SMP_WALL_LEAD_TICKS: u64 = TIMER_FREQ_HZ / 100;
 /// Minimum elapsed ns before advancing idle wall clock (1 us = 24 ticks, avoids sub-tick loss).
 const SMP_IDLE_MIN_NS: u64 = 1_000;
-/// Brief `WFE` futex sleep timeout on wasm32 atomics (20 us).
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+/// Brief `WFE` futex sleep timeout on wasm atomics (20 us).
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
 const SMP_WFE_WAIT_NS: u64 = 20_000;
 /// Bounded ring capacity for cross-core SMP JIT SMC invalidation events.
 const JIT_SMC_LOG_CAP: usize = 1024;
+/// Low-bit tag on `jit_smc_events` PA entries indicating a cross-half VA rebind (not guest SMC).
+pub const JIT_SMC_EVENT_REBIND_FLAG: u64 = 1;
 /// Maximum queued hot-page compile requests across all SMP vCPUs.
 const JIT_SMP_COMPILE_QUEUE_CAP: usize = 1024;
 
@@ -66,13 +68,13 @@ pub const PSCI_AFFINITY_OFF: u64 = 1;
 pub const PSCI_AFFINITY_ON_PENDING: u64 = 2;
 
 /// Native wakeup primitive pairing an `AtomicU32` futex word with a `Condvar`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 struct NativeWake {
     lock: Mutex<()>,
     cv: Condvar,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 impl NativeWake {
     fn new() -> Self {
         Self {
@@ -102,9 +104,9 @@ fn atomic_wait32(
     futex: &AtomicU32,
     expected: u32,
     timeout_ns: u64,
-    #[cfg(not(target_arch = "wasm32"))] native_wake: &NativeWake,
+    #[cfg(not(target_family = "wasm"))] native_wake: &NativeWake,
 ) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
     {
         if futex.load(Ordering::Acquire) != expected {
             return;
@@ -112,18 +114,25 @@ fn atomic_wait32(
         let ns_i64 = timeout_ns.min(i64::MAX as u64) as i64;
         // SAFETY: `futex` is a valid 4-byte aligned `AtomicU32` in shared linear memory.
         unsafe {
+            #[cfg(target_arch = "wasm32")]
             let _ = core::arch::wasm32::memory_atomic_wait32(
+                futex as *const AtomicU32 as *mut i32,
+                expected as i32,
+                ns_i64,
+            );
+            #[cfg(target_arch = "wasm64")]
+            let _ = core::arch::wasm64::memory_atomic_wait32(
                 futex as *const AtomicU32 as *mut i32,
                 expected as i32,
                 ns_i64,
             );
         }
     }
-    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
     {
         let _ = (futex, expected, timeout_ns);
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     {
         native_wake.wait_timeout(futex, expected, timeout_ns);
     }
@@ -133,20 +142,26 @@ fn atomic_wait32(
 #[inline]
 fn atomic_notify32(
     futex: &AtomicU32,
-    #[cfg(not(target_arch = "wasm32"))] native_wake: &NativeWake,
+    #[cfg(not(target_family = "wasm"))] native_wake: &NativeWake,
 ) {
     futex.fetch_add(1, Ordering::Release);
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
     {
         // SAFETY: `futex` is a valid 4-byte aligned `AtomicU32` in shared linear memory.
         unsafe {
+            #[cfg(target_arch = "wasm32")]
             let _ = core::arch::wasm32::memory_atomic_notify(
+                futex as *const AtomicU32 as *mut i32,
+                u32::MAX,
+            );
+            #[cfg(target_arch = "wasm64")]
+            let _ = core::arch::wasm64::memory_atomic_notify(
                 futex as *const AtomicU32 as *mut i32,
                 u32::MAX,
             );
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     {
         native_wake.notify_all();
     }
@@ -179,9 +194,9 @@ impl StripeLock {
             if spins < 64 {
                 std::hint::spin_loop();
             } else {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 std::thread::yield_now();
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(target_family = "wasm")]
                 std::hint::spin_loop();
             }
         }
@@ -603,6 +618,18 @@ impl SharedGic {
         }
     }
 
+    /// Latch an edge-triggered SPI (0-based -> INTID = spi + 32) for GICv2m MSI-X `SETSPI_NS`.
+    pub fn pulse_spi(&self, spi: u32) -> Option<usize> {
+        let spi_idx = spi as usize;
+        if spi_idx >= SPI_COUNT {
+            return None;
+        }
+        let w = spi_idx / 32;
+        let bit = 1u32 << (spi_idx % 32);
+        self.spi_pending[w].fetch_or(bit, Ordering::SeqCst);
+        Some(self.spi_wake_target(spi_idx))
+    }
+
     #[inline]
     fn grp0_enabled(&self, cpu_if: &GicCpuInterface) -> bool {
         (self.dist_ctlr.load(Ordering::Acquire) & 1) != 0 && (cpu_if.cpu_ctlr & 1) != 0
@@ -730,7 +757,7 @@ impl SharedGic {
                 if (prev & bit) != 0 {
                     continue;
                 }
-                rd.pending0.fetch_and(!bit, Ordering::Release);
+                rd.pending0.fetch_and(!bit, Ordering::SeqCst);
                 cpu_if.active_prios.push((intid, prio));
                 return intid as u64;
             } else {
@@ -742,7 +769,7 @@ impl SharedGic {
                     // Another vCPU claimed this 1-of-N SPI concurrently; rescan.
                     continue;
                 }
-                self.spi_pending[w].fetch_and(!bit, Ordering::Release);
+                self.spi_pending[w].fetch_and(!bit, Ordering::SeqCst);
                 cpu_if.active_prios.push((intid, prio));
                 return intid as u64;
             }
@@ -787,7 +814,7 @@ impl SharedGic {
         if irm {
             for (target, redist) in self.redist.iter().enumerate().take(self.num_vcpus) {
                 if target != sender_vcpu {
-                    redist.pending0.fetch_or(sgi_bit, Ordering::Release);
+                    redist.pending0.fetch_or(sgi_bit, Ordering::SeqCst);
                     woke_mask |= 1u32 << target;
                 }
             }
@@ -795,7 +822,7 @@ impl SharedGic {
             for (target, redist) in self.redist.iter().enumerate().take(self.num_vcpus) {
                 if (target_list & (1u32 << target)) != 0 {
                     // Self-IPI is explicitly permitted and required by XNU PDArmCPU.cpp:419-428.
-                    redist.pending0.fetch_or(sgi_bit, Ordering::Release);
+                    redist.pending0.fetch_or(sgi_bit, Ordering::SeqCst);
                     woke_mask |= 1u32 << target;
                 }
             }
@@ -1324,8 +1351,10 @@ pub struct VcpuControlBlock {
     pub pc_shared: AtomicU64,
     pub next_deadline_ticks: AtomicU64,
     /// Latest `jit_install_posted_seq` observed & installed by this secondary vCPU worker.
-    pub jit_install_seen_seq: AtomicU32,
-    #[cfg(not(target_arch = "wasm32"))]
+    pub jit_install_seen_seq: AtomicU64,
+    /// Latest `jit_smc_epoch` drained onto this vCPU's local JIT tables.
+    pub jit_smc_ack_epoch: AtomicU64,
+    #[cfg(not(target_family = "wasm"))]
     native_wake: NativeWake,
 }
 
@@ -1340,30 +1369,31 @@ impl VcpuControlBlock {
             insn_count_shared: AtomicU64::new(0),
             pc_shared: AtomicU64::new(0),
             next_deadline_ticks: AtomicU64::new(u64::MAX),
-            jit_install_seen_seq: AtomicU32::new(0),
-            #[cfg(not(target_arch = "wasm32"))]
+            jit_install_seen_seq: AtomicU64::new(0),
+            jit_smc_ack_epoch: AtomicU64::new(1),
+            #[cfg(not(target_family = "wasm"))]
             native_wake: NativeWake::new(),
         }
     }
 
     #[inline]
     pub fn wake(&self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         atomic_notify32(&self.wake_futex, &self.native_wake);
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         atomic_notify32(&self.wake_futex);
     }
 
     #[inline]
     pub fn wait_timeout_ns(&self, expected: u32, timeout_ns: u64) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         atomic_wait32(&self.wake_futex, expected, timeout_ns, &self.native_wake);
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         atomic_wait32(&self.wake_futex, expected, timeout_ns);
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
 #[link(wasm_import_module = "env")]
 extern "C" {
     /// Host monotonic elapsed milliseconds since a shared origin (`performance.timeOrigin + performance.now() - origin`).
@@ -1396,7 +1426,7 @@ pub struct SmpClock {
     /// True when browser host wall-clock pacing caps virtual time at 1.0x real time.
     wall_clock_enabled: AtomicBool,
     /// Reference epoch on native hosts.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     origin: Instant,
 }
 
@@ -1408,7 +1438,7 @@ impl SmpClock {
             last_wall_ns: AtomicU64::new(0),
             wasm_host_ns: AtomicU64::new(0),
             wall_clock_enabled: AtomicBool::new(false),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(target_family = "wasm"))]
             origin: Instant::now(),
         }
     }
@@ -1430,11 +1460,11 @@ impl SmpClock {
 
     #[inline]
     fn host_elapsed_ns(&self) -> u64 {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             self.origin.elapsed().as_nanos() as u64
         }
-        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
         {
             let ms = unsafe { host_now_ms() };
             if ms.is_finite() && ms > 0.0 {
@@ -1445,7 +1475,7 @@ impl SmpClock {
                 self.wasm_host_ns.load(Ordering::Relaxed)
             }
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
         {
             self.wasm_host_ns.load(Ordering::Relaxed)
         }
@@ -1694,6 +1724,21 @@ impl SmpClock {
     }
 }
 
+/// Bounded deduplicated diagnostic logs mirrored from all vCPUs on cold undef/sysreg traps.
+pub struct SmpDiagLogs {
+    pub undefs: Vec<(u64, u32)>,
+    pub unknown_sysregs: Vec<(u32, bool, u64)>,
+}
+
+impl SmpDiagLogs {
+    fn new() -> Self {
+        Self {
+            undefs: Vec::new(),
+            unknown_sysregs: Vec::new(),
+        }
+    }
+}
+
 /// Process-shared SMP coordination state shared across all `num_vcpus` workers/threads.
 pub struct SmpShared {
     pub num_vcpus: usize,
@@ -1711,7 +1756,7 @@ pub struct SmpShared {
     /// Number of vCPUs currently parked inside `wait_sev_brief` (checked lock-free by inline `STLR`/LSE).
     pub wfe_waiters: AtomicU32,
     /// Monotonic sequence bumped each time vCPU 0 broadcasts a compiled JIT page to secondary workers.
-    pub jit_install_posted_seq: AtomicU32,
+    pub jit_install_posted_seq: AtomicU64,
     /// Non-zero when snapshot / shutdown requests all vCPUs to pause at a safe barrier.
     pub pause_requested: AtomicU32,
     /// Non-zero when VM halted (`SYSTEM_OFF`, `SYSTEM_RESET`, stop requested).
@@ -1726,20 +1771,24 @@ pub struct SmpShared {
     pub stripes: Box<[StripeLock; STRIPED_LOCK_COUNT]>,
     /// Shared 4 KiB physical page JIT code presence bitmap (for cross-core Fast-TLB SMC trap).
     pub jit_code_bitmap: OnceLock<Vec<AtomicU64>>,
+    /// Shared 4 KiB physical page compiled VA-half bitmap (`1` = TTBR1 kernel half, `0` = TTBR0 user half).
+    pub jit_pa_kern_half_bitmap: OnceLock<Vec<AtomicU64>>,
     /// Shared 4 KiB physical page queued/compiled/no_jit bitmap (deduplicates across all 16 cores).
     pub jit_queued_bitmap: OnceLock<Vec<AtomicU64>>,
     /// Shared per-4K-page SMC invalidation count (thrash breaker: `> JIT_SMC_THRASH_LIMIT` -> `no_jit`).
     pub jit_smc_counts: OnceLock<Vec<AtomicU8>>,
     /// Global SMP SMC invalidation epoch (checked lock-free on every vCPU safepoint).
-    pub jit_smc_epoch: AtomicU32,
+    pub jit_smc_epoch: AtomicU64,
     /// Bounded ring of `(epoch, pa_4k)` invalidations so every secondary vCPU stays coherent.
-    pub jit_smc_events: Mutex<VecDeque<(u32, u64)>>,
-    /// Invalidated 4 KiB PAs (`u64::MAX` = flush all) awaiting JS table cleanup across workers.
-    pub jit_host_invalidations: Mutex<VecDeque<u64>>,
+    pub jit_smc_events: Mutex<VecDeque<(u64, u64)>>,
+    /// Invalidated `(inv_epoch, pa_4k)` entries (`pa_4k == u64::MAX` = flush all) awaiting JS table cleanup.
+    pub jit_host_invalidations: Mutex<VecDeque<(u64, u64)>>,
     /// Deduplicated hot-page compile requests `(pa_4k, va_4k, entry_off)` from ANY vCPU.
     pub jit_compile_queue: Mutex<VecDeque<(u64, u64, u32)>>,
     /// Edge-triggered wakeup hint telling vCPU 0 to yield its current batch for `pollJitRuntime()`.
     pub jit_compile_yield_hint: AtomicU32,
+    /// Non-zero when PL011 TX FIFO has unread console bytes (avoids locking `devices` every slice).
+    pub console_tx_pending: AtomicU32,
     /// Aggregate SMP JIT telemetry counters.
     pub jit_blocks_compiled: AtomicU64,
     pub jit_insns_executed: AtomicU64,
@@ -1751,6 +1800,12 @@ pub struct SmpShared {
     pub hidden_min_wait_ns: AtomicU64,
     /// Non-zero when host defers cold JIT compilation during sustained idle or hidden sleep.
     pub jit_compile_paused: AtomicU32,
+    /// Count of deduplicated undefined-instruction traps observed across all vCPUs.
+    pub undef_log_count: AtomicU32,
+    /// Count of deduplicated unknown system register accesses observed across all vCPUs.
+    pub unknown_sysreg_count: AtomicU32,
+    /// Cold lock holding deduplicated undef / unknown-sysreg records for host telemetry.
+    pub diag_logs: Mutex<SmpDiagLogs>,
 }
 
 impl SmpShared {
@@ -1779,7 +1834,7 @@ impl SmpShared {
             tlb_ring: Mutex::new(TlbShootdownRing::new()),
             sev_epoch: AtomicU32::new(0),
             wfe_waiters: AtomicU32::new(0),
-            jit_install_posted_seq: AtomicU32::new(0),
+            jit_install_posted_seq: AtomicU64::new(0),
             pause_requested: AtomicU32::new(0),
             halt_requested: AtomicU32::new(0),
             halt_code: AtomicU32::new(0),
@@ -1787,13 +1842,15 @@ impl SmpShared {
             fast_forward_all_wfi: AtomicU32::new(0),
             stripes,
             jit_code_bitmap: OnceLock::new(),
+            jit_pa_kern_half_bitmap: OnceLock::new(),
             jit_queued_bitmap: OnceLock::new(),
             jit_smc_counts: OnceLock::new(),
-            jit_smc_epoch: AtomicU32::new(1),
+            jit_smc_epoch: AtomicU64::new(1),
             jit_smc_events: Mutex::new(VecDeque::new()),
             jit_host_invalidations: Mutex::new(VecDeque::new()),
             jit_compile_queue: Mutex::new(VecDeque::new()),
             jit_compile_yield_hint: AtomicU32::new(0),
+            console_tx_pending: AtomicU32::new(0),
             jit_blocks_compiled: AtomicU64::new(0),
             jit_insns_executed: AtomicU64::new(0),
             interp_insns_executed: AtomicU64::new(0),
@@ -1802,7 +1859,89 @@ impl SmpShared {
             wfi_idle_count: AtomicU64::new(0),
             hidden_min_wait_ns: AtomicU64::new(0),
             jit_compile_paused: AtomicU32::new(0),
+            undef_log_count: AtomicU32::new(0),
+            unknown_sysreg_count: AtomicU32::new(0),
+            diag_logs: Mutex::new(SmpDiagLogs::new()),
         }
+    }
+
+    /// Mirror newly recorded cold undefined-instruction or unknown-sysreg entries from `cpu`.
+    /// Fast path performs two integer comparisons with zero atomics or locks.
+    #[inline]
+    pub fn sync_diag_logs(
+        &self,
+        cpu: &crate::Cpu,
+        synced_undefs: &mut usize,
+        synced_sysregs: &mut usize,
+    ) {
+        if cpu.undef_log.len() <= *synced_undefs && cpu.unknown_sysregs.len() <= *synced_sysregs {
+            return;
+        }
+        self.sync_diag_logs_cold(cpu, synced_undefs, synced_sysregs);
+    }
+
+    #[cold]
+    fn sync_diag_logs_cold(
+        &self,
+        cpu: &crate::Cpu,
+        synced_undefs: &mut usize,
+        synced_sysregs: &mut usize,
+    ) {
+        let mut logs = self.diag_logs.lock().unwrap_or_else(|e| e.into_inner());
+        if cpu.undef_log.len() > *synced_undefs {
+            for &(pc, insn) in &cpu.undef_log[*synced_undefs..] {
+                if logs.undefs.len() < 64 && !logs.undefs.iter().any(|&(_, i)| i == insn) {
+                    logs.undefs.push((pc, insn));
+                }
+            }
+            *synced_undefs = cpu.undef_log.len();
+            self.undef_log_count
+                .store(logs.undefs.len() as u32, Ordering::Release);
+        }
+        if cpu.unknown_sysregs.len() > *synced_sysregs {
+            for &(key, is_write, pc) in &cpu.unknown_sysregs[*synced_sysregs..] {
+                if logs.unknown_sysregs.len() < 128
+                    && !logs
+                        .unknown_sysregs
+                        .iter()
+                        .any(|&(k, w, _)| k == key && w == is_write)
+                {
+                    logs.unknown_sysregs.push((key, is_write, pc));
+                }
+            }
+            *synced_sysregs = cpu.unknown_sysregs.len();
+            self.unknown_sysreg_count
+                .store(logs.unknown_sysregs.len() as u32, Ordering::Release);
+        }
+    }
+
+    /// Clear mirrored diagnostic logs on full VM boot/reset.
+    pub fn clear_diag_logs(&self) {
+        let mut logs = self.diag_logs.lock().unwrap_or_else(|e| e.into_inner());
+        logs.undefs.clear();
+        logs.unknown_sysregs.clear();
+        self.undef_log_count.store(0, Ordering::Release);
+        self.unknown_sysreg_count.store(0, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn diag_undef_count(&self) -> u32 {
+        self.undef_log_count.load(Ordering::Acquire)
+    }
+
+    pub fn diag_undef_entry(&self, idx: usize) -> Option<(u64, u32)> {
+        let logs = self.diag_logs.lock().unwrap_or_else(|e| e.into_inner());
+        logs.undefs.get(idx).copied()
+    }
+
+    #[inline]
+    pub fn diag_unknown_sysreg_count(&self) -> u32 {
+        self.unknown_sysreg_count.load(Ordering::Acquire)
+    }
+
+    pub fn diag_unknown_sysreg_entry(&self, idx: usize) -> Option<(u32, bool, u64)> {
+        let logs = self.diag_logs.lock().unwrap_or_else(|e| e.into_inner());
+        logs.unknown_sysregs.get(idx).copied()
     }
 
     /// Initialize shared 4 KiB physical page JIT bitmaps & thrash counters for `ram_bytes`.
@@ -1811,6 +1950,9 @@ impl SmpShared {
         let words = num_4k.div_ceil(64);
         let _ = self
             .jit_code_bitmap
+            .get_or_init(|| (0..words).map(|_| AtomicU64::new(0)).collect());
+        let _ = self
+            .jit_pa_kern_half_bitmap
             .get_or_init(|| (0..words).map(|_| AtomicU64::new(0)).collect());
         let _ = self
             .jit_queued_bitmap
@@ -1827,6 +1969,11 @@ impl SmpShared {
                 w.store(0, Ordering::Release);
             }
         }
+        if let Some(bm) = self.jit_pa_kern_half_bitmap.get() {
+            for w in bm {
+                w.store(0, Ordering::Release);
+            }
+        }
         if let Some(bm) = self.jit_queued_bitmap.get() {
             for w in bm {
                 w.store(0, Ordering::Release);
@@ -1837,14 +1984,6 @@ impl SmpShared {
                 c.store(0, Ordering::Relaxed);
             }
         }
-        self.jit_smc_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.jit_host_invalidations
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
         self.jit_compile_queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1859,7 +1998,153 @@ impl SmpShared {
         self.interp_insns_executed.store(0, Ordering::Relaxed);
         self.jit_invalidations_total.store(0, Ordering::Relaxed);
         self.tlb_misses_total.store(0, Ordering::Relaxed);
-        self.jit_smc_epoch.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut ev = self
+                .jit_smc_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut inv = self
+                .jit_host_invalidations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let new_epoch = self.jit_smc_epoch.load(Ordering::Relaxed).saturating_add(1);
+            ev.clear();
+            ev.push_back((new_epoch, u64::MAX));
+            inv.clear();
+            self.jit_smc_epoch.store(new_epoch, Ordering::Release);
+        }
+    }
+
+    /// Read the globally recorded VA-half bit for compiled physical page `pa_4k`
+    /// (`true` = TTBR1 kernel half, `false` = TTBR0 user half).
+    #[inline]
+    pub fn jit_pa_is_kern_half(&self, pa_4k: u64, ram_base: u64) -> bool {
+        let Some(bm) = self.jit_pa_kern_half_bitmap.get() else {
+            return false;
+        };
+        let Some(off) = pa_4k.checked_sub(ram_base) else {
+            return false;
+        };
+        let p4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
+        let word = p4k >> 6;
+        if word >= bm.len() {
+            return false;
+        }
+        (bm[word].load(Ordering::Acquire) & (1u64 << (p4k & 63))) != 0
+    }
+
+    /// Record the globally compiled VA-half bit for physical page `pa_4k`.
+    #[inline]
+    pub fn set_jit_pa_kern_half(&self, pa_4k: u64, ram_base: u64, is_kern: bool) {
+        let Some(bm) = self.jit_pa_kern_half_bitmap.get() else {
+            return;
+        };
+        let Some(off) = pa_4k.checked_sub(ram_base) else {
+            return;
+        };
+        let p4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
+        let word = p4k >> 6;
+        if word >= bm.len() {
+            return;
+        }
+        let bit = 1u64 << (p4k & 63);
+        if is_kern {
+            bm[word].fetch_or(bit, Ordering::Release);
+        } else {
+            bm[word].fetch_and(!bit, Ordering::Release);
+        }
+    }
+
+    /// Record that `vcpu_id` has drained all local JIT SMC invalidations through `epoch`.
+    #[inline]
+    pub fn ack_jit_smc_epoch(&self, vcpu_id: usize, epoch: u64) {
+        if vcpu_id >= self.num_vcpus {
+            return;
+        }
+        let ack = &self.vcpus[vcpu_id].jit_smc_ack_epoch;
+        if ack.load(Ordering::Relaxed) >= epoch {
+            return;
+        }
+        ack.fetch_max(epoch, Ordering::AcqRel);
+    }
+
+    /// Return `true` iff every vCPU has drained cross-core JIT SMC invalidations through
+    /// `min_smc_epoch` (when non-zero) and every secondary worker has processed installs
+    /// through `min_install_seq` (when non-zero). Both counters start at 1 / increment from 0
+    /// as monotonic 64-bit integers and never wrap back to 0.
+    #[inline]
+    pub fn all_vcpus_synced_jit_smc(&self, min_smc_epoch: u64, min_install_seq: u64) -> bool {
+        if min_smc_epoch != 0 {
+            for vcpu in self.vcpus.iter().take(self.num_vcpus) {
+                if vcpu.jit_smc_ack_epoch.load(Ordering::Acquire) < min_smc_epoch {
+                    return false;
+                }
+            }
+        }
+        if min_install_seq != 0 {
+            for vcpu in self.vcpus.iter().take(self.num_vcpus).skip(1) {
+                if vcpu.jit_install_seen_seq.load(Ordering::Acquire) < min_install_seq {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Publish a cross-core JIT invalidation event for a cross-half VA rebind of `pa_4k`
+    /// without clearing `jit_code_bitmap` write protection or incrementing `jit_smc_counts`.
+    /// Also enqueues `(new_epoch, pa_4k)` into `jit_host_invalidations` so host JS retires
+    /// old-half records cleanly even if the new-half registration subsequently aborts.
+    pub fn record_jit_rebind_invalidation(&self, pa: u64) -> u64 {
+        let pa_4k = pa & !0xFFF;
+        let tagged_pa = pa_4k | JIT_SMC_EVENT_REBIND_FLAG;
+        let mut ev = self
+            .jit_smc_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut inv = self
+            .jit_host_invalidations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = self.jit_smc_epoch.load(Ordering::Relaxed).saturating_add(1);
+        if ev.len() >= JIT_SMC_LOG_CAP {
+            ev.pop_front();
+        }
+        ev.push_back((next, tagged_pa));
+        inv.push_back((next, pa_4k));
+        self.jit_smc_epoch.store(next, Ordering::Release);
+        next
+    }
+
+    /// Return `true` if `pa_4k` (or all pages) was invalidated or cross-half rebound strictly
+    /// after `since_epoch` (or conservatively `true` if the event ring overflowed past `since_epoch`).
+    /// Used exclusively to gate delayed secondary worker installs (never to retire live slots).
+    pub fn pa_invalidated_since(&self, pa: u64, since_epoch: u64) -> bool {
+        let pa_4k = pa & !0xFFF;
+        if self.jit_smc_epoch.load(Ordering::Acquire) <= since_epoch {
+            return false;
+        }
+        let ev = self
+            .jit_smc_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let latest = self.jit_smc_epoch.load(Ordering::Acquire);
+        if latest <= since_epoch {
+            return false;
+        }
+        let missed = latest - since_epoch;
+        if ev.is_empty() || missed > (ev.len() as u64) {
+            return true;
+        }
+        let start_idx = ev.len() - (missed as usize);
+        let mut expected_ep = since_epoch.saturating_add(1);
+        for &(ep, raw_pa) in ev.iter().skip(start_idx) {
+            if ep != expected_ep || raw_pa == u64::MAX || (raw_pa & !0xFFF) == pa_4k {
+                return true;
+            }
+            expected_ep = expected_ep.saturating_add(1);
+        }
+        false
     }
 
     #[inline(always)]
@@ -1884,22 +2169,64 @@ impl SmpShared {
         (bm[word].load(Ordering::Acquire) & mask) != 0
     }
 
+    /// Mark `pa_4k` as holding compiled JIT code in the shared bitmaps and return `true`
+    /// if the page was already marked compiled before this call.
     #[inline]
-    pub fn mark_jit_page_compiled(&self, pa_4k: u64, ram_base: u64) {
+    pub fn mark_jit_page_compiled(&self, pa_4k: u64, ram_base: u64) -> bool {
+        let Some(off) = pa_4k.checked_sub(ram_base) else {
+            return false;
+        };
+        let p4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
+        let word = p4k >> 6;
+        let bit = 1u64 << (p4k & 63);
+        let was_compiled = if let Some(bm) = self.jit_code_bitmap.get() {
+            if word < bm.len() {
+                (bm[word].fetch_or(bit, Ordering::AcqRel) & bit) != 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if let Some(qb) = self.jit_queued_bitmap.get() {
+            if word < qb.len() {
+                qb[word].fetch_or(bit, Ordering::Release);
+            }
+        }
+        was_compiled
+    }
+
+    /// Roll back a tentative `mark_jit_page_compiled` when pre-install verification aborts.
+    /// Only clears `jit_queued_bitmap` if this call actually cleared `jit_code_bitmap`
+    /// (preserving thrash state if a concurrent peer SMC already invalidated the page).
+    #[inline]
+    pub fn unmark_jit_page_aborted(&self, pa_4k: u64, ram_base: u64) {
         let Some(off) = pa_4k.checked_sub(ram_base) else {
             return;
         };
         let p4k = (off >> JIT_CODE_PAGE_SHIFT) as usize;
         let word = p4k >> 6;
         let bit = 1u64 << (p4k & 63);
-        if let Some(bm) = self.jit_code_bitmap.get() {
+        let cleared = if let Some(bm) = self.jit_code_bitmap.get() {
             if word < bm.len() {
-                bm[word].fetch_or(bit, Ordering::Release);
+                (bm[word].fetch_and(!bit, Ordering::AcqRel) & bit) != 0
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if !cleared {
+            return;
         }
-        if let Some(qb) = self.jit_queued_bitmap.get() {
-            if word < qb.len() {
-                qb[word].fetch_or(bit, Ordering::Release);
+        let thrashing = self.jit_smc_counts.get().is_some_and(|cnts| {
+            p4k < cnts.len() && cnts[p4k].load(Ordering::Relaxed) > JIT_SMC_THRASH_LIMIT
+        });
+        if !thrashing {
+            if let Some(qb) = self.jit_queued_bitmap.get() {
+                if word < qb.len() {
+                    qb[word].fetch_and(!bit, Ordering::Release);
+                }
             }
         }
     }
@@ -1975,23 +2302,22 @@ impl SmpShared {
             }
         }
         let pa_4k = pa & !0xFFF;
-        let new_epoch = self.jit_smc_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         {
             let mut ev = self
                 .jit_smc_events
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if ev.len() >= JIT_SMC_LOG_CAP {
-                ev.pop_front();
-            }
-            ev.push_back((new_epoch, pa_4k));
-        }
-        {
             let mut inv = self
                 .jit_host_invalidations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            inv.push_back(pa_4k);
+            let next = self.jit_smc_epoch.load(Ordering::Relaxed).saturating_add(1);
+            if ev.len() >= JIT_SMC_LOG_CAP {
+                ev.pop_front();
+            }
+            ev.push_back((next, pa_4k));
+            inv.push_back((next, pa_4k));
+            self.jit_smc_epoch.store(next, Ordering::Release);
         }
         self.jit_invalidations_total.fetch_add(1, Ordering::Relaxed);
         self.wake_vcpu(0);
@@ -2033,25 +2359,59 @@ impl SmpShared {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.jit_compile_yield_hint.store(0, Ordering::Release);
-        let new_epoch = self.jit_smc_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         {
             let mut ev = self
                 .jit_smc_events
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            ev.clear();
-            ev.push_back((new_epoch, u64::MAX));
-        }
-        {
             let mut inv = self
                 .jit_host_invalidations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let next = self.jit_smc_epoch.load(Ordering::Relaxed).saturating_add(1);
+            ev.clear();
+            ev.push_back((next, u64::MAX));
             inv.clear();
-            inv.push_back(u64::MAX);
+            inv.push_back((next, u64::MAX));
+            self.jit_smc_epoch.store(next, Ordering::Release);
         }
         self.jit_invalidations_total.fetch_add(1, Ordering::Relaxed);
         self.wake_vcpu(0);
+    }
+
+    /// Drain all cross-core JIT SMC invalidation events strictly after `from_epoch` into `out`.
+    /// Returns `(latest_epoch, flush_all)`:
+    /// - When `flush_all` is `true`, `out` is cleared and the caller must flush all local JIT code.
+    /// - When `flush_all` is `false`, `out` contains every invalidated 4 KiB PA up to `latest_epoch`.
+    pub fn drain_jit_smc_events(&self, from_epoch: u64, out: &mut Vec<u64>) -> (u64, bool) {
+        out.clear();
+        let observed = self.jit_smc_epoch.load(Ordering::Acquire);
+        if observed <= from_epoch {
+            return (observed, false);
+        }
+        let ev = self
+            .jit_smc_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let latest = self.jit_smc_epoch.load(Ordering::Acquire);
+        if latest <= from_epoch {
+            return (latest, false);
+        }
+        let missed = latest - from_epoch;
+        if ev.is_empty() || missed > (ev.len() as u64) {
+            return (latest, true);
+        }
+        let start_idx = ev.len() - (missed as usize);
+        let mut expected_ep = from_epoch.saturating_add(1);
+        for &(ep, pa_4k) in ev.iter().skip(start_idx) {
+            if ep != expected_ep || pa_4k == u64::MAX {
+                out.clear();
+                return (latest, true);
+            }
+            out.push(pa_4k);
+            expected_ep = expected_ep.saturating_add(1);
+        }
+        (latest, false)
     }
 
     /// Return true if any JIT compile or host invalidation item awaits vCPU 0's `pollJitRuntime()`.
@@ -2181,28 +2541,63 @@ impl SmpShared {
             .fetch_and(!(1u32 << vcpu_id), Ordering::SeqCst);
     }
 
-    /// Broadcast a cross-vCPU TLB / instruction-cache invalidation (`TLBI *IS` / `IC *IS`).
-    /// Returns the new epoch that other running vCPUs must acknowledge on `DSB ISH`.
-    #[inline]
-    pub fn broadcast_tlb_invalidation(&self, sender_vcpu: usize) -> u64 {
-        self.broadcast_tlb_op(sender_vcpu, TlbShootdownOp::All)
+    /// Broadcast a granular cross-vCPU TLB / IC shootdown operation (`Va`, `Asid`, `IcSync`, `ProtectPa`, `All`).
+    ///
+    /// Writes the ring slot BEFORE publishing `tlb_global_epoch` so concurrent readers never observe
+    /// an epoch whose slot is still unpopulated. Does NOT advance `tlb_ack_epoch`; callers that execute
+    /// on a running vCPU must apply local ops first and then update `tlb_ack_epoch` (or use
+    /// `broadcast_tlb_op_and_drain`).
+    pub fn broadcast_tlb_op(&self, op: TlbShootdownOp) -> u64 {
+        let mut ring = self.tlb_ring.lock().unwrap_or_else(|e| e.into_inner());
+        let new_epoch = self.tlb_global_epoch.load(Ordering::Acquire) + 1;
+        ring.entries[(new_epoch as usize) & (TLBI_RING_SIZE - 1)] = (new_epoch, op);
+        self.tlb_global_epoch.store(new_epoch, Ordering::SeqCst);
+        new_epoch
     }
 
-    /// Broadcast a granular cross-vCPU TLB / IC shootdown operation (`Va`, `Asid`, `IcSync`, `ProtectPa`, `All`).
-    pub fn broadcast_tlb_op(&self, sender_vcpu: usize, op: TlbShootdownOp) -> u64 {
+    /// Atomically drain any peer shootdowns in `(from_epoch + 1)..=prev_global` AND publish `op`
+    /// as `prev_global + 1` under the ring lock.
+    ///
+    /// Returns `(new_epoch, overflow)`:
+    /// - If `overflow == false`, `out_intervening` contains every peer op strictly between
+    ///   `from_epoch` and `new_epoch`; the caller must apply `out_intervening` followed by `op`
+    ///   before updating `local_tlb_epoch` and `tlb_ack_epoch` to `new_epoch`.
+    /// - If `overflow == true`, the caller must run `flush_tlb_all()` before updating epochs to `new_epoch`.
+    pub fn broadcast_tlb_op_and_drain(
+        &self,
+        from_epoch: u64,
+        op: TlbShootdownOp,
+        out_intervening: &mut Vec<TlbShootdownOp>,
+    ) -> (u64, bool) {
+        out_intervening.clear();
         let mut ring = self.tlb_ring.lock().unwrap_or_else(|e| e.into_inner());
-        let new_epoch = self.tlb_global_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let prev = self.tlb_global_epoch.load(Ordering::Acquire);
+        let mut overflow = false;
+        if prev != from_epoch {
+            if prev < from_epoch || prev.saturating_sub(from_epoch) > (TLBI_RING_SIZE as u64) {
+                overflow = true;
+            } else {
+                for ep in (from_epoch + 1)..=prev {
+                    let (slot_ep, prev_op) = ring.entries[(ep as usize) & (TLBI_RING_SIZE - 1)];
+                    if slot_ep != ep {
+                        out_intervening.clear();
+                        overflow = true;
+                        break;
+                    }
+                    out_intervening.push(prev_op);
+                }
+            }
+        }
+        let new_epoch = prev + 1;
         ring.entries[(new_epoch as usize) & (TLBI_RING_SIZE - 1)] = (new_epoch, op);
-        drop(ring);
-        self.vcpus[sender_vcpu]
-            .tlb_ack_epoch
-            .store(new_epoch, Ordering::Release);
-        new_epoch
+        self.tlb_global_epoch.store(new_epoch, Ordering::SeqCst);
+        (new_epoch, overflow)
     }
 
     /// Drain all granular shootdown operations in `(from_epoch + 1)..=cur_epoch` into `out`.
     /// Returns `Some(cur_epoch)` if all ops were replayed cleanly, or `None` on ring overflow
-    /// (caller must fall back to `flush_tlb_all()` and advance `local_tlb_epoch` to `tlb_global_epoch`).
+    /// (caller must fall back to `flush_tlb_all()` and advance `local_tlb_epoch` to the epoch
+    /// read BEFORE `flush_tlb_all()`).
     pub fn drain_tlb_ops(
         &self,
         from_epoch: u64,
@@ -2235,18 +2630,33 @@ impl SmpShared {
     /// Complete a `DSB ISH` barrier after `TLBI *IS`, waiting until all other currently-running
     /// vCPUs have observed `need_epoch`. WFI/OFF/paused vCPUs are skipped (they flush on wake).
     /// Also services incoming shootdowns from peer vCPUs to guarantee deadlock freedom.
-    pub fn wait_tlb_shootdown<F: FnMut()>(&self, self_vcpu: usize, need_epoch: u64, mut flush_local: F) {
+    ///
+    /// `flush_local` returns `Some(applied_epoch)` after applying local shootdowns up through
+    /// `applied_epoch`, or `None` when called on behalf of a non-running vCPU (such as host-side
+    /// JIT page protection outside `step_batch`), in which case `tlb_ack_epoch` is NOT advanced.
+    pub fn wait_tlb_shootdown<F: FnMut() -> Option<u64>>(
+        &self,
+        self_vcpu: usize,
+        need_epoch: u64,
+        mut flush_local: F,
+    ) {
         let self_bit = 1u32 << self_vcpu;
+        let mut can_flush_local = true;
         let mut spins = 0u32;
         loop {
             // Service any newer concurrent TLBI from peer vCPUs to prevent mutual deadlock!
-            let cur_global = self.tlb_global_epoch.load(Ordering::SeqCst);
-            let my_ack = self.vcpus[self_vcpu].tlb_ack_epoch.load(Ordering::Relaxed);
-            if cur_global > my_ack {
-                flush_local();
-                self.vcpus[self_vcpu]
-                    .tlb_ack_epoch
-                    .store(cur_global, Ordering::Release);
+            if can_flush_local {
+                let cur_global = self.tlb_global_epoch.load(Ordering::SeqCst);
+                let my_ack = self.vcpus[self_vcpu].tlb_ack_epoch.load(Ordering::Relaxed);
+                if cur_global > my_ack {
+                    if let Some(applied_ep) = flush_local() {
+                        self.vcpus[self_vcpu]
+                            .tlb_ack_epoch
+                            .store(applied_ep, Ordering::Release);
+                    } else {
+                        can_flush_local = false;
+                    }
+                }
             }
 
             if self.halt_requested.load(Ordering::Acquire) != 0
@@ -2276,9 +2686,9 @@ impl SmpShared {
             if spins < 256 {
                 std::hint::spin_loop();
             } else {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_family = "wasm"))]
                 std::thread::yield_now();
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(target_family = "wasm")]
                 std::hint::spin_loop();
             }
         }
@@ -2361,7 +2771,7 @@ impl SmpShared {
     #[inline]
     pub fn signal_sev(&self) {
         self.sev_epoch.fetch_add(1, Ordering::Release);
-        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
         atomic_notify32(&self.sev_epoch);
     }
 
@@ -2369,16 +2779,16 @@ impl SmpShared {
     #[inline]
     pub fn wait_sev_brief(&self) {
         self.wfe_waiters.fetch_add(1, Ordering::SeqCst);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(target_family = "wasm"))]
         {
             std::thread::yield_now();
         }
-        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
         {
             let seen = self.sev_epoch.load(Ordering::Acquire);
             atomic_wait32(&self.sev_epoch, seen, SMP_WFE_WAIT_NS);
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
         {
             std::hint::spin_loop();
         }

@@ -6,8 +6,11 @@
 pub mod abi;
 pub mod cfg;
 pub mod compile;
+pub mod crypto;
 pub mod decode;
+pub mod flags;
 pub mod fp_simd;
+pub mod mem;
 pub mod wasm_emit;
 
 pub use abi::{

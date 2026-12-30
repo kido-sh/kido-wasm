@@ -1,15 +1,20 @@
 pub mod boot;
 pub mod memory;
 pub mod pci;
+pub mod pci_msi;
 pub mod pl011;
 pub mod pl031;
 pub mod smp;
+pub mod uefi;
 pub mod virtio;
 
 pub use smp::{SmpMachine, SmpMachineStateSnapshot, SmpVcpuBus, VcpuSnapshot};
 
 #[cfg(test)]
 mod tests;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use kido_arm64_core::{
     Cpu, CpuSnapshot, GicSnapshot, GicV2, GicVersion, StepOutcome, SystemBus, GICC_BASE, GICC_SIZE,
@@ -23,11 +28,33 @@ use crate::boot::{
 };
 use crate::memory::{GuestRam, RAM_BASE};
 use crate::pci::{PciBus, PciBusSnapshot, ShmBarConfig};
+use crate::pci_msi::{
+    Gicv2mFrame, MsiBackend, GICV2M_SIZE, GICV2M_SPI_BASE_INTID, UEFI_GICV2M_BASE,
+};
 use crate::pl011::{Pl011, Pl011Snapshot};
 use crate::pl031::{Pl031, Pl031Snapshot};
+use crate::uefi::{
+    build_uefi_fdt, RamfbConfig, UefiFdtConfig, UefiPlatform, FW_CFG_BASE, FW_CFG_SIZE,
+    PFLASH0_BASE, PFLASH1_BASE, PFLASH_SIZE,
+};
 use crate::virtio::blk::{BlockBackend, VirtioBlk};
 use crate::virtio::pci::VirtioPciDevice;
 use crate::virtio::{VirtioDevice, VirtioMetalSnapshot, VirtioNetSnapshot};
+
+struct BitmaskMsiBackend {
+    pending: Arc<AtomicU64>,
+}
+
+impl MsiBackend for BitmaskMsiBackend {
+    fn inject_msi_spi(&self, spi: u32) {
+        let base_spi = GICV2M_SPI_BASE_INTID - 32;
+        if let Some(bit) = spi.checked_sub(base_spi) {
+            if bit < 64 {
+                self.pending.fetch_or(1u64 << bit, Ordering::Release);
+            }
+        }
+    }
+}
 
 /// Complete serializable machine state (excluding Guest RAM, which is stored sparsely).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +75,9 @@ pub struct MachineBus {
     pub pl011: Pl011,
     pub pl031: Pl031,
     pub pci: PciBus,
+    pub gicv2m: Option<Arc<Gicv2mFrame>>,
+    pub msi_pending_spis: Arc<AtomicU64>,
+    pub uefi: Option<UefiPlatform>,
     pub ecam: EcamLayout,
     /// Elapsed virtual seconds updated from timer counter before each batch.
     pub elapsed_secs: u64,
@@ -78,6 +108,9 @@ impl MachineBus {
             pl011: Pl011::new(),
             pl031: Pl031::new(epoch_secs),
             pci: PciBus::new(),
+            gicv2m: None,
+            msi_pending_spis: Arc::new(AtomicU64::new(0)),
+            uefi: None,
             ecam: ecam_layout_for_pa_bits(40),
             elapsed_secs: 0,
             yield_requested: false,
@@ -93,6 +126,13 @@ impl MachineBus {
         let pci_levels = self.pci.intx_spi_levels();
         for (i, &asserted) in pci_levels.iter().enumerate() {
             self.gic.set_spi_level(3 + i as u32, asserted);
+        }
+        let mut pending_msi = self.msi_pending_spis.swap(0, Ordering::AcqRel);
+        let base_spi = GICV2M_SPI_BASE_INTID - 32;
+        while pending_msi != 0 {
+            let tz = pending_msi.trailing_zeros();
+            pending_msi &= pending_msi - 1;
+            self.gic.pulse_spi(base_spi + tz);
         }
     }
 
@@ -149,6 +189,17 @@ impl SystemBus for MachineBus {
         if !matches!(size, 1 | 2 | 4 | 8) {
             return 0;
         }
+        if let Some(ref mut uefi) = self.uefi {
+            if let Some(off) = Self::in_range(addr, size, PFLASH0_BASE, PFLASH_SIZE) {
+                return uefi.pflash0.read(off, size);
+            }
+            if let Some(off) = Self::in_range(addr, size, PFLASH1_BASE, PFLASH_SIZE) {
+                return uefi.pflash1.read(off, size);
+            }
+            if let Some(off) = Self::in_range(addr, size, FW_CFG_BASE, FW_CFG_SIZE) {
+                return uefi.fw_cfg.mmio_read(off, size);
+            }
+        }
         if let Some(off) = Self::in_range(addr, size, GICD_BASE, GICD_SIZE) {
             self.gic.read_dist(off, size)
         } else if self.gic.is_v3() && Self::in_range(addr, size, GICR_BASE, GICR_SIZE).is_some() {
@@ -165,6 +216,14 @@ impl SystemBus for MachineBus {
             val
         } else if let Some(off) = Self::in_range(addr, size, PL031_BASE, PL031_SIZE) {
             self.pl031.read(off, self.elapsed_secs)
+        } else if let Some((gicv2m, off)) = self
+            .gicv2m
+            .as_ref()
+            .and_then(|g| Self::in_range(addr, size, g.base(), GICV2M_SIZE).map(|o| (g, o)))
+        {
+            let mut buf = [0u8; 8];
+            gicv2m.read(off, &mut buf[..size]);
+            u64::from_le_bytes(buf)
         } else if let Some(off) = Self::in_range(addr, size, self.ecam.base, self.ecam.size) {
             let mut buf = [0u8; 8];
             self.pci.ecam_read(off, &mut buf[..size]);
@@ -187,6 +246,20 @@ impl SystemBus for MachineBus {
         if !matches!(size, 1 | 2 | 4 | 8) {
             return;
         }
+        if let Some(ref mut uefi) = self.uefi {
+            if let Some(off) = Self::in_range(addr, size, PFLASH0_BASE, PFLASH_SIZE) {
+                uefi.pflash0.write(off, size, val);
+                return;
+            }
+            if let Some(off) = Self::in_range(addr, size, PFLASH1_BASE, PFLASH_SIZE) {
+                uefi.pflash1.write(off, size, val);
+                return;
+            }
+            if let Some(off) = Self::in_range(addr, size, FW_CFG_BASE, FW_CFG_SIZE) {
+                uefi.fw_cfg.mmio_write(off, size, val, &mut self.ram);
+                return;
+            }
+        }
         if let Some(off) = Self::in_range(addr, size, GICD_BASE, GICD_SIZE) {
             self.gic.write_dist(off, size, val);
         } else if self.gic.is_v3() && Self::in_range(addr, size, GICR_BASE, GICR_SIZE).is_some() {
@@ -205,6 +278,14 @@ impl SystemBus for MachineBus {
             self.gic.set_spi_level(PL011_SPI, self.pl011.irq_asserted());
         } else if let Some(off) = Self::in_range(addr, size, PL031_BASE, PL031_SIZE) {
             self.pl031.write(off, val, self.elapsed_secs);
+        } else if let Some((gicv2m, off)) = self
+            .gicv2m
+            .as_ref()
+            .and_then(|g| Self::in_range(addr, size, g.base(), GICV2M_SIZE).map(|o| (g, o)))
+        {
+            let bytes = val.to_le_bytes();
+            gicv2m.write(off, &bytes[..size]);
+            self.sync_device_irqs();
         } else if let Some(off) = Self::in_range(addr, size, self.ecam.base, self.ecam.size) {
             let bytes = val.to_le_bytes();
             self.pci.ecam_write(off, &bytes[..size]);
@@ -271,6 +352,14 @@ impl Machine {
     }
 
     pub fn attach_blk(&mut self, backend: Box<dyn BlockBackend>) -> Result<u8, String> {
+        self.attach_blk_with_block_size(backend, 512)
+    }
+
+    pub fn attach_blk_with_block_size(
+        &mut self,
+        backend: Box<dyn BlockBackend>,
+        blk_size: u32,
+    ) -> Result<u8, String> {
         while self.bus.pci.has_slot(self.next_pci_slot) {
             self.next_pci_slot = self
                 .next_pci_slot
@@ -280,7 +369,7 @@ impl Machine {
         }
         let slot = self.next_pci_slot;
         let idx = (slot - 1) as usize;
-        let blk = VirtioBlk::new(backend, idx)?;
+        let blk = VirtioBlk::new_with_block_size(backend, idx, blk_size)?;
         self.attach_virtio_device_with_shm(Box::new(blk), None)
     }
 
@@ -347,6 +436,21 @@ impl Machine {
         self.bus.pci.metal_push_input_events(raw_events)
     }
 
+    pub fn push_virtio_input_events(
+        &mut self,
+        profile: u8,
+        events: &[crate::virtio::VirtioInputEvent],
+    ) -> bool {
+        let delivered = self
+            .bus
+            .pci
+            .push_virtio_input_events(profile, events, &mut self.bus.ram);
+        if delivered {
+            self.bus.sync_device_irqs();
+        }
+        delivered
+    }
+
     pub fn metal_set_input_caps(&mut self, tier: u32, source_max_hz: u32, cap_flags: u32) {
         self.bus
             .pci
@@ -403,6 +507,80 @@ impl Machine {
 
     pub fn wisp_stream_rx_room(&self, stream_id: u32) -> Option<usize> {
         self.bus.pci.wisp_stream_rx_room(stream_id)
+    }
+
+    /// Enable ARM64 `virt` GICv2m MSI-X (`0x0802_0000`) and modern VirtIO PCI subsystem IDs
+    /// for standard UEFI/ACPI guests. Must be called before attaching VirtIO PCI devices.
+    pub fn enable_uefi_msi(&mut self) {
+        let backend = Arc::new(BitmaskMsiBackend {
+            pending: Arc::clone(&self.bus.msi_pending_spis),
+        });
+        let gicv2m = Arc::new(Gicv2mFrame::new_at_base(UEFI_GICV2M_BASE, backend));
+        self.bus.pci.enable_msix(Arc::clone(&gicv2m));
+        self.bus.pci.enable_modern_subsys_id();
+        self.bus.gicv2m = Some(gicv2m);
+    }
+
+    /// Initialize ARM64 UEFI (`pflash0` firmware, `pflash1` NVRAM, `fw_cfg` with ACPI 6.3 + `ramfb`)
+    /// and boot directly from `PFLASH0_BASE` (`0x0000_0000`) with the QEMU `virt` FDT at `FDT_GPA`.
+    pub fn load_uefi(
+        &mut self,
+        firmware: &[u8],
+        vars: Option<&[u8]>,
+        rng_seed: [u8; 32],
+    ) -> Result<(), String> {
+        self.load_uefi_with_processor_name(firmware, vars, rng_seed, None)
+    }
+
+    /// Initialize ARM64 UEFI with an optional custom SMBIOS Type 4 processor name.
+    pub fn load_uefi_with_processor_name(
+        &mut self,
+        firmware: &[u8],
+        vars: Option<&[u8]>,
+        rng_seed: [u8; 32],
+        processor_name: Option<&str>,
+    ) -> Result<(), String> {
+        let uefi = UefiPlatform::new_with_processor_name(
+            firmware,
+            vars,
+            self.bus.ram.len() as u64,
+            1,
+            self.bus.ecam,
+            processor_name,
+        )?;
+        let mpidrs = [self.cpu.sys.mpidr_el1];
+        let dtb = build_uefi_fdt(&UefiFdtConfig {
+            ram_base: self.bus.ram.base(),
+            ram_size: self.bus.ram.len() as u64,
+            cpu_mpidrs: &mpidrs,
+            gic_version: self.bus.gic.version(),
+            ecam: self.bus.ecam,
+            rng_seed,
+        })?;
+        write_fdt_to_ram(&mut self.bus.ram, &dtb)?;
+        if self
+            .bus
+            .gicv2m
+            .as_ref()
+            .is_some_and(|g| g.base() == FW_CFG_BASE)
+        {
+            self.bus.gicv2m = None;
+        }
+        self.bus.pci.enable_modern_subsys_id();
+        self.bus.uefi = Some(uefi);
+        self.cpu.reset_boot(PFLASH0_BASE, FDT_GPA);
+        Ok(())
+    }
+
+    pub fn ramfb(&self) -> Option<RamfbConfig> {
+        self.bus.uefi.as_ref().map(|u| u.ramfb())
+    }
+
+    pub fn copy_ramfb_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.bus
+            .uefi
+            .as_ref()
+            .and_then(|u| u.copy_ramfb_rgba(&self.bus.ram))
     }
 
     pub fn load_images(
@@ -516,6 +694,9 @@ impl Machine {
     }
 
     pub fn snapshot_state(&self) -> Result<MachineStateSnapshot, String> {
+        if self.bus.uefi.is_some() {
+            return Err("UEFI machine snapshots are not supported yet".to_string());
+        }
         Ok(MachineStateSnapshot {
             cpu: self.cpu.snapshot(),
             gic: self.bus.gic.snapshot(),
@@ -606,12 +787,16 @@ impl Machine {
         let mut pl031 = Pl031::new(state.pl031.base_epoch_secs);
         pl031.restore(state.pl031);
 
-        let pci = PciBus::from_snapshot_with_devices(
+        let msi_pending_spis = Arc::new(AtomicU64::new(0));
+        let gicv2m = None;
+
+        let pci = PciBus::from_snapshot_with_devices_and_msi(
             &state.pci,
             block_backends,
             net_factory,
             metal_factory,
             &ram,
+            gicv2m.clone(),
         )?;
 
         let mut bus = MachineBus {
@@ -620,6 +805,9 @@ impl Machine {
             pl011,
             pl031,
             pci,
+            gicv2m,
+            msi_pending_spis,
+            uefi: None,
             ecam: state.ecam,
             elapsed_secs: state.elapsed_secs,
             yield_requested: false,

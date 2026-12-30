@@ -67,6 +67,18 @@ fn exec_scalar_fp(cpu: &mut Cpu, insn: u32) {
                 };
                 cpu.v[rd] = r.to_bits() as u128;
             }
+            3 => {
+                let a = f16_to_f32(cpu.v[ra] as u16);
+                let n = f16_to_f32(cpu.v[rn] as u16);
+                let m = f16_to_f32(cpu.v[rm] as u16);
+                let r = match (o1, o0) {
+                    (0, 0) => n.mul_add(m, a),
+                    (0, 1) => (-n).mul_add(m, a),
+                    (1, 0) => (-n).mul_add(m, -a),
+                    _ => n.mul_add(m, -a),
+                };
+                cpu.v[rd] = f32_to_f16(r) as u128;
+            }
             _ => {
                 undefined_insn(cpu, insn);
                 return;
@@ -126,6 +138,26 @@ fn exec_scalar_fp(cpu: &mut Cpu, insn: u32) {
                         };
                         cpu.v[rd] = r.to_bits() as u128;
                     }
+                    3 => {
+                        let a = f16_to_f32(cpu.v[rn] as u16);
+                        let b = f16_to_f32(cpu.v[rm] as u16);
+                        let r = match opcode {
+                            0 => a * b,
+                            1 => a / b,
+                            2 => a + b,
+                            3 => a - b,
+                            4 => fp_max_f32(a, b),
+                            5 => fp_min_f32(a, b),
+                            6 => a.max(b),
+                            7 => a.min(b),
+                            8 => -(a * b),
+                            _ => {
+                                undefined_insn(cpu, insn);
+                                return;
+                            }
+                        };
+                        cpu.v[rd] = f32_to_f16(r) as u128;
+                    }
                     _ => {
                         undefined_insn(cpu, insn);
                         return;
@@ -144,6 +176,7 @@ fn exec_scalar_fp(cpu: &mut Cpu, insn: u32) {
                 cpu.v[rd] = match ftype {
                     0 => (cpu.v[src] as u32) as u128,
                     1 => (cpu.v[src] as u64) as u128,
+                    3 => (cpu.v[src] as u16) as u128,
                     _ => {
                         undefined_insn(cpu, insn);
                         return;
@@ -162,6 +195,7 @@ fn exec_scalar_fp(cpu: &mut Cpu, insn: u32) {
                     match ftype {
                         0 => fcmp_f32(cpu, f32::from_bits(cpu.v[rn] as u32), f32::from_bits(cpu.v[rm] as u32)),
                         1 => fcmp_f64(cpu, f64::from_bits(cpu.v[rn] as u64), f64::from_bits(cpu.v[rm] as u64)),
+                        3 => fcmp_f32(cpu, f16_to_f32(cpu.v[rn] as u16), f16_to_f32(cpu.v[rm] as u16)),
                         _ => {
                             undefined_insn(cpu, insn);
                             return;
@@ -189,6 +223,7 @@ fn exec_scalar_fp(cpu: &mut Cpu, insn: u32) {
                     match ftype {
                         0 => cpu.v[rd] = vfp_expand_imm_f32(imm8).to_bits() as u128,
                         1 => cpu.v[rd] = vfp_expand_imm_f64(imm8).to_bits() as u128,
+                        3 => cpu.v[rd] = vfp_expand_imm_f16(imm8) as u128,
                         _ => {
                             undefined_insn(cpu, insn);
                             return;
@@ -212,6 +247,11 @@ fn exec_scalar_fp(cpu: &mut Cpu, insn: u32) {
                             let a = f64::from_bits(cpu.v[rn] as u64);
                             let b = if cmp_zero { 0.0f64 } else { f64::from_bits(cpu.v[rm] as u64) };
                             fcmp_f64(cpu, a, b);
+                        }
+                        3 => {
+                            let a = f16_to_f32(cpu.v[rn] as u16);
+                            let b = if cmp_zero { 0.0f32 } else { f16_to_f32(cpu.v[rm] as u16) };
+                            fcmp_f32(cpu, a, b);
                         }
                         _ => {
                             undefined_insn(cpu, insn);
@@ -270,6 +310,33 @@ fn exec_scalar_fp(cpu: &mut Cpu, insn: u32) {
                                 _ => x.round_ties_even(),
                             };
                             cpu.v[rd] = r.to_bits() as u128;
+                        }
+                        (3, 0b001000..=0b001111) => {
+                            let x = f16_to_f32(cpu.v[rn] as u16);
+                            let r = match opcode & 7 {
+                                0 => x.round_ties_even(),
+                                1 => x.ceil(),
+                                2 => x.floor(),
+                                3 => x.trunc(),
+                                4 => x.round(),
+                                _ => x.round_ties_even(),
+                            };
+                            cpu.v[rd] = f32_to_f16(r) as u128;
+                        }
+                        // FRINT32Z(0x10) / FRINT32X(0x11) / FRINT64Z(0x12) / FRINT64X(0x13)
+                        (0 | 1, 0b010000..=0b010011) => {
+                            let is_f64 = ftype == 1;
+                            let limit = if (opcode & 2) != 0 { 63 } else { 31 };
+                            let rmode = if (opcode & 1) != 0 { (cpu.fpcr >> 22) & 3 } else { 3 };
+                            let flush = (cpu.fpcr & (1 << 24)) != 0;
+                            let mut flags = 0u32;
+                            let res = if is_f64 {
+                                round_ieee_int(cpu.v[rn] as u64, 52, 11, limit, rmode, flush, &mut flags)
+                            } else {
+                                round_ieee_int((cpu.v[rn] as u32) as u64, 23, 8, limit, rmode, flush, &mut flags)
+                            };
+                            cpu.fpsr |= flags;
+                            cpu.v[rd] = res as u128;
                         }
                         _ => {
                             undefined_insn(cpu, insn);
@@ -366,6 +433,16 @@ fn exec_scalar_fp(cpu: &mut Cpu, insn: u32) {
                 let lo = cpu.v[rd as usize] & u64::MAX as u128;
                 cpu.v[rd as usize] = lo | ((cpu.reg(rn) as u128) << 64);
             }
+            // FJCVTZS Wd, Dn (ARMv8.3-JSCVT: sf=0, ftype=1, rmode=3, opcode=6)
+            (3, 6) if !sf && ftype == 1 => {
+                let flush = (cpu.fpcr & (1 << 24)) != 0;
+                let mut z_flag = false;
+                let mut flags = 0u32;
+                let res = fjcvtzs_core(cpu.v[rn as usize] as u64, flush, &mut z_flag, &mut flags);
+                cpu.set_reg(rd, res as u64);
+                cpu.set_nzcv(false, z_flag, false, false);
+                cpu.fpsr |= flags;
+            }
             // FCVTNS/NU/PS/PU/MS/MU/ZS/ZU/AS/AU (float -> int)
             (_, 0) | (_, 1) | (0, 4) | (0, 5) => {
                 let unsigned = (opcode & 1) != 0;
@@ -421,6 +498,7 @@ fn exec_scalar_fp(cpu: &mut Cpu, insn: u32) {
                 match ftype {
                     0 => cpu.v[rd as usize] = (res_f as f32).to_bits() as u128,
                     1 => cpu.v[rd as usize] = res_f.to_bits() as u128,
+                    3 => cpu.v[rd as usize] = f64_to_f16(res_f) as u128,
                     _ => {
                         undefined_insn(cpu, insn);
                         return;
@@ -432,6 +510,7 @@ fn exec_scalar_fp(cpu: &mut Cpu, insn: u32) {
                 let fval = match ftype {
                     0 => f32::from_bits(cpu.v[rn as usize] as u32) as f64,
                     1 => f64::from_bits(cpu.v[rn as usize] as u64),
+                    3 => f16_to_f32(cpu.v[rn as usize] as u16) as f64,
                     _ => {
                         undefined_insn(cpu, insn);
                         return;
@@ -612,7 +691,7 @@ fn float_to_int(x: f64, sf: bool, unsigned: bool) -> u64 {
 }
 
 // ============================================================================
-// Advanced SIMD (NEON) — Essential 64/128-bit vector ops for Darwin & XNU
+// Advanced SIMD (NEON) - Essential 64/128-bit vector ops for Darwin & XNU
 // ============================================================================
 #[inline(always)]
 fn get_lane(v: u128, esize_bits: u32, lane: u32) -> u64 {
@@ -868,14 +947,38 @@ fn exec_advsimd(cpu: &mut Cpu, insn: u32) {
         return;
     }
 
-    // 0b. Cryptographic SHA-256 two-register: SHA256SU0 Vd.4S, Vn.4S (0x5E28_2800)
+    // 0b. Cryptographic SHA-1 & SHA-256 two-register:
+    // SHA1H (0x5E28_0800), SHA1SU1 (0x5E28_1800), SHA256SU0 (0x5E28_2800)
+    if (insn & 0xFFFF_FC00) == 0x5E28_0800 {
+        cpu.v[rd] = (cpu.v[rn] as u32).rotate_left(30) as u128;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+    if (insn & 0xFFFF_FC00) == 0x5E28_1800 {
+        cpu.v[rd] = sha1_su1(cpu.v[rd], cpu.v[rn]);
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
     if (insn & 0xFFFF_FC00) == 0x5E28_2800 {
         cpu.v[rd] = sha256_su0(cpu.v[rd], cpu.v[rn]);
         cpu.pc = cpu.pc.wrapping_add(4);
         return;
     }
 
-    // 0c. Cryptographic SHA-256 three-register: SHA256H / SHA256H2 / SHA256SU1
+    // 0c. Cryptographic SHA-1 three-register: SHA1C / SHA1P / SHA1M / SHA1SU0
+    // 01011110 000 Rm 00 op[1:0] 00 Rn Rd (mask 0xFFE0_CC00 == 0x5E00_0000)
+    if (insn & 0xFFE0_CC00) == 0x5E00_0000 {
+        let rm = ((insn >> 16) & 0x1F) as usize;
+        let op = (insn >> 12) & 3;
+        cpu.v[rd] = match op {
+            0..=2 => sha1_hash_4rounds(cpu.v[rd], cpu.v[rn] as u32, cpu.v[rm], op),
+            _ => sha1_su0(cpu.v[rd], cpu.v[rn], cpu.v[rm]),
+        };
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    // 0d. Cryptographic SHA-256 three-register: SHA256H / SHA256H2 / SHA256SU1
     // 01011110 000 Rm 01 op[1:0] 00 Rn Rd (mask 0xFFE0_CC00 == 0x5E00_4000)
     if (insn & 0xFFE0_CC00) == 0x5E00_4000 {
         let rm = ((insn >> 16) & 0x1F) as usize;
@@ -902,68 +1005,90 @@ fn exec_advsimd(cpu: &mut Cpu, insn: u32) {
         return;
     }
 
+    // 0e. Cryptographic SHA-3 (EOR3 / BCAX / RAX1 / XAR) & SHA-512 (SHA512H / H2 / SU0 / SU1):
+    // top byte 0xCE
+    if (insn >> 24) == 0xCE {
+        if exec_crypto_sha3_sha512(cpu, insn) {
+            cpu.pc = cpu.pc.wrapping_add(4);
+            return;
+        }
+        undefined_insn(cpu, insn);
+        return;
+    }
+
     // 1. AdvSIMD modified immediate (MOVI / MVNI / ORR / BIC / FMOV): [31]=0, [28:19]=0111100000
     if (insn & 0x9FF8_0000) == 0x0F00_0000 && ((insn >> 10) & 1) == 1 {
         let op = u;
+        let o2 = ((insn >> 11) & 1) != 0;
         let abc = (insn >> 16) & 7;
         let cmode = (insn >> 12) & 0xF;
         let defgh = (insn >> 5) & 0x1F;
         let imm8 = ((abc << 5) | defgh) as u64;
 
-        let val64: u64 = match (op, cmode) {
+        // o2=1 is only allocated for AdvSIMD FP16 FMOV Vd.4H/8H, #imm (op=0, cmode=0xF).
+        // op=1, cmode=0xF, Q=0 is unallocated in ARMv8-A.
+        if (o2 && (op || cmode != 0xF)) || (op && cmode == 0xF && !q) {
+            undefined_insn(cpu, insn);
+            return;
+        }
+
+        let val64: u64 = match (op, cmode, o2) {
             // MOVI / ORR 32-bit shifted left
-            (false, 0x0) | (false, 0x1) | (false, 0x2) | (false, 0x3)
-            | (false, 0x4) | (false, 0x5) | (false, 0x6) | (false, 0x7) => {
+            (false, 0x0..=0x7, false) => {
                 let shift = ((cmode >> 1) & 3) * 8;
                 let w = (imm8 as u32) << shift;
                 ((w as u64) << 32) | (w as u64)
             }
             // MOVI / ORR 16-bit
-            (false, 0x8) | (false, 0x9) | (false, 0xA) | (false, 0xB) => {
+            (false, 0x8..=0xB, false) => {
                 let shift = ((cmode >> 1) & 1) * 8;
                 let h = ((imm8 as u16) << shift) as u64;
                 h | (h << 16) | (h << 32) | (h << 48)
             }
             // MOVI 32-bit shifting ones
-            (false, 0xC) => {
+            (false, 0xC, false) => {
                 let w = ((imm8 as u32) << 8) | 0xFF;
                 ((w as u64) << 32) | (w as u64)
             }
-            (false, 0xD) => {
+            (false, 0xD, false) => {
                 let w = ((imm8 as u32) << 16) | 0xFFFF;
                 ((w as u64) << 32) | (w as u64)
             }
             // MOVI 8-bit replicated
-            (false, 0xE) => imm8 * 0x0101_0101_0101_0101,
-            // FMOV 32-bit vector
-            (false, 0xF) => {
+            (false, 0xE, false) => imm8 * 0x0101_0101_0101_0101,
+            // FMOV 32-bit vector (o2=0)
+            (false, 0xF, false) => {
                 let w = vfp_expand_imm_f32(imm8 as u32).to_bits() as u64;
                 (w << 32) | w
             }
+            // FMOV 16-bit vector (FEAT_FP16: op=0, cmode=0xF, o2=1)
+            (false, 0xF, true) => {
+                let h = vfp_expand_imm_f16(imm8 as u32) as u64;
+                h | (h << 16) | (h << 32) | (h << 48)
+            }
             // MVNI / BIC 32-bit
-            (true, 0x0) | (true, 0x1) | (true, 0x2) | (true, 0x3)
-            | (true, 0x4) | (true, 0x5) | (true, 0x6) | (true, 0x7) => {
+            (true, 0x0..=0x7, false) => {
                 let shift = ((cmode >> 1) & 3) * 8;
                 let w = !((imm8 as u32) << shift);
                 ((w as u64) << 32) | (w as u64)
             }
             // MVNI / BIC 16-bit
-            (true, 0x8) | (true, 0x9) | (true, 0xA) | (true, 0xB) => {
+            (true, 0x8..=0xB, false) => {
                 let shift = ((cmode >> 1) & 1) * 8;
                 let h = (!((imm8 as u16) << shift)) as u64;
                 h | (h << 16) | (h << 32) | (h << 48)
             }
             // MVNI 32-bit shifting ones
-            (true, 0xC) => {
+            (true, 0xC, false) => {
                 let w = !(((imm8 as u32) << 8) | 0xFF);
                 ((w as u64) << 32) | (w as u64)
             }
-            (true, 0xD) => {
+            (true, 0xD, false) => {
                 let w = !(((imm8 as u32) << 16) | 0xFFFF);
                 ((w as u64) << 32) | (w as u64)
             }
-            // MOVI 64-bit bytemask (op=1, cmode=1110) — used constantly for MOVI Vd.2D, #0!
-            (true, 0xE) => {
+            // MOVI 64-bit bytemask (op=1, cmode=1110) - used constantly for MOVI Vd.2D, #0!
+            (true, 0xE, false) => {
                 let mut v = 0u64;
                 for i in 0..8 {
                     if ((imm8 >> i) & 1) != 0 {
@@ -973,7 +1098,7 @@ fn exec_advsimd(cpu: &mut Cpu, insn: u32) {
                 v
             }
             // FMOV 64-bit vector (op=1, cmode=1111, Q=1)
-            (true, 0xF) => vfp_expand_imm_f64(imm8 as u32).to_bits(),
+            (true, 0xF, false) => vfp_expand_imm_f64(imm8 as u32).to_bits(),
             _ => unreachable!(),
         };
 
@@ -1212,6 +1337,45 @@ fn exec_advsimd(cpu: &mut Cpu, insn: u32) {
         return;
     }
 
+    // 7a. AdvSIMD Three Same Extra (RDM SQRDMLAH/SH, DotProd SDOT/UDOT, FCMA FCMLA/FCADD):
+    //     0 Q U 01110 size 0 Rm 1xxxx 1 Rn Rd (size != 0, bit21 = 0, bit15 = 1, bit10 = 1)
+    if (insn & 0x9F20_8400) == 0x0E00_8400 && ((insn >> 22) & 3) != 0 {
+        exec_advsimd_three_same_extra(cpu, insn);
+        return;
+    }
+
+    // 7a2. AdvSIMD Three Same FP16 (vector): 0 Q U 01110 a 1 0 Rm 00 opc 1 Rn Rd
+    if (insn & 0x9F60_C400) == 0x0E40_0400 {
+        exec_advsimd_three_same_fp16(cpu, insn);
+        return;
+    }
+
+    // 7a3. AdvSIMD Scalar Three Same Extra (RDM SQRDMLAH/SH scalar):
+    //      0 1 1 11110 size 0 Rm 1000 op 1 Rn Rd
+    if (insn & 0xFF20_F400) == 0x7E00_8400 {
+        let size = (insn >> 22) & 3;
+        let rm = ((insn >> 16) & 0x1F) as usize;
+        let is_sub = ((insn >> 11) & 1) != 0;
+        let esize = match size {
+            1 => 16u32,
+            2 => 32u32,
+            _ => {
+                undefined_insn(cpu, insn);
+                return;
+            }
+        };
+        let a = get_lane(cpu.v[rn], esize, 0);
+        let b = get_lane(cpu.v[rm], esize, 0);
+        let d = get_lane(cpu.v[rd], esize, 0);
+        let (res, sat) = sqrdmlah_lane(d, a, b, esize, is_sub);
+        if sat {
+            cpu.fpsr |= 1 << 27;
+        }
+        cpu.v[rd] = res as u128;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
     // 7b. AdvSIMD Three Different (vector): 0 Q U 01110 size 1 Rm opcode 00 Rn Rd
     if (insn & 0x9F20_0C00) == 0x0E20_0000 {
         exec_advsimd_three_diff(cpu, insn);
@@ -1221,6 +1385,12 @@ fn exec_advsimd(cpu: &mut Cpu, insn: u32) {
     // 8. AdvSIMD Two-Register Miscellaneous (vector): 0 Q U 01110 size 10000 opcode 10 Rn Rd
     if (insn & 0x9F3E_0C00) == 0x0E20_0800 {
         exec_advsimd_two_reg_misc(cpu, insn);
+        return;
+    }
+
+    // 8a. AdvSIMD Two-Register Miscellaneous FP16 (vector): 0 Q U 01110 a 1 11100 opcode 10 Rn Rd
+    if (insn & 0x9F7E_0C00) == 0x0E78_0800 {
+        exec_advsimd_two_reg_misc_fp16(cpu, insn);
         return;
     }
 
@@ -1248,47 +1418,222 @@ fn exec_advsimd(cpu: &mut Cpu, insn: u32) {
         return;
     }
 
-    // 11. AdvSIMD Scalar Three Same / Pairwise (e.g. ADDP Dd, Vn.2D): 0 1 U 11110 size 1 Rm opcode 1 Rn Rd
+    // 11. AdvSIMD Scalar Three Same: 0 1 U 11110 size 1 Rm opcode 1 Rn Rd
     if (insn & 0xDF20_0400) == 0x5E20_0400 {
         let size = (insn >> 22) & 3;
         let rm = ((insn >> 16) & 0x1F) as usize;
         let opcode = (insn >> 11) & 0x1F;
-        // Scalar FABD: U=1, size=0b10 (S) or 0b11 (D), opcode=0b11010
-        if u && opcode == 0b11010 && (size == 2 || size == 3) {
+        // Scalar FP three-same (size = 2 for S, 3 for D)
+        if matches!(opcode, 0b11010..=0b11111) && (size == 2 || size == 3) {
             let res: u64 = if size == 2 {
                 let a = f32::from_bits(cpu.v[rn] as u32);
                 let b = f32::from_bits(cpu.v[rm] as u32);
-                (a - b).abs().to_bits() as u64
+                let bits = match (u, opcode) {
+                    (true, 0b11010) => (a - b).abs().to_bits(),                 // FABD
+                    (false, 0b11011) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            if a.is_sign_negative() ^ b.is_sign_negative() { -2.0 } else { 2.0 }
+                        } else {
+                            a * b
+                        };
+                        r.to_bits()
+                    }
+                    (false, 0b11100) => if a == b { u32::MAX } else { 0 },      // FCMEQ
+                    (true, 0b11100) => if a > b { u32::MAX } else { 0 },        // FCMGT (size[1]=1)
+                    (true, 0b11101) => if a.abs() > b.abs() { u32::MAX } else { 0 }, // FACGT
+                    (false, 0b11111) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            1.5f32
+                        } else {
+                            (3.0f32 - a * b) * 0.5
+                        };
+                        r.to_bits()
+                    } // FRSQRTS (size[1]=1)
+                    _ => {
+                        undefined_insn(cpu, insn);
+                        return;
+                    }
+                };
+                bits as u64
             } else {
                 let a = f64::from_bits(cpu.v[rn] as u64);
                 let b = f64::from_bits(cpu.v[rm] as u64);
-                (a - b).abs().to_bits()
-            };
-            cpu.v[rd] = res as u128;
-            cpu.pc = cpu.pc.wrapping_add(4);
-            return;
-        }
-        if size == 3 {
-            let a = cpu.v[rn] as u64;
-            let b = cpu.v[rm] as u64;
-            let res = match (u, opcode) {
-                (false, 0b10000) => a.wrapping_add(b), // ADD Dd, Dn, Dm
-                (true, 0b10000) => a.wrapping_sub(b),  // SUB Dd, Dn, Dm
-                (true, 0b10001) => if a == b { u64::MAX } else { 0 }, // CMEQ
-                (false, 0b00110) => if (a as i64) > (b as i64) { u64::MAX } else { 0 },  // CMGT
-                (false, 0b00111) => if (a as i64) >= (b as i64) { u64::MAX } else { 0 }, // CMGE
-                (true, 0b00110) => if a > b { u64::MAX } else { 0 },  // CMHI
-                (true, 0b00111) => if a >= b { u64::MAX } else { 0 }, // CMHS
-                (false, 0b10001) => if (a & b) != 0 { u64::MAX } else { 0 }, // CMTST
-                _ => {
-                    undefined_insn(cpu, insn);
-                    return;
+                match (u, opcode) {
+                    (true, 0b11010) => (a - b).abs().to_bits(),
+                    (false, 0b11011) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            if a.is_sign_negative() ^ b.is_sign_negative() { -2.0 } else { 2.0 }
+                        } else {
+                            a * b
+                        };
+                        r.to_bits()
+                    }
+                    (false, 0b11100) => if a == b { u64::MAX } else { 0 },
+                    (true, 0b11100) => if a > b { u64::MAX } else { 0 },
+                    (true, 0b11101) => if a.abs() > b.abs() { u64::MAX } else { 0 },
+                    (false, 0b11111) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            1.5f64
+                        } else {
+                            (3.0f64 - a * b) * 0.5
+                        };
+                        r.to_bits()
+                    }
+                    _ => {
+                        undefined_insn(cpu, insn);
+                        return;
+                    }
                 }
             };
             cpu.v[rd] = res as u128;
             cpu.pc = cpu.pc.wrapping_add(4);
             return;
         }
+        // Scalar FP three-same with size[1]=0 (size=0 S, size=1 D): FCMEQ, FCMGE, FACGE, FMULX, FRECPS
+        if matches!(opcode, 0b11011..=0b11111) && (size == 0 || size == 1) {
+            let res: u64 = if size == 0 {
+                let a = f32::from_bits(cpu.v[rn] as u32);
+                let b = f32::from_bits(cpu.v[rm] as u32);
+                let bits = match (u, opcode) {
+                    (false, 0b11011) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            if a.is_sign_negative() ^ b.is_sign_negative() { -2.0 } else { 2.0 }
+                        } else {
+                            a * b
+                        };
+                        r.to_bits()
+                    }
+                    (false, 0b11100) => if a == b { u32::MAX } else { 0 },      // FCMEQ
+                    (true, 0b11100) => if a >= b { u32::MAX } else { 0 },       // FCMGE
+                    (true, 0b11101) => if a.abs() >= b.abs() { u32::MAX } else { 0 }, // FACGE
+                    (false, 0b11111) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            2.0f32
+                        } else {
+                            2.0f32 - a * b
+                        };
+                        r.to_bits()
+                    } // FRECPS
+                    _ => {
+                        undefined_insn(cpu, insn);
+                        return;
+                    }
+                };
+                bits as u64
+            } else {
+                let a = f64::from_bits(cpu.v[rn] as u64);
+                let b = f64::from_bits(cpu.v[rm] as u64);
+                match (u, opcode) {
+                    (false, 0b11011) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            if a.is_sign_negative() ^ b.is_sign_negative() { -2.0 } else { 2.0 }
+                        } else {
+                            a * b
+                        };
+                        r.to_bits()
+                    }
+                    (false, 0b11100) => if a == b { u64::MAX } else { 0 },
+                    (true, 0b11100) => if a >= b { u64::MAX } else { 0 },
+                    (true, 0b11101) => if a.abs() >= b.abs() { u64::MAX } else { 0 },
+                    (false, 0b11111) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            2.0f64
+                        } else {
+                            2.0f64 - a * b
+                        };
+                        r.to_bits()
+                    }
+                    _ => {
+                        undefined_insn(cpu, insn);
+                        return;
+                    }
+                }
+            };
+            cpu.v[rd] = res as u128;
+            cpu.pc = cpu.pc.wrapping_add(4);
+            return;
+        }
+        // Scalar integer three-same (all sizes for SQADD/UQADD/SQSUB/UQSUB/SQSHL/UQSHL/SQRSHL/UQRSHL,
+        // size 1/2 for SQDMULH/SQRDMULH, size 3 for ADD/SUB/CM*/SSHL/USHL/SRSHL/URSHL)
+        let esize = 8u32 << size;
+        let a = get_lane(cpu.v[rn], esize, 0);
+        let b = get_lane(cpu.v[rm], esize, 0);
+        let mut sat = false;
+        let res = match (u, opcode) {
+            (false, 0b00001) => {
+                let (v, s) = sat_signed(
+                    sign_ext_lane(a, esize) as i128 + sign_ext_lane(b, esize) as i128,
+                    esize,
+                );
+                sat = s;
+                v
+            }
+            (true, 0b00001) => {
+                let (v, s) = sat_unsigned(a as i128 + b as i128, esize);
+                sat = s;
+                v
+            }
+            (false, 0b00101) => {
+                let (v, s) = sat_signed(
+                    sign_ext_lane(a, esize) as i128 - sign_ext_lane(b, esize) as i128,
+                    esize,
+                );
+                sat = s;
+                v
+            }
+            (true, 0b00101) => {
+                let (v, s) = sat_unsigned(a as i128 - b as i128, esize);
+                sat = s;
+                v
+            }
+            (false, 0b01001) => {
+                let (v, s) = var_shift_lane(a, b as u8 as i8, esize, false, false, true);
+                sat = s;
+                v
+            }
+            (true, 0b01001) => {
+                let (v, s) = var_shift_lane(a, b as u8 as i8, esize, true, false, true);
+                sat = s;
+                v
+            }
+            (false, 0b01011) => {
+                let (v, s) = var_shift_lane(a, b as u8 as i8, esize, false, true, true);
+                sat = s;
+                v
+            }
+            (true, 0b01011) => {
+                let (v, s) = var_shift_lane(a, b as u8 as i8, esize, true, true, true);
+                sat = s;
+                v
+            }
+            (_, 0b10110) if size == 1 || size == 2 => {
+                let (v, s) = sqdmulh_lane(a, b, esize, u);
+                sat = s;
+                v
+            }
+            (false, 0b10000) if size == 3 => a.wrapping_add(b),
+            (true, 0b10000) if size == 3 => a.wrapping_sub(b),
+            (true, 0b10001) if size == 3 => if a == b { u64::MAX } else { 0 },
+            (false, 0b00110) if size == 3 => if (a as i64) > (b as i64) { u64::MAX } else { 0 },
+            (false, 0b00111) if size == 3 => if (a as i64) >= (b as i64) { u64::MAX } else { 0 },
+            (true, 0b00110) if size == 3 => if a > b { u64::MAX } else { 0 },
+            (true, 0b00111) if size == 3 => if a >= b { u64::MAX } else { 0 },
+            (false, 0b10001) if size == 3 => if (a & b) != 0 { u64::MAX } else { 0 },
+            (false, 0b01000) if size == 3 => var_shift_lane(a, b as u8 as i8, 64, false, false, false).0,
+            (true, 0b01000) if size == 3 => var_shift_lane(a, b as u8 as i8, 64, true, false, false).0,
+            (false, 0b01010) if size == 3 => var_shift_lane(a, b as u8 as i8, 64, false, true, false).0,
+            (true, 0b01010) if size == 3 => var_shift_lane(a, b as u8 as i8, 64, true, true, false).0,
+            _ => {
+                undefined_insn(cpu, insn);
+                return;
+            }
+        };
+        if sat {
+            cpu.fpsr |= 1 << 27;
+        }
+        cpu.v[rd] = res as u128;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
     }
 
     // 11b. AdvSIMD Scalar Two-Register Miscellaneous: 0 1 U 11110 size 10000 opcode 10 Rn Rd
@@ -1383,23 +1728,116 @@ fn exec_advsimd(cpu: &mut Cpu, insn: u32) {
         let immh = (insn >> 19) & 0xF;
         let immb = (insn >> 16) & 7;
         let opcode = (insn >> 11) & 0x1F;
+        let highest = 31 - immh.leading_zeros(); // 0=B, 1=H, 2=S, 3=D
+        let esize = 8u32 << highest;
+        let immhb = (immh << 3) | immb;
+        let shift_right = (2 * esize) - immhb;
+        let shift_left = immhb - esize;
+
+        // Narrowing saturating right shifts (scalar): SQSHRN, SQRSHRN, UQSHRN, UQRSHRN, SQSHRUN, SQRSHRUN
+        if matches!(opcode, 0b10000..=0b10011) && esize < 64 {
+            let round = (opcode & 1) != 0;
+            let src_esize = esize * 2;
+            let nshift = src_esize - immhb;
+            let raw = get_lane(cpu.v[rn], src_esize, 0);
+            let (res, sat) = match (u, opcode >> 1) {
+                (true, 0b1000) => {
+                    // SQSHRUN / SQRSHRUN
+                    let s = sign_ext_lane(raw, src_esize) as i128;
+                    let r = if round { s + (1i128 << (nshift - 1)) } else { s } >> nshift;
+                    sat_unsigned(r, esize)
+                }
+                (false, 0b1001) => {
+                    // SQSHRN / SQRSHRN
+                    let s = sign_ext_lane(raw, src_esize) as i128;
+                    let r = if round { s + (1i128 << (nshift - 1)) } else { s } >> nshift;
+                    sat_signed(r, esize)
+                }
+                (true, 0b1001) => {
+                    // UQSHRN / UQRSHRN
+                    let r = if round {
+                        ((raw as u128) + (1u128 << (nshift - 1))) >> nshift
+                    } else {
+                        (raw as u128) >> nshift
+                    };
+                    sat_unsigned(r as i128, esize)
+                }
+                _ => {
+                    undefined_insn(cpu, insn);
+                    return;
+                }
+            };
+            if sat {
+                cpu.fpsr |= 1 << 27;
+            }
+            cpu.v[rd] = res as u128;
+            cpu.pc = cpu.pc.wrapping_add(4);
+            return;
+        }
+
+        // Scalar fixed-point SCVTF/UCVTF (0b11100) and FCVTZS/FCVTZU (0b11111)
+        if (opcode == 0b11100 || opcode == 0b11111) && (esize == 32 || esize == 64) {
+            let fbits = (2 * esize) - immhb;
+            let factor = 2.0f64.powi(fbits as i32);
+            let a = get_lane(cpu.v[rn], esize, 0);
+            let r = match (esize, opcode, u) {
+                (32, 0b11100, false) => (((a as u32 as i32) as f64 / factor) as f32).to_bits() as u64,
+                (32, 0b11100, true) => (((a as u32) as f64 / factor) as f32).to_bits() as u64,
+                (64, 0b11100, false) => ((a as i64) as f64 / factor).to_bits(),
+                (64, 0b11100, true) => (a as f64 / factor).to_bits(),
+                (32, 0b11111, false) => float_to_int((f32::from_bits(a as u32) as f64 * factor).trunc(), false, false),
+                (32, 0b11111, true) => float_to_int((f32::from_bits(a as u32) as f64 * factor).trunc(), false, true),
+                (64, 0b11111, false) => float_to_int((f64::from_bits(a) * factor).trunc(), true, false),
+                (64, 0b11111, true) => float_to_int((f64::from_bits(a) * factor).trunc(), true, true),
+                _ => unreachable!(),
+            };
+            cpu.v[rd] = r as u128;
+            cpu.pc = cpu.pc.wrapping_add(4);
+            return;
+        }
+
+        // Scalar saturating shift left: SQSHL (u=0, 0b01110), UQSHL (u=1, 0b01110), SQSHLU (u=1, 0b01100)
+        if opcode == 0b01110 || (u && opcode == 0b01100) {
+            let a = get_lane(cpu.v[rn], esize, 0);
+            let (v, sat) = if opcode == 0b01100 {
+                let sa = sign_ext_lane(a, esize) as i128;
+                sat_unsigned(sa << shift_left, esize)
+            } else if u {
+                sat_unsigned((a as i128) << shift_left, esize)
+            } else {
+                let sa = sign_ext_lane(a, esize) as i128;
+                sat_signed(sa << shift_left, esize)
+            };
+            if sat {
+                cpu.fpsr |= 1 << 27;
+            }
+            cpu.v[rd] = v as u128;
+            cpu.pc = cpu.pc.wrapping_add(4);
+            return;
+        }
+
         if (immh & 8) != 0 {
             let val = cpu.v[rn] as u64;
-            let shift_right = 128 - ((immh << 3) | immb);
-            let shift_left = ((immh << 3) | immb) - 64;
+            let d = cpu.v[rd] as u64;
             let res = match (u, opcode) {
                 (false, 0b00000) => ((val as i64) >> shift_right) as u64, // SSHR D
                 (true, 0b00000) => val >> shift_right,                    // USHR D
+                (false, 0b00010) => d.wrapping_add(((val as i64) >> shift_right) as u64), // SSRA D
+                (true, 0b00010) => d.wrapping_add(val >> shift_right),    // USRA D
+                (false, 0b00100) => rshr_signed(val, shift_right, 64),    // SRSHR D
+                (true, 0b00100) => rshr_unsigned(val, shift_right, 64),   // URSHR D
+                (false, 0b00110) => d.wrapping_add(rshr_signed(val, shift_right, 64)), // SRSRA D
+                (true, 0b00110) => d.wrapping_add(rshr_unsigned(val, shift_right, 64)), // URSRA D
                 (false, 0b01010) => val << shift_left,                    // SHL D
                 (true, 0b01010) => {
                     // SLI D
                     let mask = u64::MAX << shift_left;
-                    ((cpu.v[rd] as u64) & !mask) | (val << shift_left)
+                    (d & !mask) | (val << shift_left)
                 }
                 (true, 0b01000) => {
                     // SRI D
                     let mask = u64::MAX >> shift_right;
-                    ((cpu.v[rd] as u64) & !mask) | (val >> shift_right)
+                    (d & !mask) | (val >> shift_right)
                 }
                 _ => {
                     undefined_insn(cpu, insn);
@@ -1524,8 +1962,22 @@ fn exec_advsimd_three_same(cpu: &mut Cpu, insn: u32) {
                         r.to_bits()
                     }
                     (true, false, 0b11111) => (a / b).to_bits(),             // FDIV
-                    (false, false, 0b11111) => (2.0f32 - a * b).to_bits(),   // FRECPS
-                    (false, true, 0b11111) => ((3.0f32 - a * b) * 0.5).to_bits(), // FRSQRTS
+                    (false, false, 0b11111) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            2.0f32
+                        } else {
+                            2.0f32 - a * b
+                        };
+                        r.to_bits()
+                    } // FRECPS
+                    (false, true, 0b11111) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            1.5f32
+                        } else {
+                            (3.0f32 - a * b) * 0.5
+                        };
+                        r.to_bits()
+                    } // FRSQRTS
                     (false, false, 0b11001) => a.mul_add(b, d).to_bits(),    // FMLA
                     (false, true, 0b11001) => (-a).mul_add(b, d).to_bits(),  // FMLS
                     (false, false, 0b11110) => fp_max_f32(a, b).to_bits(),   // FMAX
@@ -1563,8 +2015,22 @@ fn exec_advsimd_three_same(cpu: &mut Cpu, insn: u32) {
                         r.to_bits()
                     }
                     (true, false, 0b11111) => (a / b).to_bits(),
-                    (false, false, 0b11111) => (2.0f64 - a * b).to_bits(),
-                    (false, true, 0b11111) => ((3.0f64 - a * b) * 0.5).to_bits(),
+                    (false, false, 0b11111) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            2.0f64
+                        } else {
+                            2.0f64 - a * b
+                        };
+                        r.to_bits()
+                    }
+                    (false, true, 0b11111) => {
+                        let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                            1.5f64
+                        } else {
+                            (3.0f64 - a * b) * 0.5
+                        };
+                        r.to_bits()
+                    }
                     (false, false, 0b11001) => a.mul_add(b, d).to_bits(),
                     (false, true, 0b11001) => (-a).mul_add(b, d).to_bits(),
                     (false, false, 0b11110) => fp_max_f64(a, b).to_bits(),
@@ -1588,11 +2054,66 @@ fn exec_advsimd_three_same(cpu: &mut Cpu, insn: u32) {
     }
 
     let mut out = 0u128;
+    let mut sat_any = false;
     for i in 0..lanes {
         let a = get_lane(vn, esize, i);
         let b = get_lane(vm, esize, i);
         let d = get_lane(cpu.v[rd], esize, i);
         let r = match (u, opcode) {
+            (false, 0b00000) if size < 3 => {
+                // SHADD
+                ((sign_ext_lane(a, esize) as i128 + sign_ext_lane(b, esize) as i128) >> 1) as i64 as u64
+            }
+            (true, 0b00000) if size < 3 => {
+                // UHADD
+                (((a as u128) + (b as u128)) >> 1) as u64
+            }
+            (false, 0b00001) => {
+                // SQADD
+                let (v, s) = sat_signed(
+                    sign_ext_lane(a, esize) as i128 + sign_ext_lane(b, esize) as i128,
+                    esize,
+                );
+                sat_any |= s;
+                v
+            }
+            (true, 0b00001) => {
+                // UQADD
+                let (v, s) = sat_unsigned(a as i128 + b as i128, esize);
+                sat_any |= s;
+                v
+            }
+            (false, 0b00010) if size < 3 => {
+                // SRHADD
+                ((sign_ext_lane(a, esize) as i128 + sign_ext_lane(b, esize) as i128 + 1) >> 1) as i64 as u64
+            }
+            (true, 0b00010) if size < 3 => {
+                // URHADD
+                (((a as u128) + (b as u128) + 1) >> 1) as u64
+            }
+            (false, 0b00100) if size < 3 => {
+                // SHSUB
+                ((sign_ext_lane(a, esize) as i128 - sign_ext_lane(b, esize) as i128) >> 1) as i64 as u64
+            }
+            (true, 0b00100) if size < 3 => {
+                // UHSUB
+                (((a as i128) - (b as i128)) >> 1) as i64 as u64
+            }
+            (false, 0b00101) => {
+                // SQSUB
+                let (v, s) = sat_signed(
+                    sign_ext_lane(a, esize) as i128 - sign_ext_lane(b, esize) as i128,
+                    esize,
+                );
+                sat_any |= s;
+                v
+            }
+            (true, 0b00101) => {
+                // UQSUB
+                let (v, s) = sat_unsigned(a as i128 - b as i128, esize);
+                sat_any |= s;
+                v
+            }
             (false, 0b10000) => a.wrapping_add(b), // ADD
             (true, 0b10000) => a.wrapping_sub(b),  // SUB
             (true, 0b10001) => if a == b { lane_mask } else { 0 }, // CMEQ
@@ -1605,29 +2126,63 @@ fn exec_advsimd_three_same(cpu: &mut Cpu, insn: u32) {
             (false, 0b01101) => sign_ext_lane(a, esize).min(sign_ext_lane(b, esize)) as u64, // SMIN
             (true, 0b01100) => a.max(b), // UMAX
             (true, 0b01101) => a.min(b), // UMIN
+            (false, 0b01110) if size < 3 => {
+                // SABD
+                (sign_ext_lane(a, esize) as i128 - sign_ext_lane(b, esize) as i128).unsigned_abs() as u64
+            }
+            (true, 0b01110) if size < 3 => {
+                // UABD
+                a.abs_diff(b)
+            }
+            (false, 0b01111) if size < 3 => {
+                // SABA
+                let diff = (sign_ext_lane(a, esize) as i128 - sign_ext_lane(b, esize) as i128).unsigned_abs() as u64;
+                d.wrapping_add(diff)
+            }
+            (true, 0b01111) if size < 3 => {
+                // UABA
+                d.wrapping_add(a.abs_diff(b))
+            }
             (false, 0b10011) => a.wrapping_mul(b), // MUL
+            (true, 0b10011) if size == 0 => {
+                // PMUL (8-bit polynomial multiply, low 8 bits)
+                (poly_mul_u8(a as u8, b as u8) & 0xFF) as u64
+            }
             (false, 0b10010) => d.wrapping_add(a.wrapping_mul(b)), // MLA
             (true, 0b10010) => d.wrapping_sub(a.wrapping_mul(b)),  // MLS
-            (false, 0b01000) => {
-                // SSHL (signed variable shift by signed low byte of b)
-                let sh = (b as u8) as i8;
-                if sh >= 0 {
-                    if (sh as u32) >= esize { 0 } else { a.wrapping_shl(sh as u32) }
-                } else {
-                    let rsh = (-(sh as i32)) as u32;
-                    let sa = sign_ext_lane(a, esize);
-                    if rsh >= esize { if sa < 0 { lane_mask } else { 0 } } else { (sa >> rsh) as u64 }
-                }
+            (_, 0b10110) if size == 1 || size == 2 => {
+                // SQDMULH (u=0) / SQRDMULH (u=1)
+                let (v, s) = sqdmulh_lane(a, b, esize, u);
+                sat_any |= s;
+                v
             }
-            (true, 0b01000) => {
-                // USHL
-                let sh = (b as u8) as i8;
-                if sh >= 0 {
-                    if (sh as u32) >= esize { 0 } else { a.wrapping_shl(sh as u32) }
-                } else {
-                    let rsh = (-(sh as i32)) as u32;
-                    if rsh >= esize { 0 } else { a >> rsh }
-                }
+            (false, 0b01000) => var_shift_lane(a, b as u8 as i8, esize, false, false, false).0, // SSHL
+            (true, 0b01000) => var_shift_lane(a, b as u8 as i8, esize, true, false, false).0,   // USHL
+            (false, 0b01001) => {
+                // SQSHL
+                let (v, s) = var_shift_lane(a, b as u8 as i8, esize, false, false, true);
+                sat_any |= s;
+                v
+            }
+            (true, 0b01001) => {
+                // UQSHL
+                let (v, s) = var_shift_lane(a, b as u8 as i8, esize, true, false, true);
+                sat_any |= s;
+                v
+            }
+            (false, 0b01010) => var_shift_lane(a, b as u8 as i8, esize, false, true, false).0,  // SRSHL
+            (true, 0b01010) => var_shift_lane(a, b as u8 as i8, esize, true, true, false).0,    // URSHL
+            (false, 0b01011) => {
+                // SQRSHL
+                let (v, s) = var_shift_lane(a, b as u8 as i8, esize, false, true, true);
+                sat_any |= s;
+                v
+            }
+            (true, 0b01011) => {
+                // UQRSHL
+                let (v, s) = var_shift_lane(a, b as u8 as i8, esize, true, true, true);
+                sat_any |= s;
+                v
             }
             (false, 0b10111) => {
                 // ADDP (pairwise add)
@@ -1638,6 +2193,28 @@ fn exec_advsimd_three_same(cpu: &mut Cpu, insn: u32) {
                     let j = i - half;
                     get_lane(vm, esize, j * 2).wrapping_add(get_lane(vm, esize, j * 2 + 1))
                 }
+            }
+            (false, 0b10100) if size < 3 => {
+                // SMAXP
+                let half = lanes / 2;
+                let (x, y) = if i < half {
+                    (get_lane(vn, esize, i * 2), get_lane(vn, esize, i * 2 + 1))
+                } else {
+                    let j = i - half;
+                    (get_lane(vm, esize, j * 2), get_lane(vm, esize, j * 2 + 1))
+                };
+                sign_ext_lane(x, esize).max(sign_ext_lane(y, esize)) as u64
+            }
+            (false, 0b10101) if size < 3 => {
+                // SMINP
+                let half = lanes / 2;
+                let (x, y) = if i < half {
+                    (get_lane(vn, esize, i * 2), get_lane(vn, esize, i * 2 + 1))
+                } else {
+                    let j = i - half;
+                    (get_lane(vm, esize, j * 2), get_lane(vm, esize, j * 2 + 1))
+                };
+                sign_ext_lane(x, esize).min(sign_ext_lane(y, esize)) as u64
             }
             (true, 0b10100) => {
                 // UMAXP
@@ -1667,6 +2244,9 @@ fn exec_advsimd_three_same(cpu: &mut Cpu, insn: u32) {
         out = set_lane(out, esize, i, r);
     }
 
+    if sat_any {
+        cpu.fpsr |= 1 << 27;
+    }
     cpu.v[rd] = out & mask;
     cpu.pc = cpu.pc.wrapping_add(4);
 }
@@ -1711,6 +2291,32 @@ fn exec_advsimd_three_diff(cpu: &mut Cpu, insn: u32) {
         undefined_insn(cpu, insn);
         return;
     }
+
+    // Narrowing high-half ops: ADDHN/RADDHN (opcode=0b0100), SUBHN/RSUBHN (opcode=0b0110)
+    if opcode == 0b0100 || opcode == 0b0110 {
+        let dst_esize = 8u32 << size;
+        let src_esize = dst_esize * 2;
+        let count = 128 / src_esize;
+        let round = if u { 1u128 << (dst_esize - 1) } else { 0u128 };
+        let mut res = if q { cpu.v[rd] & (u64::MAX as u128) } else { 0u128 };
+        let base = if q { count } else { 0 };
+        let vn = cpu.v[rn];
+        let vm = cpu.v[rm];
+        for i in 0..count {
+            let a = get_lane(vn, src_esize, i) as u128;
+            let b = get_lane(vm, src_esize, i) as u128;
+            let sum = if opcode == 0b0100 {
+                a.wrapping_add(b).wrapping_add(round)
+            } else {
+                a.wrapping_sub(b).wrapping_add(round)
+            };
+            res = set_lane(res, dst_esize, base + i, (sum >> dst_esize) as u64);
+        }
+        cpu.v[rd] = res;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
     let esize = 8u32 << size;
     let dst_esize = esize * 2;
     let count = 64 / esize;
@@ -1719,6 +2325,7 @@ fn exec_advsimd_three_diff(cpu: &mut Cpu, insn: u32) {
     let vm = cpu.v[rm];
     let vd = cpu.v[rd];
     let mut out = 0u128;
+    let mut sat_any = false;
 
     let ext = |v: u64, bits: u32| -> i128 {
         if u {
@@ -1741,8 +2348,32 @@ fn exec_advsimd_three_diff(cpu: &mut Cpu, insn: u32) {
             0b0101 => d_wide.wrapping_add(a_narrow.wrapping_sub(b_narrow).unsigned_abs() as u64), // SABAL / UABAL
             0b0111 => a_narrow.wrapping_sub(b_narrow).unsigned_abs() as u64, // SABDL / UABDL
             0b1000 => d_wide.wrapping_add(a_narrow.wrapping_mul(b_narrow) as u64), // SMLAL / UMLAL
+            0b1001 if !u && size >= 1 => {
+                // SQDMLAL: saturate 2*a*b to dst_esize before accumulating
+                let (prod_u, s1) = sat_signed(2i128 * a_narrow * b_narrow, dst_esize);
+                let prod = sign_ext_lane(prod_u, dst_esize) as i128;
+                let acc = sign_ext_lane(d_wide, dst_esize) as i128;
+                let (v, s2) = sat_signed(acc + prod, dst_esize);
+                sat_any |= s1 | s2;
+                v
+            }
             0b1010 => d_wide.wrapping_sub(a_narrow.wrapping_mul(b_narrow) as u64), // SMLSL / UMLSL
+            0b1011 if !u && size >= 1 => {
+                // SQDMLSL: saturate 2*a*b to dst_esize before subtracting
+                let (prod_u, s1) = sat_signed(2i128 * a_narrow * b_narrow, dst_esize);
+                let prod = sign_ext_lane(prod_u, dst_esize) as i128;
+                let acc = sign_ext_lane(d_wide, dst_esize) as i128;
+                let (v, s2) = sat_signed(acc - prod, dst_esize);
+                sat_any |= s1 | s2;
+                v
+            }
             0b1100 => a_narrow.wrapping_mul(b_narrow) as u64, // SMULL / UMULL
+            0b1101 if !u && size >= 1 => {
+                // SQDMULL
+                let (v, s) = sat_signed(2i128 * a_narrow * b_narrow, dst_esize);
+                sat_any |= s;
+                v
+            }
             _ => {
                 undefined_insn(cpu, insn);
                 return;
@@ -1751,6 +2382,9 @@ fn exec_advsimd_three_diff(cpu: &mut Cpu, insn: u32) {
         out = set_lane(out, dst_esize, i, r);
     }
 
+    if sat_any {
+        cpu.fpsr |= 1 << 27;
+    }
     cpu.v[rd] = out;
     cpu.pc = cpu.pc.wrapping_add(4);
 }
@@ -1866,16 +2500,43 @@ fn exec_advsimd_two_reg_misc(cpu: &mut Cpu, insn: u32) {
             cpu.pc = cpu.pc.wrapping_add(4);
             return;
         }
-        // XTN / XTN2 (U=0, opcode=0b10010): narrow 2*esize lanes into esize lanes
-        (false, _, 0b10010) if size < 3 => {
+        // XTN / XTN2 (U=0, opcode=0b10010), SQXTUN / SQXTUN2 (U=1, opcode=0b10010),
+        // SQXTN / SQXTN2 (U=0, opcode=0b10100), UQXTN / UQXTN2 (U=1, opcode=0b10100)
+        (_, _, 0b10010 | 0b10100) if size < 3 => {
             let dst_esize = 8u32 << size;
             let src_esize = dst_esize * 2;
             let count = 128 / src_esize;
             let mut res = if q { cpu.v[rd] & (u64::MAX as u128) } else { 0u128 };
             let base = if q { count } else { 0 };
+            let mut sat_any = false;
             for i in 0..count {
-                let v = get_lane(cpu.v[rn], src_esize, i);
+                let raw = get_lane(cpu.v[rn], src_esize, i);
+                let v = match (u, opcode) {
+                    (false, 0b10010) => raw, // XTN
+                    (true, 0b10010) => {
+                        // SQXTUN
+                        let (sv, s) = sat_unsigned(sign_ext_lane(raw, src_esize) as i128, dst_esize);
+                        sat_any |= s;
+                        sv
+                    }
+                    (false, 0b10100) => {
+                        // SQXTN
+                        let (sv, s) = sat_signed(sign_ext_lane(raw, src_esize) as i128, dst_esize);
+                        sat_any |= s;
+                        sv
+                    }
+                    (true, 0b10100) => {
+                        // UQXTN
+                        let (sv, s) = sat_unsigned(raw as i128, dst_esize);
+                        sat_any |= s;
+                        sv
+                    }
+                    _ => unreachable!(),
+                };
                 res = set_lane(res, dst_esize, base + i, v);
+            }
+            if sat_any {
+                cpu.fpsr |= 1 << 27;
             }
             cpu.v[rd] = res;
             cpu.pc = cpu.pc.wrapping_add(4);
@@ -1954,6 +2615,34 @@ fn exec_advsimd_two_reg_misc(cpu: &mut Cpu, insn: u32) {
             cpu.pc = cpu.pc.wrapping_add(4);
             return;
         }
+        // FRINT32Z / FRINT32X / FRINT64Z / FRINT64X (vector): 0 Q U 01110 0 sz 10000 1111 limit 10 Rn Rd
+        (_, 0 | 1, 0b11110 | 0b11111) => {
+            let is_f64 = (size & 1) != 0;
+            if is_f64 && !q {
+                undefined_insn(cpu, insn);
+                return;
+            }
+            let limit = if opcode == 0b11111 { 63 } else { 31 };
+            let rmode = if u { (cpu.fpcr >> 22) & 3 } else { 3 };
+            let flush = (cpu.fpcr & (1 << 24)) != 0;
+            let mut flags = 0u32;
+            let esize = if is_f64 { 64u32 } else { 32u32 };
+            let lanes = if q { 128 / esize } else { 64 / esize };
+            let mut out = 0u128;
+            for i in 0..lanes {
+                let bits = get_lane(vn, esize, i);
+                let r = if is_f64 {
+                    round_ieee_int(bits, 52, 11, limit, rmode, flush, &mut flags)
+                } else {
+                    round_ieee_int(bits, 23, 8, limit, rmode, flush, &mut flags)
+                };
+                out = set_lane(out, esize, i, r);
+            }
+            cpu.fpsr |= flags;
+            cpu.v[rd] = out & mask;
+            cpu.pc = cpu.pc.wrapping_add(4);
+            return;
+        }
         // Vector FP 2-reg misc: FABS, FNEG, FSQRT, FRINT*, SCVTF, UCVTF, FCVT{N,M,P,Z,A}{S,U}, FCM* #0, FRECPE, FRSQRTE
         (_, _, 0b01100..=0b01111 | 0b11000..=0b11101 | 0b11111)
             if (size & 2) != 0 || matches!(opcode, 0b11000..=0b11101) =>
@@ -1988,8 +2677,8 @@ fn exec_advsimd_two_reg_misc(cpu: &mut Cpu, insn: u32) {
                         (false, true, 0b11101) => (1.0f32 / f).to_bits() as u64,         // FRECPE
                         (true, true, 0b11101) => (1.0f32 / f.sqrt()).to_bits() as u64,   // FRSQRTE
                         (unsigned, false, 0b11010) => float_to_int((f as f64).round_ties_even(), false, unsigned),
-                        (unsigned, true, 0b11010) => float_to_int((f as f64).floor(), false, unsigned),
-                        (unsigned, false, 0b11011) => float_to_int((f as f64).ceil(), false, unsigned),
+                        (unsigned, true, 0b11010) => float_to_int((f as f64).ceil(), false, unsigned),
+                        (unsigned, false, 0b11011) => float_to_int((f as f64).floor(), false, unsigned),
                         (unsigned, true, 0b11011) => float_to_int((f as f64).trunc(), false, unsigned),
                         (unsigned, false, 0b11100) => float_to_int((f as f64).round(), false, unsigned),
                         (false, true, 0b01100) => if f > 0.0 { u32::MAX as u64 } else { 0 },
@@ -2021,8 +2710,8 @@ fn exec_advsimd_two_reg_misc(cpu: &mut Cpu, insn: u32) {
                         (false, true, 0b11101) => (1.0f64 / f).to_bits(),
                         (true, true, 0b11101) => (1.0f64 / f.sqrt()).to_bits(),
                         (unsigned, false, 0b11010) => float_to_int(f.round_ties_even(), true, unsigned),
-                        (unsigned, true, 0b11010) => float_to_int(f.floor(), true, unsigned),
-                        (unsigned, false, 0b11011) => float_to_int(f.ceil(), true, unsigned),
+                        (unsigned, true, 0b11010) => float_to_int(f.ceil(), true, unsigned),
+                        (unsigned, false, 0b11011) => float_to_int(f.floor(), true, unsigned),
                         (unsigned, true, 0b11011) => float_to_int(f.trunc(), true, unsigned),
                         (unsigned, false, 0b11100) => float_to_int(f.round(), true, unsigned),
                         (false, true, 0b01100) => if f > 0.0 { u64::MAX } else { 0 },
@@ -2049,11 +2738,45 @@ fn exec_advsimd_two_reg_misc(cpu: &mut Cpu, insn: u32) {
     let lanes = if q { 128 / esize } else { 64 / esize };
     let lane_mask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
     let mut out = 0u128;
+    let mut sat_any = false;
+    let vd = cpu.v[rd] & mask;
 
     for i in 0..lanes {
         let a = get_lane(vn, esize, i);
         let sa = sign_ext_lane(a, esize);
+        let d = get_lane(vd, esize, i);
         let r = match (u, opcode) {
+            (false, 0b00011) => {
+                // SUQADD: Vd = sat_signed(signed(Vd) + unsigned(Vn))
+                let (v, s) = sat_signed(sign_ext_lane(d, esize) as i128 + a as i128, esize);
+                sat_any |= s;
+                v
+            }
+            (true, 0b00011) => {
+                // USQADD: Vd = sat_unsigned(unsigned(Vd) + signed(Vn))
+                let (v, s) = sat_unsigned(d as i128 + sa as i128, esize);
+                sat_any |= s;
+                v
+            }
+            (false, 0b00100) if size < 3 => {
+                // CLS: count leading sign bits (excluding sign bit itself)
+                let shifted = (sa as u64) << (64 - esize);
+                let xor = shifted ^ (shifted << 1);
+                let cnt = xor.leading_zeros().min(esize - 1);
+                cnt as u64
+            }
+            (false, 0b00111) => {
+                // SQABS
+                let (v, s) = sat_signed((sa as i128).abs(), esize);
+                sat_any |= s;
+                v
+            }
+            (true, 0b00111) => {
+                // SQNEG
+                let (v, s) = sat_signed(-(sa as i128), esize);
+                sat_any |= s;
+                v
+            }
             (false, 0b01001) => if a == 0 { lane_mask } else { 0 },  // CMEQ #0
             (false, 0b01000) => if sa > 0 { lane_mask } else { 0 },  // CMGT #0
             (true, 0b01000) => if sa >= 0 { lane_mask } else { 0 },  // CMGE #0
@@ -2074,6 +2797,9 @@ fn exec_advsimd_two_reg_misc(cpu: &mut Cpu, insn: u32) {
         out = set_lane(out, esize, i, r);
     }
 
+    if sat_any {
+        cpu.fpsr |= 1 << 27;
+    }
     cpu.v[rd] = out & mask;
     cpu.pc = cpu.pc.wrapping_add(4);
 }
@@ -2084,6 +2810,46 @@ fn exec_advsimd_scalar_two_reg_misc(cpu: &mut Cpu, insn: u32) {
     let opcode = (insn >> 12) & 0x1F;
     let rn = ((insn >> 5) & 0x1F) as usize;
     let rd = (insn & 0x1F) as usize;
+
+    // Scalar SQXTN (u=0, 0b10100), UQXTN (u=1, 0b10100), SQXTUN (u=1, 0b10010)
+    if (opcode == 0b10100 || (u && opcode == 0b10010)) && size < 3 {
+        let dst_esize = 8u32 << size;
+        let src_esize = dst_esize * 2;
+        let raw = get_lane(cpu.v[rn], src_esize, 0);
+        let (v, sat) = match (u, opcode) {
+            (true, 0b10010) => sat_unsigned(sign_ext_lane(raw, src_esize) as i128, dst_esize),
+            (false, 0b10100) => sat_signed(sign_ext_lane(raw, src_esize) as i128, dst_esize),
+            (true, 0b10100) => sat_unsigned(raw as i128, dst_esize),
+            _ => unreachable!(),
+        };
+        if sat {
+            cpu.fpsr |= 1 << 27;
+        }
+        cpu.v[rd] = v as u128;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    // Scalar SQABS (u=0, 0b00111), SQNEG (u=1, 0b00111), SUQADD (u=0, 0b00011), USQADD (u=1, 0b00011)
+    if opcode == 0b00111 || opcode == 0b00011 {
+        let esize = 8u32 << size;
+        let a = get_lane(cpu.v[rn], esize, 0);
+        let sa = sign_ext_lane(a, esize) as i128;
+        let d = get_lane(cpu.v[rd], esize, 0);
+        let (v, sat) = match (u, opcode) {
+            (false, 0b00011) => sat_signed(sign_ext_lane(d, esize) as i128 + a as i128, esize),
+            (true, 0b00011) => sat_unsigned(d as i128 + sa, esize),
+            (false, 0b00111) => sat_signed(sa.abs(), esize),
+            (true, 0b00111) => sat_signed(-sa, esize),
+            _ => unreachable!(),
+        };
+        if sat {
+            cpu.fpsr |= 1 << 27;
+        }
+        cpu.v[rd] = v as u128;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
 
     // Integer 64-bit scalar ops (size == 3)
     if size == 3 && matches!(opcode, 0b01000..=0b01011) {
@@ -2117,8 +2883,8 @@ fn exec_advsimd_scalar_two_reg_misc(cpu: &mut Cpu, insn: u32) {
             (false, false, 0b11101) => ((b32 as i32) as f32).to_bits() as u64,
             (true, false, 0b11101) => (b32 as f32).to_bits() as u64,
             (unsigned, false, 0b11010) => float_to_int((f as f64).round_ties_even(), false, unsigned),
-            (unsigned, true, 0b11010) => float_to_int((f as f64).floor(), false, unsigned),
-            (unsigned, false, 0b11011) => float_to_int((f as f64).ceil(), false, unsigned),
+            (unsigned, true, 0b11010) => float_to_int((f as f64).ceil(), false, unsigned),
+            (unsigned, false, 0b11011) => float_to_int((f as f64).floor(), false, unsigned),
             (unsigned, true, 0b11011) => float_to_int((f as f64).trunc(), false, unsigned),
             (unsigned, false, 0b11100) => float_to_int((f as f64).round(), false, unsigned),
             (false, true, 0b01100) => if f > 0.0 { u32::MAX as u64 } else { 0 },
@@ -2140,8 +2906,8 @@ fn exec_advsimd_scalar_two_reg_misc(cpu: &mut Cpu, insn: u32) {
             (false, false, 0b11101) => ((bits as i64) as f64).to_bits(),
             (true, false, 0b11101) => (bits as f64).to_bits(),
             (unsigned, false, 0b11010) => float_to_int(f.round_ties_even(), true, unsigned),
-            (unsigned, true, 0b11010) => float_to_int(f.floor(), true, unsigned),
-            (unsigned, false, 0b11011) => float_to_int(f.ceil(), true, unsigned),
+            (unsigned, true, 0b11010) => float_to_int(f.ceil(), true, unsigned),
+            (unsigned, false, 0b11011) => float_to_int(f.floor(), true, unsigned),
             (unsigned, true, 0b11011) => float_to_int(f.trunc(), true, unsigned),
             (unsigned, false, 0b11100) => float_to_int(f.round(), true, unsigned),
             (false, true, 0b01100) => if f > 0.0 { u64::MAX } else { 0 },
@@ -2277,9 +3043,114 @@ fn exec_advsimd_vec_indexed(cpu: &mut Cpu, insn: u32) {
     let rd = (insn & 0x1F) as usize;
     let mask = if q { u128::MAX } else { u64::MAX as u128 };
 
-    // Floating-point vector x element: FMUL, FMULX, FMLA, FMLS (size=2 for 2S/4S, size=3 Q=1 for 2D)
+    // DotProd indexed (SDOT / UDOT): size=2, opcode=0b1110
+    if size == 2 && opcode == 0b1110 {
+        let rm = ((m << 4) | rm_lo) as usize;
+        let idx = (h << 1) | l;
+        let lanes = if q { 4 } else { 2 };
+        let vn = cpu.v[rn];
+        let vm = cpu.v[rm];
+        let vd = cpu.v[rd];
+        let mut out = 0u128;
+        for i in 0..lanes {
+            let mut acc = get_lane(vd, 32, i) as u32;
+            for k in 0..4 {
+                let a = get_lane(vn, 8, i * 4 + k);
+                let b = get_lane(vm, 8, idx * 4 + k);
+                let prod = if u {
+                    (a as u32).wrapping_mul(b as u32)
+                } else {
+                    ((a as u8 as i8 as i32).wrapping_mul(b as u8 as i8 as i32)) as u32
+                };
+                acc = acc.wrapping_add(prod);
+            }
+            out = set_lane(out, 32, i, acc as u64);
+        }
+        cpu.v[rd] = out & mask;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    // FCMLA indexed: U=1, (opcode & 0b1001) == 0b0001, size=1 (H) or size=2 (S)
+    if u && (opcode & 0b1001) == 0b0001 && (size == 1 || size == 2) {
+        let rot = (opcode >> 1) & 3;
+        let vn = cpu.v[rn];
+        let vd = cpu.v[rd];
+        let mut out = 0u128;
+        if size == 1 {
+            let rm = rm_lo as usize;
+            let idx = (h << 1) | l;
+            let b0 = f16_to_f32(get_lane(cpu.v[rm], 16, idx * 2) as u16);
+            let b1 = f16_to_f32(get_lane(cpu.v[rm], 16, idx * 2 + 1) as u16);
+            let pairs = if q { 4 } else { 2 };
+            for i in 0..pairs {
+                let a0 = f16_to_f32(get_lane(vn, 16, i * 2) as u16);
+                let a1 = f16_to_f32(get_lane(vn, 16, i * 2 + 1) as u16);
+                let d0 = f16_to_f32(get_lane(vd, 16, i * 2) as u16);
+                let d1 = f16_to_f32(get_lane(vd, 16, i * 2 + 1) as u16);
+                let (r0, r1) = fcmla_pair_f32(a0, a1, b0, b1, d0, d1, rot);
+                out = set_lane(out, 16, i * 2, f32_to_f16(r0) as u64);
+                out = set_lane(out, 16, i * 2 + 1, f32_to_f16(r1) as u64);
+            }
+        } else {
+            if !q {
+                undefined_insn(cpu, insn);
+                return;
+            }
+            let rm = ((m << 4) | rm_lo) as usize;
+            let idx = h;
+            let b0 = f32::from_bits(get_lane(cpu.v[rm], 32, idx * 2) as u32);
+            let b1 = f32::from_bits(get_lane(cpu.v[rm], 32, idx * 2 + 1) as u32);
+            for i in 0..2 {
+                let a0 = f32::from_bits(get_lane(vn, 32, i * 2) as u32);
+                let a1 = f32::from_bits(get_lane(vn, 32, i * 2 + 1) as u32);
+                let d0 = f32::from_bits(get_lane(vd, 32, i * 2) as u32);
+                let d1 = f32::from_bits(get_lane(vd, 32, i * 2 + 1) as u32);
+                let (r0, r1) = fcmla_pair_f32(a0, a1, b0, b1, d0, d1, rot);
+                out = set_lane(out, 32, i * 2, r0.to_bits() as u64);
+                out = set_lane(out, 32, i * 2 + 1, r1.to_bits() as u64);
+            }
+        }
+        cpu.v[rd] = out & mask;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    // Floating-point vector x element: FMUL, FMULX, FMLA, FMLS (size=0 for 4H/8H, size=2 for 2S/4S, size=3 Q=1 for 2D)
     if matches!(opcode, 0b0001 | 0b0101 | 0b1001) {
-        if size == 2 {
+        if size == 0 {
+            let rm = rm_lo as usize;
+            let idx = (h << 2) | (l << 1) | m;
+            let lanes = if q { 8 } else { 4 };
+            let elem = f16_to_f32(get_lane(cpu.v[rm], 16, idx) as u16);
+            let vn = cpu.v[rn];
+            let vd = cpu.v[rd];
+            let mut out = 0u128;
+            for i in 0..lanes {
+                let a = f16_to_f32(get_lane(vn, 16, i) as u16);
+                let d = f16_to_f32(get_lane(vd, 16, i) as u16);
+                let r = match (u, opcode) {
+                    (false, 0b1001) => a * elem,
+                    (true, 0b1001) => {
+                        if (a == 0.0 && elem.is_infinite()) || (a.is_infinite() && elem == 0.0) {
+                            if a.is_sign_negative() ^ elem.is_sign_negative() { -2.0 } else { 2.0 }
+                        } else {
+                            a * elem
+                        }
+                    }
+                    (false, 0b0001) => a.mul_add(elem, d),
+                    (false, 0b0101) => (-a).mul_add(elem, d),
+                    _ => {
+                        undefined_insn(cpu, insn);
+                        return;
+                    }
+                };
+                out = set_lane(out, 16, i, f32_to_f16(r) as u64);
+            }
+            cpu.v[rd] = out & mask;
+            cpu.pc = cpu.pc.wrapping_add(4);
+            return;
+        } else if size == 2 {
             let rm = ((m << 4) | rm_lo) as usize;
             let idx = (h << 1) | l;
             let lanes = if q { 4 } else { 2 };
@@ -2405,6 +3276,81 @@ fn exec_advsimd_vec_indexed(cpu: &mut Cpu, insn: u32) {
             cpu.v[rd] = out;
             cpu.pc = cpu.pc.wrapping_add(4);
         }
+        (false, 0b1100) | (false, 0b1101) => {
+            // SQDMULH (0b1100) / SQRDMULH (0b1101) vector x indexed element
+            let rounding = opcode == 0b1101;
+            let lanes = if q { 128 / esize } else { 64 / esize };
+            let mut out = 0u128;
+            let mut sat_any = false;
+            for i in 0..lanes {
+                let a = get_lane(vn, esize, i);
+                let (res, sat) = sqdmulh_lane(a, elem, esize, rounding);
+                sat_any |= sat;
+                out = set_lane(out, esize, i, res);
+            }
+            if sat_any {
+                cpu.fpsr |= 1 << 27;
+            }
+            cpu.v[rd] = out & mask;
+            cpu.pc = cpu.pc.wrapping_add(4);
+        }
+        (false, 0b1011) | (false, 0b0011) | (false, 0b0111) => {
+            // SQDMULL{2} (0b1011), SQDMLAL{2} (0b0011), SQDMLSL{2} (0b0111) vector x indexed element
+            let dst_esize = esize * 2;
+            let lanes = 128 / dst_esize;
+            let base = if q { lanes } else { 0 };
+            let b_narrow = sign_ext_lane(elem, esize) as i128;
+            let mut out = 0u128;
+            let mut sat_any = false;
+            for i in 0..lanes {
+                let a_narrow = sign_ext_lane(get_lane(vn, esize, base + i), esize) as i128;
+                let (prod_u, s1) = sat_signed(2i128 * a_narrow * b_narrow, dst_esize);
+                sat_any |= s1;
+                let r = match opcode {
+                    0b1011 => prod_u,
+                    0b0011 => {
+                        let prod = sign_ext_lane(prod_u, dst_esize) as i128;
+                        let acc = sign_ext_lane(get_lane(vd, dst_esize, i), dst_esize) as i128;
+                        let (v, s2) = sat_signed(acc + prod, dst_esize);
+                        sat_any |= s2;
+                        v
+                    }
+                    0b0111 => {
+                        let prod = sign_ext_lane(prod_u, dst_esize) as i128;
+                        let acc = sign_ext_lane(get_lane(vd, dst_esize, i), dst_esize) as i128;
+                        let (v, s2) = sat_signed(acc - prod, dst_esize);
+                        sat_any |= s2;
+                        v
+                    }
+                    _ => unreachable!(),
+                };
+                out = set_lane(out, dst_esize, i, r);
+            }
+            if sat_any {
+                cpu.fpsr |= 1 << 27;
+            }
+            cpu.v[rd] = out;
+            cpu.pc = cpu.pc.wrapping_add(4);
+        }
+        (true, 0b1101) | (true, 0b1111) => {
+            // RDM: SQRDMLAH (0b1101) / SQRDMLSH (0b1111) indexed
+            let is_sub = opcode == 0b1111;
+            let lanes = if q { 128 / esize } else { 64 / esize };
+            let mut out = 0u128;
+            let mut sat_any = false;
+            for i in 0..lanes {
+                let a = get_lane(vn, esize, i);
+                let d = get_lane(vd, esize, i);
+                let (res, sat) = sqrdmlah_lane(d, a, elem, esize, is_sub);
+                sat_any |= sat;
+                out = set_lane(out, esize, i, res);
+            }
+            if sat_any {
+                cpu.fpsr |= 1 << 27;
+            }
+            cpu.v[rd] = out & mask;
+            cpu.pc = cpu.pc.wrapping_add(4);
+        }
         _ => undefined_insn(cpu, insn),
     }
 }
@@ -2420,7 +3366,97 @@ fn exec_advsimd_scalar_indexed(cpu: &mut Cpu, insn: u32) {
     let rn = ((insn >> 5) & 0x1F) as usize;
     let rd = (insn & 0x1F) as usize;
 
-    let res: u64 = if size == 2 {
+    // RDM scalar x indexed element: SQRDMLAH (U=1, opcode=0b1101) / SQRDMLSH (U=1, opcode=0b1111)
+    if u && (opcode == 0b1101 || opcode == 0b1111) && (size == 1 || size == 2) {
+        let is_sub = opcode == 0b1111;
+        let (esize, rm_rdm, idx) = if size == 1 {
+            (16u32, ((insn >> 16) & 0xF) as usize, (h << 2) | (l << 1) | m)
+        } else {
+            (32u32, rm, (h << 1) | l)
+        };
+        let a = get_lane(cpu.v[rn], esize, 0);
+        let b = get_lane(cpu.v[rm_rdm], esize, idx);
+        let d = get_lane(cpu.v[rd], esize, 0);
+        let (res, sat) = sqrdmlah_lane(d, a, b, esize, is_sub);
+        if sat {
+            cpu.fpsr |= 1 << 27;
+        }
+        cpu.v[rd] = res as u128;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    // Saturating doubling multiply scalar x indexed element:
+    // SQDMULH (0b1100), SQRDMULH (0b1101), SQDMULL (0b1011), SQDMLAL (0b0011), SQDMLSL (0b0111)
+    if !u
+        && (size == 1 || size == 2)
+        && matches!(opcode, 0b1100 | 0b1101 | 0b1011 | 0b0011 | 0b0111)
+    {
+        let (esize, rm_i, idx) = if size == 1 {
+            (16u32, ((insn >> 16) & 0xF) as usize, (h << 2) | (l << 1) | m)
+        } else {
+            (32u32, rm, (h << 1) | l)
+        };
+        let a = get_lane(cpu.v[rn], esize, 0);
+        let elem = get_lane(cpu.v[rm_i], esize, idx);
+        let (res, sat) = match opcode {
+            0b1100 | 0b1101 => sqdmulh_lane(a, elem, esize, opcode == 0b1101),
+            0b1011 | 0b0011 | 0b0111 => {
+                let dst_esize = esize * 2;
+                let a_narrow = sign_ext_lane(a, esize) as i128;
+                let b_narrow = sign_ext_lane(elem, esize) as i128;
+                let (prod_u, s1) = sat_signed(2i128 * a_narrow * b_narrow, dst_esize);
+                match opcode {
+                    0b1011 => (prod_u, s1),
+                    0b0011 => {
+                        let prod = sign_ext_lane(prod_u, dst_esize) as i128;
+                        let acc = sign_ext_lane(get_lane(cpu.v[rd], dst_esize, 0), dst_esize) as i128;
+                        let (v, s2) = sat_signed(acc + prod, dst_esize);
+                        (v, s1 | s2)
+                    }
+                    0b0111 => {
+                        let prod = sign_ext_lane(prod_u, dst_esize) as i128;
+                        let acc = sign_ext_lane(get_lane(cpu.v[rd], dst_esize, 0), dst_esize) as i128;
+                        let (v, s2) = sat_signed(acc - prod, dst_esize);
+                        (v, s1 | s2)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => unreachable!(),
+        };
+        if sat {
+            cpu.fpsr |= 1 << 27;
+        }
+        cpu.v[rd] = res as u128;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    let res: u64 = if size == 0 && matches!(opcode, 0b0001 | 0b0101 | 0b1001) {
+        let rm_h = ((insn >> 16) & 0xF) as usize;
+        let idx = (h << 2) | (l << 1) | m;
+        let a = f16_to_f32(cpu.v[rn] as u16);
+        let d = f16_to_f32(cpu.v[rd] as u16);
+        let elem = f16_to_f32(get_lane(cpu.v[rm_h], 16, idx) as u16);
+        let r = match (u, opcode) {
+            (false, 0b1001) => a * elem,
+            (true, 0b1001) => {
+                if (a == 0.0 && elem.is_infinite()) || (a.is_infinite() && elem == 0.0) {
+                    if a.is_sign_negative() ^ elem.is_sign_negative() { -2.0 } else { 2.0 }
+                } else {
+                    a * elem
+                }
+            }
+            (false, 0b0001) => a.mul_add(elem, d),
+            (false, 0b0101) => (-a).mul_add(elem, d),
+            _ => {
+                undefined_insn(cpu, insn);
+                return;
+            }
+        };
+        f32_to_f16(r) as u64
+    } else if size == 2 {
         let idx = (h << 1) | l;
         let a = f32::from_bits(cpu.v[rn] as u32);
         let d = f32::from_bits(cpu.v[rd] as u32);
@@ -2494,20 +3530,61 @@ fn exec_advsimd_shift_imm(cpu: &mut Cpu, insn: u32) {
     let vd = cpu.v[rd];
     let mut out = 0u128;
 
-    // SHRN / SHRN2 / RSHRN / RSHRN2 (narrowing shift right): u=0, opcode=10000 or 10001
-    if !u && (opcode == 0b10000 || opcode == 0b10001) {
-        let round = opcode == 0b10001;
+    // Narrowing shift right ops:
+    // SHRN/RSHRN (u=0, 0b10000/10001), SQSHRUN/SQRSHRUN (u=1, 0b10000/10001),
+    // SQSHRN/SQRSHRN (u=0, 0b10010/10011), UQSHRN/UQRSHRN (u=1, 0b10010/10011)
+    if matches!(opcode, 0b10000..=0b10011) && esize < 64 {
+        let round = (opcode & 1) != 0;
         let src_esize = esize * 2;
         let src_lanes = 128 / src_esize;
         let narrow_shift = src_esize - immhb;
         let mut res = if q { vd & (u64::MAX as u128) } else { 0u128 };
         let base_lane = if q { src_lanes } else { 0 };
+        let mut sat_any = false;
         for i in 0..src_lanes {
-            let mut v = get_lane(vn, src_esize, i);
-            if round && narrow_shift > 0 {
-                v = v.wrapping_add(1u64 << (narrow_shift - 1));
-            }
-            res = set_lane(res, esize, base_lane + i, v >> narrow_shift);
+            let raw = get_lane(vn, src_esize, i);
+            let v = match (u, opcode >> 1) {
+                (false, 0b1000) => {
+                    // SHRN / RSHRN
+                    let mut x = raw;
+                    if round && narrow_shift > 0 {
+                        x = x.wrapping_add(1u64 << (narrow_shift - 1));
+                    }
+                    x >> narrow_shift
+                }
+                (true, 0b1000) => {
+                    // SQSHRUN / SQRSHRUN
+                    let s = sign_ext_lane(raw, src_esize) as i128;
+                    let r = if round { s + (1i128 << (narrow_shift - 1)) } else { s } >> narrow_shift;
+                    let (sv, st) = sat_unsigned(r, esize);
+                    sat_any |= st;
+                    sv
+                }
+                (false, 0b1001) => {
+                    // SQSHRN / SQRSHRN
+                    let s = sign_ext_lane(raw, src_esize) as i128;
+                    let r = if round { s + (1i128 << (narrow_shift - 1)) } else { s } >> narrow_shift;
+                    let (sv, st) = sat_signed(r, esize);
+                    sat_any |= st;
+                    sv
+                }
+                (true, 0b1001) => {
+                    // UQSHRN / UQRSHRN
+                    let r = if round {
+                        ((raw as u128) + (1u128 << (narrow_shift - 1))) >> narrow_shift
+                    } else {
+                        (raw as u128) >> narrow_shift
+                    };
+                    let (sv, st) = sat_unsigned(r as i128, esize);
+                    sat_any |= st;
+                    sv
+                }
+                _ => unreachable!(),
+            };
+            res = set_lane(res, esize, base_lane + i, v);
+        }
+        if sat_any {
+            cpu.fpsr |= 1 << 27;
         }
         cpu.v[rd] = res;
         cpu.pc = cpu.pc.wrapping_add(4);
@@ -2562,6 +3639,7 @@ fn exec_advsimd_shift_imm(cpu: &mut Cpu, insn: u32) {
         return;
     }
 
+    let mut sat_any = false;
     for i in 0..lanes {
         let a = get_lane(vn, esize, i);
         let d = get_lane(vd, esize, i);
@@ -2570,7 +3648,31 @@ fn exec_advsimd_shift_imm(cpu: &mut Cpu, insn: u32) {
             (true, 0b00000) => a >> shift_right,                                  // USHR
             (false, 0b00010) => d.wrapping_add((sign_ext_lane(a, esize) >> shift_right) as u64), // SSRA
             (true, 0b00010) => d.wrapping_add(a >> shift_right),                  // USRA
+            (false, 0b00100) => rshr_signed(a, shift_right, esize),               // SRSHR
+            (true, 0b00100) => rshr_unsigned(a, shift_right, esize),              // URSHR
+            (false, 0b00110) => d.wrapping_add(rshr_signed(a, shift_right, esize)), // SRSRA
+            (true, 0b00110) => d.wrapping_add(rshr_unsigned(a, shift_right, esize)), // URSRA
             (false, 0b01010) => a.wrapping_shl(shift_left),                       // SHL
+            (true, 0b01100) => {
+                // SQSHLU
+                let sa = sign_ext_lane(a, esize) as i128;
+                let (v, s) = sat_unsigned(sa << shift_left, esize);
+                sat_any |= s;
+                v
+            }
+            (false, 0b01110) => {
+                // SQSHL (imm)
+                let sa = sign_ext_lane(a, esize) as i128;
+                let (v, s) = sat_signed(sa << shift_left, esize);
+                sat_any |= s;
+                v
+            }
+            (true, 0b01110) => {
+                // UQSHL (imm)
+                let (v, s) = sat_unsigned((a as i128) << shift_left, esize);
+                sat_any |= s;
+                v
+            }
             (true, 0b01010) => {
                 // SLI
                 let lmask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
@@ -2579,9 +3681,13 @@ fn exec_advsimd_shift_imm(cpu: &mut Cpu, insn: u32) {
             }
             (true, 0b01000) => {
                 // SRI
-                let lmask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
-                let insert_mask = lmask >> shift_right;
-                (d & !insert_mask) | ((a >> shift_right) & insert_mask)
+                if shift_right >= esize {
+                    d
+                } else {
+                    let lmask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
+                    let insert_mask = lmask >> shift_right;
+                    (d & !insert_mask) | ((a >> shift_right) & insert_mask)
+                }
             }
             _ => {
                 undefined_insn(cpu, insn);
@@ -2591,6 +3697,9 @@ fn exec_advsimd_shift_imm(cpu: &mut Cpu, insn: u32) {
         out = set_lane(out, esize, i, r);
     }
 
+    if sat_any {
+        cpu.fpsr |= 1 << 27;
+    }
     cpu.v[rd] = out & mask;
     cpu.pc = cpu.pc.wrapping_add(4);
 }
@@ -2741,5 +3850,766 @@ fn f64_to_f32_round_odd(v: f64) -> f32 {
         f32::from_bits(adj)
     } else {
         f32::from_bits(trunc_bits)
+    }
+}
+
+#[inline]
+fn vfp_expand_imm_f16(imm8: u32) -> u16 {
+    let sign = ((imm8 >> 7) & 1) as u16;
+    let exp_b = (imm8 >> 6) & 1;
+    let exp_rest = (imm8 >> 4) & 3;
+    let mant = (imm8 & 0xF) as u16;
+    let exp = (((exp_b ^ 1) << 4) | (if exp_b != 0 { 0x3 << 2 } else { 0 }) | exp_rest) as u16;
+    (sign << 15) | (exp << 10) | (mant << 6)
+}
+
+const FPSR_IOC: u32 = 0x01;
+const FPSR_IXC: u32 = 0x10;
+const FPSR_IDC: u32 = 0x80;
+
+/// Exact IEEE-754 FRINT32{Z,X} / FRINT64{Z,X} rounding to signed 32/64-bit integer range.
+fn round_ieee_int(
+    bits: u64,
+    fb: u32,
+    eb: u32,
+    limit_bits: u32,
+    rmode: u32,
+    flush_subnorm: bool,
+    flags: &mut u32,
+) -> u64 {
+    let sign_bit = fb + eb;
+    let bias = ((1u32 << (eb - 1)) - 1) as i32;
+    let exp_mask = (1u64 << eb) - 1;
+    let frac_mask = (1u64 << fb) - 1;
+    let biased_exp = (bits >> fb) & exp_mask;
+    let frac = bits & frac_mask;
+    let sign = bits & (1u64 << sign_bit);
+    let neg = sign != 0;
+    let min_val = (1u64 << sign_bit) | (((bias + limit_bits as i32) as u64) << fb);
+    let exp = (biased_exp as i32) - bias;
+
+    if biased_exp == 0 && frac == 0 {
+        return bits;
+    }
+    if biased_exp == 0 && flush_subnorm {
+        *flags |= FPSR_IDC;
+        return sign;
+    }
+    if biased_exp == exp_mask || exp > limit_bits as i32 {
+        *flags |= FPSR_IOC;
+        return min_val;
+    }
+    if exp >= fb as i32 {
+        if exp == limit_bits as i32 && bits != min_val {
+            *flags |= FPSR_IOC;
+            return min_val;
+        }
+        return bits;
+    }
+
+    let mant = (if biased_exp != 0 { 1u64 << fb } else { 0 }) | frac;
+    let mut ipart = 0u64;
+    let mut rem_cmp = 1u32; // 0: exact, 1: <0.5, 2: ==0.5, 3: >0.5
+    if exp >= -1 {
+        let shift = fb - (exp as u32);
+        let half = 1u64 << (shift - 1);
+        let low = mant & ((half << 1) - 1);
+        ipart = mant >> shift;
+        rem_cmp = if low == 0 {
+            0
+        } else if low < half {
+            1
+        } else if low == half {
+            2
+        } else {
+            3
+        };
+    }
+
+    if rem_cmp != 0 {
+        let round_up = match rmode {
+            0 => rem_cmp == 3 || (rem_cmp == 2 && (ipart & 1) != 0),
+            1 => !neg,
+            2 => neg,
+            _ => false,
+        };
+        if round_up {
+            ipart += 1;
+        }
+    }
+
+    let max_mag = (1u64 << limit_bits) - if neg { 0 } else { 1 };
+    if ipart > max_mag {
+        *flags |= FPSR_IOC;
+        return min_val;
+    }
+    if rem_cmp != 0 {
+        *flags |= FPSR_IXC;
+    }
+    if ipart == 0 {
+        return sign;
+    }
+    let msb = 63 - ipart.leading_zeros();
+    let out_frac = (ipart << (fb - msb)) & frac_mask;
+    sign | (((bias + msb as i32) as u64) << fb) | out_frac
+}
+
+/// Exact ARMv8.3-JSCVT `FJCVTZS Wd, Dn`.
+fn fjcvtzs_core(bits: u64, flush_subnorm: bool, z_flag: &mut bool, flags: &mut u32) -> u32 {
+    let sign = (bits >> 63) != 0;
+    let exp = (((bits >> 52) & 0x7FF) as i32) - 1023;
+    let frac = bits & 0x000F_FFFF_FFFF_FFFF;
+
+    *z_flag = false;
+    if exp >= 84 {
+        *flags |= FPSR_IOC;
+        return 0;
+    }
+    if exp < 0 {
+        if (bits << 1) == 0 {
+            *z_flag = !sign;
+        } else if exp == -1023 && flush_subnorm {
+            *flags |= FPSR_IDC;
+        } else {
+            *flags |= FPSR_IXC;
+        }
+        return 0;
+    }
+
+    let mant = (1u64 << 52) | frac;
+    let mag = if exp >= 52 {
+        mant << (exp - 52)
+    } else {
+        mant >> (52 - exp)
+    };
+    let has_frac = exp < 52 && (mant & ((1u64 << (52 - exp)) - 1)) != 0;
+    let in_range = exp < 31 || (exp == 31 && sign && (frac >> 21) == 0);
+    if !in_range {
+        *flags |= FPSR_IOC;
+    } else if has_frac {
+        *flags |= FPSR_IXC;
+    }
+    *z_flag = in_range && !has_frac;
+    if sign {
+        0u32.wrapping_sub(mag as u32)
+    } else {
+        mag as u32
+    }
+}
+
+fn sha1_hash_4rounds(abcd: u128, mut y: u32, wk: u128, mode: u32) -> u128 {
+    let mut x = [
+        abcd as u32,
+        (abcd >> 32) as u32,
+        (abcd >> 64) as u32,
+        (abcd >> 96) as u32,
+    ];
+    for i in 0..4u32 {
+        let w = (wk >> (i * 32)) as u32;
+        let t = match mode {
+            0 => ((x[2] ^ x[3]) & x[1]) ^ x[3],                      // SHA1C (choose)
+            1 => x[1] ^ x[2] ^ x[3],                                 // SHA1P (parity)
+            _ => (x[1] & x[2]) | ((x[1] | x[2]) & x[3]),             // SHA1M (majority)
+        };
+        let next_a = y
+            .wrapping_add(x[0].rotate_left(5))
+            .wrapping_add(t)
+            .wrapping_add(w);
+        x[1] = x[1].rotate_left(30);
+        y = x[3];
+        x = [next_a, x[0], x[1], x[2]];
+    }
+    (x[0] as u128) | ((x[1] as u128) << 32) | ((x[2] as u128) << 64) | ((x[3] as u128) << 96)
+}
+
+fn sha1_su0(vd: u128, vn: u128, vm: u128) -> u128 {
+    let op = (vd >> 64) | ((vn & (u64::MAX as u128)) << 64);
+    op ^ vd ^ vm
+}
+
+fn sha1_su1(vd: u128, vn: u128) -> u128 {
+    let t0 = (vd as u32) ^ ((vn >> 32) as u32);
+    let t1 = ((vd >> 32) as u32) ^ ((vn >> 64) as u32);
+    let t2 = ((vd >> 64) as u32) ^ ((vn >> 96) as u32);
+    let t3 = (vd >> 96) as u32;
+    let r0 = t0.rotate_left(1);
+    let r1 = t1.rotate_left(1);
+    let r2 = t2.rotate_left(1);
+    let r3 = (t3 ^ r0).rotate_left(1);
+    (r0 as u128) | ((r1 as u128) << 32) | ((r2 as u128) << 64) | ((r3 as u128) << 96)
+}
+
+fn exec_crypto_sha3_sha512(cpu: &mut Cpu, insn: u32) -> bool {
+    let top11 = insn >> 21;
+    let rd = (insn & 0x1F) as usize;
+    let rn = ((insn >> 5) & 0x1F) as usize;
+    let rm = ((insn >> 16) & 0x1F) as usize;
+
+    // FEAT_SHA3: EOR3, BCAX, RAX1, XAR
+    let is_eor3 = top11 == (0xCE00_0000 >> 21) && (insn & 0x8000) == 0;
+    let is_bcax = top11 == (0xCE20_0000 >> 21) && (insn & 0x8000) == 0;
+    let is_rax1 = top11 == (0xCE60_0000 >> 21) && (insn & 0xFC00) == 0x8C00;
+    let is_xar = top11 == (0xCE80_0000 >> 21);
+
+    if is_eor3 || is_bcax || is_rax1 || is_xar {
+        let vn = [cpu.v[rn] as u64, (cpu.v[rn] >> 64) as u64];
+        let vm = [cpu.v[rm] as u64, (cpu.v[rm] >> 64) as u64];
+        let ra = ((insn >> 10) & 0x1F) as usize;
+        let va = [cpu.v[ra] as u64, (cpu.v[ra] >> 64) as u64];
+        let imm6 = (insn >> 10) & 63;
+        let mut out = [0u64; 2];
+        for i in 0..2 {
+            out[i] = if is_eor3 {
+                vn[i] ^ vm[i] ^ va[i]
+            } else if is_bcax {
+                vn[i] ^ (vm[i] & !va[i])
+            } else if is_rax1 {
+                vn[i] ^ vm[i].rotate_left(1)
+            } else {
+                (vn[i] ^ vm[i]).rotate_right(imm6)
+            };
+        }
+        cpu.v[rd] = (out[0] as u128) | ((out[1] as u128) << 64);
+        return true;
+    }
+
+    // FEAT_SHA512: SHA512H, SHA512H2, SHA512SU0, SHA512SU1
+    let is_su0 = top11 == (0xCEC0_0000 >> 21) && (insn & 0x1F_FC00) == 0x8000;
+    let is_h = top11 == (0xCE60_0000 >> 21) && (insn & 0xFC00) == 0x8000;
+    let is_h2 = top11 == (0xCE60_0000 >> 21) && (insn & 0xFC00) == 0x8400;
+    let is_su1 = top11 == (0xCE60_0000 >> 21) && (insn & 0xFC00) == 0x8800;
+    if !(is_su0 || is_h || is_h2 || is_su1) {
+        return false;
+    }
+
+    let n = [cpu.v[rn] as u64, (cpu.v[rn] >> 64) as u64];
+    let m = [cpu.v[rm] as u64, (cpu.v[rm] >> 64) as u64];
+    let d = [cpu.v[rd] as u64, (cpu.v[rd] >> 64) as u64];
+    let mut out = [0u64; 2];
+    if is_su0 {
+        out[0] = d[0].wrapping_add(d[1].rotate_right(1) ^ d[1].rotate_right(8) ^ (d[1] >> 7));
+        out[1] = d[1].wrapping_add(n[0].rotate_right(1) ^ n[0].rotate_right(8) ^ (n[0] >> 7));
+    } else if is_su1 {
+        for i in 0..2 {
+            out[i] = d[i]
+                .wrapping_add(m[i])
+                .wrapping_add(n[i].rotate_right(19) ^ n[i].rotate_right(61) ^ (n[i] >> 6));
+        }
+    } else if is_h {
+        let hi = d[1]
+            .wrapping_add((m[1] & n[0]) ^ (!m[1] & n[1]))
+            .wrapping_add(m[1].rotate_right(14) ^ m[1].rotate_right(18) ^ m[1].rotate_right(41));
+        let t = hi.wrapping_add(m[0]);
+        out[0] = d[0]
+            .wrapping_add((t & m[1]) ^ (!t & n[0]))
+            .wrapping_add(t.rotate_right(14) ^ t.rotate_right(18) ^ t.rotate_right(41));
+        out[1] = hi;
+    } else {
+        let hi = d[1]
+            .wrapping_add((n[0] & m[1]) ^ (n[0] & m[0]) ^ (m[1] & m[0]))
+            .wrapping_add(m[0].rotate_right(28) ^ m[0].rotate_right(34) ^ m[0].rotate_right(39));
+        out[0] = d[0]
+            .wrapping_add((hi & m[0]) ^ (hi & m[1]) ^ (m[1] & m[0]))
+            .wrapping_add(hi.rotate_right(28) ^ hi.rotate_right(34) ^ hi.rotate_right(39));
+        out[1] = hi;
+    }
+    cpu.v[rd] = (out[0] as u128) | ((out[1] as u128) << 64);
+    true
+}
+
+#[inline]
+fn sqrdmlah_lane(acc: u64, a: u64, b: u64, esize: u32, is_sub: bool) -> (u64, bool) {
+    let sa = sign_ext_lane(a, esize) as i128;
+    let sb = sign_ext_lane(b, esize) as i128;
+    let sd = sign_ext_lane(acc, esize) as i128;
+    let prod2 = 2i128 * sa * sb;
+    let round = 1i128 << (esize - 1);
+    let sum = if is_sub {
+        (sd << esize) - prod2 + round
+    } else {
+        (sd << esize) + prod2 + round
+    };
+    let shifted = sum >> esize;
+    let min_v = -(1i128 << (esize - 1));
+    let max_v = (1i128 << (esize - 1)) - 1;
+    let saturated = shifted < min_v || shifted > max_v;
+    let sat = shifted.clamp(min_v, max_v) as i64 as u64;
+    let res = if esize == 64 {
+        sat
+    } else {
+        sat & ((1u64 << esize) - 1)
+    };
+    (res, saturated)
+}
+
+#[inline]
+fn fcmla_pair_f32(a0: f32, a1: f32, b0: f32, b1: f32, d0: f32, d1: f32, rot: u32) -> (f32, f32) {
+    match rot & 3 {
+        0 => (a0.mul_add(b0, d0), a0.mul_add(b1, d1)),
+        1 => ((-a1).mul_add(b1, d0), a1.mul_add(b0, d1)),
+        2 => ((-a0).mul_add(b0, d0), (-a0).mul_add(b1, d1)),
+        _ => (a1.mul_add(b1, d0), (-a1).mul_add(b0, d1)),
+    }
+}
+
+#[inline]
+fn fcmla_pair_f64(a0: f64, a1: f64, b0: f64, b1: f64, d0: f64, d1: f64, rot: u32) -> (f64, f64) {
+    match rot & 3 {
+        0 => (a0.mul_add(b0, d0), a0.mul_add(b1, d1)),
+        1 => ((-a1).mul_add(b1, d0), a1.mul_add(b0, d1)),
+        2 => ((-a0).mul_add(b0, d0), (-a0).mul_add(b1, d1)),
+        _ => (a1.mul_add(b1, d0), (-a1).mul_add(b0, d1)),
+    }
+}
+
+fn exec_advsimd_three_same_extra(cpu: &mut Cpu, insn: u32) {
+    let q = ((insn >> 30) & 1) != 0;
+    let u = ((insn >> 29) & 1) != 0;
+    let size = (insn >> 22) & 3;
+    let rm = ((insn >> 16) & 0x1F) as usize;
+    let opcode = (insn >> 11) & 0x1F;
+    let rn = ((insn >> 5) & 0x1F) as usize;
+    let rd = (insn & 0x1F) as usize;
+    let mask = if q { u128::MAX } else { u64::MAX as u128 };
+    let vn = cpu.v[rn];
+    let vm = cpu.v[rm];
+    let vd = cpu.v[rd];
+
+    // RDM: SQRDMLAH (U=1, opcode=0b10000) / SQRDMLSH (U=1, opcode=0b10001), size=1(H)/2(S)
+    if u && (opcode == 0b10000 || opcode == 0b10001) && (size == 1 || size == 2) {
+        let is_sub = opcode == 0b10001;
+        let esize = 8u32 << size;
+        let lanes = if q { 128 / esize } else { 64 / esize };
+        let mut out = 0u128;
+        let mut sat_any = false;
+        for i in 0..lanes {
+            let a = get_lane(vn, esize, i);
+            let b = get_lane(vm, esize, i);
+            let d = get_lane(vd, esize, i);
+            let (res, sat) = sqrdmlah_lane(d, a, b, esize, is_sub);
+            sat_any |= sat;
+            out = set_lane(out, esize, i, res);
+        }
+        if sat_any {
+            cpu.fpsr |= 1 << 27;
+        }
+        cpu.v[rd] = out & mask;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    // DotProd: SDOT (U=0, size=2, opcode=0b10010) / UDOT (U=1, size=2, opcode=0b10010)
+    if size == 2 && opcode == 0b10010 {
+        let lanes = if q { 4 } else { 2 };
+        let mut out = 0u128;
+        for i in 0..lanes {
+            let mut acc = get_lane(vd, 32, i) as u32;
+            for k in 0..4 {
+                let a = get_lane(vn, 8, i * 4 + k);
+                let b = get_lane(vm, 8, i * 4 + k);
+                let prod = if u {
+                    (a as u32).wrapping_mul(b as u32)
+                } else {
+                    ((a as u8 as i8 as i32).wrapping_mul(b as u8 as i8 as i32)) as u32
+                };
+                acc = acc.wrapping_add(prod);
+            }
+            out = set_lane(out, 32, i, acc as u64);
+        }
+        cpu.v[rd] = out & mask;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    // FCMA: FCMLA (U=1, opcode=0b110xx -> rot = opcode[1:0]) & FCADD (U=1, opcode=0b11100/0b11110 -> rot = bit12)
+    if u && (opcode & 0b11100) == 0b11000 && matches!(size, 1..=3) {
+        let rot = opcode & 3;
+        let mut out = 0u128;
+        match size {
+            1 => {
+                let pairs = if q { 4 } else { 2 };
+                for i in 0..pairs {
+                    let a0 = f16_to_f32(get_lane(vn, 16, i * 2) as u16);
+                    let a1 = f16_to_f32(get_lane(vn, 16, i * 2 + 1) as u16);
+                    let b0 = f16_to_f32(get_lane(vm, 16, i * 2) as u16);
+                    let b1 = f16_to_f32(get_lane(vm, 16, i * 2 + 1) as u16);
+                    let d0 = f16_to_f32(get_lane(vd, 16, i * 2) as u16);
+                    let d1 = f16_to_f32(get_lane(vd, 16, i * 2 + 1) as u16);
+                    let (r0, r1) = fcmla_pair_f32(a0, a1, b0, b1, d0, d1, rot);
+                    out = set_lane(out, 16, i * 2, f32_to_f16(r0) as u64);
+                    out = set_lane(out, 16, i * 2 + 1, f32_to_f16(r1) as u64);
+                }
+            }
+            2 => {
+                let pairs = if q { 2 } else { 1 };
+                for i in 0..pairs {
+                    let a0 = f32::from_bits(get_lane(vn, 32, i * 2) as u32);
+                    let a1 = f32::from_bits(get_lane(vn, 32, i * 2 + 1) as u32);
+                    let b0 = f32::from_bits(get_lane(vm, 32, i * 2) as u32);
+                    let b1 = f32::from_bits(get_lane(vm, 32, i * 2 + 1) as u32);
+                    let d0 = f32::from_bits(get_lane(vd, 32, i * 2) as u32);
+                    let d1 = f32::from_bits(get_lane(vd, 32, i * 2 + 1) as u32);
+                    let (r0, r1) = fcmla_pair_f32(a0, a1, b0, b1, d0, d1, rot);
+                    out = set_lane(out, 32, i * 2, r0.to_bits() as u64);
+                    out = set_lane(out, 32, i * 2 + 1, r1.to_bits() as u64);
+                }
+            }
+            3 if q => {
+                let a0 = f64::from_bits(get_lane(vn, 64, 0));
+                let a1 = f64::from_bits(get_lane(vn, 64, 1));
+                let b0 = f64::from_bits(get_lane(vm, 64, 0));
+                let b1 = f64::from_bits(get_lane(vm, 64, 1));
+                let d0 = f64::from_bits(get_lane(vd, 64, 0));
+                let d1 = f64::from_bits(get_lane(vd, 64, 1));
+                let (r0, r1) = fcmla_pair_f64(a0, a1, b0, b1, d0, d1, rot);
+                out = (r0.to_bits() as u128) | ((r1.to_bits() as u128) << 64);
+            }
+            _ => {
+                undefined_insn(cpu, insn);
+                return;
+            }
+        }
+        cpu.v[rd] = out & mask;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    if u && (opcode == 0b11100 || opcode == 0b11110) && matches!(size, 1..=3) {
+        let rot270 = (opcode & 2) != 0;
+        let mut out = 0u128;
+        match size {
+            1 => {
+                let pairs = if q { 4 } else { 2 };
+                for i in 0..pairs {
+                    let a0 = f16_to_f32(get_lane(vn, 16, i * 2) as u16);
+                    let a1 = f16_to_f32(get_lane(vn, 16, i * 2 + 1) as u16);
+                    let b0 = f16_to_f32(get_lane(vm, 16, i * 2) as u16);
+                    let b1 = f16_to_f32(get_lane(vm, 16, i * 2 + 1) as u16);
+                    let (r0, r1) = if rot270 { (a0 + b1, a1 - b0) } else { (a0 - b1, a1 + b0) };
+                    out = set_lane(out, 16, i * 2, f32_to_f16(r0) as u64);
+                    out = set_lane(out, 16, i * 2 + 1, f32_to_f16(r1) as u64);
+                }
+            }
+            2 => {
+                let pairs = if q { 2 } else { 1 };
+                for i in 0..pairs {
+                    let a0 = f32::from_bits(get_lane(vn, 32, i * 2) as u32);
+                    let a1 = f32::from_bits(get_lane(vn, 32, i * 2 + 1) as u32);
+                    let b0 = f32::from_bits(get_lane(vm, 32, i * 2) as u32);
+                    let b1 = f32::from_bits(get_lane(vm, 32, i * 2 + 1) as u32);
+                    let (r0, r1) = if rot270 { (a0 + b1, a1 - b0) } else { (a0 - b1, a1 + b0) };
+                    out = set_lane(out, 32, i * 2, r0.to_bits() as u64);
+                    out = set_lane(out, 32, i * 2 + 1, r1.to_bits() as u64);
+                }
+            }
+            3 if q => {
+                let a0 = f64::from_bits(get_lane(vn, 64, 0));
+                let a1 = f64::from_bits(get_lane(vn, 64, 1));
+                let b0 = f64::from_bits(get_lane(vm, 64, 0));
+                let b1 = f64::from_bits(get_lane(vm, 64, 1));
+                let (r0, r1) = if rot270 { (a0 + b1, a1 - b0) } else { (a0 - b1, a1 + b0) };
+                out = (r0.to_bits() as u128) | ((r1.to_bits() as u128) << 64);
+            }
+            _ => {
+                undefined_insn(cpu, insn);
+                return;
+            }
+        }
+        cpu.v[rd] = out & mask;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    undefined_insn(cpu, insn);
+}
+
+fn exec_advsimd_three_same_fp16(cpu: &mut Cpu, insn: u32) {
+    let q = ((insn >> 30) & 1) != 0;
+    let u = ((insn >> 29) & 1) != 0;
+    let is_sub_variant = ((insn >> 23) & 1) != 0;
+    let rm = ((insn >> 16) & 0x1F) as usize;
+    let opc3 = (insn >> 11) & 7;
+    let rn = ((insn >> 5) & 0x1F) as usize;
+    let rd = (insn & 0x1F) as usize;
+    let mask = if q { u128::MAX } else { u64::MAX as u128 };
+    let vn = cpu.v[rn] & mask;
+    let vm = cpu.v[rm] & mask;
+    let lanes = if q { 8u32 } else { 4u32 };
+
+    let is_pairwise = u && ((opc3 == 2 && !is_sub_variant) || opc3 == 6 || opc3 == 0);
+    let mut out = 0u128;
+    if is_pairwise {
+        let half = lanes / 2;
+        for i in 0..lanes {
+            let (src, idx) = if i < half { (vn, i * 2) } else { (vm, (i - half) * 2) };
+            let a = f16_to_f32(get_lane(src, 16, idx) as u16);
+            let b = f16_to_f32(get_lane(src, 16, idx + 1) as u16);
+            let r = match (is_sub_variant, opc3) {
+                (false, 2) => a + b,
+                (false, 6) => fp_max_f32(a, b),
+                (true, 6) => fp_min_f32(a, b),
+                (false, 0) => fp_maxnm_f32(a, b),
+                (true, 0) => fp_minnm_f32(a, b),
+                _ => {
+                    undefined_insn(cpu, insn);
+                    return;
+                }
+            };
+            out = set_lane(out, 16, i, f32_to_f16(r) as u64);
+        }
+        cpu.v[rd] = out & mask;
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
+
+    for i in 0..lanes {
+        let a = f16_to_f32(get_lane(vn, 16, i) as u16);
+        let b = f16_to_f32(get_lane(vm, 16, i) as u16);
+        let d = f16_to_f32(get_lane(cpu.v[rd], 16, i) as u16);
+        let bits: u16 = match (u, is_sub_variant, opc3) {
+            (false, false, 0) => f32_to_f16(fp_maxnm_f32(a, b)),
+            (false, true, 0) => f32_to_f16(fp_minnm_f32(a, b)),
+            (false, false, 1) => f32_to_f16(a.mul_add(b, d)),
+            (false, true, 1) => f32_to_f16((-a).mul_add(b, d)),
+            (false, false, 2) => f32_to_f16(a + b),
+            (false, true, 2) => f32_to_f16(a - b),
+            (true, true, 2) => f32_to_f16((a - b).abs()),
+            (true, false, 3) => f32_to_f16(a * b),
+            (false, false, 3) => {
+                let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                    if a.is_sign_negative() ^ b.is_sign_negative() { -2.0 } else { 2.0 }
+                } else {
+                    a * b
+                };
+                f32_to_f16(r)
+            }
+            (false, false, 4) => if a == b { u16::MAX } else { 0 },
+            (true, false, 4) => if a >= b { u16::MAX } else { 0 },
+            (true, true, 4) => if a > b { u16::MAX } else { 0 },
+            (true, false, 5) => if a.abs() >= b.abs() { u16::MAX } else { 0 },
+            (true, true, 5) => if a.abs() > b.abs() { u16::MAX } else { 0 },
+            (false, false, 6) => f32_to_f16(fp_max_f32(a, b)),
+            (false, true, 6) => f32_to_f16(fp_min_f32(a, b)),
+            (true, false, 7) => f32_to_f16(a / b),
+            (false, false, 7) => {
+                let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                    2.0f32
+                } else {
+                    2.0f32 - a * b
+                };
+                f32_to_f16(r)
+            }
+            (false, true, 7) => {
+                let r = if (a == 0.0 && b.is_infinite()) || (a.is_infinite() && b == 0.0) {
+                    1.5f32
+                } else {
+                    (3.0f32 - a * b) * 0.5
+                };
+                f32_to_f16(r)
+            }
+            _ => {
+                undefined_insn(cpu, insn);
+                return;
+            }
+        };
+        out = set_lane(out, 16, i, bits as u64);
+    }
+    cpu.v[rd] = out & mask;
+    cpu.pc = cpu.pc.wrapping_add(4);
+}
+
+fn exec_advsimd_two_reg_misc_fp16(cpu: &mut Cpu, insn: u32) {
+    let q = ((insn >> 30) & 1) != 0;
+    let u = ((insn >> 29) & 1) != 0;
+    let a_bit = ((insn >> 23) & 1) != 0;
+    let opcode = (insn >> 12) & 0x1F;
+    let rn = ((insn >> 5) & 0x1F) as usize;
+    let rd = (insn & 0x1F) as usize;
+    let mask = if q { u128::MAX } else { u64::MAX as u128 };
+    let vn = cpu.v[rn] & mask;
+    let lanes = if q { 8u32 } else { 4u32 };
+    let mut out = 0u128;
+
+    for i in 0..lanes {
+        let bits = get_lane(vn, 16, i) as u16;
+        let f = f16_to_f32(bits);
+        let r: u16 = match (u, a_bit, opcode) {
+            (false, true, 0b01111) => bits & 0x7FFF,               // FABS
+            (true, true, 0b01111) => bits ^ 0x8000,                // FNEG
+            (true, true, 0b11111) => f32_to_f16(f.sqrt()),         // FSQRT
+            (false, false, 0b11000) => f32_to_f16(f.round_ties_even()), // FRINTN
+            (false, false, 0b11001) => f32_to_f16(f.floor()),           // FRINTM
+            (false, true, 0b11000) => f32_to_f16(f.ceil()),             // FRINTP
+            (false, true, 0b11001) => f32_to_f16(f.trunc()),            // FRINTZ
+            (true, false, 0b11000) => f32_to_f16(f.round()),            // FRINTA
+            (true, false, 0b11001) | (true, true, 0b11001) => {
+                f32_to_f16(f.round_ties_even())
+            }
+            (false, false, 0b11101) => f32_to_f16((bits as i16) as f32), // SCVTF
+            (true, false, 0b11101) => f32_to_f16(bits as f32),           // UCVTF
+            (false, true, 0b11101) => f32_to_f16(1.0f32 / f),            // FRECPE
+            (true, true, 0b11101) => f32_to_f16(1.0f32 / f.sqrt()),      // FRSQRTE
+            (unsigned, false, 0b11010) => float_to_int16(f.round_ties_even(), unsigned),
+            (unsigned, true, 0b11010) => float_to_int16(f.ceil(), unsigned),
+            (unsigned, false, 0b11011) => float_to_int16(f.floor(), unsigned),
+            (unsigned, true, 0b11011) => float_to_int16(f.trunc(), unsigned),
+            (unsigned, false, 0b11100) => float_to_int16(f.round(), unsigned),
+            (false, true, 0b01100) => if f > 0.0 { u16::MAX } else { 0 },
+            (false, true, 0b01101) => if f == 0.0 { u16::MAX } else { 0 },
+            (false, true, 0b01110) => if f < 0.0 { u16::MAX } else { 0 },
+            (true, true, 0b01100) => if f >= 0.0 { u16::MAX } else { 0 },
+            (true, true, 0b01101) => if f <= 0.0 { u16::MAX } else { 0 },
+            _ => {
+                undefined_insn(cpu, insn);
+                return;
+            }
+        };
+        out = set_lane(out, 16, i, r as u64);
+    }
+    cpu.v[rd] = out & mask;
+    cpu.pc = cpu.pc.wrapping_add(4);
+}
+
+#[inline]
+fn sat_signed(val: i128, bits: u32) -> (u64, bool) {
+    let min_v = -(1i128 << (bits - 1));
+    let max_v = (1i128 << (bits - 1)) - 1;
+    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    if val < min_v {
+        ((min_v as i64 as u64) & mask, true)
+    } else if val > max_v {
+        ((max_v as i64 as u64) & mask, true)
+    } else {
+        ((val as i64 as u64) & mask, false)
+    }
+}
+
+#[inline]
+fn sat_unsigned(val: i128, bits: u32) -> (u64, bool) {
+    let max_v = if bits == 64 {
+        u64::MAX as i128
+    } else {
+        (1i128 << bits) - 1
+    };
+    if val < 0 {
+        (0, true)
+    } else if val > max_v {
+        (max_v as u64, true)
+    } else {
+        (val as u64, false)
+    }
+}
+
+#[inline]
+fn rshr_signed(a: u64, shift: u32, esize: u32) -> u64 {
+    let sa = sign_ext_lane(a, esize) as i128;
+    let r = (sa + (1i128 << (shift - 1))) >> shift;
+    r as i64 as u64
+}
+
+#[inline]
+fn rshr_unsigned(a: u64, shift: u32, esize: u32) -> u64 {
+    let _ = esize;
+    (((a as u128) + (1u128 << (shift - 1))) >> shift) as u64
+}
+
+#[inline]
+fn sqdmulh_lane(a: u64, b: u64, esize: u32, rounding: bool) -> (u64, bool) {
+    let sa = sign_ext_lane(a, esize) as i128;
+    let sb = sign_ext_lane(b, esize) as i128;
+    let mut prod = 2i128 * sa * sb;
+    if rounding {
+        prod += 1i128 << (esize - 1);
+    }
+    sat_signed(prod >> esize, esize)
+}
+
+#[inline]
+fn var_shift_lane(
+    a: u64,
+    sh: i8,
+    esize: u32,
+    unsigned: bool,
+    rounding: bool,
+    saturating: bool,
+) -> (u64, bool) {
+    let lane_mask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
+    if sh >= 0 {
+        let lsh = sh as u32;
+        if !saturating {
+            let v = if lsh >= esize { 0 } else { a.wrapping_shl(lsh) };
+            (v & lane_mask, false)
+        } else if unsigned {
+            if a == 0 {
+                (0, false)
+            } else if lsh >= esize {
+                (lane_mask, true)
+            } else {
+                sat_unsigned((a as i128) << lsh, esize)
+            }
+        } else {
+            let sa = sign_ext_lane(a, esize) as i128;
+            if sa == 0 {
+                (0, false)
+            } else if lsh >= esize {
+                let min_v = (-(1i128 << (esize - 1)) as i64 as u64) & lane_mask;
+                let max_v = (((1i128 << (esize - 1)) - 1) as i64 as u64) & lane_mask;
+                (if sa > 0 { max_v } else { min_v }, true)
+            } else {
+                sat_signed(sa << lsh, esize)
+            }
+        }
+    } else {
+        let rsh = (-(sh as i32)) as u32;
+        if unsigned {
+            if rsh > esize {
+                (0, false)
+            } else if rsh == esize {
+                let v = if rounding { (a >> (esize - 1)) & 1 } else { 0 };
+                (v, false)
+            } else {
+                let round_add = if rounding { 1u128 << (rsh - 1) } else { 0 };
+                let v = (((a as u128) + round_add) >> rsh) as u64;
+                (v & lane_mask, false)
+            }
+        } else {
+            let sa = sign_ext_lane(a, esize) as i128;
+            if rsh >= esize {
+                let v = if rounding {
+                    0
+                } else if sa < 0 {
+                    lane_mask
+                } else {
+                    0
+                };
+                (v, false)
+            } else {
+                let round_add = if rounding { 1i128 << (rsh - 1) } else { 0 };
+                let v = ((sa + round_add) >> rsh) as i64 as u64;
+                (v & lane_mask, false)
+            }
+        }
+    }
+}
+
+#[inline]
+fn float_to_int16(x: f32, unsigned: bool) -> u16 {
+    if x.is_nan() {
+        return 0;
+    }
+    if unsigned {
+        if x <= 0.0 {
+            0
+        } else if x >= u16::MAX as f32 {
+            u16::MAX
+        } else {
+            x as u16
+        }
+    } else if x >= i16::MAX as f32 {
+        i16::MAX as u16
+    } else if x <= i16::MIN as f32 {
+        i16::MIN as u16
+    } else {
+        (x as i16) as u16
     }
 }

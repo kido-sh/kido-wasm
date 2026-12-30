@@ -39,18 +39,23 @@ _KL_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 class IsolatedStaticHandler(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
     def __init__(
         self,
         *args,
         root_dir: str,
         assets_dir: str | None,
         emlx_assets_dir: str | None,
+        uefi_local_dir: str | None,
         kl_proxy_upstream: str | None,
         **kwargs,
     ):
         self.root_dir = os.path.realpath(root_dir)
         self.assets_dir = os.path.realpath(assets_dir) if assets_dir else None
         self.emlx_assets_dir = os.path.realpath(emlx_assets_dir) if emlx_assets_dir else None
+        self.uefi_local_dir = os.path.realpath(uefi_local_dir) if uefi_local_dir else None
         self.kl_proxy_upstream = kl_proxy_upstream.rstrip("/") if kl_proxy_upstream else None
         super().__init__(*args, directory=self.root_dir, **kwargs)
 
@@ -112,13 +117,92 @@ class IsolatedStaticHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(msg)
         return True
 
+    def _has_request_body(self) -> bool:
+        if self.headers.get("Transfer-Encoding"):
+            return True
+        cl = self.headers.get("Content-Length")
+        if cl:
+            try:
+                return int(cl.strip()) > 0
+            except ValueError:
+                return True
+        return False
+
+    def _maybe_handle_range(self, method: str) -> bool:
+        range_hdr = self.headers.get("Range")
+        if not range_hdr:
+            return False
+        path = self.translate_path(self.path)
+        if not os.path.isfile(path):
+            return False
+        m = re.match(r"^bytes=(\d+)-(\d*)$", range_hdr.strip())
+        if not m:
+            self.send_error(416, "Unsupported Range header")
+            return True
+        try:
+            f = open(path, "rb")
+        except OSError:
+            return False
+        with f:
+            file_size = os.fstat(f.fileno()).st_size
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else file_size - 1
+            if start >= file_size or end < start:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{file_size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return True
+            end = min(end, file_size - 1)
+            length = end - start + 1
+            self.send_response(206)
+            self.send_header("Content-Type", self.guess_type(path))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+            if method != "HEAD":
+                f.seek(start)
+                rem = length
+                while rem > 0:
+                    chunk = f.read(min(rem, 1024 * 1024))
+                    if not chunk:
+                        self.close_connection = True
+                        break
+                    self.wfile.write(chunk)
+                    rem -= len(chunk)
+        return True
+
+    def _maybe_handle_win11_redirect(self) -> bool:
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/win11/":
+            loc = "/win11" + (f"?{parsed.query}" if parsed.query else "")
+            self.send_response(302)
+            self.send_header("Location", loc)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        return False
+
     def do_GET(self) -> None:
+        if self._has_request_body():
+            self.close_connection = True
+        if self._maybe_handle_win11_redirect():
+            return
         if self._maybe_handle_kl_proxy("GET"):
+            return
+        if self._maybe_handle_range("GET"):
             return
         super().do_GET()
 
     def do_HEAD(self) -> None:
+        if self._has_request_body():
+            self.close_connection = True
+        if self._maybe_handle_win11_redirect():
+            return
         if self._maybe_handle_kl_proxy("HEAD"):
+            return
+        if self._maybe_handle_range("HEAD"):
             return
         super().do_HEAD()
 
@@ -126,6 +210,7 @@ class IsolatedStaticHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Accept-Ranges", "bytes")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-cache")
@@ -138,12 +223,18 @@ class IsolatedStaticHandler(http.server.SimpleHTTPRequestHandler):
     def translate_path(self, path: str) -> str:
         parsed = urllib.parse.urlsplit(path).path
         clean = "/" + posixpath.normpath(urllib.parse.unquote(parsed)).lstrip("/")
-        if self.emlx_assets_dir and (clean == "/vm-emlx" or clean.startswith("/vm-emlx/")):
+        if self.uefi_local_dir and (clean == "/uefi-local" or clean.startswith("/uefi-local/")):
+            rel = clean[len("/uefi-local"):].lstrip("/")
+            base = self.uefi_local_dir
+        elif self.emlx_assets_dir and (clean == "/vm-emlx" or clean.startswith("/vm-emlx/")):
             rel = clean[len("/vm-emlx"):].lstrip("/")
             base = self.emlx_assets_dir
         elif self.assets_dir and (clean == "/vm" or clean.startswith("/vm/")):
             rel = clean[len("/vm"):].lstrip("/")
             base = self.assets_dir
+        elif clean == "/win11":
+            rel = "win11.html" if os.path.isfile(os.path.join(self.root_dir, "win11.html")) else "index.html"
+            base = self.root_dir
         else:
             rel = clean.lstrip("/")
             base = self.root_dir
@@ -163,6 +254,16 @@ class IsolatedStaticHandler(http.server.SimpleHTTPRequestHandler):
         return super().guess_type(path)
 
 
+class FastThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        http.server.socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host or "localhost"
+        self.server_port = port
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Serve kido-wasm web app with COOP/COEP headers.")
     parser.add_argument("--root", default="web/dist", help="Web dist root directory")
@@ -171,6 +272,11 @@ def main() -> None:
         "--emlx-assets",
         default=None,
         help="Optional EMLX demo-assets directory mounted at /vm-emlx",
+    )
+    parser.add_argument(
+        "--uefi-local",
+        default=None,
+        help="Optional local-only UEFI staging directory mounted at /uefi-local",
     )
     parser.add_argument(
         "--kl-proxy-upstream",
@@ -187,14 +293,17 @@ def main() -> None:
         root_dir=args.root,
         assets_dir=args.assets,
         emlx_assets_dir=args.emlx_assets,
+        uefi_local_dir=args.uefi_local,
         kl_proxy_upstream=args.kl_proxy_upstream or None,
     )
-    server = http.server.ThreadingHTTPServer((args.host, args.port), handler)
+    server = FastThreadingHTTPServer((args.host, args.port), handler)
     print(f"Serving {os.path.realpath(args.root)} on http://{args.host}:{args.port}/")
     if args.assets:
         print(f"Mounted /vm -> {os.path.realpath(args.assets)}")
     if args.emlx_assets:
         print(f"Mounted /vm-emlx -> {os.path.realpath(args.emlx_assets)}")
+    if args.uefi_local:
+        print(f"Mounted /uefi-local -> {os.path.realpath(args.uefi_local)}")
     if args.kl_proxy_upstream:
         print(f"Mounted {KL_PROXY_PREFIX}/v1/... -> {args.kl_proxy_upstream.rstrip('/')}/v1/...")
     try:

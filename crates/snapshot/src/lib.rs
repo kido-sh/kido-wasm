@@ -26,9 +26,10 @@ use kido_devices::virtio::blk::{BlockBackend, VirtioBlkSnapshot, COW_BLOCK_SIZE}
 use kido_devices::virtio::pci::VirtioPciSnapshot;
 use kido_devices::virtio::queue::VirtQueueSnapshot;
 use kido_devices::virtio::{
-    MetalBufferSnap, MetalClientObjSnap, MetalFunctionSnap, MetalLibrarySnap, MetalPipelineSnap,
-    MetalQueueSnap, MetalSurfaceSnap, MetalSwapSlotSnap, MetalTextureSnap, VirtioDevice,
-    VirtioDeviceSnapshot, VirtioMetalLiveSnapshot, VirtioMetalSnapshot, VirtioNetSnapshot,
+    MetalBufferSnap, MetalClientObjSnap, MetalFunctionSnap, MetalLibrarySnap,
+    MetalPipelineSnap, MetalQueueSnap, MetalSurfaceSnap, MetalSwapSlotSnap, MetalTextureSnap,
+    VirtioDevice, VirtioDeviceSnapshot, VirtioMetalLiveSnapshot, VirtioMetalSnapshot,
+    VirtioNetSnapshot, VirtioRngSnapshot,
 };
 use kido_devices::{Machine, MachineStateSnapshot};
 use kido_virtio_net::VirtioNet;
@@ -44,7 +45,9 @@ pub const SNAPSHOT_VERSION: u32 = 1;
 pub const HEADER_LEN: usize = 56;
 pub const PAGE_SIZE: usize = 4096;
 pub const SNAPSHOT_FLAG_METAL_LIVE: u32 = 1 << 0;
+pub(crate) const SUPPORTED_SNAPSHOT_FLAGS: u32 = SNAPSHOT_FLAG_METAL_LIVE;
 const SNAPSHOT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 /// Fixed-slab chunked byte buffer for `.kwsn` snapshot serialization.
 ///
@@ -185,6 +188,7 @@ pub enum SnapshotCompression {
     Raw = 0,
     Lz4 = 1,
     Deflate = 2,
+    Zstd = 3,
 }
 
 impl SnapshotCompression {
@@ -193,6 +197,7 @@ impl SnapshotCompression {
             0 => Ok(Self::Raw),
             1 => Ok(Self::Lz4),
             2 => Ok(Self::Deflate),
+            3 => Ok(Self::Zstd),
             _ => Err(format!("unsupported snapshot compression id {v}")),
         }
     }
@@ -202,6 +207,7 @@ impl SnapshotCompression {
             Self::Raw => "raw",
             Self::Lz4 => "lz4",
             Self::Deflate => "deflate",
+            Self::Zstd => "zstd",
         }
     }
 }
@@ -247,8 +253,17 @@ pub fn decompress_gzip_bounded(data: &[u8], max_out: usize) -> Result<Vec<u8>, S
 
 #[inline]
 fn is_zero_page(page: &[u8]) -> bool {
-    let (chunks, rem) = page.as_chunks::<8>();
-    chunks.iter().all(|&c| u64::from_ne_bytes(c) == 0) && rem.iter().all(|&b| b == 0)
+    let (chunks, rem) = page.as_chunks::<32>();
+    for c in chunks {
+        let a = u64::from_ne_bytes(c[0..8].try_into().unwrap());
+        let b = u64::from_ne_bytes(c[8..16].try_into().unwrap());
+        let d = u64::from_ne_bytes(c[16..24].try_into().unwrap());
+        let e = u64::from_ne_bytes(c[24..32].try_into().unwrap());
+        if (a | b | d | e) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| b == 0)
 }
 
 pub(crate) struct CrcCountingWriter<W: Write> {
@@ -593,7 +608,8 @@ pub(crate) fn write_cpu_snapshot<W: Write>(
     Ok(())
 }
 
-pub(crate) fn pci_snapshot_flags(pci: &PciBusSnapshot) -> u32 {
+pub(crate) fn state_snapshot_flags(pci: &PciBusSnapshot) -> u32 {
+    let mut flags = 0u32;
     let has_metal_live = pci.slots.iter().any(|slot| {
         matches!(
             slot.virtio.device,
@@ -601,10 +617,9 @@ pub(crate) fn pci_snapshot_flags(pci: &PciBusSnapshot) -> u32 {
         )
     });
     if has_metal_live {
-        SNAPSHOT_FLAG_METAL_LIVE
-    } else {
-        0
+        flags |= SNAPSHOT_FLAG_METAL_LIVE;
     }
+    flags
 }
 
 fn write_metal_live<W: Write>(
@@ -1010,6 +1025,8 @@ pub(crate) fn write_devices<W: Write>(
             VirtioDeviceSnapshot::Blk(_) => 1,
             VirtioDeviceSnapshot::Net(_) => 2,
             VirtioDeviceSnapshot::Metal(_) => 3,
+            VirtioDeviceSnapshot::Rng(_) => 4,
+            VirtioDeviceSnapshot::Input(_) => 5,
         };
         w.write_u8(device_kind)?;
         w.write_u32(vp.device_feature_select)?;
@@ -1059,6 +1076,15 @@ pub(crate) fn write_devices<W: Write>(
                         write_metal_live(w, live)?;
                     }
                 }
+            }
+            VirtioDeviceSnapshot::Rng(ref rng) => {
+                w.write_u64(rng.state)?;
+            }
+            VirtioDeviceSnapshot::Input(ref inp) => {
+                w.write_u8(inp.profile)?;
+                w.write_u8(inp.select)?;
+                w.write_u8(inp.subsel)?;
+                w.write_u32(inp.led_state)?;
             }
         }
     }
@@ -1140,7 +1166,8 @@ pub(crate) fn write_v1_state_only<W: Write>(
         w.write_u8(prio)?;
     }
 
-    write_devices(w, &state.pl011, &state.pl031, &state.pci, flags)
+    let dirty_blocks = write_devices(w, &state.pl011, &state.pl031, &state.pci, flags)?;
+    Ok(dirty_blocks)
 }
 
 fn write_payload<W: Write>(
@@ -1317,7 +1344,7 @@ pub(crate) fn read_devices_only<R: Read>(
         let active_bar0 = r.read_u64()?;
         let mut active_bar4 = 0u64;
         let device_kind = r.read_u8()?;
-        if !matches!(device_kind, 1..=3) {
+        if !matches!(device_kind, 1..=5) {
             return Err(format!("unsupported VirtIO device kind {device_kind}"));
         }
         let device_feature_select = r.read_u32()?;
@@ -1348,6 +1375,9 @@ pub(crate) fn read_devices_only<R: Read>(
                 next_used: r.read_u16()?,
             });
         }
+
+        let (active_bar1, msix_config_vector, queue_msix_vectors, msix) =
+            (0u64, 0xffffu16, vec![0xffffu16; q_count], None);
 
         let device = match device_kind {
             1 => {
@@ -1438,6 +1468,15 @@ pub(crate) fn read_devices_only<R: Read>(
                 };
                 VirtioDeviceSnapshot::Metal(VirtioMetalSnapshot { shm_size, live })
             }
+            4 => VirtioDeviceSnapshot::Rng(VirtioRngSnapshot {
+                state: r.read_u64()?,
+            }),
+            5 => VirtioDeviceSnapshot::Input(kido_devices::virtio::VirtioInputSnapshot {
+                profile: r.read_u8()?,
+                select: r.read_u8()?,
+                subsel: r.read_u8()?,
+                led_state: r.read_u32()?,
+            }),
             _ => unreachable!(),
         };
 
@@ -1445,7 +1484,9 @@ pub(crate) fn read_devices_only<R: Read>(
             dev_num,
             config,
             active_bar0,
+            active_bar1,
             active_bar4,
+            msix,
             virtio: VirtioPciSnapshot {
                 device_feature_select,
                 driver_feature_select,
@@ -1455,6 +1496,8 @@ pub(crate) fn read_devices_only<R: Read>(
                 isr_status,
                 intx_disabled,
                 bus_master,
+                msix_config_vector,
+                queue_msix_vectors,
                 queues,
                 device,
             },
@@ -1538,12 +1581,27 @@ pub(crate) fn read_ram_section<R: Read>(
     };
     ram.invalidate_known_hashes();
     let ram_slice = ram.as_mut_slice();
-    for p in 0..total_pages {
-        let off = p * PAGE_SIZE;
-        if (bitmap[p / 8] & (1u8 << (p % 8))) != 0 {
-            r.read_exact_checked(&mut ram_slice[off..off + PAGE_SIZE])?;
-        } else if reused {
-            ram_slice[off..off + PAGE_SIZE].fill(0);
+    if !reused {
+        // Freshly zero-allocated guest RAM: touch ONLY non-zero pages so OS demand-paging
+        // never faults or commits untouched zero pages on multi-GiB wasm64 snapshots.
+        for (byte_idx, &bits) in bitmap.iter().enumerate() {
+            let mut m = bits;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                let p = byte_idx * 8 + bit;
+                let off = p * PAGE_SIZE;
+                r.read_exact_checked(&mut ram_slice[off..off + PAGE_SIZE])?;
+                m &= m - 1;
+            }
+        }
+    } else {
+        for p in 0..total_pages {
+            let off = p * PAGE_SIZE;
+            if (bitmap[p / 8] & (1u8 << (p % 8))) != 0 {
+                r.read_exact_checked(&mut ram_slice[off..off + PAGE_SIZE])?;
+            } else if !is_zero_page(&ram_slice[off..off + PAGE_SIZE]) {
+                ram_slice[off..off + PAGE_SIZE].fill(0);
+            }
         }
     }
 
@@ -1680,7 +1738,7 @@ pub fn inspect_snapshot_header(bytes: &[u8]) -> Result<SnapshotHeader, String> {
         ));
     }
     let flags = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if (flags & !SNAPSHOT_FLAG_METAL_LIVE) != 0 {
+    if (flags & !SUPPORTED_SNAPSHOT_FLAGS) != 0 {
         return Err(format!("unsupported snapshot flags {flags:#x}"));
     }
     let compression = SnapshotCompression::from_u8(bytes[12])?;
@@ -1750,7 +1808,7 @@ pub fn save_snapshot_chunked(
     let ram_base = vm.bus.ram.base();
     let ram_bytes = ram.len();
     let (total_pages, present_pages, bitmap) = scan_ram_bitmap(ram)?;
-    let flags = pci_snapshot_flags(&state.pci);
+    let flags = state_snapshot_flags(&state.pci);
 
     let mut out = ChunkedSnapshotBuf::new_with_header_placeholder()?;
     let (total_pages, present_pages, dirty_disk_blocks, uncompressed_len, uncompressed_crc) =
@@ -1801,6 +1859,23 @@ pub fn save_snapshot_chunked(
                 let (enc, len, crc) = w.finish()?;
                 enc.finish()
                     .map_err(|e| format!("deflate finish error: {e}"))?;
+                (tp, pp, db, len, crc)
+            }
+            SnapshotCompression::Zstd => {
+                let enc = zstd_native::Encoder::new(&mut out, ZSTD_COMPRESSION_LEVEL);
+                let mut w = CrcCountingWriter::new(enc);
+                let (tp, pp, db) = write_payload(
+                    &mut w,
+                    state,
+                    ram,
+                    total_pages,
+                    present_pages,
+                    &bitmap,
+                    flags,
+                )?;
+                let (enc, len, crc) = w.finish()?;
+                enc.finish()
+                    .map_err(|e| format!("zstd finish error: {e}"))?;
                 (tp, pp, db, len, crc)
             }
         };
@@ -1941,6 +2016,16 @@ where
                 }
                 res
             }
+            SnapshotCompression::Zstd => {
+                let dec = zstd_native::Decoder::with_buffer(compressed_payload);
+                let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
+                let dec = reader.finish_and_verify(hdr.uncompressed_crc32)?;
+                if !dec.into_inner().is_empty() {
+                    return Err("snapshot zstd stream has trailing compressed bytes".to_string());
+                }
+                res
+            }
         }
     };
 
@@ -2012,6 +2097,13 @@ pub fn transcode_kwsn_to_raw(bytes: &[u8]) -> Result<ChunkedSnapshotBuf, String>
                 copy_from(&mut dec)?;
                 if dec.total_in() != compressed_payload.len() as u64 {
                     return Err("snapshot deflate stream has trailing compressed bytes".to_string());
+                }
+            }
+            SnapshotCompression::Zstd => {
+                let mut dec = zstd_native::Decoder::with_buffer(compressed_payload);
+                copy_from(&mut dec)?;
+                if !dec.into_inner().is_empty() {
+                    return Err("snapshot zstd stream has trailing compressed bytes".to_string());
                 }
             }
             SnapshotCompression::Raw => unreachable!(),

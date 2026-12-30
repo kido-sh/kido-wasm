@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
 use crate::memory::GuestRam;
 use crate::pci::PCI_DEVICE_VIRTIO_BLK;
 use crate::virtio::queue::{Descriptor, DescriptorChain, QueueError, VirtQueue};
@@ -23,7 +26,11 @@ pub const COW_BLOCK_SIZE: usize = 4096;
 const DEFAULT_BLK_SIZE: u32 = 512;
 const DEFAULT_SIZE_MAX: u32 = 1024 * 1024;
 const DEFAULT_SEG_MAX: u32 = 126;
-const QUEUE_MAX_SIZE: u16 = 128;
+// 256 entries puts the 4 KiB-aligned split-virtqueue buffer at 10246 bytes (> 8192),
+// keeping guest 16 KiB-page allocators out of sub-page slab zones where avail_ring
+// can straddle a 4 KiB boundary and cause AppleVirtIOQueue's physical used_ring
+// address calculation to alias into avail_ring instead of the real used_ring page.
+const QUEUE_MAX_SIZE: u16 = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtioBlkSnapshot {
@@ -119,6 +126,118 @@ impl BlockBackend for MemoryDisk {
     }
 }
 
+/// Host-provided synchronous block I/O callbacks for direct writable storage
+/// (such as Chrome OPFS `FileSystemSyncAccessHandle`), avoiding Wasm-heap dirty-page maps.
+pub trait SyncDiskCallbacks: Send {
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), BlockError>;
+    fn write_at(&mut self, offset: u64, src: &[u8]) -> Result<(), BlockError>;
+    fn flush(&mut self) -> Result<(), BlockError>;
+}
+
+/// Writable `BlockBackend` backed directly by synchronous host read/write/flush callbacks.
+///
+/// Tracks modified 4 KiB block indices in a compact `BTreeSet<u64>` (zero Wasm-heap page
+/// copies during normal execution) so `.kwsn` snapshot capture preserves all writable guest
+/// disk mutations by reading modified blocks back from the backing store on demand.
+pub struct SyncCallbackDisk<C: SyncDiskCallbacks> {
+    callbacks: Mutex<C>,
+    len_bytes: u64,
+    read_only: bool,
+    dirty_blocks: BTreeSet<u64>,
+}
+
+impl<C: SyncDiskCallbacks> SyncCallbackDisk<C> {
+    pub fn new(callbacks: C, len_bytes: u64, read_only: bool) -> Result<Self, String> {
+        let aligned = (len_bytes / SECTOR_SIZE) * SECTOR_SIZE;
+        if aligned == 0 {
+            return Err("sync disk size must be at least 512 bytes".to_string());
+        }
+        Ok(Self {
+            callbacks: Mutex::new(callbacks),
+            len_bytes: aligned,
+            read_only,
+            dirty_blocks: BTreeSet::new(),
+        })
+    }
+}
+
+impl<C: SyncDiskCallbacks> BlockBackend for SyncCallbackDisk<C> {
+    fn len_bytes(&self) -> u64 {
+        self.len_bytes
+    }
+
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), BlockError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(dst.len() as u64)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.len_bytes {
+            return Err(BlockError::OutOfBounds);
+        }
+        let mut cb = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        cb.read_at(offset, dst)
+    }
+
+    fn write_at(&mut self, offset: u64, src: &[u8]) -> Result<(), BlockError> {
+        if self.read_only {
+            return Err(BlockError::ReadOnly);
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(src.len() as u64)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.len_bytes {
+            return Err(BlockError::OutOfBounds);
+        }
+        let mut cb = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        cb.write_at(offset, src)?;
+        let first_blk = offset / (COW_BLOCK_SIZE as u64);
+        let last_blk = (end - 1) / (COW_BLOCK_SIZE as u64);
+        for blk in first_blk..=last_blk {
+            self.dirty_blocks.insert(blk);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), BlockError> {
+        if self.read_only {
+            return Ok(());
+        }
+        let mut cb = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        cb.flush()
+    }
+
+    fn snapshot_dirty_blocks(&self) -> Vec<(u64, [u8; COW_BLOCK_SIZE])> {
+        if self.dirty_blocks.is_empty() {
+            return Vec::new();
+        }
+        let mut cb = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(self.dirty_blocks.len());
+        for &blk_idx in &self.dirty_blocks {
+            let Some(off) = blk_idx.checked_mul(COW_BLOCK_SIZE as u64) else {
+                continue;
+            };
+            if off >= self.len_bytes {
+                continue;
+            }
+            let valid = (self.len_bytes - off).min(COW_BLOCK_SIZE as u64) as usize;
+            let mut page = [0u8; COW_BLOCK_SIZE];
+            if cb.read_at(off, &mut page[..valid]).is_ok() {
+                out.push((blk_idx, page));
+            }
+        }
+        out
+    }
+}
+
 pub struct VirtioBlk {
     backend: Box<dyn BlockBackend>,
     disk_bytes: u64,
@@ -129,6 +248,17 @@ pub struct VirtioBlk {
 
 impl VirtioBlk {
     pub fn new(backend: Box<dyn BlockBackend>, index: usize) -> Result<Self, String> {
+        Self::new_with_block_size(backend, index, DEFAULT_BLK_SIZE)
+    }
+
+    pub fn new_with_block_size(
+        backend: Box<dyn BlockBackend>,
+        index: usize,
+        blk_size: u32,
+    ) -> Result<Self, String> {
+        if !matches!(blk_size, 512 | 1024 | 2048 | 4096) {
+            return Err(format!("unsupported VirtIO-Blk block size {blk_size}"));
+        }
         let disk_bytes = (backend.len_bytes() / SECTOR_SIZE) * SECTOR_SIZE;
         if disk_bytes == 0 {
             return Err("disk size must be at least 512 bytes".to_string());
@@ -145,7 +275,7 @@ impl VirtioBlk {
         config[0..8].copy_from_slice(&capacity_sectors.to_le_bytes());
         config[8..12].copy_from_slice(&DEFAULT_SIZE_MAX.to_le_bytes());
         config[12..16].copy_from_slice(&DEFAULT_SEG_MAX.to_le_bytes());
-        config[20..24].copy_from_slice(&DEFAULT_BLK_SIZE.to_le_bytes());
+        config[20..24].copy_from_slice(&blk_size.to_le_bytes());
 
         Ok(Self {
             backend,
@@ -384,12 +514,6 @@ impl VirtioDevice for VirtioBlk {
         outcome
     }
 
-    fn flush(&mut self) {
-        if !self.read_only {
-            let _ = self.backend.flush();
-        }
-    }
-
     fn snapshot_blk_state(&self) -> Option<VirtioBlkSnapshot> {
         Some(VirtioBlkSnapshot {
             disk_bytes: self.disk_bytes,
@@ -397,5 +521,121 @@ impl VirtioDevice for VirtioBlk {
             disk_id: self.disk_id,
             dirty_blocks: self.backend.snapshot_dirty_blocks(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MemCallbacks {
+        buf: Vec<u8>,
+        flushes: u32,
+    }
+
+    impl SyncDiskCallbacks for MemCallbacks {
+        fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), BlockError> {
+            let start = usize::try_from(offset).map_err(|_| BlockError::OutOfBounds)?;
+            let end = start.checked_add(dst.len()).ok_or(BlockError::OutOfBounds)?;
+            if end > self.buf.len() {
+                return Err(BlockError::OutOfBounds);
+            }
+            dst.copy_from_slice(&self.buf[start..end]);
+            Ok(())
+        }
+
+        fn write_at(&mut self, offset: u64, src: &[u8]) -> Result<(), BlockError> {
+            let start = usize::try_from(offset).map_err(|_| BlockError::OutOfBounds)?;
+            let end = start.checked_add(src.len()).ok_or(BlockError::OutOfBounds)?;
+            if end > self.buf.len() {
+                return Err(BlockError::OutOfBounds);
+            }
+            self.buf[start..end].copy_from_slice(src);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), BlockError> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sync_callback_disk_rw_flush_and_bounds() {
+        assert!(SyncCallbackDisk::new(
+            MemCallbacks {
+                buf: vec![0; 128],
+                flushes: 0,
+            },
+            128,
+            false,
+        )
+        .is_err());
+
+        let mut disk = SyncCallbackDisk::new(
+            MemCallbacks {
+                buf: vec![0; 8192],
+                flushes: 0,
+            },
+            8192,
+            false,
+        )
+        .unwrap();
+        assert_eq!(disk.len_bytes(), 8192);
+        assert!(!disk.read_only());
+
+        disk.write_at(512, b"OPFS-SYNC-TEST").unwrap();
+        let mut out = [0u8; 14];
+        disk.read_at(512, &mut out).unwrap();
+        assert_eq!(&out, b"OPFS-SYNC-TEST");
+        disk.flush().unwrap();
+        assert_eq!(disk.callbacks.lock().unwrap().flushes, 1);
+
+        // Snapshot dirty blocks must capture modified 4 KiB blocks accurately.
+        let dirty = disk.snapshot_dirty_blocks();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].0, 0);
+        assert_eq!(&dirty[0].1[512..526], b"OPFS-SYNC-TEST");
+
+        // Restoring those dirty blocks into a fresh SyncCallbackDisk reproduces writes.
+        let mut restored = SyncCallbackDisk::new(
+            MemCallbacks {
+                buf: vec![0; 8192],
+                flushes: 0,
+            },
+            8192,
+            false,
+        )
+        .unwrap();
+        restored.restore_dirty_blocks(&dirty).unwrap();
+        let mut r_out = [0u8; 14];
+        restored.read_at(512, &mut r_out).unwrap();
+        assert_eq!(&r_out, b"OPFS-SYNC-TEST");
+        assert_eq!(restored.snapshot_dirty_blocks().len(), 1);
+
+        // Out of bounds rejected cleanly
+        assert_eq!(disk.read_at(8192, &mut out), Err(BlockError::OutOfBounds));
+        assert_eq!(disk.write_at(8188, &out), Err(BlockError::OutOfBounds));
+
+        // Restore dirty blocks writes directly to backing store
+        let mut page = [0u8; COW_BLOCK_SIZE];
+        page[0..6].copy_from_slice(b"BLK1OK");
+        disk.restore_dirty_blocks(&[(1, page)]).unwrap();
+        let mut got = [0u8; 6];
+        disk.read_at(COW_BLOCK_SIZE as u64, &mut got).unwrap();
+        assert_eq!(&got, b"BLK1OK");
+
+        // Read-only instance rejects writes
+        let mut ro = SyncCallbackDisk::new(
+            MemCallbacks {
+                buf: vec![0xAA; 1024],
+                flushes: 0,
+            },
+            1024,
+            true,
+        )
+        .unwrap();
+        assert!(ro.read_only());
+        assert_eq!(ro.write_at(0, b"nope"), Err(BlockError::ReadOnly));
     }
 }

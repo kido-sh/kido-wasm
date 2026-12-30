@@ -470,7 +470,7 @@ impl<'a> CompilerCtx<'a> {
     }
 
     #[inline]
-    fn emit_mask_q(&mut self, q: bool) {
+    pub(crate) fn emit_mask_q(&mut self, q: bool) {
         if !q {
             self.fb.v128_const(u64::MAX as u128);
             self.fb.v128_and();
@@ -481,6 +481,10 @@ impl<'a> CompilerCtx<'a> {
     pub(crate) fn compile_fp_simd(&mut self, insn: u32, pc: u64, nzcv_live_after: bool) -> bool {
         if self.opts.fp_trapped {
             return false;
+        }
+        // Cryptographic SHA-256 (`SHA256SU0`, `SHA256H`, `SHA256H2`, `SHA256SU1`) has top bits `0x5E`.
+        if self.opts.enable_simd && (insn & 0xFF00_0000) == 0x5E00_0000 && self.compile_sha256(insn) {
+            return true;
         }
         // Scalar Floating-Point family
         if (insn & 0x5E00_0000) == 0x1E00_0000 {
@@ -1238,6 +1242,62 @@ impl<'a> CompilerCtx<'a> {
         }
     }
 
+    fn compile_sha256(&mut self, insn: u32) -> bool {
+        let rn = (insn >> 5) & 0x1F;
+        let rd = insn & 0x1F;
+        if (insn & 0xFFFF_FC00) == 0x5E28_2800 {
+            if let Some(f) = self.fn_sha256su0 {
+                self.emit_read_v128(rd);
+                self.emit_read_v128(rn);
+                self.fb.call(f);
+                self.emit_write_v128(rd);
+                return true;
+            }
+            return false;
+        }
+        if (insn & 0xFFE0_CC00) == 0x5E00_4000 {
+            let rm = (insn >> 16) & 0x1F;
+            let op = (insn >> 12) & 3;
+            match op {
+                0 => {
+                    if let Some(f) = self.fn_sha256h {
+                        self.emit_read_v128(rd);
+                        self.emit_read_v128(rn);
+                        self.emit_read_v128(rm);
+                        self.fb.i32_const(1);
+                        self.fb.call(f);
+                        self.emit_write_v128(rd);
+                        return true;
+                    }
+                }
+                1 => {
+                    if let Some(f) = self.fn_sha256h {
+                        // SHA256H2: abcd = Vn, efgh = Vd, wk = Vm, part1 = 0
+                        self.emit_read_v128(rn);
+                        self.emit_read_v128(rd);
+                        self.emit_read_v128(rm);
+                        self.fb.i32_const(0);
+                        self.fb.call(f);
+                        self.emit_write_v128(rd);
+                        return true;
+                    }
+                }
+                2 => {
+                    if let Some(f) = self.fn_sha256su1 {
+                        self.emit_read_v128(rd);
+                        self.emit_read_v128(rn);
+                        self.emit_read_v128(rm);
+                        self.fb.call(f);
+                        self.emit_write_v128(rd);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     // =========================================================================
     // AdvSIMD `v128` SIMD128 Lowering
     // =========================================================================
@@ -1250,11 +1310,14 @@ impl<'a> CompilerCtx<'a> {
         // 1. Modified immediate: MOVI / MVNI / ORR / BIC / FMOV
         if (insn & 0x9FF8_0000) == 0x0F00_0000 && ((insn >> 10) & 1) == 1 {
             let op = u;
+            let o2 = ((insn >> 11) & 1) != 0;
             let abc = (insn >> 16) & 7;
             let cmode = (insn >> 12) & 0xF;
             let defgh = (insn >> 5) & 0x1F;
             let imm8 = ((abc << 5) | defgh) as u64;
-            let imm128 = decode_advsimd_mod_imm(q, op, cmode, imm8);
+            let Some(imm128) = decode_advsimd_mod_imm(q, op, cmode, o2, imm8) else {
+                return false;
+            };
             let is_orr = !op && (cmode & 1) == 1 && cmode < 0xC;
             let is_bic = op && (cmode & 1) == 1 && cmode < 0xC;
 
@@ -1275,13 +1338,13 @@ impl<'a> CompilerCtx<'a> {
             return true;
         }
 
-        // 1b. Single-register table lookup `TBL Vd.{8B,16B}, {Vn.16B}, Vm.{8B,16B}`.
-        // Uses standard `i8x16.swizzle` (0xFD 0x0E) which guarantees zeroing indices >= 16.
+        // 1b. Table lookup `TBL` / `TBX` (1..4 registers, `.8B` / `.16B`).
+        // Uses `i8x16.swizzle` (zeroes indices >= 16) with disjoint `(idx - 16*k)` offsets.
         if (insn & 0xBFE0_8C00) == 0x0E00_0000 {
             let len = ((insn >> 13) & 3) + 1;
             let is_tbx = ((insn >> 12) & 1) != 0;
+            let rm = (insn >> 16) & 0x1F;
             if len == 1 && !is_tbx {
-                let rm = (insn >> 16) & 0x1F;
                 self.emit_read_v128(rn);
                 self.emit_read_v128(rm);
                 self.fb.i8x16_swizzle();
@@ -1289,7 +1352,44 @@ impl<'a> CompilerCtx<'a> {
                 self.emit_write_v128(rd);
                 return true;
             }
-            return false;
+            let va = self.l_v128_a.unwrap();
+            let vb = self.l_v128_b.unwrap();
+            // Save index vector Vm first (safe even if Rd aliases Rm or {Vn..V(n+len-1)}).
+            self.emit_read_v128(rm);
+            self.fb.local_set(va);
+            // k = 0: indices 0..15
+            self.emit_read_v128(rn);
+            self.fb.local_get(va);
+            self.fb.i8x16_swizzle();
+            self.fb.local_set(vb);
+            // k = 1..len: indices 16*k .. 16*k + 15 (wrapping_sub 16*k is disjoint for all u8)
+            for k in 1..len {
+                let off_byte = (k * 16) as u8;
+                let splat_off = u128::from_ne_bytes([off_byte; 16]);
+                self.fb.local_get(vb);
+                self.emit_read_v128((rn + k) & 31);
+                self.fb.local_get(va);
+                self.fb.v128_const(splat_off);
+                self.fb.i8x16_sub();
+                self.fb.i8x16_swizzle();
+                self.fb.v128_or();
+                self.fb.local_set(vb);
+            }
+            if is_tbx {
+                let limit_byte = (len * 16) as u8;
+                let splat_limit = u128::from_ne_bytes([limit_byte; 16]);
+                self.fb.local_get(vb);
+                self.emit_read_v128(rd);
+                self.fb.local_get(va);
+                self.fb.v128_const(splat_limit);
+                self.fb.i8x16_lt_u();
+                self.fb.v128_bitselect();
+            } else {
+                self.fb.local_get(vb);
+            }
+            self.emit_mask_q(q);
+            self.emit_write_v128(rd);
+            return true;
         }
 
         // 2. Copy: DUP (element/general), INS (general/element), UMOV, SMOV
@@ -1550,6 +1650,206 @@ impl<'a> CompilerCtx<'a> {
         false
     }
 
+    /// Sticky-set `FPSR.QC` (`1 << 27`) when any bit of the `v128` mask on top of stack is non-zero.
+    fn emit_set_fpsr_qc_if_any_true(&mut self) {
+        use crate::abi::OFF_FPSR;
+        self.fb.v128_any_true();
+        self.push_if_hinted(BlockType::Void, BRANCH_HINT_UNLIKELY);
+        self.fb.local_get(self.l_cpu);
+        self.fb.local_get(self.l_cpu);
+        self.fb.i32_load(2, OFF_FPSR);
+        self.fb.i32_const(1 << 27);
+        self.fb.i32_or();
+        self.fb.i32_store(2, OFF_FPSR);
+        self.pop_end();
+    }
+
+    /// Extend the low (`high=false`) or high (`high=true`) 64-bit half of a `v128` on top of stack
+    /// from lane size `8 << size` to `16 << size` (signed or unsigned).
+    fn emit_extend_half(&mut self, size: u32, high: bool, unsigned: bool) {
+        match (size, high, unsigned) {
+            (0, false, false) => self.fb.i16x8_extend_low_i8x16_s(),
+            (0, true, false) => self.fb.i16x8_extend_high_i8x16_s(),
+            (0, false, true) => self.fb.i16x8_extend_low_i8x16_u(),
+            (0, true, true) => self.fb.i16x8_extend_high_i8x16_u(),
+            (1, false, false) => self.fb.i32x4_extend_low_i16x8_s(),
+            (1, true, false) => self.fb.i32x4_extend_high_i16x8_s(),
+            (1, false, true) => self.fb.i32x4_extend_low_i16x8_u(),
+            (1, true, true) => self.fb.i32x4_extend_high_i16x8_u(),
+            (2, false, false) => self.fb.i64x2_extend_low_i32x4_s(),
+            (2, true, false) => self.fb.i64x2_extend_high_i32x4_s(),
+            (2, false, true) => self.fb.i64x2_extend_low_i32x4_u(),
+            (2, true, true) => self.fb.i64x2_extend_high_i32x4_u(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Shuffle low byte/halfword/word of each wider lane into either the low 64 bits (`q=false`,
+    /// upper 64 bits zeroed) or high 64 bits (`q=true`, preserving low 64 bits of `rd`).
+    /// Consumes the widened `v128` value on top of stack and leaves the narrowed `v128` result.
+    fn emit_narrow_extract_shuffle(&mut self, dst_size: u32, q: bool, rd: u32) {
+        let narrow8: [u8; 8] = match dst_size {
+            0 => [0, 2, 4, 6, 8, 10, 12, 14],
+            1 => [0, 1, 4, 5, 8, 9, 12, 13],
+            _ => [0, 1, 2, 3, 8, 9, 10, 11],
+        };
+        if !q {
+            let mut shuf = [16u8; 16];
+            shuf[..8].copy_from_slice(&narrow8);
+            self.fb.v128_const(0);
+            self.fb.i8x16_shuffle(shuf);
+        } else {
+            let tmp = self.l_v128_a.unwrap();
+            self.fb.local_set(tmp);
+            let mut shuf = [0u8; 16];
+            for i in 0..8 {
+                shuf[i] = i as u8;
+                shuf[8 + i] = 16 + narrow8[i];
+            }
+            self.emit_read_v128(rd);
+            self.fb.local_get(tmp);
+            self.fb.i8x16_shuffle(shuf);
+        }
+    }
+
+    /// Saturating narrow (`SQXTN`, `SQXTUN`, `UQXTN`) from `16 << dst_size` -> `8 << dst_size`
+    /// (`dst_size` in `0..=1`: 16->8 or 32->16) with exact `FPSR.QC` saturation tracking.
+    /// Expects source `v128` in `va` and writes final result to `rd`.
+    fn emit_sat_narrow_from_local(&mut self, va: u32, dst_size: u32, q: bool, rd: u32, kind: u8) {
+        // kind: 0 = SQXTN (signed->signed), 1 = SQXTUN (signed->unsigned), 2 = UQXTN (unsigned->unsigned)
+        let vb = self.l_v128_b.unwrap();
+        if kind == 2 {
+            // UQXTN: clamp unsigned to [0, dst_max], detect saturation via clamped ^ src, shuffle-narrow.
+            let max_splat = if dst_size == 0 {
+                u128::from_le_bytes([
+                    0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00,
+                    0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00,
+                ])
+            } else {
+                u128::from_le_bytes([
+                    0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
+                    0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
+                ])
+            };
+            self.fb.local_get(va);
+            self.fb.v128_const(max_splat);
+            if dst_size == 0 {
+                self.fb.i16x8_min_u();
+            } else {
+                self.fb.i32x4_min_u();
+            }
+            self.fb.local_tee(vb);
+            self.fb.local_get(va);
+            self.fb.v128_xor();
+            self.emit_set_fpsr_qc_if_any_true();
+
+            self.fb.local_get(vb);
+            self.emit_narrow_extract_shuffle(dst_size, q, rd);
+            self.emit_write_v128(rd);
+            return;
+        }
+
+        // SQXTN (kind=0) or SQXTUN (kind=1): native Wasm narrow_s / narrow_u.
+        self.fb.local_get(va);
+        self.fb.v128_const(0);
+        match (dst_size, kind) {
+            (0, 0) => self.fb.i8x16_narrow_i16x8_s(),
+            (0, _) => self.fb.i8x16_narrow_i16x8_u(),
+            (1, 0) => self.fb.i16x8_narrow_i32x4_s(),
+            _ => self.fb.i16x8_narrow_i32x4_u(),
+        }
+        self.fb.local_tee(vb);
+        // Widen back and XOR with original to detect any saturated lane exactly.
+        self.emit_extend_half(dst_size, false, kind == 1);
+        self.fb.local_get(va);
+        self.fb.v128_xor();
+        self.emit_set_fpsr_qc_if_any_true();
+
+        if !q {
+            self.fb.local_get(vb);
+        } else {
+            self.emit_read_v128(rd);
+            self.fb.local_get(vb);
+            self.fb.i8x16_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]);
+        }
+        self.emit_write_v128(rd);
+    }
+
+    /// Branchless IEEE-754 vector `FMAXNM`/`FMINNM` consuming `(a, b)` in `(va, vb)`.
+    fn emit_fp_maxmin_nm_locals(&mut self, va: u32, vb: u32, is_f64: bool, is_max: bool) {
+        // bitselect(a, b, a == a) replaces NaN in a with b; symmetrically for b.
+        self.fb.local_get(va);
+        self.fb.local_get(vb);
+        self.fb.local_get(va);
+        self.fb.local_get(va);
+        if is_f64 { self.fb.f64x2_eq(); } else { self.fb.f32x4_eq(); }
+        self.fb.v128_bitselect();
+
+        self.fb.local_get(vb);
+        self.fb.local_get(va);
+        self.fb.local_get(vb);
+        self.fb.local_get(vb);
+        if is_f64 { self.fb.f64x2_eq(); } else { self.fb.f32x4_eq(); }
+        self.fb.v128_bitselect();
+
+        match (is_f64, is_max) {
+            (false, true) => self.fb.f32x4_max(),
+            (false, false) => self.fb.f32x4_min(),
+            (true, true) => self.fb.f64x2_max(),
+            (true, false) => self.fb.f64x2_min(),
+        }
+    }
+
+    /// Build `(even_shuf, odd_shuf)` masks for pairwise AdvSIMD ops (`ADDP`, `FADDP`, `*MAXP`, `*MINP`).
+    fn pairwise_shuffles(size: u32, q: bool) -> ([u8; 16], [u8; 16]) {
+        let ebytes = 1usize << size;
+        let lanes = if q { 16 / ebytes } else { 8 / ebytes };
+        let half = lanes / 2;
+        let mut even = [0u8; 16];
+        let mut odd = [0u8; 16];
+        for i in 0..lanes {
+            let (src_base_even, src_base_odd) = if i < half {
+                (i * 2 * ebytes, (i * 2 + 1) * ebytes)
+            } else {
+                let j = i - half;
+                (16 + j * 2 * ebytes, 16 + (j * 2 + 1) * ebytes)
+            };
+            for b in 0..ebytes {
+                even[i * ebytes + b] = (src_base_even + b) as u8;
+                odd[i * ebytes + b] = (src_base_odd + b) as u8;
+            }
+        }
+        (even, odd)
+    }
+
+    /// Lower 16-bit `SQRDMULH` (`a` in `va`, `b` in `vb`) with exact `FPSR.QC` saturation flag.
+    fn emit_sqrdmulh_16_locals(&mut self, va: u32, vb: u32, q: bool, rd: u32) {
+        let vc = self.l_v128_c.unwrap();
+        let min_i16 = u128::from_le_bytes([
+            0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80,
+            0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80,
+        ]);
+        self.fb.local_get(va);
+        self.fb.local_get(vb);
+        self.fb.i16x8_q15mulr_sat_s();
+        self.fb.local_set(vc);
+
+        // Saturation occurs iff any active lane has a == -32768 && b == -32768.
+        self.fb.local_get(va);
+        self.fb.v128_const(min_i16);
+        self.fb.i16x8_eq();
+        self.fb.local_get(vb);
+        self.fb.v128_const(min_i16);
+        self.fb.i16x8_eq();
+        self.fb.v128_and();
+        self.emit_mask_q(q);
+        self.emit_set_fpsr_qc_if_any_true();
+
+        self.fb.local_get(vc);
+        self.emit_mask_q(q);
+        self.emit_write_v128(rd);
+    }
+
     fn compile_advsimd_three_diff(&mut self, insn: u32) -> bool {
         let q = ((insn >> 30) & 1) != 0;
         let u = ((insn >> 29) & 1) != 0;
@@ -1559,7 +1859,107 @@ impl<'a> CompilerCtx<'a> {
         let rn = (insn >> 5) & 0x1F;
         let rd = insn & 0x1F;
 
-        if size >= 3 || !matches!(opcode, 0b1000 | 0b1010 | 0b1100) {
+        if size >= 3 {
+            return false;
+        }
+
+        // Narrowing high-half: ADDHN/RADDHN (0b0100), SUBHN/RSUBHN (0b0110)
+        if opcode == 0b0100 || opcode == 0b0110 {
+            let dst_esize = 8u32 << size;
+            self.emit_read_v128(rn);
+            self.emit_read_v128(rm);
+            match (opcode, size) {
+                (0b0100, 0) => self.fb.i16x8_add(),
+                (0b0100, 1) => self.fb.i32x4_add(),
+                (0b0100, _) => self.fb.i64x2_add(),
+                (_, 0) => self.fb.i16x8_sub(),
+                (_, 1) => self.fb.i32x4_sub(),
+                _ => self.fb.i64x2_sub(),
+            }
+            if u {
+                let round_splat = match size {
+                    0 => {
+                        let r = (1u16 << (dst_esize - 1)).to_le_bytes();
+                        u128::from_le_bytes([
+                            r[0], r[1], r[0], r[1], r[0], r[1], r[0], r[1],
+                            r[0], r[1], r[0], r[1], r[0], r[1], r[0], r[1],
+                        ])
+                    }
+                    1 => {
+                        let r = (1u32 << (dst_esize - 1)).to_le_bytes();
+                        u128::from_le_bytes([
+                            r[0], r[1], r[2], r[3], r[0], r[1], r[2], r[3],
+                            r[0], r[1], r[2], r[3], r[0], r[1], r[2], r[3],
+                        ])
+                    }
+                    _ => {
+                        let r = (1u64 << (dst_esize - 1)) as u128;
+                        r | (r << 64)
+                    }
+                };
+                self.fb.v128_const(round_splat);
+                match size {
+                    0 => self.fb.i16x8_add(),
+                    1 => self.fb.i32x4_add(),
+                    _ => self.fb.i64x2_add(),
+                }
+            }
+            self.fb.i32_const(dst_esize as i32);
+            match size {
+                0 => self.fb.i16x8_shr_u(),
+                1 => self.fb.i32x4_shr_u(),
+                _ => self.fb.i64x2_shr_u(),
+            }
+            self.emit_narrow_extract_shuffle(size, q, rd);
+            self.emit_write_v128(rd);
+            return true;
+        }
+
+        // Widening add / sub / abs-diff: SADDL/UADDL (0b0000), SADDW/UADDW (0b0001),
+        // SSUBL/USUBL (0b0010), SSUBW/USUBW (0b0011), SABAL/UABAL (0b0101), SABDL/UABDL (0b0111).
+        if matches!(opcode, 0b0000 | 0b0001 | 0b0010 | 0b0011 | 0b0101 | 0b0111) {
+            if opcode == 0b0101 {
+                self.emit_read_v128(rd);
+            }
+            self.emit_read_v128(rn);
+            if opcode != 0b0001 && opcode != 0b0011 {
+                self.emit_extend_half(size, q, u);
+            }
+            self.emit_read_v128(rm);
+            self.emit_extend_half(size, q, u);
+            match (opcode, size) {
+                (0b0000 | 0b0001, 0) => self.fb.i16x8_add(),
+                (0b0000 | 0b0001, 1) => self.fb.i32x4_add(),
+                (0b0000 | 0b0001, _) => self.fb.i64x2_add(),
+                (0b0010 | 0b0011, 0) => self.fb.i16x8_sub(),
+                (0b0010 | 0b0011, 1) => self.fb.i32x4_sub(),
+                (0b0010 | 0b0011, _) => self.fb.i64x2_sub(),
+                (0b0101 | 0b0111, 0) => {
+                    self.fb.i16x8_sub();
+                    self.fb.i16x8_abs();
+                }
+                (0b0101 | 0b0111, 1) => {
+                    self.fb.i32x4_sub();
+                    self.fb.i32x4_abs();
+                }
+                (0b0101 | 0b0111, _) => {
+                    self.fb.i64x2_sub();
+                    self.fb.i64x2_abs();
+                }
+                _ => unreachable!(),
+            }
+            if opcode == 0b0101 {
+                match size {
+                    0 => self.fb.i16x8_add(),
+                    1 => self.fb.i32x4_add(),
+                    _ => self.fb.i64x2_add(),
+                }
+            }
+            self.emit_write_v128(rd);
+            return true;
+        }
+
+        if !matches!(opcode, 0b1000 | 0b1010 | 0b1100) {
             return false;
         }
 
@@ -1604,11 +2004,94 @@ impl<'a> CompilerCtx<'a> {
         let size = (insn >> 22) & 3;
         let l = (insn >> 21) & 1;
         let m = (insn >> 20) & 1;
-        let rm = (m << 4) | ((insn >> 16) & 0xF);
+        let rm_lo = (insn >> 16) & 0xF;
+        let rm = (m << 4) | rm_lo;
         let opcode = (insn >> 12) & 0xF;
         let h = (insn >> 11) & 1;
         let rn = (insn >> 5) & 0x1F;
         let rd = insn & 0x1F;
+
+        // Integer vector x indexed element (size=1 H or size=2 S):
+        // MUL / MLA / MLS, SMULL/UMULL, SMLAL/UMLAL, SMLSL/UMLSL, SQRDMULH (H)
+        if (size == 1 || size == 2)
+            && (matches!((u, opcode), (false, 0b1000) | (true, 0b0000) | (true, 0b0100))
+                || matches!(opcode, 0b1010 | 0b0010 | 0b0110)
+                || (!u && opcode == 0b1101 && size == 1))
+        {
+            let (rm_i, idx) = if size == 1 {
+                (rm_lo, ((h << 2) | (l << 1) | m) as u8)
+            } else {
+                (rm, ((h << 1) | l) as u8)
+            };
+            let vb = self.l_v128_b.unwrap();
+            self.emit_read_v128(rm_i);
+            if size == 1 {
+                self.fb.i16x8_extract_lane_u(idx);
+                self.fb.i16x8_splat();
+            } else {
+                self.fb.i32x4_extract_lane(idx);
+                self.fb.i32x4_splat();
+            }
+            self.fb.local_set(vb);
+
+            if !u && opcode == 0b1101 && size == 1 {
+                let va = self.l_v128_a.unwrap();
+                self.emit_read_v128(rn);
+                self.fb.local_set(va);
+                self.emit_sqrdmulh_16_locals(va, vb, q, rd);
+                return true;
+            }
+
+            if matches!((u, opcode), (false, 0b1000) | (true, 0b0000) | (true, 0b0100)) {
+                if opcode != 0b1000 {
+                    self.emit_read_v128(rd);
+                }
+                self.emit_read_v128(rn);
+                self.fb.local_get(vb);
+                if size == 1 {
+                    self.fb.i16x8_mul();
+                } else {
+                    self.fb.i32x4_mul();
+                }
+                match (opcode, size) {
+                    (0b0000, 1) => self.fb.i16x8_add(),
+                    (0b0000, 2) => self.fb.i32x4_add(),
+                    (0b0100, 1) => self.fb.i16x8_sub(),
+                    (0b0100, 2) => self.fb.i32x4_sub(),
+                    _ => {}
+                }
+                self.emit_mask_q(q);
+                self.emit_write_v128(rd);
+                return true;
+            }
+
+            // Widening SMULL/UMULL (0b1010), SMLAL/UMLAL (0b0010), SMLSL/UMLSL (0b0110)
+            if opcode != 0b1010 {
+                self.emit_read_v128(rd);
+            }
+            self.emit_read_v128(rn);
+            self.fb.local_get(vb);
+            match (size, q, u) {
+                (1, false, false) => self.fb.i32x4_extmul_low_i16x8_s(),
+                (1, true, false) => self.fb.i32x4_extmul_high_i16x8_s(),
+                (1, false, true) => self.fb.i32x4_extmul_low_i16x8_u(),
+                (1, true, true) => self.fb.i32x4_extmul_high_i16x8_u(),
+                (2, false, false) => self.fb.i64x2_extmul_low_i32x4_s(),
+                (2, true, false) => self.fb.i64x2_extmul_high_i32x4_s(),
+                (2, false, true) => self.fb.i64x2_extmul_low_i32x4_u(),
+                (2, true, true) => self.fb.i64x2_extmul_high_i32x4_u(),
+                _ => unreachable!(),
+            }
+            match (opcode, size) {
+                (0b0010, 1) => self.fb.i32x4_add(),
+                (0b0010, 2) => self.fb.i64x2_add(),
+                (0b0110, 1) => self.fb.i32x4_sub(),
+                (0b0110, 2) => self.fb.i64x2_sub(),
+                _ => {}
+            }
+            self.emit_write_v128(rd);
+            return true;
+        }
 
         if u || !matches!(opcode, 0b0001 | 0b0101 | 0b1001) {
             return false;
@@ -1948,8 +2431,8 @@ impl<'a> CompilerCtx<'a> {
                     self.emit_read_v_f32(rn);
                     match (sz_hi, opcode) {
                         (false, 0b11010) => self.fb.f32_nearest(),
-                        (true, 0b11010) => self.fb.f32_floor(),
-                        (false, 0b11011) => self.fb.f32_ceil(),
+                        (true, 0b11010) => self.fb.f32_ceil(),
+                        (false, 0b11011) => self.fb.f32_floor(),
                         _ => {} // (true, 0b11011): FCVTZS/FCVTZU
                     }
                     if u {
@@ -1966,8 +2449,8 @@ impl<'a> CompilerCtx<'a> {
                     self.emit_read_v_f64(rn);
                     match (sz_hi, opcode) {
                         (false, 0b11010) => self.fb.f64_nearest(),
-                        (true, 0b11010) => self.fb.f64_floor(),
-                        (false, 0b11011) => self.fb.f64_ceil(),
+                        (true, 0b11010) => self.fb.f64_ceil(),
+                        (false, 0b11011) => self.fb.f64_floor(),
                         _ => {} // (true, 0b11011): FCVTZS/FCVTZU
                     }
                     if u {
@@ -2259,12 +2742,66 @@ impl<'a> CompilerCtx<'a> {
             if sz_bit && !q {
                 return false;
             }
-            // Skip pairwise (u && ...)
+            // Pairwise FP: FADDP, FMAXP, FMINP, FMAXNMP, FMINNMP
             let is_pairwise = u && ((opcode == 0b11010 && !is_sub) || opcode == 0b11110 || opcode == 0b11000);
             if is_pairwise {
-                return false;
+                let fp_size = if sz_bit { 3 } else { 2 };
+                let (even_shuf, odd_shuf) = Self::pairwise_shuffles(fp_size, q);
+                let va = self.l_v128_a.unwrap();
+                let vb = self.l_v128_b.unwrap();
+                self.emit_read_v128(rn);
+                self.emit_read_v128(rm);
+                self.fb.i8x16_shuffle(even_shuf);
+                self.fb.local_set(va);
+                self.emit_read_v128(rn);
+                self.emit_read_v128(rm);
+                self.fb.i8x16_shuffle(odd_shuf);
+                self.fb.local_set(vb);
+                match (is_sub, opcode) {
+                    (false, 0b11010) => {
+                        self.fb.local_get(va);
+                        self.fb.local_get(vb);
+                        if !sz_bit { self.fb.f32x4_add(); } else { self.fb.f64x2_add(); }
+                    }
+                    (false, 0b11110) => {
+                        self.fb.local_get(va);
+                        self.fb.local_get(vb);
+                        if !sz_bit { self.fb.f32x4_max(); } else { self.fb.f64x2_max(); }
+                    }
+                    (true, 0b11110) => {
+                        self.fb.local_get(va);
+                        self.fb.local_get(vb);
+                        if !sz_bit { self.fb.f32x4_min(); } else { self.fb.f64x2_min(); }
+                    }
+                    (false, 0b11000) => self.emit_fp_maxmin_nm_locals(va, vb, sz_bit, true),
+                    (true, 0b11000) => self.emit_fp_maxmin_nm_locals(va, vb, sz_bit, false),
+                    _ => return false,
+                }
+                self.emit_mask_q(q);
+                self.emit_write_v128(rd);
+                return true;
             }
             match (u, is_sub, opcode) {
+                (false, false, 0b11000) => {
+                    // FMAXNM
+                    let va = self.l_v128_a.unwrap();
+                    let vb = self.l_v128_b.unwrap();
+                    self.emit_read_v128(rn);
+                    self.fb.local_set(va);
+                    self.emit_read_v128(rm);
+                    self.fb.local_set(vb);
+                    self.emit_fp_maxmin_nm_locals(va, vb, sz_bit, true);
+                }
+                (false, true, 0b11000) => {
+                    // FMINNM
+                    let va = self.l_v128_a.unwrap();
+                    let vb = self.l_v128_b.unwrap();
+                    self.emit_read_v128(rn);
+                    self.fb.local_set(va);
+                    self.emit_read_v128(rm);
+                    self.fb.local_set(vb);
+                    self.emit_fp_maxmin_nm_locals(va, vb, sz_bit, false);
+                }
                 (false, false, 0b11010) => {
                     // FADD
                     self.emit_read_v128(rn);
@@ -2277,6 +2814,18 @@ impl<'a> CompilerCtx<'a> {
                     self.emit_read_v128(rm);
                     if !sz_bit { self.fb.f32x4_sub(); } else { self.fb.f64x2_sub(); }
                 }
+                (true, true, 0b11010) => {
+                    // FABD: |a - b|
+                    self.emit_read_v128(rn);
+                    self.emit_read_v128(rm);
+                    if !sz_bit {
+                        self.fb.f32x4_sub();
+                        self.fb.f32x4_abs();
+                    } else {
+                        self.fb.f64x2_sub();
+                        self.fb.f64x2_abs();
+                    }
+                }
                 (true, false, 0b11011) => {
                     // FMUL
                     self.emit_read_v128(rn);
@@ -2288,6 +2837,134 @@ impl<'a> CompilerCtx<'a> {
                     self.emit_read_v128(rn);
                     self.emit_read_v128(rm);
                     if !sz_bit { self.fb.f32x4_div(); } else { self.fb.f64x2_div(); }
+                }
+                (false, false, 0b11111) => {
+                    // FRECPS: 2.0 - a * b, with 0 * inf -> 2.0 per ARMv8
+                    let va = self.l_v128_a.unwrap();
+                    let vb = self.l_v128_b.unwrap();
+                    let vc = self.l_v128_c.unwrap();
+                    self.emit_read_v128(rn);
+                    self.fb.local_set(va);
+                    self.emit_read_v128(rm);
+                    self.fb.local_set(vb);
+                    self.fb.local_get(va);
+                    self.fb.local_get(vb);
+                    if !sz_bit { self.fb.f32x4_mul(); } else { self.fb.f64x2_mul(); }
+                    self.fb.local_set(vc);
+                    // Value when 0 * inf: 2.0
+                    if !sz_bit {
+                        self.fb.f32_const(2.0);
+                        self.fb.f32x4_splat();
+                    } else {
+                        self.fb.f64_const(2.0);
+                        self.fb.f64x2_splat();
+                    }
+                    // Normal result: 2.0 - prod
+                    if !sz_bit {
+                        self.fb.f32_const(2.0);
+                        self.fb.f32x4_splat();
+                        self.fb.local_get(vc);
+                        self.fb.f32x4_sub();
+                    } else {
+                        self.fb.f64_const(2.0);
+                        self.fb.f64x2_splat();
+                        self.fb.local_get(vc);
+                        self.fb.f64x2_sub();
+                    }
+                    // Mask: prod is NaN (prod != prod) && a is not NaN && b is not NaN
+                    self.fb.local_get(vc);
+                    self.fb.local_get(vc);
+                    if !sz_bit { self.fb.f32x4_eq(); } else { self.fb.f64x2_eq(); }
+                    self.fb.v128_not();
+                    self.fb.local_get(va);
+                    self.fb.local_get(va);
+                    if !sz_bit { self.fb.f32x4_eq(); } else { self.fb.f64x2_eq(); }
+                    self.fb.v128_and();
+                    self.fb.local_get(vb);
+                    self.fb.local_get(vb);
+                    if !sz_bit { self.fb.f32x4_eq(); } else { self.fb.f64x2_eq(); }
+                    self.fb.v128_and();
+                    self.fb.v128_bitselect();
+                }
+                (false, true, 0b11111) => {
+                    // FRSQRTS: (3.0 - a * b) * 0.5, with 0 * inf -> 1.5 per ARMv8
+                    let va = self.l_v128_a.unwrap();
+                    let vb = self.l_v128_b.unwrap();
+                    let vc = self.l_v128_c.unwrap();
+                    self.emit_read_v128(rn);
+                    self.fb.local_set(va);
+                    self.emit_read_v128(rm);
+                    self.fb.local_set(vb);
+                    self.fb.local_get(va);
+                    self.fb.local_get(vb);
+                    if !sz_bit { self.fb.f32x4_mul(); } else { self.fb.f64x2_mul(); }
+                    self.fb.local_set(vc);
+                    // Value when 0 * inf: 1.5
+                    if !sz_bit {
+                        self.fb.f32_const(1.5);
+                        self.fb.f32x4_splat();
+                    } else {
+                        self.fb.f64_const(1.5);
+                        self.fb.f64x2_splat();
+                    }
+                    // Normal result: (3.0 - prod) * 0.5
+                    if !sz_bit {
+                        self.fb.f32_const(3.0);
+                        self.fb.f32x4_splat();
+                        self.fb.local_get(vc);
+                        self.fb.f32x4_sub();
+                        self.fb.f32_const(0.5);
+                        self.fb.f32x4_splat();
+                        self.fb.f32x4_mul();
+                    } else {
+                        self.fb.f64_const(3.0);
+                        self.fb.f64x2_splat();
+                        self.fb.local_get(vc);
+                        self.fb.f64x2_sub();
+                        self.fb.f64_const(0.5);
+                        self.fb.f64x2_splat();
+                        self.fb.f64x2_mul();
+                    }
+                    // Mask: prod is NaN (prod != prod) && a is not NaN && b is not NaN
+                    self.fb.local_get(vc);
+                    self.fb.local_get(vc);
+                    if !sz_bit { self.fb.f32x4_eq(); } else { self.fb.f64x2_eq(); }
+                    self.fb.v128_not();
+                    self.fb.local_get(va);
+                    self.fb.local_get(va);
+                    if !sz_bit { self.fb.f32x4_eq(); } else { self.fb.f64x2_eq(); }
+                    self.fb.v128_and();
+                    self.fb.local_get(vb);
+                    self.fb.local_get(vb);
+                    if !sz_bit { self.fb.f32x4_eq(); } else { self.fb.f64x2_eq(); }
+                    self.fb.v128_and();
+                    self.fb.v128_bitselect();
+                }
+                (true, false, 0b11101) => {
+                    // FACGE: |a| >= |b|
+                    self.emit_read_v128(rn);
+                    if !sz_bit { self.fb.f32x4_abs(); } else { self.fb.f64x2_abs(); }
+                    self.emit_read_v128(rm);
+                    if !sz_bit {
+                        self.fb.f32x4_abs();
+                        self.fb.f32x4_ge();
+                    } else {
+                        self.fb.f64x2_abs();
+                        self.fb.f64x2_ge();
+                    }
+                }
+                (true, true, 0b11101) => {
+                    // FACGT: |a| > |b|
+                    self.emit_read_v128(rn);
+                    if !sz_bit { self.fb.f32x4_abs(); } else { self.fb.f64x2_abs(); }
+                    self.emit_read_v128(rm);
+                    if !sz_bit {
+                        self.fb.f32x4_abs();
+                        self.fb.f32x4_gt();
+                    } else {
+                        self.fb.f64x2_abs();
+                        self.fb.f64x2_gt();
+                    }
                 }
                 (false, false, 0b11110) => {
                     // FMAX
@@ -2417,6 +3094,185 @@ impl<'a> CompilerCtx<'a> {
         }
 
         match (u, opcode) {
+            // SHADD / UHADD (0b00000) and SRHADD / URHADD (0b00010) for 8/16/32-bit lanes.
+            (_, 0b00000 | 0b00010) if size < 3 => {
+                let rounding = opcode == 0b00010;
+                if u && rounding && size <= 1 {
+                    self.emit_read_v128(rn);
+                    self.emit_read_v128(rm);
+                    if size == 0 { self.fb.i8x16_avgr_u(); } else { self.fb.i16x8_avgr_u(); }
+                } else {
+                    // HADD:  (a & b) + ((a ^ b) >> 1)
+                    // RHADD: (a | b) - ((a ^ b) >> 1)
+                    let va = self.l_v128_a.unwrap();
+                    let vb = self.l_v128_b.unwrap();
+                    self.emit_read_v128(rn);
+                    self.fb.local_set(va);
+                    self.emit_read_v128(rm);
+                    self.fb.local_set(vb);
+                    self.fb.local_get(va);
+                    self.fb.local_get(vb);
+                    if rounding { self.fb.v128_or(); } else { self.fb.v128_and(); }
+                    self.fb.local_get(va);
+                    self.fb.local_get(vb);
+                    self.fb.v128_xor();
+                    self.fb.i32_const(1);
+                    match (u, size) {
+                        (true, 0) => self.fb.i8x16_shr_u(),
+                        (true, 1) => self.fb.i16x8_shr_u(),
+                        (true, _) => self.fb.i32x4_shr_u(),
+                        (false, 0) => self.fb.i8x16_shr_s(),
+                        (false, 1) => self.fb.i16x8_shr_s(),
+                        (false, _) => self.fb.i32x4_shr_s(),
+                    }
+                    match (rounding, size) {
+                        (false, 0) => self.fb.i8x16_add(),
+                        (false, 1) => self.fb.i16x8_add(),
+                        (false, _) => self.fb.i32x4_add(),
+                        (true, 0) => self.fb.i8x16_sub(),
+                        (true, 1) => self.fb.i16x8_sub(),
+                        (true, _) => self.fb.i32x4_sub(),
+                    }
+                }
+            }
+            // SQADD / UQADD (0b00001) and SQSUB / UQSUB (0b00101) for 8-bit and 16-bit lanes,
+            // with bit-exact FPSR.QC (`1 << 27`) sticky saturation flag.
+            (_, 0b00001 | 0b00101) if size <= 1 => {
+                let is_sub = opcode == 0b00101;
+                let va = self.l_v128_a.unwrap();
+                let vb = self.l_v128_b.unwrap();
+                let vc = self.l_v128_c.unwrap();
+
+                self.emit_read_v128(rn);
+                self.fb.local_set(va);
+                self.emit_read_v128(rm);
+                self.fb.local_set(vb);
+
+                // vc = sat_op(va, vb)
+                self.fb.local_get(va);
+                self.fb.local_get(vb);
+                match (u, is_sub, size) {
+                    (false, false, 0) => self.fb.i8x16_add_sat_s(),
+                    (true, false, 0) => self.fb.i8x16_add_sat_u(),
+                    (false, true, 0) => self.fb.i8x16_sub_sat_s(),
+                    (true, true, 0) => self.fb.i8x16_sub_sat_u(),
+                    (false, false, _) => self.fb.i16x8_add_sat_s(),
+                    (true, false, _) => self.fb.i16x8_add_sat_u(),
+                    (false, true, _) => self.fb.i16x8_sub_sat_s(),
+                    (true, true, _) => self.fb.i16x8_sub_sat_u(),
+                }
+                self.fb.local_set(vc);
+
+                // Exact saturation check: sat_op(a, b) != wrap_op(a, b) iff any lane saturated.
+                self.fb.local_get(vc);
+                self.fb.local_get(va);
+                self.fb.local_get(vb);
+                match (is_sub, size) {
+                    (false, 0) => self.fb.i8x16_add(),
+                    (true, 0) => self.fb.i8x16_sub(),
+                    (false, _) => self.fb.i16x8_add(),
+                    (true, _) => self.fb.i16x8_sub(),
+                }
+                self.fb.v128_xor();
+                self.emit_mask_q(q);
+                self.emit_set_fpsr_qc_if_any_true();
+
+                self.fb.local_get(vc);
+                self.emit_mask_q(q);
+                self.emit_write_v128(rd);
+                return true;
+            }
+            // SABD / UABD (0b01110) and SABA / UABA (0b01111) for 8/16/32-bit lanes.
+            (_, 0b01110 | 0b01111) if size < 3 => {
+                let accumulate = opcode == 0b01111;
+                let va = self.l_v128_a.unwrap();
+                let vb = self.l_v128_b.unwrap();
+                self.emit_read_v128(rn);
+                self.fb.local_set(va);
+                self.emit_read_v128(rm);
+                self.fb.local_set(vb);
+                if accumulate {
+                    self.emit_read_v128(rd);
+                }
+                // max(a, b) - min(a, b) equals exact unsigned |a - b| in 2's complement without overflow.
+                self.fb.local_get(va);
+                self.fb.local_get(vb);
+                match (u, size) {
+                    (false, 0) => self.fb.i8x16_max_s(),
+                    (false, 1) => self.fb.i16x8_max_s(),
+                    (false, _) => self.fb.i32x4_max_s(),
+                    (true, 0) => self.fb.i8x16_max_u(),
+                    (true, 1) => self.fb.i16x8_max_u(),
+                    (true, _) => self.fb.i32x4_max_u(),
+                }
+                self.fb.local_get(va);
+                self.fb.local_get(vb);
+                match (u, size) {
+                    (false, 0) => self.fb.i8x16_min_s(),
+                    (false, 1) => self.fb.i16x8_min_s(),
+                    (false, _) => self.fb.i32x4_min_s(),
+                    (true, 0) => self.fb.i8x16_min_u(),
+                    (true, 1) => self.fb.i16x8_min_u(),
+                    (true, _) => self.fb.i32x4_min_u(),
+                }
+                match size {
+                    0 => self.fb.i8x16_sub(),
+                    1 => self.fb.i16x8_sub(),
+                    _ => self.fb.i32x4_sub(),
+                }
+                if accumulate {
+                    match size {
+                        0 => self.fb.i8x16_add(),
+                        1 => self.fb.i16x8_add(),
+                        _ => self.fb.i32x4_add(),
+                    }
+                }
+            }
+            // SQRDMULH (u=true, opcode=0b10110, size=1: 4H/8H)
+            (true, 0b10110) if size == 1 => {
+                let va = self.l_v128_a.unwrap();
+                let vb = self.l_v128_b.unwrap();
+                self.emit_read_v128(rn);
+                self.fb.local_set(va);
+                self.emit_read_v128(rm);
+                self.fb.local_set(vb);
+                self.emit_sqrdmulh_16_locals(va, vb, q, rd);
+                return true;
+            }
+            // Pairwise integer: ADDP (0b10111), SMAXP/UMAXP (0b10100), SMINP/UMINP (0b10101)
+            (false, 0b10111) | (_, 0b10100 | 0b10101) if opcode == 0b10111 || size < 3 => {
+                let (even_shuf, odd_shuf) = Self::pairwise_shuffles(size, q);
+                self.emit_read_v128(rn);
+                self.emit_read_v128(rm);
+                self.fb.i8x16_shuffle(even_shuf);
+                self.emit_read_v128(rn);
+                self.emit_read_v128(rm);
+                self.fb.i8x16_shuffle(odd_shuf);
+                match (u, opcode, size) {
+                    (false, 0b10111, 0) => self.fb.i8x16_add(),
+                    (false, 0b10111, 1) => self.fb.i16x8_add(),
+                    (false, 0b10111, 2) => self.fb.i32x4_add(),
+                    (false, 0b10111, _) => self.fb.i64x2_add(),
+                    (false, 0b10100, 0) => self.fb.i8x16_max_s(),
+                    (false, 0b10100, 1) => self.fb.i16x8_max_s(),
+                    (false, 0b10100, _) => self.fb.i32x4_max_s(),
+                    (true, 0b10100, 0) => self.fb.i8x16_max_u(),
+                    (true, 0b10100, 1) => self.fb.i16x8_max_u(),
+                    (true, 0b10100, _) => self.fb.i32x4_max_u(),
+                    (false, 0b10101, 0) => self.fb.i8x16_min_s(),
+                    (false, 0b10101, 1) => self.fb.i16x8_min_s(),
+                    (false, 0b10101, _) => self.fb.i32x4_min_s(),
+                    (true, 0b10101, 0) => self.fb.i8x16_min_u(),
+                    (true, 0b10101, 1) => self.fb.i16x8_min_u(),
+                    (true, 0b10101, _) => self.fb.i32x4_min_u(),
+                    _ => unreachable!(),
+                }
+            }
+            // SSHL (u=false, 0b01000) / USHL (u=true, 0b01000) variable per-lane shift.
+            (_, 0b01000) => {
+                self.emit_vec_var_shift(rn, rm, rd, size, q, u);
+                return true;
+            }
             // ADD
             (false, 0b10000) => {
                 self.emit_read_v128(rn);
@@ -2572,6 +3428,243 @@ impl<'a> CompilerCtx<'a> {
         self.emit_mask_q(q);
         self.emit_write_v128(rd);
         true
+    }
+
+    fn emit_vec_var_shift(&mut self, rn: u32, rm: u32, rd: u32, size: u32, q: bool, unsigned: bool) {
+        let va = self.l_v128_a.unwrap();
+        let vb = self.l_v128_b.unwrap();
+        let vc = self.l_v128_c.unwrap();
+
+        if size == 3 {
+            // 2D (64-bit lanes): scalar extract/shift/replace for 2 lanes.
+            self.emit_read_v128(rn);
+            self.fb.local_set(va);
+            self.emit_read_v128(rm);
+            self.fb.local_set(vb);
+            self.fb.v128_const(0);
+            self.fb.local_set(vc);
+            for lane in 0..2u8 {
+                self.fb.local_get(va);
+                self.fb.i64x2_extract_lane(lane);
+                self.fb.local_set(self.l_t64_a);
+                self.fb.local_get(vb);
+                self.fb.i64x2_extract_lane(lane);
+                self.fb.i32_wrap_i64();
+                self.fb.i32_extend8_s();
+                self.fb.local_set(self.l_t32_a);
+
+                self.fb.local_get(vc);
+                self.fb.local_get(self.l_t32_a);
+                self.fb.i32_const(0);
+                self.fb.i32_ge_s();
+                self.push_if(BlockType::I64);
+                self.fb.local_get(self.l_t32_a);
+                self.fb.i32_const(64);
+                self.fb.i32_lt_u();
+                self.push_if(BlockType::I64);
+                self.fb.local_get(self.l_t64_a);
+                self.fb.local_get(self.l_t32_a);
+                self.fb.i64_extend_i32_u();
+                self.fb.i64_shl();
+                self.fb.else_();
+                self.fb.i64_const(0);
+                self.pop_end();
+                self.fb.else_();
+                self.fb.i32_const(0);
+                self.fb.local_get(self.l_t32_a);
+                self.fb.i32_sub();
+                self.fb.local_tee(self.l_t32_b);
+                self.fb.i32_const(64);
+                self.fb.i32_lt_u();
+                self.push_if(BlockType::I64);
+                self.fb.local_get(self.l_t64_a);
+                self.fb.local_get(self.l_t32_b);
+                self.fb.i64_extend_i32_u();
+                if unsigned {
+                    self.fb.i64_shr_u();
+                } else {
+                    self.fb.i64_shr_s();
+                }
+                self.fb.else_();
+                if unsigned {
+                    self.fb.i64_const(0);
+                } else {
+                    self.fb.local_get(self.l_t64_a);
+                    self.fb.i64_const(63);
+                    self.fb.i64_shr_s();
+                }
+                self.pop_end();
+                self.pop_end();
+                self.fb.i64x2_replace_lane(lane);
+                self.fb.local_set(vc);
+            }
+            self.fb.local_get(vc);
+            self.emit_write_v128(rd);
+            return;
+        }
+
+        // Branchless parallel SIMD128 barrel shifter for 8-bit, 16-bit, and 32-bit lanes.
+        let vd = self.l_v128_d.unwrap();
+        let esize = 8u32 << size;
+        let nbits = 3 + size; // 3 for i8, 4 for i16, 5 for i32
+
+        let splat_lane = |val: u32| -> u128 {
+            match size {
+                0 => u128::from_le_bytes([val as u8; 16]),
+                1 => {
+                    let b = (val as u16).to_le_bytes();
+                    u128::from_le_bytes([
+                        b[0], b[1], b[0], b[1], b[0], b[1], b[0], b[1],
+                        b[0], b[1], b[0], b[1], b[0], b[1], b[0], b[1],
+                    ])
+                }
+                _ => {
+                    let b = val.to_le_bytes();
+                    u128::from_le_bytes([
+                        b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3],
+                        b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3],
+                    ])
+                }
+            }
+        };
+
+        // va = vn
+        self.emit_read_v128(rn);
+        self.fb.local_set(va);
+
+        // vb = sign-extended low byte of each lane of vm
+        self.emit_read_v128(rm);
+        match size {
+            0 => {}
+            1 => {
+                self.fb.i32_const(8);
+                self.fb.i16x8_shl();
+                self.fb.i32_const(8);
+                self.fb.i16x8_shr_s();
+            }
+            _ => {
+                self.fb.i32_const(24);
+                self.fb.i32x4_shl();
+                self.fb.i32_const(24);
+                self.fb.i32x4_shr_s();
+            }
+        }
+        self.fb.local_set(vb);
+
+        // Left-shift result in vc
+        self.fb.local_get(va);
+        self.fb.local_set(vc);
+        for bit in 0..nbits {
+            let amt = 1u32 << bit;
+            self.fb.local_get(vc);
+            self.fb.i32_const(amt as i32);
+            match size {
+                0 => self.fb.i8x16_shl(),
+                1 => self.fb.i16x8_shl(),
+                _ => self.fb.i32x4_shl(),
+            }
+            self.fb.local_get(vc);
+            self.fb.local_get(vb);
+            self.fb.v128_const(splat_lane(amt));
+            self.fb.v128_and();
+            self.fb.v128_const(0);
+            match size {
+                0 => self.fb.i8x16_ne(),
+                1 => self.fb.i16x8_ne(),
+                _ => self.fb.i32x4_ne(),
+            }
+            self.fb.v128_bitselect();
+            self.fb.local_set(vc);
+        }
+        // Clamp left-shift >= esize to 0
+        self.fb.local_get(vc);
+        self.fb.local_get(vb);
+        self.fb.v128_const(splat_lane(esize));
+        match size {
+            0 => self.fb.i8x16_lt_u(),
+            1 => self.fb.i16x8_lt_u(),
+            _ => self.fb.i32x4_lt_u(),
+        }
+        self.fb.v128_and();
+        self.fb.local_set(vc);
+
+        // Right-shift result in vd; va = rsh = -sh (vb still holds original sh)
+        self.fb.local_get(va);
+        self.fb.local_set(vd);
+        self.fb.local_get(vb);
+        match size {
+            0 => self.fb.i8x16_neg(),
+            1 => self.fb.i16x8_neg(),
+            _ => self.fb.i32x4_neg(),
+        }
+        self.fb.local_set(va);
+
+        for bit in 0..nbits {
+            let amt = 1u32 << bit;
+            self.fb.local_get(vd);
+            self.fb.i32_const(amt as i32);
+            match (size, unsigned) {
+                (0, true) => self.fb.i8x16_shr_u(),
+                (0, false) => self.fb.i8x16_shr_s(),
+                (1, true) => self.fb.i16x8_shr_u(),
+                (1, false) => self.fb.i16x8_shr_s(),
+                (_, true) => self.fb.i32x4_shr_u(),
+                (_, false) => self.fb.i32x4_shr_s(),
+            }
+            self.fb.local_get(vd);
+            self.fb.local_get(va);
+            self.fb.v128_const(splat_lane(amt));
+            self.fb.v128_and();
+            self.fb.v128_const(0);
+            match size {
+                0 => self.fb.i8x16_ne(),
+                1 => self.fb.i16x8_ne(),
+                _ => self.fb.i32x4_ne(),
+            }
+            self.fb.v128_bitselect();
+            self.fb.local_set(vd);
+        }
+        // Clamp right-shift >= esize: 0 for USHL, sign-fill (vd >>s (esize - 1)) for SSHL.
+        if unsigned {
+            self.fb.local_get(vd);
+            self.fb.local_get(va);
+            self.fb.v128_const(splat_lane(esize));
+            match size {
+                0 => self.fb.i8x16_lt_u(),
+                1 => self.fb.i16x8_lt_u(),
+                _ => self.fb.i32x4_lt_u(),
+            }
+            self.fb.v128_and();
+        } else {
+            self.fb.local_get(vd);
+            self.fb.local_get(vd);
+            self.fb.i32_const((esize - 1) as i32);
+            match size {
+                0 => self.fb.i8x16_shr_s(),
+                1 => self.fb.i16x8_shr_s(),
+                _ => self.fb.i32x4_shr_s(),
+            }
+            self.fb.local_get(va);
+            self.fb.v128_const(splat_lane(esize));
+            match size {
+                0 => self.fb.i8x16_lt_u(),
+                1 => self.fb.i16x8_lt_u(),
+                _ => self.fb.i32x4_lt_u(),
+            }
+            self.fb.v128_bitselect();
+        }
+        // Final select: (sh <s 0) ? right : left
+        self.fb.local_get(vc);
+        self.fb.local_get(vb);
+        self.fb.v128_const(0);
+        match size {
+            0 => self.fb.i8x16_lt_s(),
+            1 => self.fb.i16x8_lt_s(),
+            _ => self.fb.i32x4_lt_s(),
+        }
+        self.fb.v128_bitselect();
+        self.emit_mask_q(q);
+        self.emit_write_v128(rd);
     }
 
     fn emit_vec_mul(&mut self, rn: u32, rm: u32, size: u32) {
@@ -2738,37 +3831,176 @@ impl<'a> CompilerCtx<'a> {
             }
             // XTN (Q=0) / XTN2 (Q=1): extract narrow 8H->8B, 4S->4H, 2D->2S
             (false, 0..=2, 0b10010) => {
-                let narrow8: [u8; 8] = match size {
-                    0 => [0, 2, 4, 6, 8, 10, 12, 14],
-                    1 => [0, 1, 4, 5, 8, 9, 12, 13],
-                    _ => [0, 1, 2, 3, 8, 9, 10, 11],
-                };
-                if !q {
-                    let mut shuf = [16u8; 16];
-                    shuf[..8].copy_from_slice(&narrow8);
-                    self.emit_read_v128(rn);
-                    self.fb.v128_const(0);
-                    self.fb.i8x16_shuffle(shuf);
+                self.emit_read_v128(rn);
+                self.emit_narrow_extract_shuffle(size, q, rd);
+                self.emit_write_v128(rd);
+                return true;
+            }
+            // SQXTUN / SQXTUN2 (u=1, 0b10010), SQXTN / SQXTN2 (u=0, 0b10100), UQXTN / UQXTN2 (u=1, 0b10100)
+            // for 8H->8B (size=0) and 4S->4H (size=1) with exact FPSR.QC saturation tracking.
+            (_, 0..=1, 0b10100) | (true, 0..=1, 0b10010) => {
+                let va = self.l_v128_a.unwrap();
+                self.emit_read_v128(rn);
+                self.fb.local_set(va);
+                let kind = if opcode == 0b10010 {
+                    1 // SQXTUN
+                } else if u {
+                    2 // UQXTN
                 } else {
-                    let mut shuf = [0u8; 16];
-                    for i in 0..8 {
-                        shuf[i] = i as u8;
-                        shuf[8 + i] = 16 + narrow8[i];
-                    }
-                    self.emit_read_v128(rd);
-                    self.emit_read_v128(rn);
-                    self.fb.i8x16_shuffle(shuf);
+                    0 // SQXTN
+                };
+                self.emit_sat_narrow_from_local(va, size, q, rd, kind);
+                return true;
+            }
+            // SHLL / SHLL2 (U=1, opcode=0b10011): widen and shift left by esize
+            (true, 0..=2, 0b10011) => {
+                self.emit_read_v128(rn);
+                self.emit_extend_half(size, q, true);
+                self.fb.i32_const((8u32 << size) as i32);
+                match size {
+                    0 => self.fb.i16x8_shl(),
+                    1 => self.fb.i32x4_shl(),
+                    _ => self.fb.i64x2_shl(),
                 }
                 self.emit_write_v128(rd);
                 return true;
             }
-            // Vector FP: FABS, FNEG, FSQRT
+            // FCVTL / FCVTL2 (f32 -> f64: u=0, size=1, opcode=0b10111)
+            (false, 1, 0b10111) => {
+                self.emit_read_v128(rn);
+                if q {
+                    self.emit_read_v128(rn);
+                    self.fb.i8x16_shuffle([8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7]);
+                }
+                self.fb.f64x2_promote_low_f32x4();
+                self.emit_write_v128(rd);
+                return true;
+            }
+            // FCVTN / FCVTN2 (f64 -> f32: u=0, size=1, opcode=0b10110)
+            (false, 1, 0b10110) => {
+                self.emit_read_v128(rn);
+                self.fb.f32x4_demote_f64x2_zero();
+                if q {
+                    let va = self.l_v128_a.unwrap();
+                    self.fb.local_set(va);
+                    self.emit_read_v128(rd);
+                    self.fb.local_get(va);
+                    self.fb.i8x16_shuffle([0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]);
+                }
+                self.emit_write_v128(rd);
+                return true;
+            }
+            // Vector FP: FABS, FNEG, FSQRT, FRINT{N,M,P,Z,X,I}, SCVTF/UCVTF, FCVT{N,M,P,Z}{S,U},
+            // FRECPE, FRSQRTE, FCM{GT,EQ,LT,GE,LE} #0.0
             (false, 2, 0b01111) => { self.emit_read_v128(rn); self.fb.f32x4_abs(); }
             (false, 3, 0b01111) if q => { self.emit_read_v128(rn); self.fb.f64x2_abs(); }
             (true, 2, 0b01111) => { self.emit_read_v128(rn); self.fb.f32x4_neg(); }
             (true, 3, 0b01111) if q => { self.emit_read_v128(rn); self.fb.f64x2_neg(); }
             (true, 2, 0b11111) => { self.emit_read_v128(rn); self.fb.f32x4_sqrt(); }
             (true, 3, 0b11111) if q => { self.emit_read_v128(rn); self.fb.f64x2_sqrt(); }
+            // Vector SCVTF / UCVTF (size=0 -> f32x4, size=1 && q -> f64x2)
+            (_, 0, 0b11101) => {
+                self.emit_read_v128(rn);
+                if u { self.fb.f32x4_convert_i32x4_u(); } else { self.fb.f32x4_convert_i32x4_s(); }
+            }
+            (_, 1, 0b11101) if q => {
+                let va = self.l_v128_a.unwrap();
+                let vb = self.l_v128_b.unwrap();
+                self.emit_read_v128(rn);
+                self.fb.local_set(va);
+                self.fb.v128_const(0);
+                self.fb.local_set(vb);
+                for lane in 0..2u8 {
+                    self.fb.local_get(vb);
+                    self.fb.local_get(va);
+                    self.fb.i64x2_extract_lane(lane);
+                    if u { self.fb.f64_convert_i64_u(); } else { self.fb.f64_convert_i64_s(); }
+                    self.fb.f64x2_replace_lane(lane);
+                    self.fb.local_set(vb);
+                }
+                self.fb.local_get(vb);
+            }
+            // Vector FRECPE (u=0, size=2|3, 0b11101) & FRSQRTE (u=1, size=2|3, 0b11101)
+            (_, 2, 0b11101) => {
+                self.fb.f32_const(1.0);
+                self.fb.f32x4_splat();
+                self.emit_read_v128(rn);
+                if u { self.fb.f32x4_sqrt(); }
+                self.fb.f32x4_div();
+            }
+            (_, 3, 0b11101) if q => {
+                self.fb.f64_const(1.0);
+                self.fb.f64x2_splat();
+                self.emit_read_v128(rn);
+                if u { self.fb.f64x2_sqrt(); }
+                self.fb.f64x2_div();
+            }
+            // Vector FCVT{N,M,P,Z}{S,U}
+            (_, 0 | 2, 0b11010 | 0b11011) => {
+                self.emit_read_v128(rn);
+                match ((size & 2) != 0, opcode) {
+                    (false, 0b11010) => self.fb.f32x4_nearest(),
+                    (true, 0b11010) => self.fb.f32x4_ceil(),
+                    (false, 0b11011) => self.fb.f32x4_floor(),
+                    _ => {} // FCVTZS / FCVTZU
+                }
+                if u { self.fb.i32x4_trunc_sat_f32x4_u(); } else { self.fb.i32x4_trunc_sat_f32x4_s(); }
+            }
+            (_, 1 | 3, 0b11010 | 0b11011) if q => {
+                let va = self.l_v128_a.unwrap();
+                let vb = self.l_v128_b.unwrap();
+                self.emit_read_v128(rn);
+                match ((size & 2) != 0, opcode) {
+                    (false, 0b11010) => self.fb.f64x2_nearest(),
+                    (true, 0b11010) => self.fb.f64x2_ceil(),
+                    (false, 0b11011) => self.fb.f64x2_floor(),
+                    _ => {}
+                }
+                self.fb.local_set(va);
+                self.fb.v128_const(0);
+                self.fb.local_set(vb);
+                for lane in 0..2u8 {
+                    self.fb.local_get(vb);
+                    self.fb.local_get(va);
+                    self.fb.f64x2_extract_lane(lane);
+                    if u { self.fb.i64_trunc_sat_f64_u(); } else { self.fb.i64_trunc_sat_f64_s(); }
+                    self.fb.i64x2_replace_lane(lane);
+                    self.fb.local_set(vb);
+                }
+                self.fb.local_get(vb);
+            }
+            // Vector FRINT{N,M,P,Z,X,I} (skip FRINTA: u=1, size&2==0, 0b11000)
+            (false, 0 | 2, 0b11000 | 0b11001) | (true, 0 | 2, 0b11001) => {
+                self.emit_read_v128(rn);
+                match (u, (size & 2) != 0, opcode) {
+                    (false, false, 0b11000) | (true, _, 0b11001) => self.fb.f32x4_nearest(),
+                    (false, false, 0b11001) => self.fb.f32x4_floor(),
+                    (false, true, 0b11000) => self.fb.f32x4_ceil(),
+                    (false, true, 0b11001) => self.fb.f32x4_trunc(),
+                    _ => unreachable!(),
+                }
+            }
+            (false, 1 | 3, 0b11000 | 0b11001) | (true, 1 | 3, 0b11001) if q => {
+                self.emit_read_v128(rn);
+                match (u, (size & 2) != 0, opcode) {
+                    (false, false, 0b11000) | (true, _, 0b11001) => self.fb.f64x2_nearest(),
+                    (false, false, 0b11001) => self.fb.f64x2_floor(),
+                    (false, true, 0b11000) => self.fb.f64x2_ceil(),
+                    (false, true, 0b11001) => self.fb.f64x2_trunc(),
+                    _ => unreachable!(),
+                }
+            }
+            // Vector FCM{GT,EQ,LT,GE,LE} #0.0
+            (false, 2, 0b01100) => { self.emit_read_v128(rn); self.fb.v128_const(0); self.fb.f32x4_gt(); }
+            (false, 2, 0b01101) => { self.emit_read_v128(rn); self.fb.v128_const(0); self.fb.f32x4_eq(); }
+            (false, 2, 0b01110) => { self.emit_read_v128(rn); self.fb.v128_const(0); self.fb.f32x4_lt(); }
+            (true, 2, 0b01100) => { self.emit_read_v128(rn); self.fb.v128_const(0); self.fb.f32x4_ge(); }
+            (true, 2, 0b01101) => { self.emit_read_v128(rn); self.fb.v128_const(0); self.fb.f32x4_le(); }
+            (false, 3, 0b01100) if q => { self.emit_read_v128(rn); self.fb.v128_const(0); self.fb.f64x2_gt(); }
+            (false, 3, 0b01101) if q => { self.emit_read_v128(rn); self.fb.v128_const(0); self.fb.f64x2_eq(); }
+            (false, 3, 0b01110) if q => { self.emit_read_v128(rn); self.fb.v128_const(0); self.fb.f64x2_lt(); }
+            (true, 3, 0b01100) if q => { self.emit_read_v128(rn); self.fb.v128_const(0); self.fb.f64x2_ge(); }
+            (true, 3, 0b01101) if q => { self.emit_read_v128(rn); self.fb.v128_const(0); self.fb.f64x2_le(); }
             // Integer CMEQ #0, CMGT #0, CMGE #0, CMLE #0, CMLT #0, ABS, NEG
             (false, _, 0b01001) if size < 3 || q => {
                 self.emit_read_v128(rn);
@@ -2811,6 +4043,65 @@ impl<'a> CompilerCtx<'a> {
         true
     }
 
+    /// Emit rounding right shift `(val >> shift) + ((val >>u (shift - 1)) & 1)` for `1 <= shift < esize`,
+    /// or exact `shift == esize` edge case (`0` for signed, top bit `val >>u (esize - 1)` for unsigned).
+    fn emit_rshr_imm(&mut self, rn: u32, highest: u32, shift_right: u32, unsigned: bool) {
+        let esize = 8u32 << highest;
+        if shift_right >= esize {
+            if unsigned {
+                self.emit_read_v128(rn);
+                self.fb.i32_const((esize - 1) as i32);
+                match highest {
+                    0 => self.fb.i8x16_shr_u(),
+                    1 => self.fb.i16x8_shr_u(),
+                    2 => self.fb.i32x4_shr_u(),
+                    _ => self.fb.i64x2_shr_u(),
+                }
+            } else {
+                self.fb.v128_const(0);
+            }
+            return;
+        }
+        let ones = match highest {
+            0 => u128::from_le_bytes([1u8; 16]),
+            1 => u128::from_le_bytes([1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0]),
+            2 => u128::from_le_bytes([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+            _ => 1u128 | (1u128 << 64),
+        };
+        let va = self.l_v128_a.unwrap();
+        self.emit_read_v128(rn);
+        self.fb.local_tee(va);
+        self.fb.i32_const(shift_right as i32);
+        match (unsigned, highest) {
+            (true, 0) => self.fb.i8x16_shr_u(),
+            (true, 1) => self.fb.i16x8_shr_u(),
+            (true, 2) => self.fb.i32x4_shr_u(),
+            (true, _) => self.fb.i64x2_shr_u(),
+            (false, 0) => self.fb.i8x16_shr_s(),
+            (false, 1) => self.fb.i16x8_shr_s(),
+            (false, 2) => self.fb.i32x4_shr_s(),
+            (false, _) => self.fb.i64x2_shr_s(),
+        }
+        self.fb.local_get(va);
+        if shift_right > 1 {
+            self.fb.i32_const((shift_right - 1) as i32);
+            match highest {
+                0 => self.fb.i8x16_shr_u(),
+                1 => self.fb.i16x8_shr_u(),
+                2 => self.fb.i32x4_shr_u(),
+                _ => self.fb.i64x2_shr_u(),
+            }
+        }
+        self.fb.v128_const(ones);
+        self.fb.v128_and();
+        match highest {
+            0 => self.fb.i8x16_add(),
+            1 => self.fb.i16x8_add(),
+            2 => self.fb.i32x4_add(),
+            _ => self.fb.i64x2_add(),
+        }
+    }
+
     fn compile_advsimd_shift_imm(&mut self, insn: u32) -> bool {
         let q = ((insn >> 30) & 1) != 0;
         let u = ((insn >> 29) & 1) != 0;
@@ -2821,13 +4112,109 @@ impl<'a> CompilerCtx<'a> {
         let rd = insn & 0x1F;
 
         let highest = 31 - immh.leading_zeros(); // 0=B, 1=H, 2=S, 3=D
-        if highest == 3 && !q {
-            return false;
-        }
         let esize = 8u32 << highest;
         let immhb = (immh << 3) | immb;
         let shift_right = (2 * esize) - immhb;
         let shift_left = immhb - esize;
+
+        // SSHLL / SSHLL2 / USHLL / USHLL2 (incl. SXTL/UXTL when shift_left == 0): opcode=0b10100
+        if opcode == 0b10100 && highest < 3 {
+            self.emit_read_v128(rn);
+            self.emit_extend_half(highest, q, u);
+            if shift_left > 0 {
+                self.fb.i32_const(shift_left as i32);
+                match highest {
+                    0 => self.fb.i16x8_shl(),
+                    1 => self.fb.i32x4_shl(),
+                    _ => self.fb.i64x2_shl(),
+                }
+            }
+            self.emit_write_v128(rd);
+            return true;
+        }
+
+        // Narrowing shift right: SHRN/RSHRN (u=0, 0b10000/10001),
+        // SQSHRUN/SQRSHRUN (u=1, 0b10000/10001), SQSHRN/SQRSHRN (u=0, 0b10010/10011),
+        // UQSHRN/UQRSHRN (u=1, 0b10010/10011).
+        if matches!(opcode, 0b10000..=0b10011) && highest < 3 {
+            let round = (opcode & 1) != 0;
+            let src_highest = highest + 1;
+            let src_esize = esize * 2;
+            let nshift = src_esize - immhb; // in [1, esize]
+
+            if !u && (opcode >> 1) == 0b1000 {
+                // SHRN / RSHRN (non-saturating, all 3 widths 16->8, 32->16, 64->32)
+                if round {
+                    self.emit_rshr_imm(rn, src_highest, nshift, true);
+                } else {
+                    self.emit_read_v128(rn);
+                    self.fb.i32_const(nshift as i32);
+                    match src_highest {
+                        1 => self.fb.i16x8_shr_u(),
+                        2 => self.fb.i32x4_shr_u(),
+                        _ => self.fb.i64x2_shr_u(),
+                    }
+                }
+                self.emit_narrow_extract_shuffle(highest, q, rd);
+                self.emit_write_v128(rd);
+                return true;
+            }
+
+            if highest < 2 {
+                // Saturating narrowing shifts for 16->8 (highest=0) and 32->16 (highest=1):
+                // SQSHRUN (u=1, 0b1000x), SQSHRN (u=0, 0b1001x), UQSHRN (u=1, 0b1001x).
+                let is_unsigned_src = u && (opcode >> 1) == 0b1001;
+                let va = self.l_v128_a.unwrap();
+                if round {
+                    self.emit_rshr_imm(rn, src_highest, nshift, is_unsigned_src);
+                } else {
+                    self.emit_read_v128(rn);
+                    self.fb.i32_const(nshift as i32);
+                    match (is_unsigned_src, src_highest) {
+                        (true, 1) => self.fb.i16x8_shr_u(),
+                        (true, _) => self.fb.i32x4_shr_u(),
+                        (false, 1) => self.fb.i16x8_shr_s(),
+                        (false, _) => self.fb.i32x4_shr_s(),
+                    }
+                }
+                self.fb.local_set(va);
+                let kind = if (opcode >> 1) == 0b1000 {
+                    1 // SQSHRUN
+                } else if u {
+                    2 // UQSHRN
+                } else {
+                    0 // SQSHRN
+                };
+                self.emit_sat_narrow_from_local(va, highest, q, rd, kind);
+                return true;
+            }
+            return false;
+        }
+
+        if highest == 3 && !q {
+            return false;
+        }
+
+        let splat_lane_mask = |val: u64, h: u32| -> u128 {
+            match h {
+                0 => u128::from_le_bytes([val as u8; 16]),
+                1 => {
+                    let b = (val as u16).to_le_bytes();
+                    u128::from_le_bytes([
+                        b[0], b[1], b[0], b[1], b[0], b[1], b[0], b[1],
+                        b[0], b[1], b[0], b[1], b[0], b[1], b[0], b[1],
+                    ])
+                }
+                2 => {
+                    let b = (val as u32).to_le_bytes();
+                    u128::from_le_bytes([
+                        b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3],
+                        b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3],
+                    ])
+                }
+                _ => (val as u128) | ((val as u128) << 64),
+            }
+        };
 
         match (u, opcode) {
             // SHL
@@ -2841,11 +4228,86 @@ impl<'a> CompilerCtx<'a> {
                     _ => self.fb.i64x2_shl(),
                 }
             }
-            // USHR (careful: shift_right == esize must produce 0, NOT shift by 0!)
-            (true, 0b00000) => {
-                if shift_right >= esize {
-                    self.fb.v128_const(0);
+            // USHR / SSHR (0b00000) and USRA / SSRA (0b00010)
+            (_, 0b00000 | 0b00010) => {
+                let acc = opcode == 0b00010;
+                if acc {
+                    self.emit_read_v128(rd);
+                }
+                if u {
+                    if shift_right >= esize {
+                        self.fb.v128_const(0);
+                    } else {
+                        self.emit_read_v128(rn);
+                        self.fb.i32_const(shift_right as i32);
+                        match highest {
+                            0 => self.fb.i8x16_shr_u(),
+                            1 => self.fb.i16x8_shr_u(),
+                            2 => self.fb.i32x4_shr_u(),
+                            _ => self.fb.i64x2_shr_u(),
+                        }
+                    }
                 } else {
+                    let sh = shift_right.min(esize - 1);
+                    self.emit_read_v128(rn);
+                    self.fb.i32_const(sh as i32);
+                    match highest {
+                        0 => self.fb.i8x16_shr_s(),
+                        1 => self.fb.i16x8_shr_s(),
+                        2 => self.fb.i32x4_shr_s(),
+                        _ => self.fb.i64x2_shr_s(),
+                    }
+                }
+                if acc {
+                    match highest {
+                        0 => self.fb.i8x16_add(),
+                        1 => self.fb.i16x8_add(),
+                        2 => self.fb.i32x4_add(),
+                        _ => self.fb.i64x2_add(),
+                    }
+                }
+            }
+            // URSHR / SRSHR (0b00100) and URSRA / SRSRA (0b00110)
+            (_, 0b00100 | 0b00110) => {
+                let acc = opcode == 0b00110;
+                if acc {
+                    self.emit_read_v128(rd);
+                }
+                self.emit_rshr_imm(rn, highest, shift_right, u);
+                if acc {
+                    match highest {
+                        0 => self.fb.i8x16_add(),
+                        1 => self.fb.i16x8_add(),
+                        2 => self.fb.i32x4_add(),
+                        _ => self.fb.i64x2_add(),
+                    }
+                }
+            }
+            // SLI (u=1, 0b01010)
+            (true, 0b01010) => {
+                let lmask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
+                let insert_mask = (lmask << shift_left) & lmask;
+                self.emit_read_v128(rn);
+                if shift_left > 0 {
+                    self.fb.i32_const(shift_left as i32);
+                    match highest {
+                        0 => self.fb.i8x16_shl(),
+                        1 => self.fb.i16x8_shl(),
+                        2 => self.fb.i32x4_shl(),
+                        _ => self.fb.i64x2_shl(),
+                    }
+                }
+                self.emit_read_v128(rd);
+                self.fb.v128_const(splat_lane_mask(insert_mask, highest));
+                self.fb.v128_bitselect();
+            }
+            // SRI (u=1, 0b01000)
+            (true, 0b01000) => {
+                if shift_right >= esize {
+                    self.emit_read_v128(rd);
+                } else {
+                    let lmask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
+                    let insert_mask = lmask >> shift_right;
                     self.emit_read_v128(rn);
                     self.fb.i32_const(shift_right as i32);
                     match highest {
@@ -2854,18 +4316,9 @@ impl<'a> CompilerCtx<'a> {
                         2 => self.fb.i32x4_shr_u(),
                         _ => self.fb.i64x2_shr_u(),
                     }
-                }
-            }
-            // SSHR (careful: shift_right == esize must shift by esize - 1 to propagate sign bit!)
-            (false, 0b00000) => {
-                let sh = shift_right.min(esize - 1);
-                self.emit_read_v128(rn);
-                self.fb.i32_const(sh as i32);
-                match highest {
-                    0 => self.fb.i8x16_shr_s(),
-                    1 => self.fb.i16x8_shr_s(),
-                    2 => self.fb.i32x4_shr_s(),
-                    _ => self.fb.i64x2_shr_s(),
+                    self.emit_read_v128(rd);
+                    self.fb.v128_const(splat_lane_mask(insert_mask, highest));
+                    self.fb.v128_bitselect();
                 }
             }
             _ => return false,

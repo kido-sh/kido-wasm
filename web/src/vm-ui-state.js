@@ -9,6 +9,7 @@ export const CHROME_WEBGPU_FLAG_URL = "chrome://flags/#enable-unsafe-webgpu";
 export const PLAYGROUND_PROFILE = Object.freeze({
   MINIMAL: "minimal",
   EMLX: "emlx",
+  WIN11: "win11",
 });
 
 export const EMLX_DEMO_CHIPS = Object.freeze([
@@ -59,22 +60,47 @@ export function shouldShowMetal3dChip({
 }
 
 export function normalizePlaygroundProfile(raw) {
-  return String(raw || "").trim().toLowerCase() === PLAYGROUND_PROFILE.EMLX
-    ? PLAYGROUND_PROFILE.EMLX
-    : PLAYGROUND_PROFILE.MINIMAL;
+  const normalized = String(raw || "").trim().toLowerCase();
+  if (normalized === PLAYGROUND_PROFILE.EMLX) {
+    return PLAYGROUND_PROFILE.EMLX;
+  }
+  if (normalized === PLAYGROUND_PROFILE.WIN11 || normalized === "windows11" || normalized === "windows") {
+    return PLAYGROUND_PROFILE.WIN11;
+  }
+  return PLAYGROUND_PROFILE.MINIMAL;
 }
 
 /**
- * Parse initial URL query params while preserving legacy ?mode=cold support.
+ * Parse initial URL query params and pathname while preserving legacy ?mode=cold support.
  *
  * @param {string} search
- * @returns {{ profile: "minimal" | "emlx", bootMode: "instant" | "cold" }}
+ * @param {string} [pathname]
+ * @returns {{ profile: "minimal" | "emlx" | "win11", bootMode: "instant" | "cold" }}
  */
-export function resolveInitialUrlConfig(search) {
+export function resolveInitialUrlConfig(search, pathname = "") {
   const params = new URLSearchParams(search || "");
+  const cleanPath = String(pathname || "").trim().toLowerCase().replace(/\/+$/, "");
+  const rawProfile = String(params.get("profile") || "").trim().toLowerCase();
   const rawMode = String(params.get("mode") || "").trim().toLowerCase();
   const rawBoot = String(params.get("boot") || "").trim().toLowerCase();
-  if (rawMode === PLAYGROUND_PROFILE.EMLX) {
+  const rawUefi = String(params.get("uefi") || "").trim().toLowerCase();
+  const isUefiFlag = rawUefi === "1" || rawUefi === "true";
+
+  if (
+    cleanPath === "/win11" ||
+    rawProfile === PLAYGROUND_PROFILE.WIN11 ||
+    rawProfile === "windows11" ||
+    rawProfile === "windows" ||
+    rawMode === PLAYGROUND_PROFILE.WIN11 ||
+    rawMode === "windows11" ||
+    isUefiFlag
+  ) {
+    return {
+      profile: PLAYGROUND_PROFILE.WIN11,
+      bootMode: "cold",
+    };
+  }
+  if (rawProfile === PLAYGROUND_PROFILE.EMLX || rawMode === PLAYGROUND_PROFILE.EMLX) {
     return {
       profile: PLAYGROUND_PROFILE.EMLX,
       bootMode: rawBoot === "cold" ? "cold" : "instant",
@@ -107,6 +133,43 @@ export function detectBrowserFamily(userAgent) {
     return "safari";
   }
   return "other";
+}
+
+/**
+ * Format a concise browser-branded SMBIOS Type 4 processor name such as
+ * `"Google Chrome 159 (Kido Wasm64)"` or `"Safari 26 (Kido Wasm32)"`.
+ *
+ * @param {string} userAgent
+ * @param {boolean} [isWasm64]
+ * @returns {string}
+ */
+export function formatBrowserProcessorName(userAgent, isWasm64 = true) {
+  const ua = String(userAgent || "");
+  const runtimeTag = isWasm64 ? "Kido Wasm64" : "Kido Wasm32";
+  let browser = "Web Browser";
+
+  const edgeMatch = ua.match(/\bEdg(?:A|iOS)?\/(\d+)/i);
+  const operaMatch = ua.match(/\bOPR\/(\d+)/i);
+  const firefoxMatch = ua.match(/\b(?:Firefox|FxiOS)\/(\d+)/i);
+  const chromeMatch = ua.match(/\b(?:Chrome|CriOS)\/(\d+)/i);
+  const chromiumMatch = ua.match(/\bChromium\/(\d+)/i);
+  const safariVersionMatch = ua.match(/\bVersion\/(\d+)/i);
+
+  if (edgeMatch) {
+    browser = `Microsoft Edge ${edgeMatch[1]}`;
+  } else if (operaMatch) {
+    browser = `Opera ${operaMatch[1]}`;
+  } else if (firefoxMatch) {
+    browser = `Mozilla Firefox ${firefoxMatch[1]}`;
+  } else if (chromeMatch) {
+    browser = `Google Chrome ${chromeMatch[1]}`;
+  } else if (chromiumMatch) {
+    browser = `Chromium ${chromiumMatch[1]}`;
+  } else if (/\bSafari\//i.test(ua)) {
+    browser = safariVersionMatch ? `Safari ${safariVersionMatch[1]}` : "Safari";
+  }
+
+  return `${browser} (${runtimeTag})`;
 }
 
 /**

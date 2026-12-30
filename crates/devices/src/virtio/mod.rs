@@ -1,10 +1,17 @@
 pub mod blk;
+pub mod input;
 pub mod pci;
 pub mod queue;
+pub mod rng;
 
 use crate::memory::GuestRam;
 use crate::virtio::blk::VirtioBlkSnapshot;
+pub use crate::virtio::input::{
+    InputDeviceProfile, VirtioInput, VirtioInputEvent, VirtioInputSnapshot,
+    INPUT_PROFILE_KEYBOARD, INPUT_PROFILE_MOUSE, INPUT_PROFILE_TABLET,
+};
 use crate::virtio::queue::VirtQueue;
+pub use crate::virtio::rng::VirtioRngSnapshot;
 
 pub const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
 pub const VIRTIO_STATUS_DRIVER: u8 = 2;
@@ -133,6 +140,8 @@ pub enum VirtioDeviceSnapshot {
     Blk(VirtioBlkSnapshot),
     Net(VirtioNetSnapshot),
     Metal(VirtioMetalSnapshot),
+    Rng(VirtioRngSnapshot),
+    Input(VirtioInputSnapshot),
 }
 
 pub trait VirtioDevice: Send {
@@ -142,6 +151,7 @@ pub trait VirtioDevice: Send {
     fn features(&self) -> u64;
     fn queue_max_sizes(&self) -> &[u16];
     fn read_config(&self, offset: u64, data: &mut [u8]);
+    fn write_config(&mut self, _offset: u64, _data: &[u8]) {}
     fn process_queue(
         &mut self,
         queue_index: u16,
@@ -149,7 +159,6 @@ pub trait VirtioDevice: Send {
         mem: &mut GuestRam,
     ) -> QueueOutcome;
     fn reset(&mut self) {}
-    fn flush(&mut self) {}
     fn snapshot_blk_state(&self) -> Option<VirtioBlkSnapshot> {
         None
     }
@@ -210,6 +219,9 @@ pub trait VirtioDevice: Send {
     fn set_metal_host_checkpoint(&mut self, _blob: Vec<u8>) {}
     fn metal_push_input_events(&mut self, _raw_events: &[u8]) -> u32 {
         0
+    }
+    fn push_virtio_input_events(&mut self, _profile: u8, _events: &[VirtioInputEvent]) -> bool {
+        false
     }
     fn metal_set_input_caps(&mut self, _tier: u32, _source_max_hz: u32, _cap_flags: u32) {}
     fn metal_clear_input_queue(&mut self) {}

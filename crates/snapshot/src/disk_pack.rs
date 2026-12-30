@@ -350,7 +350,7 @@ impl<F: ChunkFetcher> BlockBackend for ChunkedDisk<F> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 pub mod native {
     use std::fs::{self, File};
     use std::io::Read;

@@ -2,6 +2,10 @@
     all(target_arch = "wasm32", target_feature = "atomics"),
     feature(stdarch_wasm_atomic_wait)
 )]
+#![cfg_attr(
+    all(target_arch = "wasm64", target_feature = "atomics"),
+    feature(stdarch_wasm_atomic_wait, simd_wasm64)
+)]
 
 pub mod cpu;
 pub mod decode;
@@ -28,9 +32,9 @@ pub use jit_abi::{
     jit_chain_index_pc, FastTlbEntry, JitChainEntry, JitCpuState, JitEntryFn,
     FAST_TLB_FLAG_HAS_JIT_CODE, FAST_TLB_GEN_MASK, FAST_TLB_PERM_PAN_OK, JIT_CHAIN_MASK,
     JIT_CHAIN_SIZE, JIT_CODE_PAGE_SHIFT, JIT_CODE_PAGE_SIZE, JIT_DEFAULT_HOT_THRESHOLD,
-    JIT_EXIT_BRANCH_MISS, JIT_EXIT_BUDGET, JIT_EXIT_CHAIN_MISS, JIT_EXIT_EXCEPTION,
-    JIT_EXIT_FALLBACK, JIT_EXIT_FAULT, JIT_EXIT_INTERP_ONE, JIT_EXIT_NONE, JIT_EXIT_SMC,
-    JIT_EXIT_WFI, JIT_EXIT_YIELD, JIT_HELPER_OK, JIT_SMC_THRASH_LIMIT,
+    JIT_EXIT_BRANCH_MISS, JIT_EXIT_BUDGET, JIT_EXIT_FALLBACK, JIT_EXIT_FAULT,
+    JIT_EXIT_INTERP_ONE, JIT_EXIT_NONE, JIT_EXIT_SMC, JIT_EXIT_WFI, JIT_EXIT_YIELD,
+    JIT_HELPER_OK, JIT_SMC_THRASH_LIMIT,
 };
 pub use smp::{
     GicCpuInterface, GicDistSnapshot, GicRedistCpu, GicRedistCpuSnapshot, SharedGic, SmpClock,
@@ -65,12 +69,6 @@ pub trait SystemBus {
     #[inline(always)]
     fn smp_shared(&self) -> Option<&SmpShared> {
         None
-    }
-
-    /// Calling vCPU index (`0..MAX_VCPUS`).
-    #[inline(always)]
-    fn vcpu_id(&self) -> usize {
-        0
     }
 
     /// Raw guest RAM base pointer (page-aligned in SMP mode for hardware atomic RMW/CAS).
@@ -390,11 +388,6 @@ pub trait SystemBus {
     #[inline(always)]
     fn needs_immediate_safepoint(&self) -> bool {
         false
-    }
-
-    #[inline]
-    fn ram_end(&self) -> u64 {
-        self.ram_base().saturating_add(self.ram_len() as u64)
     }
 
     #[inline]

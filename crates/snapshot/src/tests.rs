@@ -163,6 +163,7 @@ fn snapshot_roundtrip_all_compressions_and_dirty_cow_blocks() {
         SnapshotCompression::Raw,
         SnapshotCompression::Lz4,
         SnapshotCompression::Deflate,
+        SnapshotCompression::Zstd,
     ] {
         let (bytes, stats) = save_snapshot(&vm, comp).unwrap();
         assert_eq!(stats.total_pages, 1024);
@@ -279,7 +280,7 @@ fn snapshot_rejects_corrupted_truncated_and_malformed_inputs() {
     huge_ram[24..32].copy_from_slice(&(8u64 * 1024 * 1024 * 1024).to_le_bytes());
     assert!(restore_snapshot(&huge_ram, vec![]).is_err());
 
-    // 9. Crafted raw snapshot claiming huge dirty_count rejected before allocation (H1)
+    // 9. Crafted raw snapshot claiming huge dirty_count rejected before allocation
     let (mut raw_snap, _) = save_snapshot(&vm, SnapshotCompression::Raw).unwrap();
     // Locate the single dirty block count (= 1u32 LE) right after disk_id "kido-blk0"
     let needle = b"kido-blk0\0\0\0\0\0\0\0\0\0\0\0";
@@ -845,6 +846,7 @@ fn snapshot_v2_roundtrip_16_vcpus_and_v1_compat() {
         SnapshotCompression::Raw,
         SnapshotCompression::Lz4,
         SnapshotCompression::Deflate,
+        SnapshotCompression::Zstd,
     ] {
         let (bytes, _stats) = save_smp_snapshot(&smp, comp).unwrap();
         let hdr = inspect_snapshot_header(&bytes).unwrap();
@@ -976,4 +978,100 @@ fn smp_restore_reuses_guest_ram_in_place_and_zeroes_absent_pages() {
         assert!(recycled.is_unique());
         reusable_ram = Some(recycled);
     }
+}
+
+#[test]
+fn zstd_transcode_to_raw_and_trailing_byte_rejection() {
+    let (vm, base_disk) = build_populated_vm();
+    let (zstd_bytes, stats) = save_snapshot(&vm, SnapshotCompression::Zstd).unwrap();
+    assert_eq!(stats.compression, SnapshotCompression::Zstd);
+    assert_eq!(zstd_bytes[12], SnapshotCompression::Zstd as u8);
+
+    let raw_buf = crate::transcode_kwsn_to_raw(&zstd_bytes).unwrap();
+    let raw_bytes = raw_buf.into_vec().unwrap();
+    let raw_hdr = inspect_snapshot_header(&raw_bytes).unwrap();
+    assert_eq!(raw_hdr.compression, SnapshotCompression::Raw);
+
+    let (restored, _) =
+        restore_snapshot(&raw_bytes, vec![Box::new(MemoryDisk::new(base_disk, false))]).unwrap();
+    assert_eq!(restored.bus.ram.as_slice(), vm.bus.ram.as_slice());
+
+    // Appending a trailing byte to a Zstd stream must be rejected (CRC + trailing check).
+    let mut extended = zstd_bytes.clone();
+    extended.push(0x00);
+    let new_comp_len = (extended.len() - HEADER_LEN) as u64;
+    extended[40..48].copy_from_slice(&new_comp_len.to_le_bytes());
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&extended[HEADER_LEN..]);
+    extended[48..52].copy_from_slice(&crc.finalize().to_le_bytes());
+    assert!(restore_snapshot(&extended, vec![]).is_err());
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn sparse_zstd_6gib_smp_snapshot_roundtrip_above_4gib() {
+    use kido_devices::SmpMachine;
+
+    let ram_size: usize = 6 * 1024 * 1024 * 1024;
+    let mut vm = SmpMachine::new(8, ram_size, 1_750_000_000).unwrap();
+
+    // Populate a handful of sparse 4 KiB pages across the 6 GiB guest address space,
+    // including addresses strictly above the 4 GiB boundary.
+    let offsets: &[(u64, u8)] = &[
+        (0x1000, 0x11),
+        (0x8000_0000, 0x22),          // 2 GiB offset
+        (0x1_0000_0000, 0x33),        // exact 4 GiB offset
+        (0x1_6000_0000, 0x44),        // 5.5 GiB offset
+        ((ram_size - 4096) as u64, 0x55), // final page of 6 GiB RAM
+    ];
+    for &(off, tag) in offsets {
+        let mut page = [0u8; 4096];
+        for (i, b) in page.iter_mut().enumerate() {
+            *b = tag.wrapping_add((i & 0xff) as u8);
+        }
+        vm.ram.write_slice(RAM_BASE + off, &page).unwrap();
+    }
+
+    let (chunked, stats) = crate::save_smp_snapshot_chunked(&vm, SnapshotCompression::Zstd).unwrap();
+    assert_eq!(stats.ram_bytes, ram_size);
+    assert_eq!(stats.total_pages, ram_size / 4096);
+    assert_eq!(stats.present_pages, offsets.len());
+    // Sparse Zstd snapshot of 6 GiB RAM with 5 dirty pages must stay tiny (well under 128 KiB).
+    assert!(
+        chunked.total_len() < 128 * 1024,
+        "expected tiny sparse 6 GiB Zstd snapshot, got {} bytes",
+        chunked.total_len()
+    );
+
+    let snap_bytes = chunked.into_vec().unwrap();
+    let hdr = inspect_snapshot_header(&snap_bytes).unwrap();
+    assert_eq!(hdr.version, SNAPSHOT_VERSION_V2);
+    assert_eq!(hdr.compression, SnapshotCompression::Zstd);
+    assert_eq!(hdr.ram_size, ram_size as u64);
+
+    // Drop the source 6 GiB VM before restoring into a fresh 6 GiB GuestRam.
+    drop(vm);
+    let (restored, rhdr) = restore_smp_snapshot(&snap_bytes, 8, Vec::new()).unwrap();
+    assert_eq!(rhdr.ram_size, ram_size as u64);
+    assert_eq!(restored.num_vcpus, 8);
+    assert_eq!(restored.ram.len(), ram_size);
+
+    for &(off, tag) in offsets {
+        let mut got = [0u8; 4096];
+        restored.ram.read_slice(RAM_BASE + off, &mut got).unwrap();
+        for (i, &b) in got.iter().enumerate() {
+            assert_eq!(
+                b,
+                tag.wrapping_add((i & 0xff) as u8),
+                "mismatch at offset {off:#x} byte {i}"
+            );
+        }
+    }
+    // Verify an untouched mid-range page remains zero.
+    let mut untouched = [0xFFu8; 4096];
+    restored
+        .ram
+        .read_slice(RAM_BASE + 0x1_2000_0000, &mut untouched)
+        .unwrap();
+    assert_eq!(untouched, [0u8; 4096]);
 }

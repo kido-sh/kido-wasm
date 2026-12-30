@@ -58,9 +58,17 @@
           <span class="brand-word">ki<em>do</em></span>
         </a>
 
-        <div class="mode-switch" role="group" aria-label="Playground environment">
-          <button type="button" class="mode-btn is-active" id="btn-mode-minimal" data-profile="minimal" aria-pressed="true" title="Minimal arm64 Darwin shell with Metal and kl">Minimal</button>
-          <button type="button" class="mode-btn" id="btn-mode-emlx" data-profile="emlx" aria-pressed="false" title="Instant warm IEx with Elixir, Nx, Apple MLX on WebGPU, and zero-GPL Accelerate">Elixir + EMLX</button>
+        <div class="profile-select-wrap">
+          <select class="profile-select" id="select-profile" aria-label="Playground environment" title="Switch playground workload">
+            <option value="minimal">Minimal</option>
+            <option value="emlx">Elixir + EMLX</option>
+            <option value="win11">Windows 11 ARM64</option>
+          </select>
+        </div>
+
+        <div class="mode-switch wasm-abi-switch" id="wasm-abi-switch" role="group" aria-label="WebAssembly memory model" hidden>
+          <button type="button" class="mode-btn is-active" id="btn-abi-wasm32" data-wasm-abi="wasm32" aria-pressed="true" title="Standard Wasm32 runtime (up to 2 GiB guest RAM)">Wasm32</button>
+          <button type="button" class="mode-btn" id="btn-abi-wasm64" data-wasm-abi="wasm64" aria-pressed="false" title="Wasm64 Memory64 runtime (6 GiB guest RAM, up to 16 GiB SAB)">Wasm64 6GB</button>
         </div>
       </div>
 
@@ -152,6 +160,23 @@
           <a href="https://kido.sh/docs/kl/" target="_blank" rel="noopener noreferrer">kl</a>
           <a href="https://github.com/kido-sh/kido-wasm" target="_blank" rel="noopener noreferrer">GitHub</a>
         </nav>
+
+        <div class="win11-topbar-right" id="win11-topbar-right" hidden>
+          <div class="win11-status-bar" id="win11-running-telemetry" hidden aria-label="Windows 11 VM telemetry">
+            <span class="win11-stat-text" id="win11-stat-sys">8 vCPUs | 8 GB | 0.0 MIPS (peak 0.0) | SAB OFF</span>
+            <span class="win11-top-sep" aria-hidden="true">|</span>
+            <span class="win11-stat-text" id="win11-stat-disp">1280x720 | 0 fps</span>
+          </div>
+          <span class="win11-env-pill" id="win11-setup-env-pill" hidden>Wasm64 Ready | SAB ON</span>
+          <div class="win11-top-actions" id="win11-running-actions" hidden>
+            <button type="button" class="btn btn-subtle win11-top-btn" id="btn-win11-console" aria-pressed="false" title="Toggle UEFI serial console">Console</button>
+            <button type="button" class="btn btn-subtle win11-top-btn" id="btn-win11-lock-mouse" aria-pressed="false" title="Lock mouse inside guest display (Esc to unlock)">Lock Mouse</button>
+            <button type="button" class="btn btn-subtle win11-top-btn" id="btn-win11-fullscreen" aria-pressed="false" title="Enter fullscreen display">Fullscreen</button>
+            <button type="button" class="btn btn-subtle win11-top-btn" id="btn-win11-restart" title="Restart Windows 11 VM">Restart</button>
+            <button type="button" class="btn btn-subtle win11-top-btn" id="btn-win11-setup" title="Open Windows 11 setup and image selector">Setup</button>
+          </div>
+          <button type="button" class="btn btn-subtle win11-top-btn" id="btn-win11-back" hidden title="Return to running Windows 11 display">Back to VM</button>
+        </div>
       </div>
     </header>
 
@@ -330,6 +355,145 @@
           </div>
         </div>
       </section>
+      <section class="win11-setup-view" id="win11-setup-view" aria-label="Windows 11 ARM64 local setup" hidden>
+        <div class="win11-setup-card">
+          <div class="win11-setup-head">
+            <div>
+              <h1 class="win11-setup-title">Windows 11 ARM64</h1>
+              <p class="win11-setup-compat" id="win11-compat-note">Tested on Windows 11 Pro ARM64 (Version 26H2, Build 26300). Earlier ARM64 builds should work, but are not guaranteed. Your disk image stays local in your browser.</p>
+            </div>
+          </div>
+
+          <div class="win11-opfs-banner" id="win11-opfs-banner" hidden>
+            <div class="win11-opfs-info">
+              <span class="win11-opfs-label">Saved browser disk</span>
+              <span class="win11-opfs-detail" id="win11-opfs-detail">win11-byo-disk.img</span>
+            </div>
+            <div class="win11-opfs-actions">
+              <button type="button" class="btn btn-primary" id="btn-win11-resume">Resume Windows 11</button>
+              <button type="button" class="btn btn-subtle" id="btn-win11-reset-disk">Reset Disk</button>
+            </div>
+          </div>
+
+          <div class="win11-setup-grid">
+            <div class="win11-setup-col">
+              <div class="win11-field">
+                <div class="win11-field-head">
+                  <span class="win11-field-label">Windows 11 ARM64 Image</span>
+                  <span class="win11-field-hint">.iso or .img, local only</span>
+                </div>
+                <div class="win11-dropzone" id="win11-drop-primary" tabindex="0" role="button" aria-label="Drop or select Windows 11 ARM64 .iso or .img file">
+                  <input type="file" id="win11-file-primary" accept=".iso,.img,.raw,.bin" hidden>
+                  <div class="win11-drop-empty" id="win11-primary-empty">
+                    <span class="win11-drop-main">Drop Windows 11 ARM64 .iso or .img here</span>
+                    <span class="win11-drop-sub">Or click to select from disk. Zero server upload.</span>
+                  </div>
+                  <div class="win11-drop-selected" id="win11-primary-selected" hidden>
+                    <div class="win11-drop-file-meta">
+                      <span class="win11-drop-file-name" id="win11-primary-name"></span>
+                      <span class="win11-drop-file-info" id="win11-primary-info"></span>
+                    </div>
+                    <button type="button" class="btn btn-subtle win11-clear-btn" id="btn-win11-clear-primary">Clear</button>
+                  </div>
+                </div>
+                <div class="win11-field-links">
+                  <a href="https://www.microsoft.com/en-us/software-download/windows11arm64" target="_blank" rel="noopener noreferrer">Download Windows 11 ARM64 ISO from Microsoft</a>
+                </div>
+              </div>
+
+              <div class="win11-field">
+                <div class="win11-field-head">
+                  <span class="win11-field-label">VirtIO Drivers (Optional, for .iso install)</span>
+                  <span class="win11-field-hint">virtio-win.iso</span>
+                </div>
+                <div class="win11-dropzone win11-dropzone-compact" id="win11-drop-virtio" tabindex="0" role="button" aria-label="Drop or select optional virtio-win.iso file">
+                  <input type="file" id="win11-file-virtio" accept=".iso,.img" hidden>
+                  <div class="win11-drop-empty" id="win11-virtio-empty">
+                    <span class="win11-drop-main">Drop virtio-win.iso here (optional)</span>
+                    <span class="win11-drop-sub">Attached as secondary CD-ROM for storage and network drivers.</span>
+                  </div>
+                  <div class="win11-drop-selected" id="win11-virtio-selected" hidden>
+                    <div class="win11-drop-file-meta">
+                      <span class="win11-drop-file-name" id="win11-virtio-name"></span>
+                      <span class="win11-drop-file-info" id="win11-virtio-info"></span>
+                    </div>
+                    <button type="button" class="btn btn-subtle win11-clear-btn" id="btn-win11-clear-virtio">Clear</button>
+                  </div>
+                </div>
+                <div class="win11-field-links">
+                  <a href="https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso" target="_blank" rel="noopener noreferrer">Download official Fedora virtio-win.iso</a>
+                </div>
+              </div>
+
+              <p class="win11-fw-note" id="win11-fw-note">BSD-licensed EDK2 ARM64 UEFI firmware loads automatically for the selected display resolution.</p>
+            </div>
+
+            <div class="win11-setup-col">
+              <div class="win11-field">
+                <div class="win11-field-head">
+                  <span class="win11-field-label">Guest RAM</span>
+                  <span class="win11-field-hint">4 to 8 GB</span>
+                </div>
+                <div class="win11-ram-row">
+                  <div class="win11-seg-group" role="group" aria-label="RAM presets">
+                    <button type="button" class="win11-seg-btn" data-win11-ram="4" aria-pressed="false">4 GB</button>
+                    <button type="button" class="win11-seg-btn" data-win11-ram="6" aria-pressed="false">6 GB</button>
+                    <button type="button" class="win11-seg-btn is-active" data-win11-ram="8" aria-pressed="true">8 GB (Recommended)</button>
+                  </div>
+                  <label class="win11-ram-input-wrap" for="win11-ram-input">
+                    <input type="number" class="win11-ram-input" id="win11-ram-input" min="4" max="8" step="1" value="8" aria-label="Guest RAM in gigabytes">
+                    <span class="win11-ram-unit">GB</span>
+                  </label>
+                </div>
+                <p class="win11-ram-warn" id="win11-ram-warning" hidden>4 GB may run low on memory under multitasking; 8 GB recommended.</p>
+              </div>
+
+              <div class="win11-field">
+                <div class="win11-field-head">
+                  <span class="win11-field-label">vCPUs</span>
+                  <span class="win11-field-hint" id="win11-cpu-hint">Up to 8 host cores</span>
+                </div>
+                <div class="win11-seg-group" role="group" aria-label="vCPU count">
+                  <button type="button" class="win11-seg-btn" data-win11-cpus="4" aria-pressed="false">4</button>
+                  <button type="button" class="win11-seg-btn" data-win11-cpus="6" aria-pressed="false">6</button>
+                  <button type="button" class="win11-seg-btn is-active" data-win11-cpus="8" aria-pressed="true">8</button>
+                </div>
+              </div>
+
+              <div class="win11-field">
+                <div class="win11-field-head">
+                  <span class="win11-field-label">Display Resolution</span>
+                  <span class="win11-field-hint">UEFI GOP</span>
+                </div>
+                <div class="win11-seg-group" role="group" aria-label="Display resolution">
+                  <button type="button" class="win11-seg-btn is-active" data-win11-res="1280x720" aria-pressed="true">1280x720 (Default)</button>
+                  <button type="button" class="win11-seg-btn" data-win11-res="1920x1080" aria-pressed="false">1920x1080</button>
+                  <button type="button" class="win11-seg-btn" data-win11-res="800x600" aria-pressed="false">800x600</button>
+                </div>
+              </div>
+
+              <div class="win11-field">
+                <div class="win11-field-head">
+                  <label class="win11-toggle-label" for="win11-net-toggle">
+                    <input type="checkbox" id="win11-net-toggle" checked>
+                    <span class="win11-field-label">Network (Wisp)</span>
+                  </label>
+                  <span class="win11-field-hint" id="win11-net-hint">VirtIO-Net via Wisp</span>
+                </div>
+                <input type="url" class="win11-text-input" id="win11-wisp-url" placeholder="Default Wisp relay URL (optional override)" autocomplete="off" spellcheck="false" aria-label="Optional custom Wisp WebSocket URL">
+              </div>
+            </div>
+          </div>
+
+          <div class="win11-setup-foot">
+            <div class="win11-setup-error" id="win11-setup-error" role="alert" hidden></div>
+            <div class="win11-setup-actions">
+              <button type="button" class="btn btn-primary win11-boot-btn" id="btn-win11-boot" disabled>Boot Windows 11</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section class="term-shell pane-gpu-canvas" id="pane-gpu-canvas" data-pane="gpu" aria-label="Live WebGPU 3D display" hidden>
         <div class="term-bar">
           <div class="term-bar-left">
@@ -341,11 +505,30 @@
             <span class="pane-badge pane-badge-muted" id="gpu-canvas-res">0x0</span>
           </div>
           <div class="term-bar-right">
+            <button type="button" class="btn-pane-action" id="btn-expand-gpu-canvas" aria-pressed="false" title="Expand display to full stage width" aria-label="Expand display">Expand</button>
+            <button type="button" class="btn-pane-action" id="btn-lock-mouse-gpu-canvas" aria-pressed="false" hidden title="Lock mouse inside guest display (Esc to unlock)" aria-label="Lock mouse pointer inside guest display">Lock Mouse</button>
+            <button type="button" class="btn-pane-action" id="btn-fullscreen-gpu-canvas" aria-pressed="false" title="Enter fullscreen display" aria-label="Fullscreen display">Fullscreen</button>
             <button type="button" class="btn-pane-close" id="btn-hide-gpu-canvas" title="Hide GPU display panel" aria-label="Hide GPU display">Hide</button>
           </div>
         </div>
         <div class="gpu-canvas-body" id="gpu-canvas-wrap" tabindex="0">
           <canvas id="gpu-canvas" class="gpu-canvas" width="512" height="512" aria-label="Live WebGPU 3D output"></canvas>
+          <div class="overlay is-hidden" id="win11-boot-overlay" role="region" aria-label="Windows 11 startup progress">
+            <div class="overlay-card">
+              <div class="overlay-head">
+                <span class="overlay-label" id="win11-boot-label">Starting Windows 11 ARM64...</span>
+                <span class="overlay-pct" id="win11-boot-pct">0%</span>
+              </div>
+              <div class="progress-track" role="progressbar" id="win11-boot-track" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div class="progress-fill" id="win11-boot-fill"></div>
+              </div>
+              <div class="overlay-foot">
+                <span class="overlay-sub" id="win11-boot-sub">Loading EDK2 UEFI firmware</span>
+                <span class="overlay-cache" id="win11-boot-meta"></span>
+              </div>
+              <div class="overlay-error" id="win11-boot-error" hidden></div>
+            </div>
+          </div>
         </div>
         <div class="gpu-canvas-controls" id="gpu-canvas-controls" hidden>
           <span class="gpu-controls-hint">Drag orbit | Scroll zoom | Click canvas for keys</span>
@@ -399,15 +582,27 @@
             </div>
           </div>
 
+          <div class="hud-section" id="hud-wasm-abi-section" hidden>
+            <div class="hud-section-head">
+              <span class="hud-label">Memory ABI</span>
+              <span class="hud-host-note" id="hud-wasm-abi-note">Wasm32 (4 GiB SAB max)</span>
+            </div>
+            <div class="hud-abi-selector" role="group" aria-label="Select WebAssembly memory model">
+              <button type="button" class="hud-abi-btn is-active" data-wasm-abi="wasm32" aria-pressed="true" title="Standard Wasm32 runtime (up to 2 GiB guest RAM)">Wasm32</button>
+              <button type="button" class="hud-abi-btn" data-wasm-abi="wasm64" aria-pressed="false" title="Wasm64 Memory64 runtime (6 GiB guest RAM, up to 16 GiB SAB)">Wasm64 6GB</button>
+            </div>
+          </div>
+
           <div class="hud-section">
             <div class="hud-section-head">
               <span class="hud-label">Guest RAM</span>
               <span class="hud-host-note" id="hud-ram-note">512 MiB</span>
             </div>
-            <div class="hud-ram-selector" role="group" aria-label="Select guest RAM size">
+            <div class="hud-ram-selector" id="hud-ram-selector" role="group" aria-label="Select guest RAM size">
               <button type="button" class="hud-ram-btn is-active" data-ram="512" aria-pressed="true">512M</button>
               <button type="button" class="hud-ram-btn" data-ram="1024" aria-pressed="false">1G</button>
               <button type="button" class="hud-ram-btn" data-ram="2046" aria-pressed="false">2G</button>
+              <button type="button" class="hud-ram-btn" data-ram="6144" aria-pressed="false" hidden>6G</button>
             </div>
           </div>
 

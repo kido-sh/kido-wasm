@@ -1,4 +1,5 @@
 mod cow_file;
+mod png_out;
 mod smp;
 mod wgpu_backend;
 mod wisp_client;
@@ -12,9 +13,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cow_file::CowFileDisk;
 use kido_arm64_core::{ExitReason, GicVersion, MAX_VCPUS};
-use kido_devices::memory::RamAccessTracker;
+use kido_devices::memory::{RamAccessTracker, PLATFORM_MAX_RAM_SIZE};
 use kido_devices::pci::{NullShmBarBackend, SharedMemoryRegion, ShmBarConfig};
 use kido_devices::virtio::blk::BlockBackend;
+use kido_devices::virtio::input::VirtioInput;
+use kido_devices::virtio::rng::VirtioRng;
 use kido_devices::Machine;
 use kido_snapshot::disk_pack::native::{open_packed_disk_dir, pack_disk_file};
 use kido_snapshot::disk_pack::{ChunkCompression, DEFAULT_CHUNK_SIZE};
@@ -31,7 +34,12 @@ use wisp_client::WispWsClient;
 pub(crate) struct CliArgs {
     pub(crate) kernel: Option<PathBuf>,
     pub(crate) initrd: Option<PathBuf>,
+    pub(crate) uefi: Option<PathBuf>,
+    pub(crate) uefi_vars: Option<PathBuf>,
     pub(crate) disk: Option<PathBuf>,
+    pub(crate) extra_disks: Vec<PathBuf>,
+    pub(crate) cdroms: Vec<PathBuf>,
+    pub(crate) screenshot_out: Option<PathBuf>,
     pub(crate) packed_disk: Option<PathBuf>,
     pub(crate) cpus: usize,
     pub(crate) memory_mib: usize,
@@ -55,6 +63,7 @@ pub(crate) struct CliArgs {
     pub(crate) snapshot_waits: Vec<String>,
     pub(crate) snapshot_settle: u64,
     pub(crate) snapshot_compression: SnapshotCompression,
+    pub(crate) snapshot_v2: bool,
     pub(crate) restore_snapshot: Option<PathBuf>,
     pub(crate) pack_disk_out: Option<PathBuf>,
     pub(crate) pack_lazy_out: Option<PathBuf>,
@@ -67,11 +76,12 @@ pub(crate) struct CliArgs {
 fn usage() -> ! {
     eprintln!(
         "usage:\n  \
-         kido-wasm-run --kernel PATH [--initrd PATH] [--disk PATH | --packed-disk DIR]\n    \
+         kido-wasm-run (--kernel PATH | --uefi PATH [--uefi-vars PATH]) [--initrd PATH]\n    \
+           [--disk PATH | --packed-disk DIR] [--cdrom ISO]... [--screenshot-out PNG]\n    \
            [--cpus 1..=16] [--memory MIB] [--gic v2|v3] [--boot-args STR] [--max-steps N] [--batch N]\n    \
            [--wisp ws://HOST:PORT/PATH [--wisp-origin ORIGIN]] [--no-net] [--gpu [--gpu-shm-mib N] | --no-gpu]\n    \
            [--input-wait SUBSTR --input-send TEXT] [--exit-wait SUBSTR] [--stop-on-undef] [--quiet-stats]\n    \
-           [--save-snapshot PATH [--snapshot-wait SUBSTR]... [--snapshot-settle N] [--snapshot-compression deflate|lz4|raw]]\n  \
+           [--save-snapshot PATH [--snapshot-wait SUBSTR]... [--snapshot-settle N] [--snapshot-compression deflate|lz4|zstd|raw]]\n  \
          kido-wasm-run --restore-snapshot PATH [--disk PATH | --packed-disk DIR]\n    \
            [--wisp ws://HOST:PORT/PATH [--wisp-origin ORIGIN]]\n    \
            [--max-steps N] [--batch N] [--input-wait SUBSTR] [--input-send TEXT] [--exit-wait SUBSTR] [--quiet-stats]\n  \
@@ -84,7 +94,12 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut args = std::env::args().skip(1);
     let mut kernel: Option<PathBuf> = None;
     let mut initrd: Option<PathBuf> = None;
+    let mut uefi: Option<PathBuf> = None;
+    let mut uefi_vars: Option<PathBuf> = None;
     let mut disk: Option<PathBuf> = None;
+    let mut extra_disks: Vec<PathBuf> = Vec::new();
+    let mut cdroms: Vec<PathBuf> = Vec::new();
+    let mut screenshot_out: Option<PathBuf> = None;
     let mut packed_disk: Option<PathBuf> = None;
     let mut cpus: usize = 1;
     let mut memory_mib: usize = 512;
@@ -108,6 +123,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut snapshot_waits: Vec<String> = Vec::new();
     let mut snapshot_settle: u64 = 10_000_000;
     let mut snapshot_compression = SnapshotCompression::Deflate;
+    let mut snapshot_v2 = false;
     let mut restore_snapshot_path: Option<PathBuf> = None;
     let mut pack_disk_out: Option<PathBuf> = None;
     let mut pack_lazy_out: Option<PathBuf> = None;
@@ -139,6 +155,10 @@ fn parse_args() -> Result<CliArgs, String> {
                 no_gpu = true;
                 continue;
             }
+            "--snapshot-v2" => {
+                snapshot_v2 = true;
+                continue;
+            }
             _ => {}
         }
         let val = args
@@ -152,7 +172,17 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--kernel" => kernel = Some(PathBuf::from(val)),
             "--initrd" => initrd = Some(PathBuf::from(val)),
-            "--disk" => disk = Some(PathBuf::from(val)),
+            "--uefi" => uefi = Some(PathBuf::from(val)),
+            "--uefi-vars" => uefi_vars = Some(PathBuf::from(val)),
+            "--disk" => {
+                if disk.is_none() {
+                    disk = Some(PathBuf::from(val));
+                } else {
+                    extra_disks.push(PathBuf::from(val));
+                }
+            }
+            "--cdrom" => cdroms.push(PathBuf::from(val)),
+            "--screenshot-out" => screenshot_out = Some(PathBuf::from(val)),
             "--packed-disk" => packed_disk = Some(PathBuf::from(val)),
             "--cpus" => {
                 cpus = val
@@ -199,10 +229,11 @@ fn parse_args() -> Result<CliArgs, String> {
                 snapshot_compression = match val.as_str() {
                     "deflate" => SnapshotCompression::Deflate,
                     "lz4" => SnapshotCompression::Lz4,
+                    "zstd" => SnapshotCompression::Zstd,
                     "raw" | "none" => SnapshotCompression::Raw,
                     _ => {
                         return Err(format!(
-                            "invalid --snapshot-compression '{val}' (expected deflate|lz4|raw)"
+                            "invalid --snapshot-compression '{val}' (expected deflate|lz4|zstd|raw)"
                         ));
                     }
                 };
@@ -236,17 +267,21 @@ fn parse_args() -> Result<CliArgs, String> {
         && pack_lazy_out.is_none()
         && restore_snapshot_path.is_none()
         && kernel.is_none()
+        && uefi.is_none()
     {
         return Err(
-            "--kernel, --restore-snapshot, --pack-disk, or --pack-lazy-snapshot is required"
+            "--kernel, --uefi, --restore-snapshot, --pack-disk, or --pack-lazy-snapshot is required"
                 .to_string(),
         );
     }
     if !(1..=MAX_VCPUS).contains(&cpus) {
         return Err(format!("--cpus {cpus} out of range 1..={MAX_VCPUS}"));
     }
-    if !(64..=2048).contains(&memory_mib) {
-        return Err(format!("--memory {memory_mib} MiB out of range 64..=2048"));
+    let max_memory_mib = PLATFORM_MAX_RAM_SIZE >> 20;
+    if !(64..=max_memory_mib).contains(&memory_mib) {
+        return Err(format!(
+            "--memory {memory_mib} MiB out of range 64..={max_memory_mib}"
+        ));
     }
     if !(16..=256).contains(&gpu_shm_mib) {
         return Err(format!("--gpu-shm-mib {gpu_shm_mib} MiB out of range 16..=256"));
@@ -263,7 +298,12 @@ fn parse_args() -> Result<CliArgs, String> {
     Ok(CliArgs {
         kernel,
         initrd,
+        uefi,
+        uefi_vars,
         disk,
+        extra_disks,
+        cdroms,
+        screenshot_out,
         packed_disk,
         cpus,
         memory_mib,
@@ -287,6 +327,7 @@ fn parse_args() -> Result<CliArgs, String> {
         snapshot_waits,
         snapshot_settle,
         snapshot_compression,
+        snapshot_v2,
         restore_snapshot: restore_snapshot_path,
         pack_disk_out,
         pack_lazy_out,
@@ -448,6 +489,7 @@ fn run(cfg: CliArgs) -> Result<(), String> {
 
     // Route multi-vCPU runs (and v2 SMP snapshots) to the multi-threaded SMP runner.
     let use_smp = cfg.cpus > 1
+        || cfg.snapshot_v2
         || cfg
             .restore_snapshot
             .as_ref()
@@ -512,34 +554,40 @@ fn run(cfg: CliArgs) -> Result<(), String> {
         restored
     } else {
         is_restored = false;
-        let kernel_path = cfg.kernel.as_ref().unwrap();
-        let kernel_bytes = fs::read(kernel_path)
-            .map_err(|e| format!("read kernel '{}': {e}", kernel_path.display()))?;
-        let initrd_bytes = match &cfg.initrd {
-            Some(p) => {
-                let raw = fs::read(p).map_err(|e| format!("read initrd '{}': {e}", p.display()))?;
-                if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-                    decompress_gzip_bounded(&raw, 128 * 1024 * 1024)?
-                } else {
-                    raw
-                }
-            }
-            None => Vec::new(),
-        };
-
         let epoch = host_epoch_secs();
         let ram_bytes = cfg.memory_mib * 1024 * 1024;
         let mut vm = Machine::new_with_gic(ram_bytes, epoch, cfg.gic_version)?;
         vm.cpu.stop_on_undef = cfg.stop_on_undef;
 
+        if cfg.uefi.is_some() {
+            vm.enable_uefi_msi();
+        }
+
         if let Some(backend) = open_disk_backend(&cfg)? {
             vm.attach_blk(backend)?;
         }
+        for extra_path in &cfg.extra_disks {
+            let cow = CowFileDisk::open_readonly(extra_path)?;
+            vm.attach_blk(Box::new(cow))?;
+        }
+        for iso_path in &cfg.cdroms {
+            let iso = CowFileDisk::open_immutable(iso_path)?;
+            vm.attach_blk_with_block_size(Box::new(iso), 2048)?;
+        }
+        if cfg.uefi.is_some() {
+            vm.attach_virtio_device_with_shm(Box::new(VirtioRng::new(epoch as u64)), None)?;
+            vm.attach_virtio_device_with_shm(Box::new(VirtioInput::keyboard()), None)?;
+            vm.attach_virtio_device_with_shm(Box::new(VirtioInput::tablet()), None)?;
+        }
         if !cfg.no_net {
-            vm.attach_virtio_device(
-                DEFAULT_NET_PCI_SLOT,
-                Box::new(VirtioNet::new(DEFAULT_GUEST_MAC)),
-            )?;
+            if cfg.uefi.is_some() {
+                vm.attach_virtio_device_with_shm(Box::new(VirtioNet::new(DEFAULT_GUEST_MAC)), None)?;
+            } else {
+                vm.attach_virtio_device(
+                    DEFAULT_NET_PCI_SLOT,
+                    Box::new(VirtioNet::new(DEFAULT_GUEST_MAC)),
+                )?;
+            }
         }
         if cfg.gpu && !cfg.no_gpu {
             let shm_bytes = cfg.gpu_shm_mib * 1024 * 1024;
@@ -562,22 +610,60 @@ fn run(cfg: CliArgs) -> Result<(), String> {
             )?;
         }
 
-        let loaded = vm.load_images(
-            &kernel_bytes,
-            &initrd_bytes,
-            &cfg.boot_args,
-            deterministic_rng_seed(epoch),
-        )?;
+        if let Some(ref uefi_path) = cfg.uefi {
+            let fw_bytes = fs::read(uefi_path)
+                .map_err(|e| format!("read UEFI firmware '{}': {e}", uefi_path.display()))?;
+            let vars_bytes = match &cfg.uefi_vars {
+                Some(p) => Some(
+                    fs::read(p).map_err(|e| format!("read UEFI vars '{}': {e}", p.display()))?,
+                ),
+                None => None,
+            };
+            vm.load_uefi(&fw_bytes, vars_bytes.as_deref(), deterministic_rng_seed(epoch))?;
+            if !cfg.quiet_stats {
+                eprintln!(
+                    "[kido-wasm] UEFI RAM={}MiB firmware='{}' ({} KiB) cdroms={} disks={}",
+                    cfg.memory_mib,
+                    uefi_path.display(),
+                    fw_bytes.len() / 1024,
+                    cfg.cdroms.len(),
+                    usize::from(cfg.disk.is_some() || cfg.packed_disk.is_some())
+                        + cfg.extra_disks.len(),
+                );
+            }
+        } else {
+            let kernel_path = cfg.kernel.as_ref().unwrap();
+            let kernel_bytes = fs::read(kernel_path)
+                .map_err(|e| format!("read kernel '{}': {e}", kernel_path.display()))?;
+            let initrd_bytes = match &cfg.initrd {
+                Some(p) => {
+                    let raw =
+                        fs::read(p).map_err(|e| format!("read initrd '{}': {e}", p.display()))?;
+                    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+                        decompress_gzip_bounded(&raw, 128 * 1024 * 1024)?
+                    } else {
+                        raw
+                    }
+                }
+                None => Vec::new(),
+            };
+            let loaded = vm.load_images(
+                &kernel_bytes,
+                &initrd_bytes,
+                &cfg.boot_args,
+                deterministic_rng_seed(epoch),
+            )?;
 
-        if !cfg.quiet_stats {
-            eprintln!(
-                "[kido-wasm] RAM={}MiB kernel={:#x} initrd={:#x}..{:#x} bootargs=\"{}\"",
-                cfg.memory_mib,
-                loaded.kernel_gpa,
-                loaded.initrd_gpa,
-                loaded.initrd_end,
-                cfg.boot_args
-            );
+            if !cfg.quiet_stats {
+                eprintln!(
+                    "[kido-wasm] RAM={}MiB kernel={:#x} initrd={:#x}..{:#x} bootargs=\"{}\"",
+                    cfg.memory_mib,
+                    loaded.kernel_gpa,
+                    loaded.initrd_gpa,
+                    loaded.initrd_end,
+                    cfg.boot_args
+                );
+            }
         }
         vm
     };
@@ -809,6 +895,23 @@ fn run(cfg: CliArgs) -> Result<(), String> {
             cfg.snapshot_waits.len(),
             cfg.max_steps
         ));
+    }
+
+    if let Some(ref png_path) = cfg.screenshot_out {
+        if let Some((w, h, rgba)) = vm.copy_ramfb_rgba() {
+            let ratio = png_out::write_rgba_png(png_path, w, h, &rgba)?;
+            if !cfg.quiet_stats {
+                eprintln!(
+                    "[kido-wasm] saved ramfb screenshot '{}' ({w}x{h}, nonBlackRatio={ratio:.4})",
+                    png_path.display()
+                );
+            }
+        } else if !cfg.quiet_stats {
+            eprintln!(
+                "[kido-wasm] warning: --screenshot-out '{}' requested but ramfb is not active",
+                png_path.display()
+            );
+        }
     }
 
     let elapsed = start.elapsed();

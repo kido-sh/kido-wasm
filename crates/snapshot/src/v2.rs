@@ -16,10 +16,12 @@ use kido_devices::{SmpMachine, SmpMachineStateSnapshot, VcpuSnapshot};
 use kido_virtio_net::VirtioNet;
 
 use crate::{
-    inspect_snapshot_header, pci_snapshot_flags, read_cpu_snapshot, read_devices_only,
-    read_payload, read_ram_section, scan_ram_bitmap, write_cpu_snapshot, write_devices,
-    write_ram_pages, BoundedCrcReader, ChunkedSnapshotBuf, CrcCountingWriter, SnapshotCompression,
-    SnapshotHeader, SnapshotStats, HEADER_LEN, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
+    inspect_snapshot_header, read_cpu_snapshot, read_devices_only, read_payload,
+    read_ram_section, scan_ram_bitmap, state_snapshot_flags,
+    write_cpu_snapshot, write_devices, write_ram_pages,
+    BoundedCrcReader, ChunkedSnapshotBuf, CrcCountingWriter, SnapshotCompression, SnapshotHeader,
+    SnapshotStats, HEADER_LEN, SNAPSHOT_MAGIC, SNAPSHOT_VERSION,
+    ZSTD_COMPRESSION_LEVEL,
 };
 
 pub const SNAPSHOT_VERSION_V2: u32 = 2;
@@ -103,7 +105,8 @@ pub(crate) fn write_v2_state_only<W: Write>(
         }
     }
 
-    write_devices(w, &state.pl011, &state.pl031, &state.pci, flags)
+    let dirty_blocks = write_devices(w, &state.pl011, &state.pl031, &state.pci, flags)?;
+    Ok(dirty_blocks)
 }
 
 fn write_v2_payload<W: Write>(
@@ -321,6 +324,16 @@ pub(crate) fn decompress_v2_payload(
             }
             Ok(res)
         }
+        SnapshotCompression::Zstd => {
+            let dec = zstd_native::Decoder::with_buffer(compressed_payload);
+            let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
+            let res = read_v2_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
+            let dec = reader.finish_and_verify(hdr.uncompressed_crc32)?;
+            if !dec.into_inner().is_empty() {
+                return Err("v2 snapshot zstd stream has trailing compressed bytes".to_string());
+            }
+            Ok(res)
+        }
     }
 }
 
@@ -337,7 +350,7 @@ pub fn save_smp_snapshot_chunked(
     let ram_base = vm.ram.base();
     let ram_bytes = ram.len();
     let (total_pages, present_pages, bitmap) = scan_ram_bitmap(ram)?;
-    let flags = pci_snapshot_flags(&state.pci);
+    let flags = state_snapshot_flags(&state.pci);
 
     let mut out = ChunkedSnapshotBuf::new_with_header_placeholder()?;
 
@@ -389,6 +402,23 @@ pub fn save_smp_snapshot_chunked(
                 let (enc, len, crc) = w.finish()?;
                 enc.finish()
                     .map_err(|e| format!("deflate finish error: {e}"))?;
+                (tp, pp, db, len, crc)
+            }
+            SnapshotCompression::Zstd => {
+                let enc = zstd_native::Encoder::new(&mut out, ZSTD_COMPRESSION_LEVEL);
+                let mut w = CrcCountingWriter::new(enc);
+                let (tp, pp, db) = write_v2_payload(
+                    &mut w,
+                    state,
+                    ram,
+                    total_pages,
+                    present_pages,
+                    &bitmap,
+                    flags,
+                )?;
+                let (enc, len, crc) = w.finish()?;
+                enc.finish()
+                    .map_err(|e| format!("zstd finish error: {e}"))?;
                 (tp, pp, db, len, crc)
             }
         };
@@ -536,6 +566,16 @@ where
                         dec.total_in(),
                         compressed_payload.len()
                     ));
+                }
+                res
+            }
+            SnapshotCompression::Zstd => {
+                let dec = zstd_native::Decoder::with_buffer(compressed_payload);
+                let mut reader = BoundedCrcReader::new(dec, hdr.uncompressed_len);
+                let res = read_payload(&mut reader, hdr.ram_base, ram_size, hdr.flags, reusable_ram)?;
+                let dec = reader.finish_and_verify(hdr.uncompressed_crc32)?;
+                if !dec.into_inner().is_empty() {
+                    return Err("snapshot zstd stream has trailing compressed bytes".to_string());
                 }
                 res
             }

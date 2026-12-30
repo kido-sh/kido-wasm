@@ -28,12 +28,12 @@ pub const LOCAL_MIRROR_IP: Ipv4Addr = GATEWAY_IP;
 pub const LOCAL_MIRROR_PORT: u16 = 8080;
 
 pub const MAX_FRAME_LEN: usize = 1514;
-pub const MAX_TCP_SESSIONS: usize = 16;
+pub const MAX_TCP_SESSIONS: usize = 32;
 const TCP_SOCKET_BUF_SIZE: usize = 32 * 1024;
 const MAX_STREAM_TX_QUEUE: usize = 64 * 1024;
 const MAX_STREAM_RX_QUEUE: usize = 256 * 1024;
 const WISP_DATA_CHUNK_SIZE: usize = 1400;
-const MAX_WISP_TX_FRAMES: usize = 256;
+const MAX_WISP_TX_FRAMES: usize = 512;
 const WISP_CONTROL_HEADROOM: usize = 32;
 const MAX_PHY_INGRESS_FRAMES: usize = 256;
 const MAX_PHY_EGRESS_FRAMES: usize = 256;
@@ -226,10 +226,6 @@ impl NetStack {
         };
         stack.seed_guest_neighbor(GUEST_IP);
         stack
-    }
-
-    pub fn guest_mac(&self) -> [u8; 6] {
-        self.guest_mac
     }
 
     pub fn active_tcp_count(&self) -> usize {

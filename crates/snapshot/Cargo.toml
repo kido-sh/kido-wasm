@@ -13,6 +13,7 @@ kido-arm64-core = { path = "../arm64-core" }
 kido-devices = { path = "../devices" }
 kido-virtio-net = { path = "../virtio-net" }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "frame", "checked-decode"] }
+zstd-native = { version = "0.5", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 kido-virtio-metal = { path = "../virtio-metal" }

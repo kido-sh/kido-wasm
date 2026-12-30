@@ -56,6 +56,18 @@ pub struct SysRegs {
     pub dit: u64,
     pub ssbs: u64,
     pub tco: u64,
+    // Pointer authentication key registers (stored for EL1 context switches;
+    // direct PAuth pass-through keeps ID_AA64ISAR1_EL1.{APA,API,GPA,GPI}=0).
+    pub apia_key_lo: u64,
+    pub apia_key_hi: u64,
+    pub apib_key_lo: u64,
+    pub apib_key_hi: u64,
+    pub apda_key_lo: u64,
+    pub apda_key_hi: u64,
+    pub apdb_key_lo: u64,
+    pub apdb_key_hi: u64,
+    pub apga_key_lo: u64,
+    pub apga_key_hi: u64,
 }
 
 impl Default for SysRegs {
@@ -113,6 +125,16 @@ impl SysRegs {
             dit: 0,
             ssbs: 0,
             tco: 0,
+            apia_key_lo: 0,
+            apia_key_hi: 0,
+            apib_key_lo: 0,
+            apib_key_hi: 0,
+            apda_key_lo: 0,
+            apda_key_hi: 0,
+            apdb_key_lo: 0,
+            apdb_key_hi: 0,
+            apga_key_lo: 0,
+            apga_key_hi: 0,
         }
     }
 }
@@ -125,6 +147,8 @@ const ID_AA64PFR0_EL1: u32 = sysreg_key(3, 0, 0, 4, 0);
 const ID_AA64PFR1_EL1: u32 = sysreg_key(3, 0, 0, 4, 1);
 const ID_AA64PFR2_EL1: u32 = sysreg_key(3, 0, 0, 4, 2);
 const ID_AA64ZFR0_EL1: u32 = sysreg_key(3, 0, 0, 4, 4);
+const ID_AA64SMFR0_EL1: u32 = sysreg_key(3, 0, 0, 4, 5);
+const ID_AA64FPFR0_EL1: u32 = sysreg_key(3, 0, 0, 4, 7);
 const ID_AA64DFR0_EL1: u32 = sysreg_key(3, 0, 0, 5, 0);
 const ID_AA64DFR1_EL1: u32 = sysreg_key(3, 0, 0, 5, 1);
 const ID_AA64AFR0_EL1: u32 = sysreg_key(3, 0, 0, 5, 4);
@@ -132,9 +156,12 @@ const ID_AA64AFR1_EL1: u32 = sysreg_key(3, 0, 0, 5, 5);
 const ID_AA64ISAR0_EL1: u32 = sysreg_key(3, 0, 0, 6, 0);
 const ID_AA64ISAR1_EL1: u32 = sysreg_key(3, 0, 0, 6, 1);
 const ID_AA64ISAR2_EL1: u32 = sysreg_key(3, 0, 0, 6, 2);
+const ID_AA64ISAR3_EL1: u32 = sysreg_key(3, 0, 0, 6, 3);
 const ID_AA64MMFR0_EL1: u32 = sysreg_key(3, 0, 0, 7, 0);
 const ID_AA64MMFR1_EL1: u32 = sysreg_key(3, 0, 0, 7, 1);
 const ID_AA64MMFR2_EL1: u32 = sysreg_key(3, 0, 0, 7, 2);
+const ID_AA64MMFR3_EL1: u32 = sysreg_key(3, 0, 0, 7, 3);
+const ID_AA64MMFR4_EL1: u32 = sysreg_key(3, 0, 0, 7, 4);
 const MVFR0_EL1: u32 = sysreg_key(3, 0, 0, 3, 0);
 const MVFR1_EL1: u32 = sysreg_key(3, 0, 0, 3, 1);
 const MVFR2_EL1: u32 = sysreg_key(3, 0, 0, 3, 2);
@@ -153,6 +180,16 @@ const CPACR_EL1: u32 = sysreg_key(3, 0, 1, 0, 2);
 const TTBR0_EL1: u32 = sysreg_key(3, 0, 2, 0, 0);
 const TTBR1_EL1: u32 = sysreg_key(3, 0, 2, 0, 1);
 const TCR_EL1: u32 = sysreg_key(3, 0, 2, 0, 2);
+const APIAKEYLO_EL1: u32 = sysreg_key(3, 0, 2, 1, 0);
+const APIAKEYHI_EL1: u32 = sysreg_key(3, 0, 2, 1, 1);
+const APIBKEYLO_EL1: u32 = sysreg_key(3, 0, 2, 1, 2);
+const APIBKEYHI_EL1: u32 = sysreg_key(3, 0, 2, 1, 3);
+const APDAKEYLO_EL1: u32 = sysreg_key(3, 0, 2, 2, 0);
+const APDAKEYHI_EL1: u32 = sysreg_key(3, 0, 2, 2, 1);
+const APDBKEYLO_EL1: u32 = sysreg_key(3, 0, 2, 2, 2);
+const APDBKEYHI_EL1: u32 = sysreg_key(3, 0, 2, 2, 3);
+const APGAKEYLO_EL1: u32 = sysreg_key(3, 0, 2, 3, 0);
+const APGAKEYHI_EL1: u32 = sysreg_key(3, 0, 2, 3, 1);
 
 const SPSR_EL1: u32 = sysreg_key(3, 0, 4, 0, 0);
 const ELR_EL1: u32 = sysreg_key(3, 0, 4, 0, 1);
@@ -191,6 +228,8 @@ const CNTKCTL_EL1: u32 = sysreg_key(3, 0, 14, 1, 0);
 const CNTFRQ_EL0: u32 = sysreg_key(3, 3, 14, 0, 0);
 const CNTPCT_EL0: u32 = sysreg_key(3, 3, 14, 0, 1);
 const CNTVCT_EL0: u32 = sysreg_key(3, 3, 14, 0, 2);
+const CNTPCTSS_EL0: u32 = sysreg_key(3, 3, 14, 0, 5);
+const CNTVCTSS_EL0: u32 = sysreg_key(3, 3, 14, 0, 6);
 const CNTP_TVAL_EL0: u32 = sysreg_key(3, 3, 14, 2, 0);
 const CNTP_CTL_EL0: u32 = sysreg_key(3, 3, 14, 2, 1);
 const CNTP_CVAL_EL0: u32 = sysreg_key(3, 3, 14, 2, 2);
@@ -260,6 +299,8 @@ fn el0_can_read(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> bool {
             | CNTFRQ_EL0
             | CNTPCT_EL0
             | CNTVCT_EL0
+            | CNTPCTSS_EL0
+            | CNTVCTSS_EL0
             | PMCCNTR_EL0
             | PMCR_EL0
     )
@@ -309,24 +350,33 @@ pub fn mrs<B: SystemBus>(
         MIDR_EL1 => cpu.sys.midr_el1,
         MPIDR_EL1 => cpu.sys.mpidr_el1,
         REVIDR_EL1 => 0,
-        // EL0=AArch64 (1), EL1=AArch64 (1), FP=0 (present), AdvSIMD=0 (present), GIC=0 (v2) or 1 (v3)
+        // EL0=AArch64 (1), EL1=AArch64 (1), FP=1 (FP16), AdvSIMD=1 (FP16), GIC=0/1, DIT=1
         ID_AA64PFR0_EL1 => {
+            let base: u64 = 0x0001_0000_0011_0011;
             if bus.gic_is_v3() {
-                0x0000_0000_0100_0011
+                base | 0x0000_0000_0100_0000
             } else {
-                0x0000_0000_0000_0011
+                base
             }
         }
-        ID_AA64PFR1_EL1 | ID_AA64PFR2_EL1 | ID_AA64ZFR0_EL1 => 0,
+        // BT=1 (BTI), SSBS=2
+        ID_AA64PFR1_EL1 => 0x0000_0000_0000_0021,
+        ID_AA64PFR2_EL1 | ID_AA64ZFR0_EL1 | ID_AA64SMFR0_EL1 | ID_AA64FPFR0_EL1 => 0,
         // DebugVer=6 (ARMv8), BRPs=1 (2), WRPs=1 (2), PMUVer=0
         ID_AA64DFR0_EL1 => 0x0000_0000_0010_1006,
         ID_AA64DFR1_EL1 | ID_AA64AFR0_EL1 | ID_AA64AFR1_EL1 => 0,
-        // Atomic=2 (LSE), CRC32=1, SHA2=1 (SHA-256), AES=2 (AES + PMULL)
-        ID_AA64ISAR0_EL1 => 0x0000_0000_0021_1020,
-        ID_AA64ISAR1_EL1 | ID_AA64ISAR2_EL1 => 0,
-        // PARange=2 (40-bit), ASIDBits=2 (16-bit), TGran16=1 (supported), TGran64=0, TGran4=0
-        ID_AA64MMFR0_EL1 => 0x0000_0000_0010_0022,
-        ID_AA64MMFR1_EL1 | ID_AA64MMFR2_EL1 => 0,
+        // AES=2 (+PMULL), SHA1=1, SHA2=2 (+SHA512), CRC32=1, Atomic=2 (LSE),
+        // RDM=1, SHA3=1, DP=1 (DotProd), TS=2 (FlagM+FlagM2)
+        ID_AA64ISAR0_EL1 => 0x0020_1001_1021_2120,
+        // Direct PAuth pass-through: APA=0, API=0, GPA=0, GPI=0.
+        // JSCVT=1, FCMA=1, LRCPC=2, FRINTTS=1, SB=1.
+        ID_AA64ISAR1_EL1 => 0x0000_0011_0021_1000,
+        ID_AA64ISAR2_EL1 | ID_AA64ISAR3_EL1 => 0,
+        // PARange=2 (40-bit), ASIDBits=2 (16-bit), TGran16=1, TGran64=0, TGran4=0, ECV=1
+        ID_AA64MMFR0_EL1 => 0x1000_0000_0010_0022,
+        // PAN=1
+        ID_AA64MMFR1_EL1 => 0x0000_0000_0010_0000,
+        ID_AA64MMFR2_EL1 | ID_AA64MMFR3_EL1 | ID_AA64MMFR4_EL1 => 0,
         MVFR0_EL1 => 0x1011_0222,
         MVFR1_EL1 => 0x1211_1111,
         MVFR2_EL1 => 0x0000_0043,
@@ -352,6 +402,16 @@ pub fn mrs<B: SystemBus>(
         TTBR0_EL1 => cpu.sys.ttbr0_el1,
         TTBR1_EL1 => cpu.sys.ttbr1_el1,
         TCR_EL1 => cpu.sys.tcr_el1,
+        APIAKEYLO_EL1 => cpu.sys.apia_key_lo,
+        APIAKEYHI_EL1 => cpu.sys.apia_key_hi,
+        APIBKEYLO_EL1 => cpu.sys.apib_key_lo,
+        APIBKEYHI_EL1 => cpu.sys.apib_key_hi,
+        APDAKEYLO_EL1 => cpu.sys.apda_key_lo,
+        APDAKEYHI_EL1 => cpu.sys.apda_key_hi,
+        APDBKEYLO_EL1 => cpu.sys.apdb_key_lo,
+        APDBKEYHI_EL1 => cpu.sys.apdb_key_hi,
+        APGAKEYLO_EL1 => cpu.sys.apga_key_lo,
+        APGAKEYHI_EL1 => cpu.sys.apga_key_hi,
 
         SPSR_EL1 => cpu.sys.spsr_el1,
         ELR_EL1 => cpu.sys.elr_el1,
@@ -396,7 +456,7 @@ pub fn mrs<B: SystemBus>(
 
         CNTKCTL_EL1 => cpu.sys.cntkctl_el1,
         CNTFRQ_EL0 => TIMER_FREQ_HZ,
-        CNTPCT_EL0 | CNTVCT_EL0 => bus.read_counter(cpu),
+        CNTPCT_EL0 | CNTVCT_EL0 | CNTPCTSS_EL0 | CNTVCTSS_EL0 => bus.read_counter(cpu),
         CNTP_TVAL_EL0 => cpu.timer.phys_tval_at(bus.read_counter(cpu)),
         CNTP_CTL_EL0 => cpu.timer.phys_ctl_at(bus.read_counter(cpu)),
         CNTP_CVAL_EL0 => cpu.timer.phys_cval(),
@@ -513,6 +573,16 @@ pub fn msr<B: SystemBus>(
                 cpu.flush_tlb_all();
             }
         }
+        APIAKEYLO_EL1 => cpu.sys.apia_key_lo = val,
+        APIAKEYHI_EL1 => cpu.sys.apia_key_hi = val,
+        APIBKEYLO_EL1 => cpu.sys.apib_key_lo = val,
+        APIBKEYHI_EL1 => cpu.sys.apib_key_hi = val,
+        APDAKEYLO_EL1 => cpu.sys.apda_key_lo = val,
+        APDAKEYHI_EL1 => cpu.sys.apda_key_hi = val,
+        APDBKEYLO_EL1 => cpu.sys.apdb_key_lo = val,
+        APDBKEYHI_EL1 => cpu.sys.apdb_key_hi = val,
+        APGAKEYLO_EL1 => cpu.sys.apga_key_lo = val,
+        APGAKEYHI_EL1 => cpu.sys.apga_key_hi = val,
         CSSELR_EL1 => cpu.sys.csselr_el1 = val & 0xF,
         SPSR_EL1 => cpu.sys.spsr_el1 = val,
         ELR_EL1 => cpu.sys.elr_el1 = val,
@@ -605,6 +675,7 @@ pub fn msr<B: SystemBus>(
         PMOVSCLR_EL0 => cpu.sys.pmovs &= !val,
         PMOVSSET_EL0 => cpu.sys.pmovs |= val,
         PMSELR_EL0 => cpu.sys.pmselr_el0 = val,
+        PMCCNTR_EL0 => {}
         PMUSERENR_EL0 => cpu.sys.pmuserenr_el0 = val,
         PMINTENSET_EL1 => cpu.sys.pminten |= val,
         PMINTENCLR_EL1 => cpu.sys.pminten &= !val,
@@ -640,9 +711,34 @@ pub fn msr<B: SystemBus>(
     cpu.pc = cpu.pc.wrapping_add(4);
 }
 
-/// Handle `MSR <pstatefield>, #imm` (op0=0, crn=4).
+/// Handle `MSR <pstatefield>, #imm` and FlagM/FlagM2 `CFINV`/`XAFLAG`/`AXFLAG` (op0=0, crn=4).
 pub fn msr_imm(cpu: &mut Cpu, op1: u32, crm: u32, op2: u32) {
     let imm = crm & 0xF;
+    // FlagM / FlagM2 (CFINV, XAFLAG, AXFLAG): op1=0, crm=0, op2=0..=2 are EL0-accessible.
+    if op1 == 0 && crm == 0 && op2 <= 2 {
+        match op2 {
+            0 => {
+                // CFINV: invert Carry flag
+                cpu.pstate ^= crate::cpu::PSTATE_C;
+            }
+            1 => {
+                // XAFLAG: convert x86-style flags in NZCV to ARM64 NZCV
+                let z = cpu.flag_z();
+                let c = cpu.flag_c();
+                cpu.set_nzcv(!c && !z, z && c, c || z, !c && z);
+            }
+            2 => {
+                // AXFLAG: convert ARM64 NZCV to x86-style flags in NZCV
+                let z = cpu.flag_z();
+                let c = cpu.flag_c();
+                let v = cpu.flag_v();
+                cpu.set_nzcv(false, z || v, c && !v, false);
+            }
+            _ => unreachable!(),
+        }
+        cpu.pc = cpu.pc.wrapping_add(4);
+        return;
+    }
     if cpu.current_el() == 0 && !(op1 == 3 && (op2 == 2 || op2 == 1)) {
         trap_sysreg(cpu, 0, op1, 4, crm, op2, 31, false);
         return;

@@ -5,6 +5,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { probeWasmMemory64Shared, toPtr } from "./wasm64-abi.js";
+
 export const KIRITO_FEATURE = Object.freeze({
   BRANCH_HINTS: 1 << 0,
   RELAXED_SIMD: 1 << 1,
@@ -202,6 +204,7 @@ export function probeRuntimeWasmFeatures() {
       relaxedSimd: probeWasmRelaxedSimdFma(),
       wideArithmetic: probeWasmWideArithmetic(),
       jspi: probeWasmJspi(),
+      memory64: probeWasmMemory64Shared(),
     });
   }
   return cachedRuntimeFeatures;
@@ -254,7 +257,7 @@ export function createJspiChunkFetcher({
       const memBuf = getMemoryBuffer();
       if (!memBuf) return -1;
       const chunkIdx = rawChunkIdx >>> 0;
-      const dstPtr = rawDstPtr >>> 0;
+      const dstPtr = toPtr(rawDstPtr);
       const dstCap = rawDstCap >>> 0;
 
       if (typeof readCacheSync === "function") {
@@ -329,4 +332,79 @@ export function createJspiChunkFetcher({
       return -1;
     }
   };
+}
+
+const PREFERRED_BROWSER_BRANDS = [
+  "Google Chrome",
+  "Microsoft Edge",
+  "Brave",
+  "Opera",
+  "Vivaldi",
+  "Arc",
+  "HeadlessChrome",
+  "Chromium",
+];
+
+function isGreaseBrand(brand) {
+  return !brand || /not[._;() -]*a/i.test(brand);
+}
+
+function normalizeBrowserBrand(brand) {
+  if (brand === "HeadlessChrome") {
+    return "Google Chrome";
+  }
+  return brand;
+}
+
+/**
+ * Dynamically detect the live browser name and version for guest hardware branding.
+ * Uses User-Agent Client Hints (`fullVersionList`) when available, falling back to
+ * `navigator.userAgent` parsing, and finally `"WebAssembly 64-bit"`.
+ */
+export async function detectBrowserChipName(nav = typeof navigator !== "undefined" ? navigator : null) {
+  try {
+    const uad = nav?.userAgentData;
+    if (uad && typeof uad.getHighEntropyValues === "function") {
+      const vals = await uad.getHighEntropyValues(["fullVersionList"]);
+      const list = Array.isArray(vals?.fullVersionList) ? vals.fullVersionList : [];
+      const valid = list.filter(
+        (entry) =>
+          entry &&
+          typeof entry.brand === "string" &&
+          typeof entry.version === "string" &&
+          entry.version.trim().length > 0 &&
+          !isGreaseBrand(entry.brand),
+      );
+      if (valid.length > 0) {
+        let chosen = null;
+        for (const pref of PREFERRED_BROWSER_BRANDS) {
+          const hit = valid.find((e) => e.brand === pref);
+          if (hit) {
+            chosen = hit;
+            break;
+          }
+        }
+        if (!chosen) chosen = valid[0];
+        return `${normalizeBrowserBrand(chosen.brand)} ${chosen.version.trim()}`;
+      }
+    }
+  } catch {
+    // Fall through to userAgent string parsing.
+  }
+
+  const ua = typeof nav?.userAgent === "string" ? nav.userAgent : "";
+  if (ua) {
+    const edgeMatch = ua.match(/\bEdg\/([0-9]+(?:\.[0-9]+)*)/);
+    if (edgeMatch) return `Microsoft Edge ${edgeMatch[1]}`;
+    const operaMatch = ua.match(/\bOPR\/([0-9]+(?:\.[0-9]+)*)/);
+    if (operaMatch) return `Opera ${operaMatch[1]}`;
+    const chromeMatch = ua.match(/\b(?:HeadlessChrome|Chrome)\/([0-9]+(?:\.[0-9]+)*)/);
+    if (chromeMatch) return `Google Chrome ${chromeMatch[1]}`;
+    const firefoxMatch = ua.match(/\bFirefox\/([0-9]+(?:\.[0-9]+)*)/);
+    if (firefoxMatch) return `Firefox ${firefoxMatch[1]}`;
+    const safariMatch = ua.match(/\bVersion\/([0-9]+(?:\.[0-9]+)*)\b.*\bSafari\//);
+    if (safariMatch) return `Safari ${safariMatch[1]}`;
+  }
+
+  return "WebAssembly 64-bit";
 }

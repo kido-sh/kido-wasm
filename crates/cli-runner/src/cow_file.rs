@@ -13,11 +13,20 @@ const BLOCK_SIZE: u64 = COW_BLOCK_SIZE as u64;
 pub struct CowFileDisk {
     base: File,
     len_bytes: u64,
+    read_only: bool,
     dirty: HashMap<u64, [u8; BLOCK_SIZE as usize]>,
 }
 
 impl CowFileDisk {
     pub fn open_readonly(path: &Path) -> Result<Self, String> {
+        Self::open_with_mode(path, false)
+    }
+
+    pub fn open_immutable(path: &Path) -> Result<Self, String> {
+        Self::open_with_mode(path, true)
+    }
+
+    fn open_with_mode(path: &Path, read_only: bool) -> Result<Self, String> {
         let base = File::open(path)
             .map_err(|e| format!("open disk '{}': {e}", path.display()))?;
         let meta = base
@@ -33,6 +42,7 @@ impl CowFileDisk {
         Ok(Self {
             base,
             len_bytes,
+            read_only,
             dirty: HashMap::new(),
         })
     }
@@ -59,6 +69,10 @@ impl BlockBackend for CowFileDisk {
         self.len_bytes
     }
 
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
     fn read_at(&mut self, mut offset: u64, mut dst: &mut [u8]) -> Result<(), BlockError> {
         if offset.checked_add(dst.len() as u64).is_none_or(|e| e > self.len_bytes) {
             return Err(BlockError::OutOfBounds);
@@ -79,6 +93,9 @@ impl BlockBackend for CowFileDisk {
     }
 
     fn write_at(&mut self, mut offset: u64, mut src: &[u8]) -> Result<(), BlockError> {
+        if self.read_only {
+            return Err(BlockError::ReadOnly);
+        }
         if offset.checked_add(src.len() as u64).is_none_or(|e| e > self.len_bytes) {
             return Err(BlockError::OutOfBounds);
         }

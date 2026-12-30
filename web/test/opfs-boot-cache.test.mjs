@@ -119,4 +119,19 @@ test("OpfsBootCache round-trips raw snapshots, enforces LRU=2, and rejects corru
     }
   }
   assert.equal(await cache.readRawSnapshot("snap-c"), null);
+
+  // Reading with a tighter maxBytes cap must reject and evict oversized entries cleanly.
+  assert.equal(await cache.readRawSnapshot("snap-b", 128), null);
+  assert.equal(await cache.readRawSnapshot("snap-b"), null);
+  assert.equal(
+    Array.from(mock.files.keys()).some((name) => name.includes("snap-b")),
+    false,
+  );
+
+  // Explicit eviction via deleteRawSnapshot removes target entry without disturbing peers.
+  assert.equal(await cache.writeRawSnapshotChunks("snap-keep", [payload1]), true);
+  assert.equal(await cache.writeRawSnapshotChunks("snap-drop", [payload2]), true);
+  assert.equal(await cache.deleteRawSnapshot("snap-drop"), true);
+  assert.equal(await cache.readRawSnapshot("snap-drop"), null);
+  assert.deepEqual((await cache.readRawSnapshot("snap-keep")).bytes, payload1);
 });

@@ -1,4 +1,13 @@
 /* Secondary vCPU Web Worker for kido-wasm up-to-16-vCPU SharedArrayBuffer SMP + Kirito JIT. */
+import {
+  initWasmTls,
+  setStackPointer,
+  tableGrow,
+  tableSet,
+  toPtr,
+  wrapWasmExports,
+} from "./wasm64-abi.js";
+import { SabOpfsSyncDiskClient } from "./opfs-sync-disk.js";
 
 const BATCH_INSNS_INITIAL = 2_000_000;
 const BATCH_INSNS_MIN = 250_000;
@@ -12,6 +21,8 @@ const CHUNK_TEMPLATE_RE = /^[a-zA-Z0-9._/-]*\{idx\}[a-zA-Z0-9._/-]*$/;
 let currentBatchInsns = BATCH_INSNS_INITIAL;
 
 let wasmExports = null;
+let rawWasmExports = null;
+let wasmIs64 = false;
 let wasmMemory = null;
 let wasmTable = null;
 let jitEnvImports = null;
@@ -26,12 +37,15 @@ const workerTimeOriginMs =
 let originDeltaMs = 0;
 let diskBaseUrl = null;
 let chunkPathTemplate = "chunks/{idx}.bin";
+let opfsSyncDiskClient = null;
+const opfsExtraDiskClients = new Map();
 let ramBaseUrl = null;
 let ramChunkTemplate = "ram-chunks/{hash}.bin";
 let ramCasHashByChunk = new Map();
 let stopped = false;
 let reportedStopped = false;
 let pageHidden = false;
+let pendingEarlyKiritoMsgs = [];
 
 const pumpChannel = typeof MessageChannel === "function" ? new MessageChannel() : null;
 if (pumpChannel) {
@@ -46,7 +60,7 @@ function cleanupAndReportStopped() {
     for (const slotSet of installedSlots.values()) {
       for (const slot of slotSet) {
         try {
-          wasmTable.set(slot, null);
+          tableSet(wasmTable, slot, null, wasmIs64);
         } catch {
           // Ignore clear errors during teardown.
         }
@@ -99,7 +113,7 @@ function hostFetchDiskChunk(rawChunkIdx, rawDstPtr, rawDstCap) {
   try {
     if (!diskBaseUrl || !wasmMemory) return -1;
     const chunkIdx = rawChunkIdx >>> 0;
-    const dstPtr = rawDstPtr >>> 0;
+    const dstPtr = toPtr(rawDstPtr);
     const dstCap = rawDstCap >>> 0;
     const rel = chunkPathTemplate.replace("{idx}", String(chunkIdx));
     const url = safeJoinUrl(diskBaseUrl, rel);
@@ -131,7 +145,7 @@ function hostFetchRamChunk(rawChunkIdx, rawDstPtr, rawDstCap) {
     const chunkIdx = rawChunkIdx >>> 0;
     const hashHex = ramCasHashByChunk.get(chunkIdx);
     if (!hashHex) return -1;
-    const dstPtr = rawDstPtr >>> 0;
+    const dstPtr = toPtr(rawDstPtr);
     const dstCap = rawDstCap >>> 0;
     const rel = ramChunkTemplate.replace("{hash}", hashHex);
     const url = safeJoinUrl(ramBaseUrl, rel);
@@ -167,8 +181,14 @@ function scheduleNext() {
   }
 }
 
+function toU64BigInt(v) {
+  if (typeof v === "bigint") return BigInt.asUintN(64, v);
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? BigInt(Math.trunc(n)) : 0n;
+}
+
 async function installKiritoPage(msg) {
-  const installSeq = msg.installSeq >>> 0;
+  const installSeq = toU64BigInt(msg.installSeq);
   try {
     if (
       stopped ||
@@ -202,9 +222,24 @@ async function installKiritoPage(msg) {
     }
     const runFn = inst.exports.run;
     if (typeof runFn !== "function") return;
+    const installSmcEpoch = toU64BigInt(msg.installSmcEpoch);
+
+    // Drain any pending cross-core SMC/rebind invalidations FIRST, then verify `msg.pa`
+    // is still active and was not invalidated since `installSmcEpoch` BEFORE touching
+    // `wasmTable[slot]` so a delayed stale install can never overwrite an active or
+    // recycled slot.
+    if (wasmExports.vm_smp_jit_sync_invalidations) {
+      wasmExports.vm_smp_jit_sync_invalidations(vcpuId >>> 0, generation >>> 0);
+    }
+    if (
+      wasmExports.vm_smp_jit_can_install_page &&
+      wasmExports.vm_smp_jit_can_install_page(generation >>> 0, msg.pa, installSmcEpoch) === 0
+    ) {
+      return;
+    }
 
     // Install into THIS worker's local table FIRST before exposing `slot` to this vCPU's Cpu!
-    wasmTable.set(slot, runFn);
+    tableSet(wasmTable, slot, runFn, wasmIs64);
     let slotSet = installedSlots.get(msg.pa);
     if (!slotSet) {
       slotSet = new Set();
@@ -227,52 +262,48 @@ async function installKiritoPage(msg) {
         copyLen > 0 ? jitEntriesPtr : 0,
         copyLen >>> 0,
         typeof msg.pageHash === "bigint" ? msg.pageHash : 0n,
+        installSmcEpoch,
       );
     }
   } catch {
     // Non-fatal: secondary vCPU seamlessly continues in interpreter for this page.
   } finally {
-    if (installSeq > 0 && wasmExports?.vm_smp_jit_mark_installed) {
+    if (
+      installSeq > 0n &&
+      (msg.generation >>> 0) === generation &&
+      wasmExports?.vm_smp_jit_mark_installed
+    ) {
       wasmExports.vm_smp_jit_mark_installed(vcpuId >>> 0, generation >>> 0, installSeq);
     }
   }
 }
 
 function invalidateKiritoPage(msg) {
-  if (!wasmTable || (msg.generation >>> 0) !== generation) return;
+  if (!wasmExports || (msg.generation >>> 0) !== generation) return;
+  // Drain local SMC/rebind invalidations immediately (even while this vCPU is parked in WFI
+  // or if JIT table growth failed) so `jit_smc_ack_epoch` always advances for Worker 0.
+  if (wasmExports.vm_smp_jit_sync_invalidations) {
+    wasmExports.vm_smp_jit_sync_invalidations(vcpuId >>> 0, generation >>> 0);
+  }
+  if (!wasmTable) return;
+  const slots = Array.isArray(msg.slots) ? msg.slots : msg.slot > 0 ? [msg.slot >>> 0] : [];
   if (msg.pa === 0xffffffffffffffffn) {
-    for (const slotSet of installedSlots.values()) {
-      for (const slot of slotSet) {
-        try {
-          wasmTable.set(slot, null);
-        } catch {
-          // Ignore clear errors.
+    for (const slot of slots) {
+      for (const [paKey, slotSet] of installedSlots) {
+        if (slotSet.delete(slot) && slotSet.size === 0) {
+          installedSlots.delete(paKey);
         }
       }
     }
-    installedSlots.clear();
     return;
   }
   const slotSet = installedSlots.get(msg.pa);
-  installedSlots.delete(msg.pa);
   if (slotSet) {
-    for (const slot of slotSet) {
-      if (slot >= jitTableBase && slot < jitTableBase + jitTableCapacity) {
-        try {
-          wasmTable.set(slot, null);
-        } catch {
-          // Ignore clear errors.
-        }
-      }
+    for (const slot of slots) {
+      slotSet.delete(slot);
     }
-  } else {
-    const slot = msg.slot >>> 0;
-    if (slot >= jitTableBase && slot < jitTableBase + jitTableCapacity) {
-      try {
-        wasmTable.set(slot, null);
-      } catch {
-        // Ignore clear errors.
-      }
+    if (slotSet.size === 0) {
+      installedSlots.delete(msg.pa);
     }
   }
 }
@@ -342,11 +373,19 @@ self.onmessage = async (event) => {
   }
 
   if (msg.type === "kirito-install") {
+    if (!wasmExports) {
+      pendingEarlyKiritoMsgs.push(msg);
+      return;
+    }
     void installKiritoPage(msg);
     return;
   }
 
   if (msg.type === "kirito-invalidate") {
+    if (!wasmExports) {
+      pendingEarlyKiritoMsgs.push(msg);
+      return;
+    }
     invalidateKiritoPage(msg);
     return;
   }
@@ -355,6 +394,7 @@ self.onmessage = async (event) => {
     stopped = false;
     reportedStopped = false;
     pageHidden = Boolean(msg.hidden);
+    pendingEarlyKiritoMsgs = [];
     vcpuId = msg.vcpuId >>> 0;
     generation = msg.generation >>> 0;
     originDeltaMs = workerTimeOriginMs - Number(msg.originMs || 0);
@@ -378,6 +418,18 @@ self.onmessage = async (event) => {
         ramCasHashByChunk.set(msg.ramCasPairs[i] >>> 0, msg.ramCasPairs[i + 1]);
       }
     }
+    opfsSyncDiskClient =
+      msg.opfsDiskSab instanceof SharedArrayBuffer
+        ? new SabOpfsSyncDiskClient(msg.opfsDiskSab)
+        : null;
+    opfsExtraDiskClients.clear();
+    if (Array.isArray(msg.opfsExtraDiskSabs)) {
+      for (const entry of msg.opfsExtraDiskSabs) {
+        if (entry && entry.sab instanceof SharedArrayBuffer) {
+          opfsExtraDiskClients.set(entry.diskId >>> 0, new SabOpfsSyncDiskClient(entry.sab));
+        }
+      }
+    }
 
     try {
       const imports = {
@@ -385,6 +437,57 @@ self.onmessage = async (event) => {
           memory: wasmMemory,
           host_fetch_disk_chunk: hostFetchDiskChunk,
           host_fetch_ram_chunk: hostFetchRamChunk,
+          host_sync_disk_read: (off, dstPtr, len) => {
+            if (!opfsSyncDiskClient || !wasmMemory) return -1;
+            try {
+              return opfsSyncDiskClient.readIntoWasm(off, wasmMemory.buffer, dstPtr, len);
+            } catch {
+              return -9;
+            }
+          },
+          host_sync_disk_write: (off, srcPtr, len) => {
+            if (!opfsSyncDiskClient || !wasmMemory) return -1;
+            try {
+              return opfsSyncDiskClient.writeFromWasm(off, wasmMemory.buffer, srcPtr, len);
+            } catch {
+              return -9;
+            }
+          },
+          host_sync_disk_flush: () => {
+            if (!opfsSyncDiskClient) return -1;
+            try {
+              return opfsSyncDiskClient.flush();
+            } catch {
+              return -9;
+            }
+          },
+          host_extra_disk_read: (diskId, off, dstPtr, len) => {
+            const c = opfsExtraDiskClients.get(diskId >>> 0);
+            if (!c || !wasmMemory) return -1;
+            try {
+              return c.readIntoWasm(off, wasmMemory.buffer, dstPtr, len);
+            } catch {
+              return -9;
+            }
+          },
+          host_extra_disk_write: (diskId, off, srcPtr, len) => {
+            const c = opfsExtraDiskClients.get(diskId >>> 0);
+            if (!c || !wasmMemory) return -1;
+            try {
+              return c.writeFromWasm(off, wasmMemory.buffer, srcPtr, len);
+            } catch {
+              return -9;
+            }
+          },
+          host_extra_disk_flush: (diskId) => {
+            const c = opfsExtraDiskClients.get(diskId >>> 0);
+            if (!c) return -1;
+            try {
+              return c.flush();
+            } catch {
+              return -9;
+            }
+          },
           host_now_ms: hostNowMs,
         },
       };
@@ -393,28 +496,34 @@ self.onmessage = async (event) => {
         cleanupAndReportStopped();
         return;
       }
-      wasmExports = instance.exports;
+      rawWasmExports = instance.exports;
+      wasmIs64 = Boolean(
+        msg.wasm64 ||
+          (typeof rawWasmExports.vm_is_wasm64_build === "function" &&
+            rawWasmExports.vm_is_wasm64_build() === 1),
+      );
+      wasmExports = wrapWasmExports(rawWasmExports, wasmIs64);
 
       // Isolate this Worker's shadow stack and TLS block inside shared linear memory
       // BEFORE calling any Rust export.
-      if (wasmExports.__stack_pointer && msg.stackTop) {
-        wasmExports.__stack_pointer.value = msg.stackTop >>> 0;
+      if (msg.stackTop) {
+        setStackPointer(rawWasmExports, msg.stackTop, wasmIs64);
       }
-      if (typeof wasmExports.__wasm_init_tls === "function" && msg.tlsPtr) {
-        wasmExports.__wasm_init_tls(msg.tlsPtr >>> 0);
+      if (msg.tlsPtr) {
+        initWasmTls(rawWasmExports, msg.tlsPtr, wasmIs64);
       }
 
       // Grow this Worker's local `__indirect_function_table` to mirror Worker 0's Kirito pool!
       wasmTable =
-        wasmExports.__indirect_function_table instanceof WebAssembly.Table
-          ? wasmExports.__indirect_function_table
+        rawWasmExports.__indirect_function_table instanceof WebAssembly.Table
+          ? rawWasmExports.__indirect_function_table
           : null;
       const reqCap = msg.jitTableCapacity >>> 0;
       const reqBase = msg.jitTableBase >>> 0;
-      const preallocJitEntriesPtr = msg.jitEntriesPtr >>> 0;
+      const preallocJitEntriesPtr = toPtr(msg.jitEntriesPtr);
       if (wasmTable && reqCap > 0 && reqBase > 0 && preallocJitEntriesPtr > 0) {
         try {
-          const localBase = wasmTable.grow(reqCap);
+          const localBase = tableGrow(wasmTable, reqCap, wasmIs64);
           if (localBase === reqBase) {
             jitTableBase = localBase;
             jitTableCapacity = reqCap;
@@ -423,13 +532,13 @@ self.onmessage = async (event) => {
               env: {
                 memory: wasmMemory,
                 jit_table: wasmTable,
-                jit_slow_load: wasmExports.jit_slow_load,
-                jit_slow_store: wasmExports.jit_slow_store,
-                jit_slow_load_v128: wasmExports.jit_slow_load_v128,
-                jit_slow_store_v128: wasmExports.jit_slow_store_v128,
-                jit_interp_one: wasmExports.jit_interp_one,
-                jit_dc_zva: wasmExports.jit_dc_zva,
-                jit_tlb_refill: wasmExports.jit_tlb_refill || (() => 0),
+                jit_slow_load: rawWasmExports.jit_slow_load,
+                jit_slow_store: rawWasmExports.jit_slow_store,
+                jit_slow_load_v128: rawWasmExports.jit_slow_load_v128,
+                jit_slow_store_v128: rawWasmExports.jit_slow_store_v128,
+                jit_interp_one: rawWasmExports.jit_interp_one,
+                jit_dc_zva: rawWasmExports.jit_dc_zva,
+                jit_tlb_refill: rawWasmExports.jit_tlb_refill || (() => (wasmIs64 ? 0n : 0)),
               },
             };
           }
@@ -438,6 +547,22 @@ self.onmessage = async (event) => {
           jitTableCapacity = 0;
           jitEntriesPtr = 0;
           jitEnvImports = null;
+        }
+      }
+
+      if (wasmExports.vm_smp_jit_sync_invalidations) {
+        wasmExports.vm_smp_jit_sync_invalidations(vcpuId >>> 0, generation >>> 0);
+      }
+      if (pendingEarlyKiritoMsgs.length > 0) {
+        const queued = pendingEarlyKiritoMsgs;
+        pendingEarlyKiritoMsgs = [];
+        for (const earlyMsg of queued) {
+          if (stopped) break;
+          if (earlyMsg.type === "kirito-install") {
+            await installKiritoPage(earlyMsg);
+          } else if (earlyMsg.type === "kirito-invalidate") {
+            invalidateKiritoPage(earlyMsg);
+          }
         }
       }
 

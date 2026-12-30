@@ -28,6 +28,19 @@ const kidoWasmSmpPublicSrc = path.join(
   "public",
   "kido_wasm_entry_smp.wasm",
 );
+const kidoWasmSmp64Src = path.join(
+  repoRoot,
+  "target",
+  "wasm64-smp",
+  "wasm64-unknown-unknown",
+  "release",
+  "kido_wasm_entry.wasm",
+);
+const kidoWasmSmp64PublicSrc = path.join(
+  import.meta.dirname,
+  "public",
+  "kido_wasm_entry_smp64.wasm",
+);
 const ghosttyWasmSrc = path.join(
   import.meta.dirname,
   "vendor",
@@ -53,7 +66,19 @@ function kidoWasmPlugin() {
     name: "kido-wasm-assets",
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
-        const pathname = (req.url || "").split("?")[0];
+        const rawUrl = req.url || "/";
+        const qIdx = rawUrl.indexOf("?");
+        const pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+        const query = qIdx >= 0 ? rawUrl.slice(qIdx) : "";
+        if (pathname === "/win11/") {
+          res.statusCode = 302;
+          res.setHeader("Location", `/win11${query}`);
+          res.end();
+          return;
+        }
+        if (pathname === "/win11") {
+          req.url = `/index.html${query}`;
+        }
         const serveWasm = (filePath) => {
           res.setHeader("Content-Type", "application/wasm");
           res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
@@ -79,6 +104,13 @@ function kidoWasmPlugin() {
             return;
           }
         }
+        if (pathname === "/kido_wasm_entry_smp64.wasm") {
+          const found = pickFirstExisting(kidoWasmSmp64Src, kidoWasmSmp64PublicSrc);
+          if (found) {
+            serveWasm(found);
+            return;
+          }
+        }
         if (pathname === "/ghostty-vt.wasm" && fs.existsSync(ghosttyWasmSrc)) {
           serveWasm(ghosttyWasmSrc);
           return;
@@ -99,8 +131,75 @@ function kidoWasmPlugin() {
       if (smpWasm) {
         fs.copyFileSync(smpWasm, path.join(distDir, "kido_wasm_entry_smp.wasm"));
       }
+      const smp64Wasm = pickFirstExisting(kidoWasmSmp64Src, kidoWasmSmp64PublicSrc);
+      if (smp64Wasm) {
+        fs.copyFileSync(smp64Wasm, path.join(distDir, "kido_wasm_entry_smp64.wasm"));
+      }
       if (fs.existsSync(ghosttyWasmSrc)) {
         fs.copyFileSync(ghosttyWasmSrc, path.join(distDir, "ghostty-vt.wasm"));
+      }
+      const indexHtmlPath = path.join(distDir, "index.html");
+      if (fs.existsSync(indexHtmlPath)) {
+        const win11Title = "kido play: Windows 11 ARM64 in your browser";
+        const win11Desc =
+          "Run full Windows 11 Pro ARM64 locally in Chrome with 8 vCPUs, 8 GB Wasm64 memory64 RAM, Edge networking over Wisp, and local OPFS disk. Bring your own ISO.";
+        const win11Url = "https://play.kido.sh/win11";
+        const win11Img = "https://play.kido.sh/og-win11.png?v=010";
+        const win11Alt =
+          "kido play running Windows 11 Pro ARM64 in Chrome showing Task Manager with Google Chrome 159 (Kido Wasm64), 8 live CPU graphs, 8 GB RAM, and live Ethernet traffic";
+        let win11Html = fs.readFileSync(indexHtmlPath, "utf8");
+        win11Html = win11Html
+          .replace(/<title>[^<]*<\/title>/, `<title>${win11Title}</title>`)
+          .replace(
+            /(<meta\s+name="description"\s+content=")[^"]*(">)/,
+            `$1${win11Desc}$2`,
+          )
+          .replace(
+            /(<link\s+rel="canonical"\s+href=")[^"]*(">)/,
+            `$1${win11Url}$2`,
+          )
+          .replace(
+            /(<meta\s+property="og:title"\s+content=")[^"]*(">)/,
+            `$1${win11Title}$2`,
+          )
+          .replace(
+            /(<meta\s+property="og:description"\s+content=")[^"]*(">)/,
+            `$1${win11Desc}$2`,
+          )
+          .replace(
+            /(<meta\s+property="og:url"\s+content=")[^"]*(">)/,
+            `$1${win11Url}$2`,
+          )
+          .replace(
+            /(<meta\s+property="og:image"\s+content=")[^"]*(">)/,
+            `$1${win11Img}$2`,
+          )
+          .replace(
+            /(<meta\s+property="og:image:secure_url"\s+content=")[^"]*(">)/,
+            `$1${win11Img}$2`,
+          )
+          .replace(
+            /(<meta\s+property="og:image:alt"\s+content=")[^"]*(">)/,
+            `$1${win11Alt}$2`,
+          )
+          .replace(
+            /(<meta\s+name="twitter:title"\s+content=")[^"]*(">)/,
+            `$1${win11Title}$2`,
+          )
+          .replace(
+            /(<meta\s+name="twitter:description"\s+content=")[^"]*(">)/,
+            `$1${win11Desc}$2`,
+          )
+          .replace(
+            /(<meta\s+name="twitter:image"\s+content=")[^"]*(">)/,
+            `$1${win11Img}$2`,
+          )
+          .replace(
+            /(<meta\s+name="twitter:image:alt"\s+content=")[^"]*(">)/,
+            `$1${win11Alt}$2`,
+          )
+          .replace(/(href|src)="\.\/assets\//g, `$1="/assets/`);
+        fs.writeFileSync(path.join(distDir, "win11.html"), win11Html);
       }
     },
   };

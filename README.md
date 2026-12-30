@@ -14,7 +14,7 @@ Clean-room, Apache-2.0 full-system ARMv8-A (AArch64) emulator and WebAssembly VM
 - `crates/cli-runner` (`kido-wasm-cli` / `kido-wasm-run`): Native CLI runner supporting cold boot, `--save-snapshot` / `--snapshot-wait`, sub-200ms `--restore-snapshot`, `--pack-disk`, and native `wgpu` Metal execution (`--gpu`).
 - `crates/wasm-entry` (`kido-wasm-entry`): Raw `extern "C"` ABI WebAssembly `cdylib` targeting `wasm32-unknown-unknown` with zero `wasm-bindgen-cli` dependency, integrating warm snapshot restore, cold boot, on-demand disk chunk fetching, Wisp networking, and async WebGPU Metal bridge exports.
 - `demos/metal-demo/`: Portable arm64 Objective-C and Metal 4 compute demo (64x64 `matmul` verification and 24-bit TrueColor Mandelbrot) packaged as a real `.metallib`.
-- `web/`: Cloudflare Pages dark-themed browser playground (`play.kido.sh`) powered by `ghostty-web` (MIT `libghostty` Wasm terminal), WebGPU Metal bridge, OPFS snapshot caching, COOP/COEP/CORP isolation headers, Instant warm-snapshot boot, and Cold Boot mode.
+- `web/`: Cloudflare Pages dark-themed browser playground (`play.kido.sh`) powered by `ghostty-web` (MIT `libghostty` Wasm terminal), WebGPU Metal bridge, OPFS snapshot caching, COOP/COEP/CORP isolation headers, Instant warm-snapshot boot, Cold Boot mode, and a Wasm64 ARM64 UEFI Windows 11 BYO mode ([docs/windows11-arm64.md](docs/windows11-arm64.md)).
 - `worker/`: Optional zero-VPS Cloudflare Workers Wisp v1 TCP relay (`cloudflare:sockets`) with SSRF protection and `Origin`/port allowlists.
 
 ## Hardware Contract

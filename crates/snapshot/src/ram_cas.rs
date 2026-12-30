@@ -31,9 +31,9 @@ use crate::v2::{
     decompress_v2_payload, read_v2_state_only, write_v2_state_only, SNAPSHOT_VERSION_V2,
 };
 use crate::{
-    inspect_snapshot_header, pci_snapshot_flags, read_payload, read_v1_state_only,
+    inspect_snapshot_header, read_payload, read_v1_state_only, state_snapshot_flags,
     write_v1_state_only, BoundedCrcReader, CrcCountingWriter, SnapshotCompression, HEADER_LEN,
-    SNAPSHOT_FLAG_METAL_LIVE, SNAPSHOT_VERSION,
+    SNAPSHOT_VERSION, SUPPORTED_SNAPSHOT_FLAGS,
 };
 
 pub const KWSB_MAGIC: [u8; 4] = *b"KWSB";
@@ -268,7 +268,7 @@ pub fn inspect_lazy_boot_header(bytes: &[u8]) -> Result<LazyBootHeader, String> 
         return Err(format!("unsupported KWSB state version {state_version}"));
     }
     let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-    if (flags & !SNAPSHOT_FLAG_METAL_LIVE) != 0 {
+    if (flags & !SUPPORTED_SNAPSHOT_FLAGS) != 0 {
         return Err(format!("unsupported KWSB flags {flags:#x}"));
     }
     let ram_base = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
@@ -657,7 +657,7 @@ pub fn pack_lazy_snapshot_from_kwsn(
             let (smp_state, ram) =
                 decompress_v2_payload(&hdr, compressed_payload, ram_size, &mut no_reuse)?;
             let nv = smp_state.num_vcpus;
-            let fl = pci_snapshot_flags(&smp_state.pci);
+            let fl = state_snapshot_flags(&smp_state.pci);
             let mut comp_buf = Vec::new();
             let enc = DeflateEncoder::new(&mut comp_buf, Compression::default());
             let mut w = CrcCountingWriter::new(enc);
@@ -688,8 +688,15 @@ pub fn pack_lazy_snapshot_from_kwsn(
                     r.finish_and_verify(hdr.uncompressed_crc32)?;
                     res
                 }
+                SnapshotCompression::Zstd => {
+                    let dec = zstd_native::Decoder::with_buffer(compressed_payload);
+                    let mut r = BoundedCrcReader::new(dec, hdr.uncompressed_len);
+                    let res = read_payload(&mut r, hdr.ram_base, ram_size, hdr.flags, &mut no_reuse)?;
+                    r.finish_and_verify(hdr.uncompressed_crc32)?;
+                    res
+                }
             };
-            let fl = pci_snapshot_flags(&v1_state.pci);
+            let fl = state_snapshot_flags(&v1_state.pci);
             let mut comp_buf = Vec::new();
             let enc = DeflateEncoder::new(&mut comp_buf, Compression::default());
             let mut w = CrcCountingWriter::new(enc);

@@ -60,6 +60,7 @@ struct DiffState {
     sp: u64,
     pc: u64,
     pstate: u64,
+    fpsr: u32,
     v: [u128; 32],
     insn_count: u64,
     exit_reason: u32,
@@ -170,6 +171,7 @@ dv.setUint32(CPU_PTR + 840, 0, true);
 dv.setBigUint64(CPU_PTR + 848, 0n, true);
 dv.setUint32(CPU_PTR + 856, CHAIN_PTR, true);
 dv.setUint32(CPU_PTR + 860, input.jit_epoch, true);
+dv.setUint32(CPU_PTR + 984, input.jit_epoch, true);
 dv.setUint32(CPU_PTR + 864, 0, true);
 dv.setUint32(CPU_PTR + 868, 0, true);
 dv.setUint32(CPU_PTR + 872, input.excl_valid || 0, true);
@@ -390,6 +392,7 @@ process.stdout.write(JSON.stringify({
   sp: dv.getBigUint64(CPU_PTR + 264, true).toString(),
   pc: dv.getBigUint64(CPU_PTR + 272, true).toString(),
   pstate: dv.getBigUint64(CPU_PTR + 280, true).toString(),
+  fpsr: dv.getUint32(CPU_PTR + 868, true),
   v_lo: outVLo,
   v_hi: outVHi,
   insn_count: dv.getBigUint64(CPU_PTR + 800, true).toString(),
@@ -612,6 +615,7 @@ fn parse_diff_state(s: &str) -> DiffState {
         sp: extract_json_str(s, "sp").parse().unwrap(),
         pc: extract_json_str(s, "pc").parse().unwrap(),
         pstate: extract_json_str(s, "pstate").parse().unwrap(),
+        fpsr: extract_json_str(s, "fpsr").parse().unwrap(),
         v,
         insn_count: extract_json_str(s, "insn_count").parse().unwrap(),
         exit_reason: extract_json_str(s, "exit_reason").parse().unwrap(),
@@ -729,6 +733,11 @@ fn assert_diff_exact_ext(
         jit.pstate, cpu_ref.pstate,
         "[{}] PSTATE mismatch: jit=0x{:016x} ref=0x{:016x}",
         name, jit.pstate, cpu_ref.pstate
+    );
+    assert_eq!(
+        jit.fpsr, cpu_ref.fpsr,
+        "[{}] FPSR mismatch: jit=0x{:08x} ref=0x{:08x}",
+        name, jit.fpsr, cpu_ref.fpsr
     );
     for r in 0..32 {
         assert_eq!(
@@ -1002,9 +1011,9 @@ fn diff_memory_sp_fp_cache_page_cross_lse_dc_zva() {
     assert_eq!(jit_mrs.interp_calls, 2); // 1 for MRS (returned 0 & continued!) + 1 for HVC #0 halt sentinel
     assert_eq!(jit_mrs.x[0], 0x8000_0001);
 
-    // Verify `excl_valid=1` routes STR through slow_store, and `CLREX` restores fastpath!
+    // Verify `excl_valid=1` with non-matching granule stays on inline fastpath (0 slow_store) and `CLREX` works!
     let excl_insns = [
-        0xF900_0040, // str x0, [x2] -> excl_valid==1 -> slow_store (which clears excl_valid!)
+        0xF900_0040, // str x0, [x2] -> excl_valid==1, unrelated granule -> stays inline!
         0xD503_3F5F, // clrex
         0xF900_0440, // str x0, [x2, #8] -> excl_valid==0 -> fastpath!
     ];
@@ -1024,7 +1033,7 @@ fn diff_memory_sp_fp_cache_page_cross_lse_dc_zva() {
             continue_interp_mrs: false,
         },
     );
-    assert_eq!(jit_excl.slow_stores, 1);
+    assert_eq!(jit_excl.slow_stores, 0);
 }
 
 // ============================================================================
@@ -1863,7 +1872,7 @@ fn diff_advsimd_widening_pairwise_indexed_scalar_and_fixed_point() {
         0x7E61_D9B4, // ucvtf d20, d13
         0x5EA1_B855, // fcvtzs s21, s2
         0x7EE1_B876, // fcvtzu d22, d3
-        0x5EA1_A857, // fcvtms s23, s2
+        0x5EA1_A857, // fcvtps s23, s2
         // AdvSIMD Vector x Indexed Element (FMUL/FMLA/FMLS)
         0x4F83_9858, // fmul v24.4s, v2.4s, v3.s[2]
         0x0FA3_9059, // fmul v25.2s, v2.2s, v3.s[1]
@@ -2296,4 +2305,521 @@ fn diff_lazy_fcmp_all_conds_and_cset_32bit_alu() {
             true,
         );
     }
+}
+
+#[test]
+fn diff_armv83_pauth_ldraa_pacga_and_ecv_counters() {
+    let insns = [
+        0x9AC5_3083, // pacga x3, x4, x5
+        0xF820_1481, // ldraa x1, [x4, #8]
+        0xF87F_EC82, // ldraa x2, [x4, #-16]!
+        0xF8A0_3C86, // ldrab x6, [x4, #24]!
+        0xD53B_E0C7, // mrs x7, cntvctss_el0
+        0xD53B_E0A8, // mrs x8, cntpctss_el0
+        0x8B02_0029, // add x9, x1, x2
+        0x8B06_0129, // add x9, x9, x6
+    ];
+    for &prepopulate_tlb in &[true, false] {
+        let jit = assert_diff_exact(
+            "armv83_pauth_ldraa_pacga_and_ecv_counters",
+            &insns,
+            |cpu, bus| {
+                cpu.x[3] = 0xDEAD_BEEF;
+                cpu.x[4] = GUEST_RAM_BASE + 0x1_8040;
+                cpu.x[5] = 0x1234_5678;
+                bus.ram[0x1_8030..0x1_8038].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+                bus.ram[0x1_8048..0x1_8050].copy_from_slice(&0x5555_6666_7777_8888u64.to_le_bytes());
+            },
+            |_| {},
+            0x1_8030,
+            32,
+            prepopulate_tlb,
+        );
+        assert_eq!(jit.interp_calls, 1, "all ARMv8.3 PAuth/ECV ops must run natively in Kirito");
+        assert_eq!(jit.x[3], 0);
+        assert_eq!(jit.x[1], 0x5555_6666_7777_8888);
+        assert_eq!(jit.x[2], 0x1111_2222_3333_4444);
+        assert_eq!(jit.x[6], 0x5555_6666_7777_8888);
+        assert_eq!(jit.x[4], GUEST_RAM_BASE + 0x1_8048);
+    }
+}
+
+#[test]
+fn diff_lazy_flags_overwrite_aliased_gpr_no_clobber() {
+    // Regression: a flag-setting ALU op whose destination register `rd` is aliased by the
+    // previous instruction's lazy flags (e.g. `CMP x10, x9` followed by `SUBS x10, x1, x9, lsl #1`)
+    // must clear the prior lazy-flag state before `emit_write_gpr(rd)` so `detach_lazy_if_uses`
+    // does not overwrite `l_fl_lhs`/`l_fl_rhs`/`l_fl_res` with the stale value of `rd`.
+    let insns = [
+        // 1. Shifted SUBS overwriting lhs_local (`x10`) of prior CmpReg
+        0xD341_FC2A, // lsr  x10, x1, #1
+        0xEB09_015F, // cmp  x10, x9
+        0x9A89_3149, // csel x9, x10, x9, lo
+        0xEB09_042A, // subs x10, x1, x9, lsl #1
+        0x8B09_068B, // add  x11, x20, x9, lsl #1
+        0x9A8B_33F5, // csel x21, xzr, x11, lo  (must select x11, never xzr!)
+        0xEB08_015F, // cmp  x10, x8
+        0x9A88_3148, // csel x8, x10, x8, lo
+        0xEB09_043F, // cmp  x1, x9, lsl #1
+        0x9A88_33F7, // csel x23, xzr, x8, lo
+        // 2. Extended SUBS overwriting lhs_local (`x12`) of prior CmpReg
+        0xEB0D_019F, // cmp  x12, x13
+        0xEB2D_442C, // subs x12, x1, w13, uxtw #1
+        0x9A8B_33F6, // csel x22, xzr, x11, lo
+        // 3. Immediate SUBS overwriting res_local (`x14`) of prior SubImm
+        0xF100_05CE, // subs x14, x14, #1
+        0xF100_09CE, // subs x14, x14, #2
+        0x9A9F_17E2, // cset x2, eq
+        // 4. Shifted ANDS overwriting lhs_local (`x15`) of prior CmpImm
+        0xF100_05FF, // cmp  x15, #1
+        0xEA03_002F, // ands x15, x1, x3
+        0x9A9F_17E4, // cset x4, eq
+    ];
+    for &(x1, x9, x8, x20) in &[
+        (20u64, 8u64, 4u64, 0x1000_0000u64),
+        (16u64, 7u64, 2u64, 0x2000_0000u64),
+        (10u64, 5u64, 1u64, 0x3000_0000u64),
+        (12u64, 4u64, 4u64, 0x4000_0000u64),
+    ] {
+        let jit = assert_diff_exact(
+            "lazy_flags_overwrite_aliased_gpr",
+            &insns,
+            |cpu, _| {
+                cpu.x[1] = x1;
+                cpu.x[3] = 0;
+                cpu.x[8] = x8;
+                cpu.x[9] = x9;
+                cpu.x[12] = 3;
+                cpu.x[13] = 5;
+                cpu.x[14] = 3;
+                cpu.x[15] = 7;
+                cpu.x[20] = x20;
+            },
+            |_| {},
+            0,
+            0,
+            true,
+        );
+        assert_ne!(jit.x[21], 0, "csel x21 must select non-null x11 when x1 >= (x9 << 1)");
+    }
+}
+
+#[test]
+fn diff_excl_monitor_unrelated_and_same_granule_writes() {
+    // Verify that an active exclusive monitor (`LDXR`) survives unrelated writes (STR/STP/CAS/STLR)
+    // inline without `$SlowMemExit` traps, and is cleared when a write overlaps the same 64B granule
+    // (including a 16-byte STP straddling the granule boundary).
+    let insns = [
+        // Case 1: LDXR [x1] (granule 0x00), write to unrelated granules (0x40, 0x80), then STXR [x1] -> MUST succeed (w5 == 0)
+        0xC85F_7C22, // ldxr x2, [x1]
+        0xF900_006A, // str  x10, [x3]          (unrelated granule +0x40)
+        0xA900_2C6B, // stp  x11, x11, [x3, #0] (unrelated granule +0x40)
+        0xC8E4_7C6B, // casa x4, x11, [x3]      (unrelated granule +0x40)
+        0xC89F_FC6C, // stlr x12, [x3]          (unrelated granule +0x40)
+        0xC805_7C2D, // stxr w5, x13, [x1]      -> w5 = 0, [x1] = x13
+        // Case 2: LDXR [x1] (granule 0x00), write to same granule [x1, #8], then STXR [x1] -> MUST fail (w6 == 1)
+        0xC85F_7C27, // ldxr x7, [x1]
+        0xF900_042E, // str  x14, [x1, #8]      (same 64B granule!)
+        0xC806_7C2F, // stxr w6, x15, [x1]      -> w6 = 1, [x1] unchanged
+        // Case 3: LDXR [x3] (granule 0x40), unaligned STP at [x1, #56] straddling into 0x40 -> MUST clear excl (w8 == 1)
+        0xC85F_7C69, // ldxr x9, [x3]
+        0xA903_A82E, // stp  x14, x10, [x1, #56] (bytes 56..71 -> straddles into 0x40!)
+        0xC808_7C6F, // stxr w8, x15, [x3]      -> w8 = 1
+    ];
+    let jit = assert_diff_exact(
+        "excl_monitor_unrelated_and_same_granule_writes",
+        &insns,
+        |cpu, bus| {
+            let base = GUEST_RAM_BASE + 0x1_8000;
+            cpu.x[1] = base;
+            cpu.x[3] = base + 0x40;
+            cpu.x[4] = 0x2222;
+            cpu.x[10] = 0x1111;
+            cpu.x[11] = 0x2222;
+            cpu.x[12] = 0x3333;
+            cpu.x[13] = 0xAAAA_BBBB;
+            cpu.x[14] = 0xCCCC_DDDD;
+            cpu.x[15] = 0xEEEE_FFFF;
+            bus.ram[0x1_8000..0x1_8008].copy_from_slice(&0x1234u64.to_le_bytes());
+            bus.ram[0x1_8040..0x1_8048].copy_from_slice(&0x5678u64.to_le_bytes());
+        },
+        |opts| {
+            opts.side_exit_slow_mem = true;
+        },
+        0x1_8000,
+        128,
+        true,
+    );
+    assert_eq!(jit.x[5], 0, "unrelated writes must not clear active exclusive monitor");
+    assert_eq!(jit.x[6], 1, "same-granule write must clear active exclusive monitor");
+    assert_eq!(jit.x[8], 1, "straddling STP into monitored granule must clear exclusive monitor");
+    assert_eq!(jit.interp_calls, 1, "all writes must stay inline without slow-mem fallback");
+}
+
+#[test]
+fn diff_sha256_crypto_fips180_4_and_message_schedule() {
+    // Full NIST FIPS 180-4 SHA-256 single-block hash of "abc" using ARMv8 SHA256H, SHA256H2,
+    // SHA256SU0, and SHA256SU1 inside a Kirito-compiled page (verifies zero interp fallbacks).
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let enc_add4s = |rd: u32, rn: u32, rm: u32| 0x4EA0_8400 | (rm << 16) | (rn << 5) | rd;
+    let enc_mov16b = |rd: u32, rn: u32| 0x4EA0_1C00 | (rn << 16) | (rn << 5) | rd;
+    let enc_sha256h = |rd: u32, rn: u32, rm: u32| 0x5E00_4000 | (rm << 16) | (rn << 5) | rd;
+    let enc_sha256h2 = |rd: u32, rn: u32, rm: u32| 0x5E00_5000 | (rm << 16) | (rn << 5) | rd;
+    let enc_sha256su0 = |rd: u32, rn: u32| 0x5E28_2800 | (rn << 5) | rd;
+    let enc_sha256su1 = |rd: u32, rn: u32, rm: u32| 0x5E00_6000 | (rm << 16) | (rn << 5) | rd;
+    let enc_ldrq_post16 = |rt: u32, rn: u32| 0x3CC1_0400 | (rn << 5) | rt; // ldr qt, [xn], #16
+
+    // State in v0 (abcd), v1 (efgh); initial state saved in v10, v11; W[0..15] in v2,v3,v4,v5.
+    // x1 points to K[0..64] in guest RAM.
+    let mut insns: Vec<u32> = Vec::new();
+    insns.push(enc_mov16b(10, 0));
+    insns.push(enc_mov16b(11, 1));
+    let wregs = [2u32, 3, 4, 5];
+    for grp in 0..16usize {
+        let w = wregs[grp & 3];
+        insns.push(enc_ldrq_post16(6, 1)); // ldr q6, [x1], #16 (K[grp*4..+4])
+        insns.push(enc_add4s(6, 6, w));    // add v6.4s, v6.4s, w.4s
+        insns.push(enc_mov16b(7, 0));      // mov v7.16b, v0.16b (old abcd)
+        insns.push(enc_sha256h(0, 1, 6));  // sha256h q0, q1, v6.4s
+        insns.push(enc_sha256h2(1, 7, 6)); // sha256h2 q1, q7, v6.4s
+        if grp < 12 {
+            let w_next1 = wregs[(grp + 1) & 3];
+            let w_next2 = wregs[(grp + 2) & 3];
+            let w_next3 = wregs[(grp + 3) & 3];
+            insns.push(enc_sha256su0(w, w_next1));
+            insns.push(enc_sha256su1(w, w_next2, w_next3));
+        }
+    }
+    insns.push(enc_add4s(0, 0, 10));
+    insns.push(enc_add4s(1, 1, 11));
+
+    let pack4 = |w: [u32; 4]| -> u128 {
+        (w[0] as u128) | ((w[1] as u128) << 32) | ((w[2] as u128) << 64) | ((w[3] as u128) << 96)
+    };
+    let jit = assert_diff_exact(
+        "sha256_fips180_4_abc",
+        &insns,
+        |cpu, bus| {
+            let k_off = 0x1_8000usize;
+            for (i, &kv) in K.iter().enumerate() {
+                bus.ram[k_off + i * 4..k_off + i * 4 + 4].copy_from_slice(&kv.to_le_bytes());
+            }
+            cpu.x[1] = GUEST_RAM_BASE + k_off as u64;
+            cpu.v[0] = pack4([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a]);
+            cpu.v[1] = pack4([0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+            // Padded "abc": 0x61626380, zeros..., length = 24 bits in W[15]
+            cpu.v[2] = pack4([0x61626380, 0, 0, 0]);
+            cpu.v[3] = 0;
+            cpu.v[4] = 0;
+            cpu.v[5] = pack4([0, 0, 0, 24]);
+        },
+        |_| {},
+        0,
+        0,
+        true,
+    );
+    let expected_v0 = pack4([0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223]);
+    let expected_v1 = pack4([0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad]);
+    assert_eq!(jit.v[0], expected_v0, "SHA-256 digest words 0..3 mismatch");
+    assert_eq!(jit.v[1], expected_v1, "SHA-256 digest words 4..7 mismatch");
+    assert_eq!(jit.interp_calls, 1, "all SHA256* instructions must execute natively in Kirito");
+}
+
+#[test]
+fn diff_advsimd_sat_add_sub_fpsr_qc_tbl_tbx_ushl_sshl_ld1r() {
+    // 1. Non-saturating UQADD/SQADD/UQSUB/SQSUB (including upper-64-bit decoy values on .8B/.4H
+    //    that MUST NOT trigger FPSR.QC when Q=0!).
+    let non_sat_insns = [
+        0x2E21_0C02, // uqadd v2.8b, v0.8b, v1.8b
+        0x0E21_0C03, // sqadd v3.8b, v0.8b, v1.8b
+        0x2E21_2C04, // uqsub v4.8b, v0.8b, v1.8b
+        0x0E21_2C05, // sqsub v5.8b, v0.8b, v1.8b
+        0x2E61_0C06, // uqadd v6.4h, v0.4h, v1.4h
+        0x0E61_0C07, // sqadd v7.4h, v0.4h, v1.4h
+        0x2E61_2C08, // uqsub v8.4h, v0.4h, v1.4h
+        0x0E61_2C09, // sqsub v9.4h, v0.4h, v1.4h
+    ];
+    let jit_ns = assert_diff_exact(
+        "advsimd_sat_non_saturating_q0_decoy",
+        &non_sat_insns,
+        |cpu, _| {
+            // Low 64 bits: small non-saturating positive values (v0 >= v1, sum <= 127).
+            // High 64 bits: 0xFF / 0x80 decoys that WOULD saturate if Q=0 masking failed!
+            let lo0 = u64::from_le_bytes([40, 50, 60, 30, 20, 10, 5, 100]);
+            let lo1 = u64::from_le_bytes([10, 15, 20, 10, 5, 2, 1, 20]);
+            cpu.v[0] = (lo0 as u128) | ((0xFFFF_8080_7F7F_00FFu128) << 64);
+            cpu.v[1] = (lo1 as u128) | ((0xFFFF_8080_7F7F_00FFu128) << 64);
+        },
+        |_| {},
+        0,
+        0,
+        true,
+    );
+    assert_eq!(jit_ns.fpsr & (1 << 27), 0, "Q=0 upper-half decoys must not set FPSR.QC");
+    assert_eq!(jit_ns.interp_calls, 1);
+
+    // 2. Saturating UQADD/SQADD/UQSUB/SQSUB (.8B/.16B/.4H/.8H), multi-reg TBL/TBX (1..4 regs,
+    //    wrap-around {v30,v31,v0,v1}, rd aliasing), USHL/SSHL (all sizes + boundary shifts
+    //    including -128, -64, -8, -1, 0, 1, 7, 8, 63, 64, 127), and LD1R (all sizes & post-index).
+    let enc_tbl = |q: u32, len_m1: u32, tbx: u32, rm: u32, rn: u32, rd: u32| {
+        0x0E00_0000 | (q << 30) | (rm << 16) | (len_m1 << 13) | (tbx << 12) | (rn << 5) | rd
+    };
+    let enc_shl = |q: u32, u: u32, size: u32, rm: u32, rn: u32, rd: u32| {
+        0x0E20_4400 | (q << 30) | (u << 29) | (size << 22) | (rm << 16) | (rn << 5) | rd
+    };
+    let enc_ld1r = |q: u32, post: u32, rm: u32, size: u32, rn: u32, rt: u32| {
+        0x0D40_C000 | (q << 30) | (post << 23) | (rm << 16) | (size << 10) | (rn << 5) | rt
+    };
+
+    let insns = [
+        // Saturating add/sub (16B / 8H) -> triggers FPSR.QC
+        0x6E21_0C02, // uqadd v2.16b, v0.16b, v1.16b
+        0x4E21_0C03, // sqadd v3.16b, v0.16b, v1.16b
+        0x6E21_2C04, // uqsub v4.16b, v0.16b, v1.16b
+        0x4E21_2C05, // sqsub v5.16b, v0.16b, v1.16b
+        0x6E61_0C06, // uqadd v6.8h, v0.8h, v1.8h
+        0x4E61_0C07, // sqadd v7.8h, v0.8h, v1.8h
+        0x6E61_2C08, // uqsub v8.8h, v0.8h, v1.8h
+        0x4E61_2C09, // sqsub v9.8h, v0.8h, v1.8h
+        // TBL / TBX 1..4 regs, including {v30,v31,v0,v1} wrap-around and rd==rm / rd==rn aliasing
+        enc_tbl(1, 0, 1, 10, 30, 11), // tbx v11.16b, {v30.16b}, v10.16b
+        enc_tbl(1, 1, 0, 10, 30, 12), // tbl v12.16b, {v30.16b, v31.16b}, v10.16b
+        enc_tbl(0, 2, 0, 10, 30, 13), // tbl v13.8b,  {v30, v31, v0}, v10.8b
+        enc_tbl(1, 3, 0, 10, 30, 14), // tbl v14.16b, {v30, v31, v0, v1}, v10.16b
+        enc_tbl(1, 3, 1, 10, 30, 15), // tbx v15.16b, {v30, v31, v0, v1}, v10.16b
+        enc_tbl(1, 1, 0, 16, 30, 16), // tbl v16.16b, {v30, v31}, v16.16b (rd == rm!)
+        // USHL / SSHL across all sizes (8B, 16B, 4H, 8H, 2S, 4S, 2D)
+        enc_shl(0, 1, 0, 18, 17, 19), // ushl v19.8b,  v17.8b,  v18.8b
+        enc_shl(1, 1, 0, 18, 17, 20), // ushl v20.16b, v17.16b, v18.16b
+        enc_shl(1, 0, 0, 18, 17, 21), // sshl v21.16b, v17.16b, v18.16b
+        enc_shl(0, 1, 1, 18, 17, 22), // ushl v22.4h,  v17.4h,  v18.4h
+        enc_shl(1, 0, 1, 18, 17, 23), // sshl v23.8h,  v17.8h,  v18.8h
+        enc_shl(1, 1, 2, 18, 17, 24), // ushl v24.4s,  v17.4s,  v18.4s
+        enc_shl(1, 0, 2, 18, 17, 25), // sshl v25.4s,  v17.4s,  v18.4s
+        enc_shl(1, 1, 3, 28, 17, 26), // ushl v26.2d,  v17.2d,  v28.2d
+        enc_shl(1, 0, 3, 28, 17, 27), // sshl v27.2d,  v17.2d,  v28.2d
+        enc_shl(1, 0, 3, 29, 17, 29), // sshl v29.2d,  v17.2d,  v29.2d (-128 / +64 edge, rd==rm!)
+        // LD1R (8B, 16B+post imm, 8H+post reg, 4S, 1D, 2D+post imm)
+        enc_ld1r(0, 0, 0, 0, 1, 2),   // ld1r {v2.8b}, [x1]
+        enc_ld1r(1, 1, 31, 0, 1, 3),  // ld1r {v3.16b}, [x1], #1
+        enc_ld1r(1, 1, 2, 1, 1, 4),   // ld1r {v4.8h}, [x1], x2
+        enc_ld1r(1, 0, 0, 2, 1, 5),   // ld1r {v5.4s}, [x1]
+        enc_ld1r(0, 0, 0, 3, 1, 6),   // ld1r {v6.1d}, [x1]
+        enc_ld1r(1, 1, 31, 3, 1, 7),  // ld1r {v7.2d}, [x1], #8
+    ];
+
+    let jit = assert_diff_exact(
+        "advsimd_sat_tbl_tbx_ushl_sshl_ld1r",
+        &insns,
+        |cpu, bus| {
+            cpu.v[0] = u128::from_le_bytes([
+                0xFF, 0x80, 0x7F, 0x00, 0x01, 0xFE, 0x40, 0xC0,
+                0x10, 0xF0, 0x7F, 0x80, 0x00, 0xFF, 0x55, 0xAA,
+            ]);
+            cpu.v[1] = u128::from_le_bytes([
+                0x02, 0x80, 0x05, 0x01, 0xFF, 0x03, 0x40, 0xC0,
+                0x20, 0x20, 0x01, 0x81, 0x01, 0x01, 0xAA, 0x55,
+            ]);
+            cpu.v[30] = u128::from_le_bytes([
+                0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+            ]);
+            cpu.v[31] = u128::from_le_bytes([
+                0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
+            ]);
+            // TBL/TBX index vector hitting every boundary (0, 15, 16, 31, 32, 47, 48, 63, 64, 127, 128, 255)
+            let tbl_idx = u128::from_le_bytes([
+                0, 15, 16, 31, 32, 47, 48, 63, 64, 65, 127, 128, 200, 240, 254, 255,
+            ]);
+            cpu.v[10] = tbl_idx;
+            cpu.v[11] = 0xDEAD_BEEF_CAFE_BABE_1122_3344_5566_7788u128;
+            cpu.v[15] = 0x9988_7766_5544_3322_1100_FFEE_DDCC_BBAAu128;
+            cpu.v[16] = tbl_idx;
+            // USHL/SSHL source data (both negative and positive values across all lane widths)
+            cpu.v[17] = u128::from_le_bytes([
+                0x81, 0x7E, 0xF0, 0x0F, 0xAA, 0x55, 0x80, 0xFF,
+                0x01, 0xFE, 0x93, 0x6C, 0xC5, 0x3A, 0x80, 0x7F,
+            ]);
+            // Signed byte shifts covering -128, -32, -16, -8, -7, -1, 0, 1, 7, 8, 15, 16, 31, 32, 63, 127
+            cpu.v[18] = u128::from_le_bytes([
+                (-128i8) as u8, (-32i8) as u8, (-16i8) as u8, (-8i8) as u8,
+                (-7i8) as u8, (-1i8) as u8, 0u8, 1u8,
+                7u8, 8u8, 15u8, 16u8,
+                31u8, 32u8, 63u8, 127u8,
+            ]);
+            // 2D shifts: lane0 = -63 (0xC1), lane1 = +5; and v29: lane0 = -128 (0x80), lane1 = +64 (0x40)
+            cpu.v[28] = (0xFFFF_FFFF_FFFF_FFC1u64 as u128) | ((0x0000_0000_0000_0005u64 as u128) << 64);
+            cpu.v[29] = (0x0000_0000_0000_0080u64 as u128) | ((0x0000_0000_0000_0040u64 as u128) << 64);
+
+            let data_off = 0x1_9000usize;
+            for i in 0..32usize {
+                bus.ram[data_off + i] = (0xA0 + i) as u8;
+            }
+            cpu.x[1] = GUEST_RAM_BASE + data_off as u64;
+            cpu.x[2] = 5;
+        },
+        |_| {},
+        0,
+        0,
+        true,
+    );
+    assert_ne!(jit.fpsr & (1 << 27), 0, "saturating ops must set FPSR.QC");
+    assert_eq!(jit.interp_calls, 1, "all lowered AdvSIMD ops and LD1R must stay native");
+}
+
+#[test]
+fn diff_advsimd_extended_three_same_diff_misc_shift_and_indexed() {
+    let enc_3same = |q: u32, u: u32, size: u32, rm: u32, op: u32, rn: u32, rd: u32| -> u32 {
+        0x0E20_0400 | (q << 30) | (u << 29) | (size << 22) | (rm << 16) | (op << 11) | (rn << 5) | rd
+    };
+    let enc_3diff = |q: u32, u: u32, size: u32, rm: u32, op: u32, rn: u32, rd: u32| -> u32 {
+        0x0E20_0000 | (q << 30) | (u << 29) | (size << 22) | (rm << 16) | (op << 12) | (rn << 5) | rd
+    };
+    let enc_2misc = |q: u32, u: u32, size: u32, op: u32, rn: u32, rd: u32| -> u32 {
+        0x0E20_0800 | (q << 30) | (u << 29) | (size << 22) | (op << 12) | (rn << 5) | rd
+    };
+    let enc_shimm = |q: u32, u: u32, immh: u32, immb: u32, op: u32, rn: u32, rd: u32| -> u32 {
+        0x0F00_0400 | (q << 30) | (u << 29) | (immh << 19) | (immb << 16) | (op << 11) | (rn << 5) | rd
+    };
+    let enc_idx_h = |q: u32, u: u32, rm: u32, idx: u32, op: u32, rn: u32, rd: u32| -> u32 {
+        let h = (idx >> 2) & 1;
+        let l = (idx >> 1) & 1;
+        let m = idx & 1;
+        0x0F40_0000 | (q << 30) | (u << 29) | (l << 21) | (m << 20) | ((rm & 0xF) << 16) | (op << 12) | (h << 11) | (rn << 5) | rd
+    };
+    let enc_idx_s = |q: u32, u: u32, rm: u32, idx: u32, op: u32, rn: u32, rd: u32| -> u32 {
+        let h = (idx >> 1) & 1;
+        let l = idx & 1;
+        0x0F80_0000 | (q << 30) | (u << 29) | (l << 21) | (rm << 16) | (op << 12) | (h << 11) | (rn << 5) | rd
+    };
+
+    // Part A: FP three-same, pairwise FP, FP two-reg misc (with NaN, -0.0, +/-Inf, +/-large, normal)
+    let fp_insns = [
+        enc_3same(1, 0, 0, 1, 0b11000, 0, 2),  // fmaxnm  v2.4s, v0.4s, v1.4s
+        enc_3same(1, 0, 2, 1, 0b11000, 0, 3),  // fminnm  v3.4s, v0.4s, v1.4s
+        enc_3same(1, 1, 2, 1, 0b11010, 0, 4),  // fabd    v4.4s, v0.4s, v1.4s
+        enc_3same(1, 1, 0, 1, 0b11101, 0, 5),  // facge   v5.4s, v0.4s, v1.4s
+        enc_3same(1, 1, 2, 1, 0b11101, 0, 6),  // facgt   v6.4s, v0.4s, v1.4s
+        enc_3same(1, 0, 0, 1, 0b11111, 0, 7),  // frecps  v7.4s, v0.4s, v1.4s
+        enc_3same(1, 0, 2, 1, 0b11111, 0, 8),  // frsqrts v8.4s, v0.4s, v1.4s
+        enc_3same(1, 1, 0, 1, 0b11010, 0, 9),  // faddp   v9.4s, v0.4s, v1.4s
+        enc_3same(0, 1, 0, 1, 0b11110, 0, 10), // fmaxp   v10.2s, v0.2s, v1.2s
+        enc_3same(1, 1, 2, 1, 0b11110, 0, 11), // fminp   v11.4s, v0.4s, v1.4s
+        enc_3same(1, 1, 0, 1, 0b11000, 0, 12), // fmaxnmp v12.4s, v0.4s, v1.4s
+        enc_3same(1, 1, 3, 15, 0b11000, 14, 13), // fminnmp v13.2d, v14.2d, v15.2d
+        enc_2misc(1, 0, 0, 0b11101, 16, 17),   // scvtf   v17.4s, v16.4s
+        enc_2misc(1, 1, 0, 0b11101, 16, 18),   // ucvtf   v18.4s, v16.4s
+        enc_2misc(1, 0, 1, 0b11101, 16, 19),   // scvtf   v19.2d, v16.2d
+        enc_2misc(1, 1, 1, 0b11101, 16, 20),   // ucvtf   v20.2d, v16.2d
+        enc_2misc(1, 0, 2, 0b11011, 0, 21),    // fcvtzs  v21.4s, v0.4s
+        enc_2misc(1, 1, 2, 0b11011, 0, 22),    // fcvtzu  v22.4s, v0.4s
+        enc_2misc(1, 0, 0, 0b11010, 0, 23),    // fcvtns  v23.4s, v0.4s
+        enc_2misc(1, 1, 2, 0b11010, 0, 24),    // fcvtpu  v24.4s, v0.4s
+        enc_2misc(1, 0, 1, 0b11011, 14, 25),   // fcvtms  v25.2d, v14.2d
+        enc_2misc(1, 0, 2, 0b11000, 0, 26),    // frintp  v26.4s, v0.4s
+        enc_2misc(1, 0, 0, 0b11001, 0, 27),    // frintm  v27.4s, v0.4s
+        enc_2misc(1, 0, 2, 0b11001, 0, 28),    // frintz  v28.4s, v0.4s
+        enc_2misc(1, 0, 2, 0b01100, 0, 29),    // fcmgt   v29.4s, v0.4s, #0.0
+        enc_2misc(1, 1, 2, 0b01101, 0, 30),    // fcmle   v30.4s, v0.4s, #0.0
+        enc_2misc(1, 0, 1, 0b10111, 0, 31),    // fcvtl2  v31.2d, v0.4s
+        enc_2misc(1, 0, 1, 0b10110, 14, 31),   // fcvtn2  v31.4s, v14.2d
+    ];
+    let jit_fp = assert_diff_exact(
+        "advsimd_extended_fp_ops",
+        &fp_insns,
+        |cpu, _| {
+            let f0 = [0.0f32.to_bits(), (-0.0f32).to_bits(), (-3.5f32).to_bits(), 2.5f32.to_bits()];
+            let f1 = [f32::INFINITY.to_bits(), 2.5f32.to_bits(), f32::INFINITY.to_bits(), 7.25f32.to_bits()];
+            cpu.v[0] = (f0[0] as u128) | ((f0[1] as u128) << 32) | ((f0[2] as u128) << 64) | ((f0[3] as u128) << 96);
+            cpu.v[1] = (f1[0] as u128) | ((f1[1] as u128) << 32) | ((f1[2] as u128) << 64) | ((f1[3] as u128) << 96);
+            cpu.v[14] = ((-4.25f64).to_bits() as u128) | ((f64::NAN.to_bits() as u128) << 64);
+            cpu.v[15] = ((9.75f64).to_bits() as u128) | (((-1.5f64).to_bits() as u128) << 64);
+            cpu.v[16] = 0xFFFF_FFFF_8000_0000_7FFF_FFFF_0000_002Au128;
+        },
+        |_| {},
+        0,
+        0,
+        true,
+    );
+    assert_eq!(jit_fp.v[25] as u64 as i64, -5, "FCVTMS(-4.25) must round toward -inf to -5");
+    assert_eq!((jit_fp.v[24] >> 96) as u32, 3, "FCVTPU(2.5) must round toward +inf to 3");
+    assert_eq!(f32::from_bits(jit_fp.v[7] as u32), 2.0f32, "FRECPS(0.0, +inf) must return 2.0");
+    assert_eq!(f32::from_bits(jit_fp.v[8] as u32), 1.5f32, "FRSQRTS(0.0, +inf) must return 1.5");
+    assert_eq!(jit_fp.interp_calls, 1, "all lowered FP AdvSIMD ops must stay native");
+
+    // Part B: Integer three-same, three-diff, shift-imm, narrowing, indexed
+    let int_insns = [
+        enc_3same(1, 0, 0, 1, 0b00000, 0, 2),  // shadd   v2.16b, v0.16b, v1.16b
+        enc_3same(1, 1, 0, 1, 0b00000, 0, 3),  // uhadd   v3.16b, v0.16b, v1.16b
+        enc_3same(1, 0, 1, 1, 0b00010, 0, 4),  // srhadd  v4.8h,  v0.8h,  v1.8h
+        enc_3same(1, 1, 0, 1, 0b00010, 0, 5),  // urhadd  v5.16b, v0.16b, v1.16b
+        enc_3same(1, 0, 0, 1, 0b01110, 0, 6),  // sabd    v6.16b, v0.16b, v1.16b
+        enc_3same(1, 1, 1, 1, 0b01111, 0, 7),  // uaba    v7.8h,  v0.8h,  v1.8h
+        enc_3same(1, 0, 2, 1, 0b10111, 0, 8),  // addp    v8.4s,  v0.4s,  v1.4s
+        enc_3same(0, 1, 1, 1, 0b10100, 0, 9),  // umaxp   v9.4h,  v0.4h,  v1.4h
+        enc_3same(1, 0, 0, 1, 0b10101, 0, 10), // sminp   v10.16b, v0.16b, v1.16b
+        enc_3same(1, 1, 1, 1, 0b10110, 0, 11), // sqrdmulh v11.8h, v0.8h, v1.8h (triggers FPSR.QC!)
+        enc_3diff(0, 0, 0, 1, 0b0000, 0, 12),  // saddl   v12.8h, v0.8b, v1.8b
+        enc_3diff(1, 1, 0, 1, 0b0001, 12, 13), // uaddw2  v13.8h, v12.8h, v1.16b
+        enc_3diff(1, 0, 1, 1, 0b0111, 0, 14),  // sabdl2  v14.4s, v0.8h, v1.8h
+        enc_3diff(0, 1, 1, 1, 0b0101, 0, 14),  // uabal   v14.4s, v0.4h, v1.4h
+        enc_3diff(1, 1, 0, 1, 0b0100, 0, 15),  // raddhn2 v15.16b, v0.8h, v1.8h
+        enc_3diff(0, 0, 1, 1, 0b0110, 0, 16),  // subhn   v16.4h, v0.4s, v1.4s
+        enc_2misc(1, 1, 0, 0b10011, 0, 17),    // shll2   v17.8h, v0.16b, #8
+        enc_2misc(0, 0, 0, 0b10100, 0, 18),    // sqxtn   v18.8b, v0.8h
+        enc_2misc(1, 1, 0, 0b10100, 1, 18),    // uqxtn2  v18.16b, v1.8h
+        enc_2misc(0, 1, 1, 0b10010, 0, 19),    // sqxtun  v19.4h, v0.4s
+        enc_shimm(0, 1, 0b0001, 0, 0b10100, 0, 20), // uxtl  v20.8h, v0.8b (ushll #0)
+        enc_shimm(1, 0, 0b0010, 3, 0b10100, 0, 21), // sshll2 v21.4s, v0.8h, #3
+        enc_shimm(0, 0, 0b0001, 5, 0b10000, 0, 22), // shrn  v22.8b, v0.8h, #3
+        enc_shimm(1, 0, 0b0001, 4, 0b10001, 1, 22), // rshrn2 v22.16b, v1.8h, #4
+        enc_shimm(0, 1, 0b0001, 4, 0b10011, 0, 23), // uqrshrn v23.8b, v0.8h, #4
+        enc_shimm(1, 0, 0b0010, 6, 0b10011, 0, 24), // sqrshrn2 v24.8h, v0.4s, #10
+        enc_shimm(1, 1, 0b0001, 0, 0b00100, 0, 25), // urshr v25.16b, v0.16b, #8 (shift==esize!)
+        enc_shimm(1, 0, 0b0001, 0, 0b00100, 0, 26), // srshr v26.16b, v0.16b, #8 (shift==esize!)
+        enc_shimm(1, 0, 0b0010, 5, 0b00110, 0, 27), // srsra v27.8h, v0.8h, #11
+        enc_shimm(1, 1, 0b0100, 3, 0b01010, 0, 28), // sli   v28.4s, v0.4s, #3
+        enc_shimm(1, 1, 0b0100, 5, 0b01000, 1, 28), // sri   v28.4s, v1.4s, #27
+        enc_shimm(1, 1, 0b1000, 0, 0b01000, 1, 28), // sri   v28.2d, v1.2d, #64 (shift==esize!)
+        enc_idx_h(1, 0, 1, 5, 0b1000, 0, 29),       // mul   v29.8h, v0.8h, v1.h[5] (odd M=1!)
+        enc_idx_h(1, 1, 1, 3, 0b0000, 0, 29),       // mla   v29.8h, v0.8h, v1.h[3]
+        enc_idx_s(1, 0, 1, 2, 0b1010, 0, 30),       // smull2 v30.2d, v0.4s, v1.s[2]
+        enc_idx_h(1, 0, 1, 1, 0b1101, 0, 31),       // sqrdmulh v31.8h, v0.8h, v1.h[1]
+    ];
+    let jit_int = assert_diff_exact(
+        "advsimd_extended_int_ops",
+        &int_insns,
+        |cpu, _| {
+            // Includes -32768 (0x8000) in lane 0 of both v0 and v1 to test SQRDMULH saturation!
+            cpu.v[0] = u128::from_le_bytes([
+                0x00, 0x80, 0xFF, 0x7F, 0x01, 0x80, 0xFE, 0xFF,
+                0x80, 0x00, 0x7F, 0xFF, 0x55, 0xAA, 0xFF, 0xFF,
+            ]);
+            cpu.v[1] = u128::from_le_bytes([
+                0x00, 0x80, 0x01, 0x80, 0xFF, 0x7F, 0x02, 0x00,
+                0xFF, 0xFF, 0x80, 0x80, 0xAA, 0x55, 0x01, 0xFE,
+            ]);
+            cpu.v[7] = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
+            cpu.v[15] = 0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0u128;
+            cpu.v[24] = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128;
+            cpu.v[27] = 0x0001_FFFF_7FFF_8000_0002_FFFE_1234_5678u128;
+            cpu.v[28] = 0xAAAA_BBBB_CCCC_DDDD_EEEE_FFFF_1111_2222u128;
+        },
+        |_| {},
+        0,
+        0,
+        true,
+    );
+    assert_ne!(jit_int.fpsr & (1 << 27), 0, "saturating SQRDMULH/SQXTN/UQRSHRN must set FPSR.QC");
+    assert_eq!(jit_int.interp_calls, 1, "all lowered integer AdvSIMD ops must stay native");
 }

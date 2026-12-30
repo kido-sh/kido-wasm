@@ -79,7 +79,10 @@ pub struct ExclusiveMonitor {
 }
 
 /// Maximum cached inactive ASID TLB + JIT-chain banks per vCPU for zero-flush KPTI switches.
-const MAX_SAVED_ASID_BANKS: usize = 6;
+#[cfg(target_pointer_width = "64")]
+const MAX_SAVED_ASID_BANKS: usize = 16;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_SAVED_ASID_BANKS: usize = 12;
 /// Direct-mapped per-entry PA heat table size (65,536 entries).
 const JIT_ENTRY_HEAT_SIZE: usize = 65_536;
 const JIT_ENTRY_HEAT_MASK: usize = JIT_ENTRY_HEAT_SIZE - 1;
@@ -165,7 +168,7 @@ pub struct Cpu {
     pub tlb_page_size: usize,
     pub tlb_page_mask: u64,
     /// Last observed guest RAM linear memory pointer (flushes Fast-TLB if RAM base ever changes).
-    pub last_ram_base_ptr: u32,
+    pub last_ram_base_ptr: usize,
     /// Last observed guest physical RAM base address (used to decode `excl_host_granule`).
     pub last_ram_base: u64,
     /// Single-page instruction fetch cache (16 KiB under XNU; clamped to 4 KiB if a sibling 4K page has JIT).
@@ -198,9 +201,20 @@ pub struct Cpu {
     /// When true, skip profiling/enqueueing new cold pages while still running compiled JIT code.
     pub jit_compile_paused: bool,
     pub jit_epoch: u32,
+    pub jit_kernel_epoch: u32,
     pub next_jit_epoch: u32,
+    pub next_jit_kernel_epoch: u32,
+    /// True whenever any non-global (`nG=1`) TTBR1 mapping has been loaded since the last `TLBI ALL`.
+    pub has_non_global_kernel_tlb: bool,
+    /// True whenever any global (`nG=0`) TTBR0 mapping has been loaded since the last `TLBI ALL`.
+    pub has_global_user_tlb: bool,
+    /// Cached multi-page block mappings `(block_shift, block_base, is_global)` present in active
+    /// or banked TLBs so `TLBI VA` on an uncached base address still evicts sibling entries.
+    pub cached_tlb_blocks: Vec<(u8, u64, bool)>,
+    /// Set when `cached_tlb_blocks` exceeds its bounded cap (forces `flush_tlb_all()` on `TLBI VA`).
+    pub cached_tlb_blocks_overflow: bool,
     pub asid_banks: Vec<AsidTlbBank>,
-    pub local_jit_smc_epoch: u32,
+    pub local_jit_smc_epoch: u64,
     pub jit_hot_threshold: u16,
     /// 1 bit per 4 KiB physical RAM page indicating compiled JIT code presence (for SMC & IC IVAU).
     pub jit_code_bitmap: Vec<u64>,
@@ -316,7 +330,13 @@ impl Cpu {
             jit_enabled: false,
             jit_compile_paused: false,
             jit_epoch: 1,
+            jit_kernel_epoch: 0x8000_0001,
             next_jit_epoch: 2,
+            next_jit_kernel_epoch: 0x8000_0002,
+            has_non_global_kernel_tlb: false,
+            has_global_user_tlb: false,
+            cached_tlb_blocks: Vec::new(),
+            cached_tlb_blocks_overflow: false,
             asid_banks: Vec::new(),
             local_jit_smc_epoch: 1,
             jit_hot_threshold: JIT_DEFAULT_HOT_THRESHOLD as u16,
@@ -397,6 +417,8 @@ impl Cpu {
         self.wfi_waiting = false;
         self.next_timer_deadline_ns = None;
         self.console_rx_wake_budget = 0;
+        self.unknown_sysregs.clear();
+        self.undef_log.clear();
     }
 
     #[inline(always)]
@@ -552,10 +574,11 @@ impl Cpu {
     #[inline]
     fn alloc_jit_epoch(&mut self) -> u32 {
         let ep = self.next_jit_epoch;
-        if ep == 0 {
+        if ep == 0 || ep >= 0x7FFF_FFFF {
             for e in self.jit_chain.iter_mut() {
                 *e = JitChainEntry::empty();
             }
+            self.jit_va_live.clear();
             let mut next = 1u32;
             for bank in self.asid_banks.iter_mut() {
                 bank.jit_epoch = next;
@@ -570,9 +593,35 @@ impl Cpu {
     }
 
     #[inline]
+    fn alloc_jit_kernel_epoch(&mut self) -> u32 {
+        let ep = self.next_jit_kernel_epoch;
+        if ep < 0x8000_0001 || ep == u32::MAX {
+            for e in self.jit_chain.iter_mut() {
+                *e = JitChainEntry::empty();
+            }
+            self.jit_va_live.clear();
+            self.jit_kernel_epoch = 0x8000_0001;
+            self.next_jit_kernel_epoch = 0x8000_0003;
+            return 0x8000_0002;
+        }
+        self.next_jit_kernel_epoch = ep.wrapping_add(1);
+        ep
+    }
+
+    #[inline(always)]
+    pub fn jit_epoch_for_va(&self, va: u64) -> u32 {
+        if ((va >> 55) & 1) != 0 {
+            self.jit_kernel_epoch
+        } else {
+            self.jit_epoch
+        }
+    }
+
+    #[inline]
     pub fn bump_jit_epoch(&mut self) {
         self.jit_va_live.clear();
         self.jit_epoch = self.alloc_jit_epoch();
+        self.jit_kernel_epoch = self.alloc_jit_kernel_epoch();
         for i in 0..self.asid_banks.len() {
             let ep = self.alloc_jit_epoch();
             self.asid_banks[i].jit_epoch = ep;
@@ -627,14 +676,45 @@ impl Cpu {
         }
         self.tlb_gen_shifted = self.tlb_gen << 8;
         self.non_global_tlb_mask = [0; TLB_SIZE / 64];
+        self.has_non_global_kernel_tlb = false;
+        self.has_global_user_tlb = false;
+        self.cached_tlb_blocks.clear();
+        self.cached_tlb_blocks_overflow = false;
         self.invalidate_fetch_cache();
         self.bump_jit_epoch();
+    }
+
+    /// Record a cached multi-page block mapping `(block_shift, va_page, is_global)` so
+    /// `flush_tlb_va` can evict sibling sub-entries even if the exact invalidated VA page
+    /// was never cached, while avoiding full-span bank scans for non-global user blocks.
+    #[inline]
+    pub fn note_tlb_block(&mut self, block_shift: u8, va_page: u64, is_global: bool) {
+        if block_shift == 0 || (block_shift as u32) >= 64 || self.cached_tlb_blocks_overflow {
+            return;
+        }
+        let bmask = (1u64 << block_shift) - 1;
+        let block_base = va_page & !bmask;
+        for entry in self.cached_tlb_blocks.iter_mut() {
+            if entry.0 == block_shift && entry.1 == block_base {
+                entry.2 |= is_global;
+                return;
+            }
+        }
+        if self.cached_tlb_blocks.len() >= 64 {
+            self.cached_tlb_blocks_overflow = true;
+            return;
+        }
+        self.cached_tlb_blocks.push((block_shift, block_base, is_global));
     }
 
     /// Targeted VA invalidation (`TLBI VAE1*`, `VAAE1*`, `VALE1*`, `VAALE1*`).
     /// Preserves all unrelated global kernel `TTBR1` and user `TTBR0` TLB entries.
     #[inline]
     pub fn flush_tlb_va(&mut self, raw_va: u64, asid: Option<u16>) {
+        if self.cached_tlb_blocks_overflow {
+            self.flush_tlb_all();
+            return;
+        }
         let va = mmu::untag_va(self.sys.tcr_el1, raw_va, false);
         let page_shift = self.tlb_page_shift;
         let page_mask = (1u64 << page_shift) - 1;
@@ -644,12 +724,133 @@ impl Cpu {
         let active_asid = self.active_asid();
         let aux = self.tlb_aux[idx];
 
-        if aux.gen == self.tlb_gen && aux.va_page == va_page {
-            if aux.is_block {
-                // Multi-page block mapping unmap: safely flush all entries.
-                self.flush_tlb_all();
-                return;
+        let (mut matched_block_shift, mut block_is_global) =
+            if aux.gen == self.tlb_gen && aux.va_page == va_page {
+                (aux.block_shift, aux.global)
+            } else {
+                (0, false)
+            };
+        for &(bshift, bbase, bglobal) in &self.cached_tlb_blocks {
+            if (bshift as u32) > page_shift && (bshift as u32) < 64 {
+                let bmask = (1u64 << bshift) - 1;
+                if (va & !bmask) == bbase {
+                    if bshift > matched_block_shift {
+                        matched_block_shift = bshift;
+                    }
+                    block_is_global |= bglobal;
+                }
             }
+        }
+
+        if (matched_block_shift as u32) > page_shift && (matched_block_shift as u32) < 64 {
+            // Multi-page block mapping unmap: evict only entries inside this block's VA span
+            // instead of flushing all unrelated kernel/user TLB entries and ASID banks.
+            let bmask = (1u64 << matched_block_shift) - 1;
+            let block_base = va & !bmask;
+            let span_pages = (1usize << (matched_block_shift as u32 - page_shift)).min(TLB_SIZE);
+            let start_idx = ((block_base >> page_shift) as usize) & TLB_MASK;
+            let mut evicted_active = false;
+            let mut any_block_entry_survived = false;
+            for off_i in 0..span_pages {
+                let sidx = (start_idx + off_i) & TLB_MASK;
+                let a = self.tlb_aux[sidx];
+                if a.gen == self.tlb_gen && (a.va_page & !bmask) == block_base {
+                    let matches = match asid {
+                        None => true,
+                        Some(target_asid) => a.global || a.asid == target_asid,
+                    };
+                    if matches {
+                        self.fast_tlb[sidx] = FastTlbEntry::empty();
+                        self.tlb_aux[sidx] = TlbAux::empty();
+                        self.set_non_global_tlb_slot(sidx, false);
+                        evicted_active = true;
+                    } else {
+                        any_block_entry_survived = true;
+                    }
+                }
+            }
+            if !self.jit_va_region_roots.is_empty() {
+                let mut covered_vas: Vec<u64> = Vec::new();
+                for &v in self.jit_va_region_roots.keys() {
+                    if (v & !bmask) == block_base {
+                        covered_vas.push(v);
+                    }
+                }
+                for v in covered_vas {
+                    if let Some(roots) = self.jit_va_region_roots.remove(&v) {
+                        for root_p4k in roots {
+                            self.jit_region_needs_verify.insert(root_p4k);
+                        }
+                    }
+                }
+            }
+            if self.jit_enabled {
+                if is_global_va {
+                    self.jit_kernel_epoch = self.alloc_jit_kernel_epoch();
+                } else if asid.is_none()
+                    || asid == Some(active_asid)
+                    || evicted_active
+                    || self.has_global_user_tlb
+                {
+                    self.jit_epoch = self.alloc_jit_epoch();
+                }
+            }
+            for i in 0..self.asid_banks.len() {
+                let bank_asid_matches = is_global_va
+                    || match asid {
+                        None => true,
+                        Some(target_asid) => self.asid_banks[i].asid == target_asid,
+                    };
+                let mut evicted_in_bank = false;
+                let (scan_start, scan_len) = if bank_asid_matches || block_is_global {
+                    (start_idx, span_pages)
+                } else {
+                    (idx, 1)
+                };
+                for off_i in 0..scan_len {
+                    let sidx = (scan_start + off_i) & TLB_MASK;
+                    let a = self.asid_banks[i].tlb_aux[sidx];
+                    if a.gen == self.asid_banks[i].tlb_gen && (a.va_page & !bmask) == block_base {
+                        let matches = match asid {
+                            None => true,
+                            Some(target_asid) => a.global || a.asid == target_asid,
+                        };
+                        if matches {
+                            self.asid_banks[i].fast_tlb[sidx] = FastTlbEntry::empty();
+                            self.asid_banks[i].tlb_aux[sidx] = TlbAux::empty();
+                            self.asid_banks[i].non_global_tlb_mask[sidx >> 6] &=
+                                !(1u64 << (sidx & 63));
+                            evicted_in_bank = true;
+                        } else {
+                            any_block_entry_survived = true;
+                        }
+                    }
+                }
+                if !bank_asid_matches && !block_is_global {
+                    // Other non-matching banks may still hold non-global sub-entries of this block.
+                    any_block_entry_survived = true;
+                }
+                if self.jit_enabled
+                    && !is_global_va
+                    && (bank_asid_matches || evicted_in_bank || self.has_global_user_tlb)
+                {
+                    let ep = self.alloc_jit_epoch();
+                    self.asid_banks[i].jit_epoch = ep;
+                }
+            }
+            if asid.is_none() || !any_block_entry_survived {
+                self.cached_tlb_blocks.retain(|&(bs, bb, _)| {
+                    !(bs <= matched_block_shift && (bb & !bmask) == block_base)
+                });
+            }
+            if (self.fetch_va_page & !bmask) == block_base {
+                self.invalidate_fetch_cache();
+            }
+            return;
+        }
+
+        let mut evicted_active = false;
+        if aux.gen == self.tlb_gen && aux.va_page == va_page {
             let matches = match asid {
                 None => true,
                 Some(target_asid) => aux.global || aux.asid == target_asid,
@@ -658,6 +859,7 @@ impl Cpu {
                 self.fast_tlb[idx] = FastTlbEntry::empty();
                 self.tlb_aux[idx] = TlbAux::empty();
                 self.set_non_global_tlb_slot(idx, false);
+                evicted_active = true;
             }
         }
         // If `va_page` belongs to any multi-page region, mark those regions for lazy re-verification
@@ -667,33 +869,50 @@ impl Cpu {
                 self.jit_region_needs_verify.insert(root_p4k);
             }
         }
-        // Only bump `jit_epoch` when `va_page` actually has live JIT chain entries!
+        // Only bump the matching address-space half's `jit_epoch` when `va_page` has live chain entries!
         let va_has_live_jit = self.jit_enabled && self.jit_va_live.contains(&va_page);
-        if va_has_live_jit && (is_global_va || asid.is_none() || asid == Some(active_asid)) {
-            self.jit_epoch = self.alloc_jit_epoch();
+        if va_has_live_jit {
+            if is_global_va {
+                self.jit_kernel_epoch = self.alloc_jit_kernel_epoch();
+            } else if asid.is_none()
+                || asid == Some(active_asid)
+                || evicted_active
+                || self.has_global_user_tlb
+            {
+                self.jit_epoch = self.alloc_jit_epoch();
+            }
         }
-        // Propagate targeted VA invalidation to matching saved ASID banks.
+        // Propagate targeted VA invalidation to all saved ASID banks (always checking global
+        // entries across every bank, including global TTBR0 mappings, per ARMv8 TLBI VAE1 semantics).
         let mut drop_all_banks = false;
         for i in 0..self.asid_banks.len() {
-            let bank_matches = is_global_va
+            let bank_asid_matches = is_global_va
                 || match asid {
                     None => true,
                     Some(target_asid) => self.asid_banks[i].asid == target_asid,
                 };
-            if !bank_matches {
-                continue;
-            }
+            let mut evicted_in_bank = false;
             let b_aux = self.asid_banks[i].tlb_aux[idx];
             if b_aux.gen == self.asid_banks[i].tlb_gen && b_aux.va_page == va_page {
-                if b_aux.is_block {
-                    drop_all_banks = true;
-                    break;
+                let entry_matches = match asid {
+                    None => true,
+                    Some(target_asid) => b_aux.global || b_aux.asid == target_asid,
+                };
+                if entry_matches {
+                    if b_aux.block_shift > 0 {
+                        drop_all_banks = true;
+                        break;
+                    }
+                    self.asid_banks[i].fast_tlb[idx] = FastTlbEntry::empty();
+                    self.asid_banks[i].tlb_aux[idx] = TlbAux::empty();
+                    self.asid_banks[i].non_global_tlb_mask[idx >> 6] &= !(1u64 << (idx & 63));
+                    evicted_in_bank = true;
                 }
-                self.asid_banks[i].fast_tlb[idx] = FastTlbEntry::empty();
-                self.asid_banks[i].tlb_aux[idx] = TlbAux::empty();
-                self.asid_banks[i].non_global_tlb_mask[idx >> 6] &= !(1u64 << (idx & 63));
             }
-            if va_has_live_jit {
+            if va_has_live_jit
+                && !is_global_va
+                && (bank_asid_matches || evicted_in_bank || self.has_global_user_tlb)
+            {
                 let ep = self.alloc_jit_epoch();
                 self.asid_banks[i].jit_epoch = ep;
             }
@@ -750,6 +969,7 @@ impl Cpu {
     pub fn flush_tlb_asid(&mut self, target_asid: u16) {
         let active_asid = self.active_asid();
         if active_asid == target_asid {
+            let mut evicted_kernel_ng = false;
             for word_idx in 0..self.non_global_tlb_mask.len() {
                 let mut bits = self.non_global_tlb_mask[word_idx];
                 while bits != 0 {
@@ -762,6 +982,9 @@ impl Cpu {
                         continue;
                     }
                     if !aux.global && aux.asid == target_asid {
+                        if (aux.va_page >> 55) != 0 {
+                            evicted_kernel_ng = true;
+                        }
                         self.fast_tlb[idx] = FastTlbEntry::empty();
                         self.tlb_aux[idx] = TlbAux::empty();
                         self.non_global_tlb_mask[word_idx] &= !(1u64 << bit);
@@ -771,7 +994,12 @@ impl Cpu {
             self.invalidate_fetch_cache();
             if self.jit_enabled {
                 self.jit_epoch = self.alloc_jit_epoch();
+                if self.has_non_global_kernel_tlb || evicted_kernel_ng {
+                    self.jit_kernel_epoch = self.alloc_jit_kernel_epoch();
+                }
             }
+        } else if self.jit_enabled && self.has_non_global_kernel_tlb {
+            self.jit_kernel_epoch = self.alloc_jit_kernel_epoch();
         }
         // Evict any cached inactive bank for `target_asid` so stale entries can never be restored.
         self.asid_banks.retain(|b| b.asid != target_asid);
@@ -794,6 +1022,9 @@ impl Cpu {
             return;
         }
         self.invalidate_fetch_cache();
+        if self.jit_enabled && self.has_non_global_kernel_tlb {
+            self.jit_kernel_epoch = self.alloc_jit_kernel_epoch();
+        }
         let old_baddr = old & 0x0000_FFFF_FFFF_FFFF;
         let new_baddr = new & 0x0000_FFFF_FFFF_FFFF;
 
@@ -854,14 +1085,28 @@ impl Cpu {
             bank.baddr = old_baddr;
             self.asid_banks.push(bank);
         } else {
+            // Cold ASID bank: inherit active global kernel TTBR1 TLB entries so newly scheduled
+            // processes avoid a cold kernel TLB miss storm, while clearing non-global TTBR0 slots.
             let new_epoch = self.alloc_jit_epoch();
+            let mut inherited_fast = self.fast_tlb.clone();
+            let mut inherited_aux = self.tlb_aux.clone();
+            for word_idx in 0..self.non_global_tlb_mask.len() {
+                let mut bits = self.non_global_tlb_mask[word_idx];
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let idx = (word_idx << 6) | bit;
+                    inherited_fast[idx] = FastTlbEntry::empty();
+                    inherited_aux[idx] = TlbAux::empty();
+                }
+            }
             let mut bank = AsidTlbBank {
                 asid: old_asid,
                 baddr: old_baddr,
-                tlb_gen: 1,
+                tlb_gen: self.tlb_gen,
                 jit_epoch: new_epoch,
-                fast_tlb: Box::new([FastTlbEntry::empty(); TLB_SIZE]),
-                tlb_aux: Box::new([TlbAux::empty(); TLB_SIZE]),
+                fast_tlb: inherited_fast,
+                tlb_aux: inherited_aux,
                 non_global_tlb_mask: [0; TLB_SIZE / 64],
             };
             core::mem::swap(&mut self.fast_tlb, &mut bank.fast_tlb);
@@ -893,7 +1138,10 @@ impl Cpu {
             }
         }
         if self.jit_enabled {
-            self.bump_jit_epoch();
+            self.jit_epoch = self.alloc_jit_epoch();
+            if self.has_non_global_kernel_tlb {
+                self.jit_kernel_epoch = self.alloc_jit_kernel_epoch();
+            }
         }
     }
 
@@ -1022,7 +1270,7 @@ impl Cpu {
 
         let va_4k = va & !JIT_PAGE_MASK;
         let was_compiled = self.jit_page_slots[p4k] != 0;
-        let same_addr_half = was_compiled && ((self.jit_page_vas[p4k] ^ va_4k) >> 55) == 0;
+        let same_addr_half = was_compiled && (((self.jit_page_vas[p4k] ^ va_4k) >> 55) & 1) == 0;
         let cross_half_change = was_compiled && !same_addr_half;
         self.jit_page_slots[p4k] = table_slot;
         self.jit_page_vas[p4k] = va_4k;
@@ -1065,39 +1313,35 @@ impl Cpu {
                 }
             }
         }
-        // Seed ONLY the trigger PC into `jit_chain` (avoiding 76k-entry direct-mapped collision storms).
-        let trigger_off = (va as u32) & JIT_INSN_MASK;
-        let trigger_bit = (trigger_off >> 2) as usize;
-        let trigger_slot = es[trigger_bit];
-        if trigger_slot != 0 {
-            let chain_idx = jit_chain_index_pc(va);
-            self.jit_chain[chain_idx] = JitChainEntry {
-                va,
-                slot: trigger_slot,
-                epoch: self.jit_epoch,
-            };
-            self.jit_va_live.insert(va & !self.tlb_page_mask);
-        }
+        // Do NOT eagerly seed `self.jit_chain` here: async compilation and SMP broadcasts
+        // frequently complete while a vCPU is executing a different ASID/process where `va`
+        // may map to a completely different physical page. `step_batch_inner` and
+        // `resolve_compiled_jit_target_fast` populate `jit_chain` lazily only after verifying
+        // `va -> pa` in the active address space.
 
-        // Mark FAST_TLB_FLAG_HAS_JIT_CODE on any active TLB entry covering this PA so future
-        // stores to this page (including aliased writable VAs) trap cleanly for SMC invalidation.
-        let page_mask = (1u64 << self.tlb_page_shift) - 1;
-        let tlb_pa_page = pa & !page_mask;
-        for i in 0..TLB_SIZE {
-            if self.tlb_aux[i].gen == self.tlb_gen
-                && self.tlb_aux[i].ram_off != usize::MAX
-                && self.tlb_aux[i].pa_page == tlb_pa_page
-            {
-                self.fast_tlb[i].meta |= FAST_TLB_FLAG_HAS_JIT_CODE;
-            }
-        }
-        for bank in self.asid_banks.iter_mut() {
+        // Mark FAST_TLB_FLAG_HAS_JIT_CODE on any active or banked TLB entry covering this PA
+        // on first compilation of `pa` so future stores (including aliased writable VAs) trap
+        // cleanly for SMC invalidation. Re-registrations for extra entry points on an already-
+        // compiled page already have `jit_code_bitmap[p4k]` set and all TLB fills protected.
+        if !was_compiled {
+            let page_mask = (1u64 << self.tlb_page_shift) - 1;
+            let tlb_pa_page = pa & !page_mask;
             for i in 0..TLB_SIZE {
-                if bank.tlb_aux[i].gen == bank.tlb_gen
-                    && bank.tlb_aux[i].ram_off != usize::MAX
-                    && bank.tlb_aux[i].pa_page == tlb_pa_page
+                if self.tlb_aux[i].gen == self.tlb_gen
+                    && self.tlb_aux[i].ram_off != usize::MAX
+                    && self.tlb_aux[i].pa_page == tlb_pa_page
                 {
-                    bank.fast_tlb[i].meta |= FAST_TLB_FLAG_HAS_JIT_CODE;
+                    self.fast_tlb[i].meta |= FAST_TLB_FLAG_HAS_JIT_CODE;
+                }
+            }
+            for bank in self.asid_banks.iter_mut() {
+                for i in 0..TLB_SIZE {
+                    if bank.tlb_aux[i].gen == bank.tlb_gen
+                        && bank.tlb_aux[i].ram_off != usize::MAX
+                        && bank.tlb_aux[i].pa_page == tlb_pa_page
+                    {
+                        bank.fast_tlb[i].meta |= FAST_TLB_FLAG_HAS_JIT_CODE;
+                    }
                 }
             }
         }
@@ -1192,15 +1436,30 @@ impl Cpu {
     pub fn invalidate_jit_code_pa_with_bus<B: SystemBus>(&mut self, bus: &B, pa: u64) -> bool {
         let ram_base = bus.ram_base();
         if let Some(s) = bus.smp_shared() {
-            // In SMP mode, aligned 16 KiB granules may contain multi-subpage regions spanning
-            // sibling 4 KiB subpages inside the same 16 KiB XNU page; cascade across all 4 subpages.
+            let pa_4k = pa & !JIT_PAGE_MASK;
             let pa_16k = pa & !0x3FFF;
+            let cascade_16k = self.tlb_page_shift >= 14
+                || pa_16k.checked_sub(ram_base).is_some_and(|off_16k| {
+                    let base_p4k = (off_16k >> JIT_CODE_PAGE_SHIFT) as usize;
+                    (0..4usize).any(|sub| {
+                        let idx = base_p4k + sub;
+                        idx < self.jit_page_hashes.len() && (self.jit_page_hashes[idx] & 1) != 0
+                    })
+                });
             let mut any_local = false;
             let mut any_shared = false;
-            for sub in 0..4u64 {
-                let sub_pa = pa_16k + (sub << JIT_CODE_PAGE_SHIFT);
-                any_local |= self.invalidate_jit_code_pa_inner(sub_pa, ram_base, false);
-                any_shared |= s.invalidate_jit_pa(sub_pa, ram_base);
+            if cascade_16k {
+                // Aligned 16 KiB SMP regions may span sibling 4 KiB subpages inside the same
+                // 16 KiB guest page; cascade across all 4 subpages.
+                for sub in 0..4u64 {
+                    let sub_pa = pa_16k + (sub << JIT_CODE_PAGE_SHIFT);
+                    any_local |= self.invalidate_jit_code_pa_inner(sub_pa, ram_base, false, true);
+                    any_shared |= s.invalidate_jit_pa(sub_pa, ram_base);
+                }
+            } else {
+                // 4 KiB page SMP guests compile independent 4 KiB code pages; invalidate only `pa_4k`.
+                any_local |= self.invalidate_jit_code_pa_inner(pa_4k, ram_base, false, true);
+                any_shared |= s.invalidate_jit_pa(pa_4k, ram_base);
             }
             if any_shared && !any_local {
                 self.bump_jit_epoch();
@@ -1208,14 +1467,21 @@ impl Cpu {
             }
             return any_local || any_shared;
         }
-        self.invalidate_jit_code_pa_inner(pa, ram_base, true)
+        self.invalidate_jit_code_pa_inner(pa, ram_base, true, true)
     }
 
     /// Invalidate compiled JIT code for the single 4 KiB physical page containing `pa`.
     /// Returns `true` if the page actually had JIT code (zero-cost no-op for non-JIT pages!).
     #[inline]
     pub fn invalidate_jit_code_pa(&mut self, pa: u64, ram_base: u64) -> bool {
-        self.invalidate_jit_code_pa_inner(pa, ram_base, true)
+        self.invalidate_jit_code_pa_inner(pa, ram_base, true, true)
+    }
+
+    /// Invalidate compiled JIT code for `pa` locally on this vCPU without enqueuing
+    /// a duplicate host invalidation event (used when rolling back a rejected SMP install).
+    #[inline]
+    pub fn invalidate_jit_code_pa_local(&mut self, pa: u64, ram_base: u64) -> bool {
+        self.invalidate_jit_code_pa_inner(pa, ram_base, false, false)
     }
 
     fn invalidate_jit_code_pa_inner(
@@ -1223,6 +1489,7 @@ impl Cpu {
         pa: u64,
         ram_base: u64,
         enqueue_host_invalidation: bool,
+        count_as_smc: bool,
     ) -> bool {
         if self.jit_code_bitmap.is_empty() {
             return false;
@@ -1258,10 +1525,12 @@ impl Cpu {
         if p4k < self.jit_va_rebinds.len() {
             self.jit_va_rebinds[p4k] = 0;
         }
-        let thrashing = if p4k < self.jit_smc_counts.len() {
+        let thrashing = if count_as_smc && p4k < self.jit_smc_counts.len() {
             let next = self.jit_smc_counts[p4k].saturating_add(1);
             self.jit_smc_counts[p4k] = next;
             next > JIT_SMC_THRASH_LIMIT
+        } else if p4k < self.jit_smc_counts.len() {
+            self.jit_smc_counts[p4k] > JIT_SMC_THRASH_LIMIT
         } else {
             false
         };
@@ -1270,14 +1539,21 @@ impl Cpu {
         if enqueue_host_invalidation {
             self.jit_invalidations.push_back(pa & !JIT_PAGE_MASK);
         }
-        self.jit_invalidations_total += 1;
+        if count_as_smc {
+            self.jit_invalidations_total += 1;
+        }
         self.bump_jit_epoch();
         self.invalidate_fetch_cache();
         if let Some(roots) = cascade_roots {
             for root_p4k in roots {
                 if root_p4k != p4k {
                     let root_pa = ram_base.wrapping_add((root_p4k as u64) << JIT_CODE_PAGE_SHIFT);
-                    self.invalidate_jit_code_pa_inner(root_pa, ram_base, enqueue_host_invalidation);
+                    self.invalidate_jit_code_pa_inner(
+                        root_pa,
+                        ram_base,
+                        enqueue_host_invalidation,
+                        count_as_smc,
+                    );
                 }
             }
         }
@@ -1286,43 +1562,23 @@ impl Cpu {
 
     /// Apply any missed cross-core SMP SMC invalidations onto this vCPU's local tables.
     pub fn sync_smp_jit_invalidations(&mut self, shared: &SmpShared, ram_base: u64) {
-        let cur = shared
+        let observed = shared
             .jit_smc_epoch
             .load(std::sync::atomic::Ordering::Acquire);
-        if cur == self.local_jit_smc_epoch {
+        if observed == self.local_jit_smc_epoch {
             return;
         }
-        let prev = self.local_jit_smc_epoch;
-        let mut flush_all = false;
         let mut pas: Vec<u64> = Vec::new();
-        {
-            let ev = shared
-                .jit_smc_events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(&(first_ep, _)) = ev.front() {
-                if cur.wrapping_sub(prev) > (ev.len() as u32) && prev < first_ep {
-                    flush_all = true;
-                } else {
-                    for &(ep, pa_4k) in ev.iter() {
-                        if ep > prev {
-                            if pa_4k == u64::MAX {
-                                flush_all = true;
-                                break;
-                            }
-                            pas.push(pa_4k);
-                        }
-                    }
-                }
-            }
-        }
-        self.local_jit_smc_epoch = cur;
+        let (latest, flush_all) = shared.drain_jit_smc_events(self.local_jit_smc_epoch, &mut pas);
+        self.local_jit_smc_epoch = latest;
         if flush_all {
             self.invalidate_ic_all_local();
             return;
         }
-        for pa_4k in pas {
-            if self.invalidate_jit_code_pa_inner(pa_4k, ram_base, false) {
+        for raw_pa in pas {
+            let is_rebind = (raw_pa & crate::smp::JIT_SMC_EVENT_REBIND_FLAG) != 0;
+            let pa_4k = raw_pa & !JIT_PAGE_MASK;
+            if self.invalidate_jit_code_pa_inner(pa_4k, ram_base, false, !is_rebind) {
                 let page_shift = self.tlb_page_shift;
                 let page_mask = (1u64 << page_shift) - 1;
                 let tlb_pa_page = pa_4k & !page_mask;
@@ -1477,6 +1733,20 @@ impl Cpu {
         }
     }
 
+    /// Tag a non-zero 64-bit SMP code page hash with bit 0 = `is_16k` so `verify_ic_all`
+    /// and secondary registration always verify the exact compiled granule (4 KiB vs 16 KiB).
+    #[inline]
+    pub fn tag_smp_code_page_hash(raw_hash: u64, is_16k: bool) -> u64 {
+        if raw_hash == 0 {
+            return 0;
+        }
+        if is_16k {
+            raw_hash | 1
+        } else {
+            (raw_hash & !1).max(2)
+        }
+    }
+
     /// Record the verified 64-bit content hash for a compiled 4 KiB physical page.
     #[inline]
     pub fn set_jit_page_hash(&mut self, pa: u64, hash: u64, ram_base: u64) {
@@ -1538,25 +1808,55 @@ impl Cpu {
             {
                 let mut checked_16k: usize = usize::MAX;
                 for p4k in dma_dirty_p4ks {
+                    // Check exact 4 KiB compiled page if hashed at 4 KiB granule (bit 0 == 0).
+                    if p4k < self.jit_page_slots.len() && self.jit_page_slots[p4k] != 0 {
+                        let stored = self.jit_page_hashes.get(p4k).copied().unwrap_or(0);
+                        if stored == 0 {
+                            self.invalidate_jit_code_pa_with_bus(
+                                bus,
+                                ram_base.wrapping_add((p4k << JIT_CODE_PAGE_SHIFT) as u64),
+                            );
+                        } else if (stored & 1) == 0 {
+                            let ram_off = p4k << JIT_CODE_PAGE_SHIFT;
+                            let unchanged = ram_off + JIT_CODE_PAGE_SIZE <= ram_len
+                                && Self::tag_smp_code_page_hash(
+                                    Self::hash_code_page_bus(bus, ram_off),
+                                    false,
+                                ) == stored;
+                            if !unchanged {
+                                self.invalidate_jit_code_pa_with_bus(
+                                    bus,
+                                    ram_base.wrapping_add(ram_off as u64),
+                                );
+                            }
+                        }
+                    }
+
+                    // Also check enclosing 16 KiB frame if any subpage was compiled as a 16 KiB
+                    // region (bit 0 == 1).
                     let base_p4k = p4k & !3;
                     if base_p4k == checked_16k {
                         continue;
                     }
                     checked_16k = base_p4k;
-                    let mut compiled_sub = None;
+                    let mut compiled_16k_sub = None;
                     for sub in 0..4usize {
                         let idx = base_p4k + sub;
                         if idx < self.jit_page_slots.len() && self.jit_page_slots[idx] != 0 {
-                            compiled_sub = Some(idx);
-                            break;
+                            let h = self.jit_page_hashes.get(idx).copied().unwrap_or(0);
+                            if (h & 1) != 0 {
+                                compiled_16k_sub = Some(h);
+                                break;
+                            }
                         }
                     }
-                    if let Some(idx) = compiled_sub {
-                        let stored = self.jit_page_hashes.get(idx).copied().unwrap_or(0);
+                    if let Some(stored_16k) = compiled_16k_sub {
                         let off_16k = base_p4k << JIT_CODE_PAGE_SHIFT;
-                        let unchanged = stored != 0
-                            && off_16k + 0x4000 <= ram_len
-                            && Self::hash_code_page_16k_bus(bus, off_16k) == stored;
+                        let unchanged = off_16k + 0x4000 <= ram_len
+                            && Self::tag_smp_code_page_hash(
+                                Self::hash_code_page_16k_bus(bus, off_16k),
+                                true,
+                            ) == stored_16k;
                         if !unchanged {
                             self.invalidate_jit_code_pa_with_bus(
                                 bus,
@@ -1581,17 +1881,26 @@ impl Cpu {
             let ram_off = p4k << JIT_CODE_PAGE_SHIFT;
             let unchanged = if stored == 0 {
                 false
-            } else if is_smp && (ram_off & !0x3FFF) + 0x4000 <= ram_len {
+            } else if is_smp && (stored & 1) != 0 && (ram_off & !0x3FFF) + 0x4000 <= ram_len {
                 let off_16k = ram_off & !0x3FFF;
                 let h = if off_16k == last_16k_off {
                     last_16k_hash
                 } else {
-                    let computed = Self::hash_code_page_16k_bus(bus, off_16k);
+                    let computed = Self::tag_smp_code_page_hash(
+                        Self::hash_code_page_16k_bus(bus, off_16k),
+                        true,
+                    );
                     last_16k_off = off_16k;
                     last_16k_hash = computed;
                     computed
                 };
                 h == stored
+            } else if is_smp {
+                ram_off + JIT_CODE_PAGE_SIZE <= ram_len
+                    && Self::tag_smp_code_page_hash(
+                        Self::hash_code_page_bus(bus, ram_off),
+                        false,
+                    ) == stored
             } else {
                 ram_off + JIT_CODE_PAGE_SIZE <= ram_len
                     && Self::hash_code_page_bus(bus, ram_off) == stored
@@ -1623,34 +1932,40 @@ impl Cpu {
     /// Copy live architectural CPU registers and Fast-TLB pointers into `self.jit_state`
     /// before entering a compiled Wasm JIT block.
     pub fn sync_to_jit_state<B: SystemBus>(&mut self, bus: &B, insn_budget: i32) {
-        let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
+        let ram_base_addr = bus.ram_raw_ptr() as usize;
+        let ram_base_ptr = ram_base_addr as u32;
         let ram_base = bus.ram_base();
         let ram_len = bus.ram_len() as u64;
         self.last_ram_base = ram_base;
-        if self.last_ram_base_ptr != ram_base_ptr {
+        if self.last_ram_base_ptr != ram_base_addr {
             if self.last_ram_base_ptr != 0 {
                 self.flush_tlb_all();
             }
-            self.last_ram_base_ptr = ram_base_ptr;
+            self.last_ram_base_ptr = ram_base_addr;
         }
         let el = self.current_el();
         let pan_active = el == 1 && (self.pstate & PSTATE_PAN) != 0;
-        let tlb_ptr = self.fast_tlb.as_ptr() as usize as u32;
-        let chain_ptr = self.jit_chain.as_ptr() as usize as u32;
+        let tlb_addr = self.fast_tlb.as_ptr() as usize;
+        let tlb_ptr = tlb_addr as u32;
+        let chain_addr = self.jit_chain.as_ptr() as usize;
+        let chain_ptr = chain_addr as u32;
         let sp_active = self.read_sp();
         let tlb_gen_shifted = if self.mmu_enabled() {
             self.tlb_gen << 8
         } else {
             0
         };
-        let excl_host_granule = if !bus.is_smp()
-            && self.excl.valid
+        let (excl_host_granule, excl_host_granule64) = if self.excl.valid
             && self.excl.pa_granule >= ram_base
             && (self.excl.pa_granule - ram_base) < ram_len
         {
-            ram_base_ptr.wrapping_add((self.excl.pa_granule - ram_base) as u32)
+            let off = self.excl.pa_granule - ram_base;
+            (
+                ram_base_ptr.wrapping_add(off as u32),
+                (ram_base_addr as u64).wrapping_add(off),
+            )
         } else {
-            u32::MAX
+            (u32::MAX, u64::MAX)
         };
         let (cnt_base, cnt_start_insn, cnt_shift) = if bus.is_smp() {
             (0, 0, u32::MAX)
@@ -1663,14 +1978,14 @@ impl Cpu {
         } else {
             (self.timer.wfi_offset(), 0u64, 1u32)
         };
-        let (wfe_waiters_ptr, sev_epoch_ptr, smp_cnt_ptr) = if let Some(shared) = bus.smp_shared() {
+        let (wfe_waiters_addr, sev_epoch_addr, smp_cnt_addr) = if let Some(shared) = bus.smp_shared() {
             (
-                (&shared.wfe_waiters as *const std::sync::atomic::AtomicU32) as usize as u32,
-                (&shared.sev_epoch as *const std::sync::atomic::AtomicU32) as usize as u32,
-                shared.clock.virtual_ticks_ptr() as usize as u32,
+                (&shared.wfe_waiters as *const std::sync::atomic::AtomicU32) as usize,
+                (&shared.sev_epoch as *const std::sync::atomic::AtomicU32) as usize,
+                shared.clock.virtual_ticks_ptr() as usize,
             )
         } else {
-            (0u32, 0u32, 0u32)
+            (0usize, 0usize, 0usize)
         };
         let st = &mut *self.jit_state;
         st.x = self.x;
@@ -1702,9 +2017,109 @@ impl Cpu {
         st.cnt_base = cnt_base;
         st.cnt_start_insn = cnt_start_insn;
         st.cnt_shift = cnt_shift;
-        st.wfe_waiters_ptr = wfe_waiters_ptr;
-        st.sev_epoch_ptr = sev_epoch_ptr;
-        st.smp_cnt_ptr = smp_cnt_ptr;
+        st.wfe_waiters_ptr = wfe_waiters_addr as u32;
+        st.sev_epoch_ptr = sev_epoch_addr as u32;
+        st.smp_cnt_ptr = smp_cnt_addr as u32;
+        st.tlb_ptr64 = tlb_addr as u64;
+        st.ram_base_ptr64 = ram_base_addr as u64;
+        st.jit_chain_ptr64 = chain_addr as u64;
+        st.excl_host_granule64 = excl_host_granule64;
+        st.wfe_waiters_ptr64 = wfe_waiters_addr as u64;
+        st.sev_epoch_ptr64 = sev_epoch_addr as u64;
+        st.smp_cnt_ptr64 = smp_cnt_addr as u64;
+        st.jit_kernel_epoch = self.jit_kernel_epoch;
+        st.pending_tlbi_ish = u32::from(self.pending_tlbi_ish);
+    }
+
+    /// Fast O(1) lookup for a compiled Kirito JIT target `pc` using only the inline Fast-TLB
+    /// and per-entry slot table (no 992-byte state sync and no `fetch_insn_slow`).
+    /// When `heal_chain` is true, also updates `self.jit_chain` so subsequent jumps stay inside Wasm.
+    #[inline]
+    pub fn resolve_compiled_jit_target_fast<B: SystemBus>(
+        &mut self,
+        bus: &B,
+        pc: u64,
+        pstate: u64,
+        heal_chain: bool,
+    ) -> Option<(u32, u32)> {
+        if !self.jit_enabled || self.jit_page_slots.is_empty() || (pc & 3) != 0 {
+            return None;
+        }
+        if let Some(s) = bus.smp_shared() {
+            if s.tlb_global_epoch.load(std::sync::atomic::Ordering::Acquire) != self.local_tlb_epoch
+                || s.jit_smc_epoch.load(std::sync::atomic::Ordering::Acquire)
+                    != self.local_jit_smc_epoch
+            {
+                return None;
+            }
+        }
+        let ram_base = bus.ram_base();
+        let ram_len = bus.ram_len();
+        let ram_off = if self.mmu_enabled() {
+            let vp = pc >> self.tlb_page_shift;
+            let idx = (vp as usize) & TLB_MASK;
+            let e = self.fast_tlb[idx];
+            if e.va_page != vp {
+                return None;
+            }
+            let el = ((pstate >> 2) & 3) as u8;
+            let req_exec = mmu::fast_tlb_req_perm(el, AccessType::Exec, false);
+            let mask = crate::jit_abi::FAST_TLB_GEN_MASK | req_exec;
+            let expected = (self.tlb_gen << 8) | req_exec;
+            if (e.meta & mask) != expected {
+                return None;
+            }
+            let page_ram_off =
+                crate::jit_abi::decode_fast_tlb_ram_off(e.host_ram_ptr, bus.ram_raw_ptr());
+            page_ram_off.wrapping_add((pc & self.tlb_page_mask) as usize)
+        } else {
+            let off_u64 = pc.checked_sub(ram_base)?;
+            usize::try_from(off_u64).ok()?
+        };
+        if ram_off >= ram_len {
+            return None;
+        }
+        let p4k = ram_off >> JIT_CODE_PAGE_SHIFT;
+        if p4k >= self.jit_page_slots.len() {
+            return None;
+        }
+        let slot = self.jit_page_slots[p4k];
+        if slot == 0 {
+            return None;
+        }
+        let va_4k = pc & !JIT_PAGE_MASK;
+        if (((self.jit_page_vas[p4k] ^ va_4k) >> 55) & 1) != 0 {
+            return None;
+        }
+        if self.jit_region_needs_verify.contains(&p4k)
+            || (self.jit_page_vas[p4k] != va_4k && self.jit_region_deps.contains_key(&p4k))
+        {
+            return None;
+        }
+        let pc_off = (pc & JIT_PAGE_MASK) as u32;
+        let bit_idx = ((pc_off & JIT_INSN_MASK) >> 2) as usize;
+        let entry_slot = self
+            .jit_entry_slots
+            .get(p4k)
+            .and_then(|opt| opt.as_deref())
+            .map_or(slot, |es| es[bit_idx]);
+        if entry_slot == 0 {
+            return None;
+        }
+        if heal_chain {
+            let ep = self.jit_epoch_for_va(pc);
+            let cidx = jit_chain_index_pc(pc);
+            let cur = self.jit_chain[cidx];
+            if cur.va != pc || cur.slot != entry_slot || cur.epoch != ep {
+                self.jit_chain[cidx] = JitChainEntry {
+                    va: pc,
+                    slot: entry_slot,
+                    epoch: ep,
+                };
+                self.jit_va_live.insert(pc & !self.tlb_page_mask);
+            }
+        }
+        Some((entry_slot, pc_off))
     }
 
     /// Copy modified architectural state from `self.jit_state` back into `Cpu`
@@ -1722,6 +2137,13 @@ impl Cpu {
             self.fpcr = st.fpcr;
             self.fpsr = st.fpsr;
             self.excl.valid = st.excl_valid != 0;
+            #[cfg(target_arch = "wasm64")]
+            if self.excl.valid && st.excl_host_granule64 != u64::MAX {
+                self.excl.pa_granule = self
+                    .last_ram_base
+                    .wrapping_add(st.excl_host_granule64.wrapping_sub(st.ram_base_ptr64));
+            }
+            #[cfg(not(target_arch = "wasm64"))]
             if self.excl.valid && st.excl_host_granule != u32::MAX {
                 self.excl.pa_granule = self
                     .last_ram_base
@@ -1840,12 +2262,12 @@ impl Cpu {
             };
         }
 
-        let ram_base_ptr = bus.ram_raw_ptr() as usize as u32;
-        if self.last_ram_base_ptr != ram_base_ptr {
+        let ram_base_addr = bus.ram_raw_ptr() as usize;
+        if self.last_ram_base_ptr != ram_base_addr {
             if self.last_ram_base_ptr != 0 {
                 self.flush_tlb_all();
             }
-            self.last_ram_base_ptr = ram_base_ptr;
+            self.last_ram_base_ptr = ram_base_addr;
         }
 
         if let Some(now_ns) = host_now_ns {
@@ -2009,7 +2431,7 @@ impl Cpu {
                             // If a multi-page region is reused at a new ASLR VA or after a `TLBI VA`,
                             // verify once that every member page still maps to its compiled PA!
                             let needs_region_check = slot != 0
-                                && ((self.jit_page_vas[p4k] ^ va_4k) >> 55) == 0
+                                && (((self.jit_page_vas[p4k] ^ va_4k) >> 55) & 1) == 0
                                 && (self.jit_page_vas[p4k] != va_4k
                                     || self.jit_region_needs_verify.contains(&p4k));
                             if needs_region_check {
@@ -2046,7 +2468,7 @@ impl Cpu {
                                     }
                                 }
                             }
-                            if slot != 0 && ((self.jit_page_vas[p4k] ^ va_4k) >> 55) == 0 {
+                            if slot != 0 && (((self.jit_page_vas[p4k] ^ va_4k) >> 55) & 1) == 0 {
                                 // Position-independent per-entry dispatch: O(1) lookup in `jit_entry_slots`.
                                 let bit_idx = ((pc_off & JIT_INSN_MASK) >> 2) as usize;
                                 let entry_slot = self
@@ -2085,6 +2507,36 @@ impl Cpu {
                                     }
                                     // Keep fetch cache HOT so interpreter runs at full 125+ MIPS!
                                 } else {
+                                    if bus.smp_shared().is_some_and(|s| {
+                                        s.tlb_global_epoch
+                                            .load(std::sync::atomic::Ordering::Acquire)
+                                            != self.local_tlb_epoch
+                                            || s.jit_smc_epoch
+                                                .load(std::sync::atomic::Ordering::Acquire)
+                                                != self.local_jit_smc_epoch
+                                    }) {
+                                        self.invalidate_fetch_cache();
+                                        bus.smp_safepoint(self);
+                                        continue;
+                                    }
+                                    // Seed `jit_chain` and `jit_va_live` BEFORE invoking the block
+                                    // while `pc -> p4k -> entry_slot` is verified in this exact
+                                    // address space, so any mid-block `TLBI VAE1` for `pc` sees
+                                    // `jit_va_live` and bumps `jit_epoch` to invalidate the entry.
+                                    let pre_epoch = self.jit_epoch_for_va(pc);
+                                    let cidx = jit_chain_index_pc(pc);
+                                    let cur = self.jit_chain[cidx];
+                                    if cur.va != pc
+                                        || cur.slot != entry_slot
+                                        || cur.epoch != pre_epoch
+                                    {
+                                        self.jit_chain[cidx] = JitChainEntry {
+                                            va: pc,
+                                            slot: entry_slot,
+                                            epoch: pre_epoch,
+                                        };
+                                        self.jit_va_live.insert(pc & !self.tlb_page_mask);
+                                    }
                                     let remaining = target_count.saturating_sub(self.insn_count);
                                     let cap = if bus.is_smp() {
                                         JIT_MAX_BUDGET_INSNS_SMP
@@ -2094,28 +2546,59 @@ impl Cpu {
                                     let budget = remaining.min(cap) as i32;
                                     self.sync_to_jit_state(bus, budget);
                                     let pre_insns = self.insn_count;
-                                    let pre_epoch = self.jit_epoch;
                                     let exit = jit_invoke(self, bus, entry_slot, pc_off);
                                     let ran = self.insn_count.saturating_sub(pre_insns);
                                     batch_jit_insns += ran;
-                                    // Lazily self-heal `jit_chain` so cross-page `return_call_indirect`
-                                    // and 2-way inline PICs stay hot across ASLR slides & epoch bumps.
-                                    if ran > 0
-                                        && self.jit_epoch == pre_epoch
-                                        && self.jit_page_slots[p4k] != 0
-                                    {
-                                        let cidx = jit_chain_index_pc(pc);
-                                        self.jit_chain[cidx] = JitChainEntry {
-                                            va: pc,
-                                            slot: entry_slot,
-                                            epoch: pre_epoch,
-                                        };
-                                        self.jit_va_live.insert(pc & !self.tlb_page_mask);
-                                    }
                                     if exit == JIT_EXIT_WFI {
                                         self.invalidate_fetch_cache();
                                         self.wfi_waiting = true;
                                         check_countdown = 1;
+                                        continue;
+                                    }
+                                    if exit == JIT_EXIT_INTERP_ONE && self.pc != pc {
+                                        // Mid-block `$SlowMemExit` (e.g. Fast-TLB miss, pending SMP
+                                        // TLB shootdown, or MMIO): drain any pending shootdown BEFORE
+                                        // interpreting this instruction so `fetch_insn_slow` and
+                                        // `execute_insn` never observe stale Fast-TLB entries.
+                                        self.invalidate_fetch_cache();
+                                        if bus.needs_immediate_safepoint()
+                                            || bus.smp_shared().is_some_and(|s| {
+                                                s.tlb_global_epoch
+                                                    .load(std::sync::atomic::Ordering::Acquire)
+                                                    != self.local_tlb_epoch
+                                            })
+                                        {
+                                            bus.smp_safepoint(self);
+                                        }
+                                        if self.insn_count < target_count {
+                                            if let Some(slow_insn) =
+                                                mmu::fetch_insn_slow(self, bus, self.pc)
+                                            {
+                                                self.insn_count += 1;
+                                                crate::exec::execute_insn(self, bus, slow_insn);
+                                            } else {
+                                                self.insn_count += 1;
+                                            }
+                                        }
+                                        if bus.needs_immediate_safepoint() {
+                                            bus.smp_safepoint(self);
+                                        }
+                                        if bus.should_yield_batch() {
+                                            self.invalidate_fetch_cache();
+                                            check_countdown = 1;
+                                        } else if self
+                                            .resolve_compiled_jit_target_fast(
+                                                bus,
+                                                self.pc,
+                                                self.pstate,
+                                                false,
+                                            )
+                                            .is_some()
+                                        {
+                                            self.invalidate_fetch_cache();
+                                        } else {
+                                            check_countdown = check_countdown.min(16);
+                                        }
                                         continue;
                                     }
                                     if exit == JIT_EXIT_BRANCH_MISS && ran == 0 && self.pc == pc {
@@ -2137,10 +2620,6 @@ impl Cpu {
                                             || bus.needs_immediate_safepoint()
                                         {
                                             check_countdown = 1;
-                                        } else if exit == JIT_EXIT_INTERP_ONE {
-                                            // Side-exit slow memory miss mid-block: execute the
-                                            // missing instruction(s) and re-enter JIT promptly.
-                                            check_countdown = check_countdown.min(16);
                                         }
                                         continue;
                                     }

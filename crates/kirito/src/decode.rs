@@ -77,6 +77,17 @@ pub const fn vfp_expand_imm_f32_bits(imm8: u32) -> u32 {
     (sign << 31) | (exp << 23) | (mant << 19)
 }
 
+/// ARMv8-A `VFPExpandImm` for 8-bit immediate to f16 bits.
+#[inline]
+pub const fn vfp_expand_imm_f16_bits(imm8: u32) -> u16 {
+    let sign = ((imm8 >> 7) & 1) as u16;
+    let exp_b = (imm8 >> 6) & 1;
+    let exp_rest = (imm8 >> 4) & 3;
+    let mant = (imm8 & 0xF) as u16;
+    let exp = (((exp_b ^ 1) << 4) | (if exp_b != 0 { 0x3 << 2 } else { 0 }) | exp_rest) as u16;
+    (sign << 15) | (exp << 10) | (mant << 6)
+}
+
 /// ARMv8-A `VFPExpandImm` for 8-bit immediate to f64 bits.
 #[inline]
 pub const fn vfp_expand_imm_f64_bits(imm8: u32) -> u64 {
@@ -89,50 +100,57 @@ pub const fn vfp_expand_imm_f64_bits(imm8: u32) -> u64 {
 }
 
 /// Decode AdvSIMD modified immediate (MOVI / MVNI / ORR / BIC / FMOV) into a 128-bit constant.
-pub fn decode_advsimd_mod_imm(q: bool, op: bool, cmode: u32, imm8: u64) -> u128 {
-    let val64: u64 = match (op, cmode) {
-        (false, 0x0..=0x7) => {
+pub fn decode_advsimd_mod_imm(q: bool, op: bool, cmode: u32, o2: bool, imm8: u64) -> Option<u128> {
+    if (o2 && (op || cmode != 0xF)) || (op && cmode == 0xF && !q) {
+        return None;
+    }
+    let val64: u64 = match (op, cmode, o2) {
+        (false, 0x0..=0x7, false) => {
             let shift = ((cmode >> 1) & 3) * 8;
             let w = (imm8 as u32) << shift;
             ((w as u64) << 32) | (w as u64)
         }
-        (false, 0x8..=0xB) => {
+        (false, 0x8..=0xB, false) => {
             let shift = ((cmode >> 1) & 1) * 8;
             let h = ((imm8 as u16) << shift) as u64;
             h | (h << 16) | (h << 32) | (h << 48)
         }
-        (false, 0xC) => {
+        (false, 0xC, false) => {
             let w = ((imm8 as u32) << 8) | 0xFF;
             ((w as u64) << 32) | (w as u64)
         }
-        (false, 0xD) => {
+        (false, 0xD, false) => {
             let w = ((imm8 as u32) << 16) | 0xFFFF;
             ((w as u64) << 32) | (w as u64)
         }
-        (false, 0xE) => imm8.wrapping_mul(0x0101_0101_0101_0101),
-        (false, 0xF) => {
+        (false, 0xE, false) => imm8.wrapping_mul(0x0101_0101_0101_0101),
+        (false, 0xF, false) => {
             let w = vfp_expand_imm_f32_bits(imm8 as u32) as u64;
             (w << 32) | w
         }
-        (true, 0x0..=0x7) => {
+        (false, 0xF, true) => {
+            let h = vfp_expand_imm_f16_bits(imm8 as u32) as u64;
+            h | (h << 16) | (h << 32) | (h << 48)
+        }
+        (true, 0x0..=0x7, false) => {
             let shift = ((cmode >> 1) & 3) * 8;
             let w = !((imm8 as u32) << shift);
             ((w as u64) << 32) | (w as u64)
         }
-        (true, 0x8..=0xB) => {
+        (true, 0x8..=0xB, false) => {
             let shift = ((cmode >> 1) & 1) * 8;
             let h = (!((imm8 as u16) << shift)) as u64;
             h | (h << 16) | (h << 32) | (h << 48)
         }
-        (true, 0xC) => {
+        (true, 0xC, false) => {
             let w = !(((imm8 as u32) << 8) | 0xFF);
             ((w as u64) << 32) | (w as u64)
         }
-        (true, 0xD) => {
+        (true, 0xD, false) => {
             let w = !(((imm8 as u32) << 16) | 0xFFFF);
             ((w as u64) << 32) | (w as u64)
         }
-        (true, 0xE) => {
+        (true, 0xE, false) => {
             let mut v = 0u64;
             let mut i = 0;
             while i < 8 {
@@ -143,13 +161,13 @@ pub fn decode_advsimd_mod_imm(q: bool, op: bool, cmode: u32, imm8: u64) -> u128 
             }
             v
         }
-        (true, 0xF) => vfp_expand_imm_f64_bits(imm8 as u32),
-        _ => 0,
+        (true, 0xF, false) => vfp_expand_imm_f64_bits(imm8 as u32),
+        _ => return None,
     };
 
-    if q {
+    Some(if q {
         (val64 as u128) | ((val64 as u128) << 64)
     } else {
         val64 as u128
-    }
+    })
 }
