@@ -259,13 +259,11 @@ impl FwCfg {
                     self.dma_addr_hi = (val as u32).swap_bytes();
                 }
             }
-            REG_DMA_LO => {
-                if size == 4 {
-                    let lo = (val as u32).swap_bytes();
-                    let dma_addr = ((self.dma_addr_hi as u64) << 32) | (lo as u64);
-                    self.dma_addr_hi = 0;
-                    self.execute_dma(dma_addr, ram);
-                }
+            REG_DMA_LO if size == 4 => {
+                let lo = (val as u32).swap_bytes();
+                let dma_addr = ((self.dma_addr_hi as u64) << 32) | (lo as u64);
+                self.dma_addr_hi = 0;
+                self.execute_dma(dma_addr, ram);
             }
             _ => {}
         }

@@ -108,7 +108,9 @@ pub fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Resu
     fs::write(path, &png).map_err(|e| format!("write PNG '{}': {e}", path.display()))?;
     let total = (width as u64).saturating_mul(height as u64).max(1);
     let non_black = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
         .count() as u64;
     Ok(non_black as f64 / total as f64)

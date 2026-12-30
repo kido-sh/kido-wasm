@@ -1747,12 +1747,11 @@ impl SmpMachine {
         {
             return None;
         }
-        if let Some(dev) = self.try_lock_devices() {
+        {
+            let dev = self.try_lock_devices()?;
             if dev.pl011.tx_pending_len() > 0 || dev.pci.has_pending_metal_req() {
                 return None;
             }
-        } else {
-            return None;
         }
         Some(seq)
     }

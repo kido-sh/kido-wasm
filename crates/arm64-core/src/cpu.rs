@@ -970,15 +970,15 @@ impl Cpu {
         let active_asid = self.active_asid();
         if active_asid == target_asid {
             let mut evicted_kernel_ng = false;
-            for word_idx in 0..self.non_global_tlb_mask.len() {
-                let mut bits = self.non_global_tlb_mask[word_idx];
+            for (word_idx, word) in self.non_global_tlb_mask.iter_mut().enumerate() {
+                let mut bits = *word;
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     let idx = (word_idx << 6) | bit;
                     let aux = self.tlb_aux[idx];
                     if aux.gen != self.tlb_gen {
-                        self.non_global_tlb_mask[word_idx] &= !(1u64 << bit);
+                        *word &= !(1u64 << bit);
                         continue;
                     }
                     if !aux.global && aux.asid == target_asid {
@@ -987,7 +987,7 @@ impl Cpu {
                         }
                         self.fast_tlb[idx] = FastTlbEntry::empty();
                         self.tlb_aux[idx] = TlbAux::empty();
-                        self.non_global_tlb_mask[word_idx] &= !(1u64 << bit);
+                        *word &= !(1u64 << bit);
                     }
                 }
             }
@@ -1090,8 +1090,8 @@ impl Cpu {
             let new_epoch = self.alloc_jit_epoch();
             let mut inherited_fast = self.fast_tlb.clone();
             let mut inherited_aux = self.tlb_aux.clone();
-            for word_idx in 0..self.non_global_tlb_mask.len() {
-                let mut bits = self.non_global_tlb_mask[word_idx];
+            for (word_idx, &word) in self.non_global_tlb_mask.iter().enumerate() {
+                let mut bits = word;
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;

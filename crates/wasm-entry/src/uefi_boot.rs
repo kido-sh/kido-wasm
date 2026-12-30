@@ -244,8 +244,8 @@ pub unsafe extern "C" fn vm_boot_uefi(
             }
         }
         let mut rng_seed64 = 0u64;
-        for chunk in seed.chunks_exact(8) {
-            rng_seed64 ^= u64::from_le_bytes(chunk.try_into().unwrap());
+        for chunk in seed.as_chunks::<8>().0 {
+            rng_seed64 ^= u64::from_le_bytes(*chunk);
         }
 
         let blk_size = st.uefi_stage.block_size();

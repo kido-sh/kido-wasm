@@ -706,7 +706,7 @@ mod tests {
         let mut allocs: HashMap<String, (u64, Vec<u8>)> = HashMap::new();
         let mut next_gpa = 0x5000_0000u64;
 
-        for entry in blobs.table_loader.chunks_exact(LOADER_ENTRY_SIZE) {
+        for entry in blobs.table_loader.as_chunks::<LOADER_ENTRY_SIZE>().0 {
             let cmd = u32::from_le_bytes(entry[0..4].try_into().unwrap());
             match cmd {
                 LOADER_CMD_ALLOCATE => {

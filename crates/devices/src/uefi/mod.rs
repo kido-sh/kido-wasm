@@ -101,14 +101,14 @@ impl UefiPlatform {
             let row = &src[y * stride..y * stride + w * 4];
             let dst = &mut rgba[y * w * 4..(y + 1) * w * 4];
             if is_bgr {
-                for (s, d) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                for (s, d) in row.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
                     d[3] = 0xFF;
                 }
             } else {
-                for (s, d) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                for (s, d) in row.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
                     d[0] = s[0];
                     d[1] = s[1];
                     d[2] = s[2];
