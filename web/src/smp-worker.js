@@ -46,6 +46,7 @@ let stopped = false;
 let reportedStopped = false;
 let pageHidden = false;
 let pendingEarlyKiritoMsgs = [];
+let kiritoReady = false;
 
 const pumpChannel = typeof MessageChannel === "function" ? new MessageChannel() : null;
 if (pumpChannel) {
@@ -308,6 +309,16 @@ function invalidateKiritoPage(msg) {
   }
 }
 
+/** Drop retired modules. Worker 0 only sends slots that no vCPU can still reach. */
+function releaseKiritoSlots(msg) {
+  if (!wasmTable || (msg.generation >>> 0) !== generation || !Array.isArray(msg.slots)) return;
+  for (const slot of msg.slots) {
+    if (slot >= jitTableBase && slot < jitTableBase + jitTableCapacity) {
+      tableSet(wasmTable, slot, null, wasmIs64);
+    }
+  }
+}
+
 function runSlice() {
   if (stopped || !wasmExports) return;
   try {
@@ -358,6 +369,12 @@ function runSlice() {
   }
 }
 
+function handleKiritoMessage(msg) {
+  if (msg.type === "kirito-install") return installKiritoPage(msg);
+  if (msg.type === "kirito-invalidate") return invalidateKiritoPage(msg);
+  return releaseKiritoSlots(msg);
+}
+
 self.onmessage = async (event) => {
   const msg = event.data;
   if (!msg || typeof msg.type !== "string") return;
@@ -372,21 +389,16 @@ self.onmessage = async (event) => {
     return;
   }
 
-  if (msg.type === "kirito-install") {
-    if (!wasmExports) {
+  if (
+    msg.type === "kirito-install" ||
+    msg.type === "kirito-invalidate" ||
+    msg.type === "kirito-release"
+  ) {
+    if (kiritoReady) {
+      void handleKiritoMessage(msg);
+    } else {
       pendingEarlyKiritoMsgs.push(msg);
-      return;
     }
-    void installKiritoPage(msg);
-    return;
-  }
-
-  if (msg.type === "kirito-invalidate") {
-    if (!wasmExports) {
-      pendingEarlyKiritoMsgs.push(msg);
-      return;
-    }
-    invalidateKiritoPage(msg);
     return;
   }
 
@@ -395,6 +407,7 @@ self.onmessage = async (event) => {
     reportedStopped = false;
     pageHidden = Boolean(msg.hidden);
     pendingEarlyKiritoMsgs = [];
+    kiritoReady = false;
     vcpuId = msg.vcpuId >>> 0;
     generation = msg.generation >>> 0;
     originDeltaMs = workerTimeOriginMs - Number(msg.originMs || 0);
@@ -553,18 +566,12 @@ self.onmessage = async (event) => {
       if (wasmExports.vm_smp_jit_sync_invalidations) {
         wasmExports.vm_smp_jit_sync_invalidations(vcpuId >>> 0, generation >>> 0);
       }
-      if (pendingEarlyKiritoMsgs.length > 0) {
-        const queued = pendingEarlyKiritoMsgs;
-        pendingEarlyKiritoMsgs = [];
-        for (const earlyMsg of queued) {
-          if (stopped) break;
-          if (earlyMsg.type === "kirito-install") {
-            await installKiritoPage(earlyMsg);
-          } else if (earlyMsg.type === "kirito-invalidate") {
-            invalidateKiritoPage(earlyMsg);
-          }
-        }
+      // Messages arriving while an install is awaited must join the queue: a queued release
+      // overtaken by a newer install would clear the slot that install just reused.
+      while (pendingEarlyKiritoMsgs.length > 0 && !stopped) {
+        await handleKiritoMessage(pendingEarlyKiritoMsgs.shift());
       }
+      kiritoReady = true;
 
       self.postMessage({ type: "ready", vcpuId, generation });
       scheduleNext();

@@ -1601,6 +1601,28 @@ pub extern "C" fn vm_smp_jit_sync_invalidations(vcpu_id: u32, generation: u32) -
     epoch
 }
 
+fn evict_smp_jit_page(smp: &kido_devices::SmpMachine, pa: u64) -> u64 {
+    let ram_base = smp.ram.base();
+    let Some(epoch) = smp.shared.record_jit_eviction(pa, ram_base) else {
+        return 0;
+    };
+    let mut g = smp.vcpus[0].lock().unwrap_or_else(|e| e.into_inner());
+    g.cpu.sync_smp_jit_invalidations(&smp.shared, ram_base);
+    smp.shared.ack_jit_smc_epoch(0, g.cpu.local_jit_smc_epoch);
+    epoch
+}
+
+/// Evict all code compiled for physical page `pa` so the host can reclaim its table slots.
+/// Returns the SMC epoch every vCPU must acknowledge before those slots are cleared or reused,
+/// or `0` if nothing was evicted (not an SMP VM, or a vCPU is too far behind; retry later).
+#[no_mangle]
+pub extern "C" fn vm_smp_jit_evict_page(pa: u64) -> u64 {
+    try_with_state(0, |st| match st.machine {
+        Some(ActiveMachine::Smp(ref smp)) => evict_smp_jit_page(smp, pa),
+        _ => 0,
+    })
+}
+
 /// Return `1` iff physical page `pa` is still JIT-active and was NOT invalidated or rebound
 /// after `install_smc_epoch` (called by secondary workers BEFORE writing `wasmTable[slot]`).
 #[no_mangle]
@@ -2547,5 +2569,47 @@ mod tests {
             register_smp_secondary_jit_page(&smp, 1, pa_4k, kern_va, 121, &[0], hash_4k, ep_k),
             0
         );
+    }
+
+    #[test]
+    fn smp_jit_evicted_page_rejects_stale_install_and_recompiles_without_smc_thrash() {
+        use kido_devices::SmpMachine;
+
+        let mut smp = SmpMachine::new(2, 256 * 1024, 0).expect("smp machine");
+        let ram_base = smp.ram.base();
+        let pa = ram_base + 0x2C000;
+        let p4k = ((pa - ram_base) >> JIT_CODE_PAGE_SHIFT) as usize;
+        smp.ram.write_slice(pa, &0xD65F_03C0u32.to_le_bytes()).unwrap();
+        smp.shared.init_jit_for_ram(smp.ram.len());
+        for vslot in &smp.vcpus {
+            vslot.lock().unwrap().cpu.init_jit_for_ram(smp.ram.len(), 4);
+        }
+        let hash = hash_smp_code_page(&smp.ram, pa, false);
+
+        for round in 0..20u32 {
+            let slot = 200 + round;
+            let (rc, install_ep) =
+                register_smp_primary_jit_page(&smp, pa, pa, slot, &[0], hash).unwrap();
+            assert_eq!(rc, 0, "round {round}: evicted page must stay compilable");
+
+            let evict_ep = evict_smp_jit_page(&smp, pa);
+            assert!(evict_ep > install_ep);
+            assert_eq!(smp.vcpus[0].lock().unwrap().cpu.jit_page_slots[p4k], 0);
+            assert!(
+                !smp.shared.all_vcpus_synced_jit_smc(evict_ep, 0),
+                "slot must stay quarantined until vCPU 1 acknowledges the eviction"
+            );
+            assert_eq!(
+                register_smp_secondary_jit_page(&smp, 1, pa, pa, slot, &[0], hash, install_ep),
+                -2,
+                "install posted before the eviction must not resurrect the slot"
+            );
+            assert!(smp.shared.all_vcpus_synced_jit_smc(evict_ep, 0));
+        }
+        assert_eq!(
+            smp.shared.jit_smc_counts.get().unwrap()[p4k].load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(evict_smp_jit_page(&smp, ram_base - 0x1000), 0);
     }
 }

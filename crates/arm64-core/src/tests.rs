@@ -2822,6 +2822,67 @@ fn smp_jit_smc_epoch_never_advances_before_event_is_enqueued() {
 }
 
 #[test]
+fn smp_jit_eviction_keeps_write_protection_and_never_counts_as_smc() {
+    use crate::smp::SmpShared;
+    use std::sync::atomic::Ordering;
+
+    let ram_bytes = 8 * 1024 * 1024;
+    let shared = SmpShared::new(1);
+    shared.init_jit_for_ram(ram_bytes);
+    let mut cpu = Cpu::new();
+    cpu.init_jit_for_ram(ram_bytes, 4);
+    cpu.local_jit_smc_epoch = shared.jit_smc_epoch.load(Ordering::Acquire);
+    let pa = TEST_RAM_BASE + 0x1000;
+
+    for slot in 10..30u32 {
+        shared.mark_jit_page_compiled(pa, TEST_RAM_BASE);
+        cpu.register_jit_page(pa, pa, slot, TEST_RAM_BASE).unwrap();
+        let epoch = shared.record_jit_eviction(pa, TEST_RAM_BASE).unwrap();
+        cpu.sync_smp_jit_invalidations(&shared, TEST_RAM_BASE);
+        shared.ack_jit_smc_epoch(0, cpu.local_jit_smc_epoch);
+
+        assert_eq!(cpu.local_jit_smc_epoch, epoch);
+        assert_eq!(cpu.jit_page_slots[1], 0);
+        assert_eq!(cpu.jit_smc_counts[1], 0);
+        assert_eq!(cpu.jit_hot_counts[1], 0, "page must not become no_jit");
+        assert!(shared.pa_page_has_jit_code(pa, 12, TEST_RAM_BASE));
+    }
+    assert_eq!(shared.jit_smc_counts.get().unwrap()[1].load(Ordering::Relaxed), 0);
+    assert!(shared.jit_host_invalidations.lock().unwrap().is_empty());
+    assert!(shared.enqueue_jit_compile(pa, pa, 0, TEST_RAM_BASE));
+    assert_eq!(shared.jit_compile_queue.lock().unwrap().len(), 1);
+    assert!(
+        shared.invalidate_jit_pa(pa, TEST_RAM_BASE),
+        "a guest store to an evicted page must still be seen as SMC"
+    );
+}
+
+#[test]
+fn smp_jit_eviction_stops_before_overflowing_a_lagging_vcpu() {
+    use crate::smp::SmpShared;
+    use std::sync::atomic::Ordering;
+
+    let shared = SmpShared::new(2);
+    shared.init_jit_for_ram(8 * 1024 * 1024);
+    let start = shared.jit_smc_epoch.load(Ordering::Acquire);
+    let evict = |i: u64| shared.record_jit_eviction(TEST_RAM_BASE + ((i % 2048) << 12), TEST_RAM_BASE);
+
+    let mut accepted = 0u64;
+    while let Some(epoch) = evict(accepted) {
+        accepted += 1;
+        shared.ack_jit_smc_epoch(0, epoch);
+        assert!(accepted < 1024, "vCPU 1 never acknowledged, so evictions must stop");
+    }
+    let mut drained = Vec::new();
+    let (latest, flush_all) = shared.drain_jit_smc_events(start, &mut drained);
+    assert!(!flush_all, "lagging vCPU must still be able to replay every eviction");
+    assert_eq!(drained.len() as u64, accepted);
+
+    shared.ack_jit_smc_epoch(1, latest);
+    assert!(evict(accepted).is_some());
+}
+
+#[test]
 fn register_jit_page_entries_does_not_poison_foreign_asid_jit_chain() {
     use crate::jit_abi::jit_chain_index_pc;
 

@@ -136,6 +136,30 @@ export const JIT_MAX_INFLIGHT_COMPILES = 16;
 
 export const JIT_MAX_COMPILES_PER_SLICE = 8;
 
+/** Compile requests drained from the guest queue per poll. */
+export const JIT_MAX_REQUESTS_PER_POLL = 32;
+
+/** Hot entry offsets of one page compiled into a single module. */
+export const JIT_BATCH_MAX_ENTRIES = 8;
+
+/** V8 aborts the renderer at 4,095 MiB of committed wasm code; evict well before that. */
+export const JIT_CODE_HIGH_BYTES = 2304 * 1024 * 1024;
+
+export const JIT_CODE_LOW_BYTES = 1920 * 1024 * 1024;
+
+export const JIT_CODE_HARD_BYTES = 2816 * 1024 * 1024;
+
+export const JIT_EVICT_MAX_PER_POLL = 128;
+
+export const JIT_EVICT_MAX_PENDING_SLOTS = 2048;
+
+export const JIT_EVICTED_PAS_MAX = 32_768;
+
+/** Estimated native code committed per module: fixed cost plus a multiple of its wasm size. */
+export const JIT_MODULE_BASE_CODE_BYTES = 24_576;
+
+export const JIT_MODULE_WASM_CODE_MULT = 2.65;
+
 export const OPFS_DISK_CACHE_MAGIC = 0x4b444331;
 
 export const OPFS_DISK_CACHE_VERSION = 1;
@@ -246,6 +270,13 @@ export const st = {
   jitEnvImports: null,
   jitHotPagesObserved: 0,
   jitCompileErrors: 0,
+  jitLiveModules: 0,
+  jitCodeBytes: 0,
+  jitQuarantinedBytes: 0,
+  jitEvicting: false,
+  jitEvictions: 0,
+  jitRecompiles: 0,
+  jitEvictedPas: new Set(),
   jitEnabledByConfig: false,
   requestedVcpus: 1,
   activeVcpus: 1,

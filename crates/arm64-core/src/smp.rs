@@ -41,7 +41,11 @@ const SMP_IDLE_MIN_NS: u64 = 1_000;
 const SMP_WFE_WAIT_NS: u64 = 20_000;
 /// Bounded ring capacity for cross-core SMP JIT SMC invalidation events.
 const JIT_SMC_LOG_CAP: usize = 1024;
-/// Low-bit tag on `jit_smc_events` PA entries indicating a cross-half VA rebind (not guest SMC).
+/// Largest per-vCPU backlog of unread SMC events at which host evictions may still append,
+/// leaving the rest of the ring free for guest SMC.
+const JIT_EVICT_MAX_BACKLOG: u64 = (JIT_SMC_LOG_CAP / 2) as u64;
+/// Low-bit tag on `jit_smc_events` PA entries indicating a cross-half VA rebind or host
+/// eviction (not guest SMC).
 pub const JIT_SMC_EVENT_REBIND_FLAG: u64 = 1;
 /// Maximum queued hot-page compile requests across all SMP vCPUs.
 const JIT_SMP_COMPILE_QUEUE_CAP: usize = 1024;
@@ -2114,6 +2118,40 @@ impl SmpShared {
         inv.push_back((next, pa_4k));
         self.jit_smc_epoch.store(next, Ordering::Release);
         next
+    }
+
+    /// Publish a cross-core invalidation for a host eviction of the code compiled for `pa`.
+    ///
+    /// `jit_code_bitmap` stays set so guest stores keep trapping, and `jit_smc_counts` is left
+    /// alone so evictions never trip the thrash breaker. Nothing is queued in
+    /// `jit_host_invalidations`: the host already owns the evicted slots and quarantines them
+    /// against the returned epoch, so a second notification could only free them twice.
+    ///
+    /// Returns `None` if `pa` is outside guest RAM or the slowest vCPU has too many unread
+    /// events (overflowing the ring would make it drop all of its compiled code).
+    pub fn record_jit_eviction(&self, pa: u64, ram_base: u64) -> Option<u64> {
+        let pa_4k = pa & !0xFFF;
+        let p4k = (pa_4k.checked_sub(ram_base)? >> JIT_CODE_PAGE_SHIFT) as usize;
+        let queued = self.jit_queued_bitmap.get()?.get(p4k >> 6)?;
+        let mut ev = self
+            .jit_smc_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = self.jit_smc_epoch.load(Ordering::Relaxed).saturating_add(1);
+        let slowest_ack = self.vcpus[..self.num_vcpus]
+            .iter()
+            .map(|v| v.jit_smc_ack_epoch.load(Ordering::Acquire))
+            .min()?;
+        if next.saturating_sub(slowest_ack) > JIT_EVICT_MAX_BACKLOG {
+            return None;
+        }
+        if ev.len() >= JIT_SMC_LOG_CAP {
+            ev.pop_front();
+        }
+        ev.push_back((next, pa_4k | JIT_SMC_EVENT_REBIND_FLAG));
+        self.jit_smc_epoch.store(next, Ordering::Release);
+        queued.fetch_and(!(1u64 << (p4k & 63)), Ordering::Release);
+        Some(next)
     }
 
     /// Return `true` if `pa_4k` (or all pages) was invalidated or cross-half rebound strictly

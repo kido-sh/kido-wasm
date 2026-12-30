@@ -1869,6 +1869,9 @@ impl Cpu {
                 return;
             }
         }
+        // Pages recompiled after an eviction or SMC are listed once per compilation.
+        self.jit_compiled_p4ks.sort_unstable();
+        self.jit_compiled_p4ks.dedup();
         let mut stale: Vec<u64> = Vec::new();
         let mut kept: Vec<usize> = Vec::with_capacity(self.jit_compiled_p4ks.len());
         let mut last_16k_off: usize = usize::MAX;

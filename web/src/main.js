@@ -560,6 +560,10 @@ let latestStats = {
   interpInsns: 0,
   jitHotPages: 0,
   jitTableCapacity: 0,
+  jitLiveModules: 0,
+  jitCodeBytes: 0,
+  jitEvictions: 0,
+  jitRecompiles: 0,
   opfsDiskEnabled: false,
   opfsDiskHits: 0,
   opfsDiskMisses: 0,
@@ -4458,6 +4462,10 @@ async function spawnBoot(mode, { resetWorkspace = false, win11Plan = null } = {}
     perCpuMips: [],
     perCpuStates: [],
     jitBlocks: 0,
+    jitLiveModules: 0,
+    jitCodeBytes: 0,
+    jitEvictions: 0,
+    jitRecompiles: 0,
     ramMib: 0,
     wasmMemoryBytes: 0,
   };
@@ -4838,6 +4846,10 @@ async function spawnBoot(mode, { resetWorkspace = false, win11Plan = null } = {}
         latestStats.interpInsns = msg.interpInsns || 0;
         latestStats.jitHotPages = msg.jitHotPages || 0;
         latestStats.jitTableCapacity = msg.jitTableCapacity || 0;
+        latestStats.jitLiveModules = msg.jitLiveModules || 0;
+        latestStats.jitCodeBytes = msg.jitCodeBytes || 0;
+        latestStats.jitEvictions = msg.jitEvictions || 0;
+        latestStats.jitRecompiles = msg.jitRecompiles || 0;
         latestStats.opfsDiskEnabled = Boolean(msg.opfsDiskEnabled);
         latestStats.opfsDiskHits = msg.opfsDiskHits || 0;
         latestStats.opfsDiskMisses = msg.opfsDiskMisses || 0;

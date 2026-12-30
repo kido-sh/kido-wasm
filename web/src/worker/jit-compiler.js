@@ -9,10 +9,20 @@ import {
   toPtr,
 } from "../wasm64-abi.js";
 import {
+  JIT_BATCH_MAX_ENTRIES,
+  JIT_CODE_HARD_BYTES,
+  JIT_CODE_HIGH_BYTES,
+  JIT_CODE_LOW_BYTES,
   JIT_DEFAULT_HOT_THRESHOLD,
+  JIT_EVICTED_PAS_MAX,
+  JIT_EVICT_MAX_PENDING_SLOTS,
+  JIT_EVICT_MAX_PER_POLL,
   JIT_MAX_COMPILES_PER_SLICE,
   JIT_MAX_ENTRIES_PER_PAGE,
   JIT_MAX_INFLIGHT_COMPILES,
+  JIT_MAX_REQUESTS_PER_POLL,
+  JIT_MODULE_BASE_CODE_BYTES,
+  JIT_MODULE_WASM_CODE_MULT,
   JIT_TABLE_GROW_FALLBACK,
   JIT_TABLE_GROW_PRIMARY,
   JIT_TABLE_GROW_SECONDARY,
@@ -20,6 +30,30 @@ import {
   st,
   textEncoder,
 } from "./state.js";
+
+function resetJitCodeAccounting() {
+  st.jitLiveModules = 0;
+  st.jitCodeBytes = 0;
+  st.jitQuarantinedBytes = 0;
+  st.jitEvicting = false;
+  st.jitEvictions = 0;
+  st.jitRecompiles = 0;
+  st.jitEvictedPas.clear();
+}
+
+function releaseCodeBytes(codeBytes) {
+  if (codeBytes <= 0) return;
+  st.jitLiveModules--;
+  st.jitCodeBytes -= codeBytes;
+}
+
+function clearTableSlot(slot) {
+  try {
+    tableSet(st.wasmTable, slot, null, st.wasmIs64);
+  } catch {
+    // Ignore clear errors.
+  }
+}
 
 export function initJitTablePool() {
   st.wasmTable =
@@ -34,7 +68,10 @@ export function initJitTablePool() {
   st.jitFreeSlotsHead = 0;
   st.jitCompiledPages.clear();
   st.jitInFlightPages.clear();
+  st.jitInFlightOffsets.clear();
+  st.jitDeferredOffsets.clear();
   st.jitEnvImports = null;
+  resetJitCodeAccounting();
 
   if (!st.wasmTable || !st.wasmMemory || !st.rawWasmExports) return;
   for (const cap of [JIT_TABLE_GROW_PRIMARY, JIT_TABLE_GROW_SECONDARY, JIT_TABLE_GROW_FALLBACK]) {
@@ -71,69 +108,82 @@ function toU64BigInt(v) {
   return Number.isFinite(n) && n > 0 ? BigInt(Math.trunc(n)) : 0n;
 }
 
+/**
+ * Clear quarantined slots that no vCPU can reach any more, in every worker's table, so V8 can
+ * free their modules. A slot qualifies once every vCPU has drained SMC invalidations through
+ * `minSmcEpoch` and every secondary worker has processed installs through `minInstallSeq`.
+ */
+export function reapJitFreeSlots(maxPerCall = 256) {
+  const smp = st.wasmIsSmp && st.activeVcpus > 1;
+  const released = [];
+  while (released.length < maxPerCall && st.jitFreeSlotsHead < st.jitFreeSlots.length) {
+    const { slot, minSmcEpoch, minInstallSeq, codeBytes = 0 } = st.jitFreeSlots[st.jitFreeSlotsHead];
+    if (
+      smp &&
+      st.wasmExports?.vm_smp_jit_all_vcpus_synced_smc_epoch?.(minSmcEpoch, minInstallSeq) !== 1
+    ) {
+      break;
+    }
+    st.jitFreeSlotsHead++;
+    st.jitQuarantinedBytes -= codeBytes;
+    releaseCodeBytes(codeBytes);
+    clearTableSlot(slot);
+    released.push(slot);
+  }
+  if (released.length === 0) return;
+
+  if (st.jitFreeSlotsHead >= st.jitFreeSlots.length) {
+    st.jitFreeSlots.length = 0;
+    st.jitFreeSlotsHead = 0;
+  } else if (st.jitFreeSlotsHead >= 1024 && st.jitFreeSlotsHead * 2 >= st.jitFreeSlots.length) {
+    st.jitFreeSlots = st.jitFreeSlots.slice(st.jitFreeSlotsHead);
+    st.jitFreeSlotsHead = 0;
+  }
+  // Post the release before the slots become allocatable: each worker then sees it ahead of
+  // any install that reuses them.
+  broadcastKiritoRelease(released);
+  st.jitImmediateFreeSlots.push(...released);
+}
+
 export function allocJitSlot() {
   if (st.jitTableCapacity === 0) return 0;
-  if (st.jitNextAllocSlot < st.jitTableBase + st.jitTableCapacity) {
-    return st.jitNextAllocSlot++;
-  }
+  reapJitFreeSlots(64);
   if (st.jitImmediateFreeSlots.length > 0) {
     return st.jitImmediateFreeSlots.pop();
   }
-  // Epoch-gated FIFO quarantine recycle: in SMP mode, never reuse a freed table slot until
-  // every vCPU has drained SMC invalidations through `minSmcEpoch` and every secondary worker
-  // has processed broadcast installs through `minInstallSeq`.
-  if (st.jitFreeSlotsHead < st.jitFreeSlots.length) {
-    const head = st.jitFreeSlots[st.jitFreeSlotsHead];
-    const takeHead = () => {
-      st.jitFreeSlotsHead++;
-      if (st.jitFreeSlotsHead >= st.jitFreeSlots.length) {
-        st.jitFreeSlots.length = 0;
-        st.jitFreeSlotsHead = 0;
-      } else if (st.jitFreeSlotsHead >= 1024 && st.jitFreeSlotsHead * 2 >= st.jitFreeSlots.length) {
-        st.jitFreeSlots = st.jitFreeSlots.slice(st.jitFreeSlotsHead);
-        st.jitFreeSlotsHead = 0;
-      }
-      return typeof head === "number" ? head : head.slot;
-    };
-    if (typeof head === "number") {
-      return takeHead();
-    }
-    const minSmcEpoch = toU64BigInt(head.minSmcEpoch);
-    const minInstallSeq = toU64BigInt(head.minInstallSeq);
-    const needsSmpQuiesce =
-      st.wasmIsSmp && st.activeVcpus > 1 && (minSmcEpoch > 0n || minInstallSeq > 0n);
-    if (!needsSmpQuiesce) {
-      return takeHead();
-    }
-    if (st.wasmExports?.vm_smp_jit_all_vcpus_synced_smc_epoch) {
-      if (
-        st.wasmExports.vm_smp_jit_all_vcpus_synced_smc_epoch(minSmcEpoch, minInstallSeq) === 1
-      ) {
-        return takeHead();
-      }
-      st.wasmExports?.vm_smp_wake_all?.();
-    }
+  if (st.jitNextAllocSlot < st.jitTableBase + st.jitTableCapacity) {
+    return st.jitNextAllocSlot++;
+  }
+  if (st.jitFreeSlots.length > 0) {
+    st.wasmExports?.vm_smp_wake_all?.();
   }
   return 0;
 }
 
-export function freeJitSlot(slot, minSmcEpoch = 0n, minInstallSeq = 0n) {
+export function freeJitSlot(slot, minSmcEpoch = 0n, minInstallSeq = 0n, codeBytes = 0) {
   if (!st.wasmTable || slot < st.jitTableBase || slot >= st.jitTableBase + st.jitTableCapacity) return;
   const epoch = toU64BigInt(minSmcEpoch);
   const seq = toU64BigInt(minInstallSeq);
   if (epoch === 0n && seq === 0n) {
     // Unregistered/single-vCPU slot: safe to clear and reuse in O(1) without cross-vCPU sync.
-    try {
-      tableSet(st.wasmTable, slot, null, st.wasmIs64);
-    } catch {
-      // Ignore clear errors.
-    }
+    clearTableSlot(slot);
+    releaseCodeBytes(codeBytes);
     st.jitImmediateFreeSlots.push(slot);
     return;
   }
   // Keep the slot callable until every vCPU acknowledges `epoch` and `seq` so cross-vCPU
   // SMC invalidation can never trap with `null function` or execute an ABA slot.
-  st.jitFreeSlots.push({ slot, minSmcEpoch: epoch, minInstallSeq: seq });
+  const entry = { slot, minSmcEpoch: epoch, minInstallSeq: seq };
+  if (codeBytes > 0) {
+    entry.codeBytes = codeBytes;
+    st.jitQuarantinedBytes += codeBytes;
+  }
+  st.jitFreeSlots.push(entry);
+}
+
+function retireJitRecord(rec, epoch) {
+  freeJitSlot(rec.slot, epoch, rec.installSeq ?? 0n, rec.codeBytes ?? 0);
+  return rec.slot;
 }
 
 export function broadcastKiritoInstall(entry) {
@@ -182,7 +232,7 @@ export function broadcastKiritoInstall(entry) {
   return usedModuleClone;
 }
 
-export function broadcastKiritoInvalidate(pa, slots) {
+export function broadcastKiritoInvalidate(pa, slots, wake = true) {
   if (!st.wasmIsSmp || st.secondaryWorkers.length === 0) return;
   const gen = st.wasmExports?.vm_smp_generation ? (st.wasmExports.vm_smp_generation() >>> 0) : 0;
   const slotList = Array.isArray(slots) ? slots : slots > 0 ? [slots >>> 0] : [];
@@ -194,7 +244,15 @@ export function broadcastKiritoInvalidate(pa, slots) {
       slots: slotList,
     });
   }
-  st.wasmExports?.vm_smp_wake_all?.();
+  if (wake) st.wasmExports?.vm_smp_wake_all?.();
+}
+
+function broadcastKiritoRelease(slots) {
+  if (!st.wasmIsSmp || st.secondaryWorkers.length === 0) return;
+  const generation = st.wasmExports?.vm_smp_generation ? (st.wasmExports.vm_smp_generation() >>> 0) : 0;
+  for (const sw of st.secondaryWorkers) {
+    sw.worker.postMessage({ type: "kirito-release", generation, slots });
+  }
 }
 
 export function applyKiritoFeatureMask() {
@@ -211,11 +269,7 @@ export function resetJitPoolForNewVm() {
       st.jitTableBase + st.jitTableCapacity
     );
     for (let slot = st.jitTableBase; slot < clearEnd; slot++) {
-      try {
-        tableSet(st.wasmTable, slot, null, st.wasmIs64);
-      } catch {
-        // Ignore clear errors.
-      }
+      clearTableSlot(slot);
     }
   }
   st.jitCompiledPages.clear();
@@ -228,6 +282,7 @@ export function resetJitPoolForNewVm() {
   st.jitNextAllocSlot = st.jitTableBase;
   st.jitHotPagesObserved = 0;
   st.jitCompileErrors = 0;
+  resetJitCodeAccounting();
 
   applyKiritoFeatureMask();
   if (st.jitEnabledByConfig && st.wasmExports?.vm_jit_init && st.jitTableBase > 0 && st.jitTableCapacity > 0) {
@@ -235,10 +290,12 @@ export function resetJitPoolForNewVm() {
   }
 }
 
-export async function compileAndInstallJitEntry(pa, va, triggerOff, expectedBootGen) {
+/** Compile one module covering `entryOffsets` (at most `JIT_BATCH_MAX_ENTRIES`) of page `pa`. */
+export async function compileAndInstallJitEntry(pa, va, entryOffsets, expectedBootGen) {
+  const triggerOff = entryOffsets[0];
   const flightKey = `${pa}:${triggerOff}`;
-  const claimedOffsets = [flightKey];
-  st.jitInFlightOffsets.add(flightKey);
+  const claimedOffsets = entryOffsets.map((off) => `${pa}:${off}`);
+  for (const key of claimedOffsets) st.jitInFlightOffsets.add(key);
   try {
     if (
       !st.wasmExports?.vm_kirito_compile_page ||
@@ -250,7 +307,7 @@ export async function compileAndInstallJitEntry(pa, va, triggerOff, expectedBoot
       return;
     }
 
-    new Uint32Array(st.wasmMemory.buffer, st.jitEntriesPtr, 1)[0] = triggerOff >>> 0;
+    new Uint32Array(st.wasmMemory.buffer, st.jitEntriesPtr, entryOffsets.length).set(entryOffsets);
 
     const useSmp = st.wasmIsSmp && st.activeVcpus > 1;
     const wasmLen =
@@ -258,7 +315,7 @@ export async function compileAndInstallJitEntry(pa, va, triggerOff, expectedBoot
         pa,
         va,
         st.jitEntriesPtr,
-        1,
+        entryOffsets.length,
         useSmp ? 1 : 0,
         st.wasmIsSmp ? st.activeSmpMaxMemoryPages : 0,
       ) | 0;
@@ -340,22 +397,38 @@ export async function compileAndInstallJitEntry(pa, va, triggerOff, expectedBoot
         ? toU64BigInt(st.wasmExports.vm_smp_jit_last_register_smc_epoch())
         : 0n;
 
+    const codeBytes = Math.round(JIT_MODULE_BASE_CODE_BYTES + JIT_MODULE_WASM_CODE_MULT * wasmLen);
+    st.jitLiveModules++;
+    st.jitCodeBytes += codeBytes;
+
     let pageRec = st.jitCompiledPages.get(pa);
     const sameHalf = pageRec && (((pageRec.va ^ va) >> 55n) & 1n) === 0n;
     if (!sameHalf) {
       if (pageRec) {
-        const oldSlots = [];
-        for (const oldRec of pageRec.records) {
-          freeJitSlot(oldRec.slot, installSmcEpoch, oldRec.installSeq ?? 0n);
-          oldSlots.push(oldRec.slot);
-        }
+        const oldSlots = pageRec.records.map((rec) => retireJitRecord(rec, installSmcEpoch));
         broadcastKiritoInvalidate(pa, oldSlots);
       }
-      pageRec = { va, compiledOffsets: new Set(), records: [] };
+      const wasEvicted = st.jitEvictedPas.delete(pa);
+      if (wasEvicted) st.jitRecompiles++;
+      const isKernelVa = ((va >> 55n) & 1n) === 1n;
+      pageRec = {
+        va,
+        compiledOffsets: new Set(),
+        records: [],
+        secondChance: wasEvicted || isKernelVa,
+      };
+      st.jitCompiledPages.set(pa, pageRec);
+    } else {
+      pageRec.secondChance = true;
+      st.jitCompiledPages.delete(pa);
       st.jitCompiledPages.set(pa, pageRec);
     }
     pageRec.va = va;
-    pageRec.compiledOffsets.add(triggerOff);
+    // Mark only what the module really covers, so an offset the compiler dropped can be requested
+    // again. Without an entry list the module is registered for every offset of the page.
+    if (copyLen === 0) {
+      pageRec.compiledOffsets.add(triggerOff);
+    }
     for (let i = 0; i < copyLen; i++) {
       pageRec.compiledOffsets.add(entries[i] >>> 0);
     }
@@ -365,6 +438,7 @@ export async function compileAndInstallJitEntry(pa, va, triggerOff, expectedBoot
           pa,
           va,
           slot,
+          codeBytes,
           triggerOff,
           entries: entries.subarray(0, copyLen),
           pageHash,
@@ -377,6 +451,7 @@ export async function compileAndInstallJitEntry(pa, va, triggerOff, expectedBoot
           pa,
           va,
           slot,
+          codeBytes,
           triggerOff,
           installSmcEpoch: 0n,
           installSeq: 0n,
@@ -406,13 +481,10 @@ export async function compileAndInstallJitEntry(pa, va, triggerOff, expectedBoot
 function rebuildCompiledOffsets(records) {
   const offsets = new Set();
   for (const rec of records) {
-    if (typeof rec.triggerOff === "number") {
+    if (rec.entries?.length > 0) {
+      for (const off of rec.entries) offsets.add(off);
+    } else if (typeof rec.triggerOff === "number") {
       offsets.add(rec.triggerOff >>> 0);
-    }
-    if (rec.entries) {
-      for (let i = 0; i < rec.entries.length; i++) {
-        offsets.add(rec.entries[i] >>> 0);
-      }
     }
   }
   return offsets;
@@ -459,8 +531,7 @@ export function drainJitInvalidations() {
           const surviving = [];
           for (const rec of pageRec.records) {
             if (isRecordRetiredByEpoch(rec, invEpoch)) {
-              freeJitSlot(rec.slot, invEpoch, rec.installSeq ?? 0n);
-              freedSlots.push(rec.slot);
+              freedSlots.push(retireJitRecord(rec, invEpoch));
             } else {
               surviving.push(rec);
             }
@@ -484,14 +555,15 @@ export function drainJitInvalidations() {
         for (const key of st.jitInFlightOffsets) {
           if (key.startsWith(prefix)) st.jitInFlightOffsets.delete(key);
         }
+        st.jitDeferredOffsets.delete(`${pa}:0`);
+        st.jitDeferredOffsets.delete(`${pa}:1`);
         const existing = st.jitCompiledPages.get(pa);
         if (existing) {
           const freedSlots = [];
           const surviving = [];
           for (const rec of existing.records) {
             if (isRecordRetiredByEpoch(rec, invEpoch)) {
-              freeJitSlot(rec.slot, invEpoch, rec.installSeq ?? 0n);
-              freedSlots.push(rec.slot);
+              freedSlots.push(retireJitRecord(rec, invEpoch));
             } else {
               surviving.push(rec);
             }
@@ -510,6 +582,103 @@ export function drainJitInvalidations() {
     }
     if (count < maxBatch) break;
   }
+  reapJitFreeSlots();
+}
+
+/**
+ * Keep committed wasm code under V8's process-wide limit by evicting the oldest compiled pages.
+ * Evicted code stays charged to `jitCodeBytes` until its slots are reaped, so already
+ * quarantined bytes are discounted to avoid evicting more while they drain.
+ */
+export function evictColdJitPagesIfOverBudget() {
+  const overLowWater = () => st.jitCodeBytes - st.jitQuarantinedBytes > JIT_CODE_LOW_BYTES;
+  if (st.jitCodeBytes > JIT_CODE_HIGH_BYTES) {
+    st.jitEvicting = true;
+  } else if (!overLowWater()) {
+    st.jitEvicting = false;
+  }
+  const evictPage = st.wasmExports?.vm_smp_jit_evict_page;
+  if (!evictPage || !st.wasmIsSmp || st.activeVcpus <= 1 || !st.jitEvicting) {
+    return;
+  }
+  const pendingSlots = st.jitFreeSlots.length - st.jitFreeSlotsHead;
+  if (pendingSlots <= JIT_EVICT_MAX_PENDING_SLOTS) {
+    let toScan = st.jitCompiledPages.size;
+    let evicted = 0;
+    for (const [pa, pageRec] of st.jitCompiledPages) {
+      if (toScan-- <= 0 || evicted >= JIT_EVICT_MAX_PER_POLL || !overLowWater()) break;
+      if (pageRec.secondChance) {
+        pageRec.secondChance = false;
+        st.jitCompiledPages.delete(pa);
+        st.jitCompiledPages.set(pa, pageRec);
+        continue;
+      }
+      const evictEpoch = toU64BigInt(evictPage(pa));
+      if (evictEpoch === 0n) {
+        // A vCPU is too far behind; the empty invalidation makes parked workers catch up.
+        broadcastKiritoInvalidate(pa, [], false);
+        break;
+      }
+      const slots = pageRec.records.map((rec) => retireJitRecord(rec, evictEpoch));
+      st.jitCompiledPages.delete(pa);
+      broadcastKiritoInvalidate(pa, slots, false);
+      if (st.jitEvictedPas.size >= JIT_EVICTED_PAS_MAX) {
+        st.jitEvictedPas.delete(st.jitEvictedPas.values().next().value);
+      }
+      st.jitEvictedPas.add(pa);
+      st.jitEvictions++;
+      evicted++;
+    }
+  }
+  st.wasmExports.vm_smp_wake_all?.();
+}
+
+function isJitEntryCovered(pa, va, off) {
+  const page = st.jitCompiledPages.get(pa);
+  return (
+    (page && (((page.va ^ va) >> 55n) & 1n) === 0n && page.compiledOffsets.has(off)) ||
+    st.jitInFlightOffsets.has(`${pa}:${off}`)
+  );
+}
+
+function jitPollView() {
+  const buf = st.wasmMemory.buffer;
+  if (st._jitPollDv?.buffer !== buf || st._jitPollDv.byteOffset !== st.jitPollPtr) {
+    st._jitPollDv = new DataView(buf, st.jitPollPtr, 24);
+  }
+  return st._jitPollDv;
+}
+
+/** Move queued compile requests into `st.jitDeferredOffsets`, grouped by page and VA half. */
+function collectJitCompileRequests() {
+  for (let i = 0; i < JIT_MAX_REQUESTS_PER_POLL; i++) {
+    if (st.jitDeferredOffsets.size >= JIT_MAX_REQUESTS_PER_POLL) break;
+    const got =
+      st.wasmExports.vm_jit_poll_compile_request(
+        st.jitPollPtr,
+        st.jitPollPtr + 8,
+        st.jitPollPtr + 16,
+        st.jitPollPtr + 20,
+      ) | 0;
+    if (got <= 0) break;
+    st.jitHotPagesObserved++;
+    const dv = jitPollView();
+    const pa = dv.getBigUint64(0, true);
+    const va = dv.getBigUint64(8, true);
+    const ramPtr = dv.getUint32(16, true);
+    const byteLen = dv.getUint32(20, true);
+    if (byteLen === 0 || ramPtr === 0) continue;
+
+    const off = Number(va & 0xffcn);
+    if (isJitEntryCovered(pa, va, off)) continue;
+    const key = `${pa}:${(va >> 55n) & 1n}`;
+    const group = st.jitDeferredOffsets.get(key);
+    if (!group) {
+      st.jitDeferredOffsets.set(key, { pa, va, offsets: [off] });
+    } else if (!group.offsets.includes(off)) {
+      group.offsets.push(off);
+    }
+  }
 }
 
 export function pollJitRuntime(deferCompile = false) {
@@ -518,58 +687,43 @@ export function pollJitRuntime(deferCompile = false) {
   // 1. Drain SMC / IC IVAU invalidated PAs and quarantine invalidated immutable table slots.
   drainJitInvalidations();
 
+  // 2. Stay below V8's committed wasm code limit.
+  evictColdJitPagesIfOverBudget();
+
   if (deferCompile) return;
 
-  // 2. Drain hot per-entry compile requests and compile immutable position-independent units.
-  if (st.wasmExports.vm_jit_poll_compile_request && st.wasmExports.vm_kirito_compile_page && st.jitPollPtr) {
-    const myGen = st.metalBootGen;
-    let launched = 0;
-    for (let i = 0; i < 32; i++) {
-      if (launched >= JIT_MAX_COMPILES_PER_SLICE) break;
-      if (st.jitInFlightPages.size >= JIT_MAX_INFLIGHT_COMPILES) break;
-      const got =
-        st.wasmExports.vm_jit_poll_compile_request(
-          st.jitPollPtr,
-          st.jitPollPtr + 8,
-          st.jitPollPtr + 16,
-          st.jitPollPtr + 20,
-        ) | 0;
-      if (got <= 0) break;
-      st.jitHotPagesObserved++;
-      const pollBuf = st.wasmMemory.buffer;
-      if (
-        !st._jitPollDv ||
-        st._jitPollDv.buffer !== pollBuf ||
-        st._jitPollDv.byteOffset !== st.jitPollPtr
-      ) {
-        st._jitPollDv = new DataView(pollBuf, st.jitPollPtr, 24);
-      }
-      const dv = st._jitPollDv;
-      const pa = dv.getBigUint64(0, true);
-      const va = dv.getBigUint64(8, true);
-      const ramPtr = dv.getUint32(16, true);
-      const byteLen = dv.getUint32(20, true);
-      if (byteLen === 0 || ramPtr === 0) {
-        continue;
-      }
-      const triggerOff = Number(va & 0xffcn) >>> 0;
-      const existing = st.jitCompiledPages.get(pa);
-      if (
-        existing &&
-        (((existing.va ^ va) >> 55n) & 1n) === 0n &&
-        existing.compiledOffsets.has(triggerOff)
-      ) {
-        continue;
-      }
-      const flightKey = `${pa}:${triggerOff}`;
-      if (st.jitInFlightPages.has(flightKey) || st.jitInFlightOffsets.has(flightKey)) {
-        continue;
-      }
-      st.jitInFlightPages.add(flightKey);
-      launched++;
-      void compileAndInstallJitEntry(pa, va, triggerOff, myGen);
-    }
+  // 3. Compile hot entries as immutable position-independent units, one module per page batch.
+  if (st.jitCodeBytes >= JIT_CODE_HARD_BYTES) {
+    st.wasmExports.vm_smp_wake_all?.();
+    return;
   }
+  if (
+    !st.wasmExports.vm_jit_poll_compile_request ||
+    !st.wasmExports.vm_kirito_compile_page ||
+    !st.jitPollPtr ||
+    st.jitInFlightPages.size >= JIT_MAX_INFLIGHT_COMPILES
+  ) {
+    return;
+  }
+  collectJitCompileRequests();
+  let launched = 0;
+  for (const [key, group] of st.jitDeferredOffsets) {
+    if (launched >= JIT_MAX_COMPILES_PER_SLICE) break;
+    if (st.jitInFlightPages.size >= JIT_MAX_INFLIGHT_COMPILES) break;
+    const { pa, va } = group;
+    // Re-check coverage: a module launched since the request was queued may include the entry.
+    const offsets = group.offsets.filter((off) => !isJitEntryCovered(pa, va, off));
+    const batch = offsets.splice(0, JIT_BATCH_MAX_ENTRIES);
+    group.offsets = offsets;
+    if (offsets.length === 0) st.jitDeferredOffsets.delete(key);
+    if (batch.length === 0) continue;
+    const batchVa = (va & ~0xfffn) | BigInt(batch[0]);
+    st.jitInFlightPages.add(`${pa}:${batch[0]}`);
+    launched++;
+    void compileAndInstallJitEntry(pa, batchVa, batch, st.metalBootGen);
+  }
+  // Compiling can grow non-shared memory; do not keep a view of the detached buffer.
+  if (launched > 0) jitPollView();
 }
 
 export function encodeUleb128(v) {
